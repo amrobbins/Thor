@@ -54,6 +54,8 @@ Public API metadata source: **generated .pyi**.
 
 ::: thor.physical.Expression
 
+::: thor.physical.Fp8MatmulRecipe
+
 ::: thor.physical.Outputs
 
 ::: thor.physical.ExpressionDefinition

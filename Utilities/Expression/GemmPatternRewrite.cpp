@@ -3,6 +3,7 @@
 #include "Utilities/Expression/FusedEquation.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Expression/FusedEquationParts.h"
+#include "Utilities/Expression/DirectConv1dEpilogue.h"
 #include "Utilities/Expression/ExprTraversal.h"
 #define THOR_EXPRESSION_TEST_HOOKS_IMPLEMENTATION
 #include "Utilities/Expression/ExpressionTestHooks.h"
@@ -59,6 +60,15 @@ bool fused_equation_parts::expressionHasPotentialGemmLoweringPattern(const Physi
             case ExprOp::SUB:
                 saw_gemm_or_add_sub = true;
                 break;
+
+            case ExprOp::FP8_QUANTIZE_BLOCKS:
+            case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+            case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+            case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+            case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
+                // Whether a block quantization's producer is fused into its store is decided from the dims
+                // (markFusableFp8BlockProducersInPlace, at the end of the GEMM lowering).
+                return true;
 
             default:
                 break;
@@ -133,6 +143,14 @@ struct GemmLoweringPattern {
     std::optional<DataType> inherited_backward_compute_dtype = std::nullopt;
 };
 
+// A matmul of block-quantized operands (quantizeFp8Blocks) stays a MATMUL: a block-scaled FP8 GEMM runs no cuBLASLt
+// epilogue, and the planner lowers it with its operands' scales (Fp8BlockLowering.h). So does one whose FP8 recipe names
+// a gradient GEMM (Expression::fp8BlockMatmul): a GEMM node carries no recipe.
+static bool readsFp8BlockQuantized(const PhysicalExpression& expr, const ExprNode& matmul) {
+    const auto quantized = [&](uint32_t idx) { return idx < expr.nodes.size() && isFp8QuantizeBlocksOp(expr.nodes[idx].op); };
+    return quantized(matmul.lhs) || quantized(matmul.rhs) || matmul.matmul_fp8_lhs_gradient || matmul.matmul_fp8_rhs_gradient;
+}
+
 static bool tryMatchScaledMatmulPattern(const PhysicalExpression& expr, uint32_t node_idx, ScaledMatmulPattern& out) {
     if (node_idx >= expr.nodes.size()) {
         return false;
@@ -140,7 +158,7 @@ static bool tryMatchScaledMatmulPattern(const PhysicalExpression& expr, uint32_t
 
     const ExprNode& node = expr.nodes[node_idx];
     if (node.op == ExprOp::MATMUL) {
-        if (node.matmul_packed_row_binding != MatmulPackedRowBinding::None) {
+        if (node.matmul_packed_row_binding != MatmulPackedRowBinding::None || readsFp8BlockQuantized(expr, node)) {
             return false;
         }
         out.matmul_node_idx = node_idx;
@@ -179,6 +197,9 @@ static bool tryMatchScaledMatmulPattern(const PhysicalExpression& expr, uint32_t
         }
         matmul_idx = node.lhs;
     } else {
+        return false;
+    }
+    if (readsFp8BlockQuantized(expr, *matmul)) {
         return false;
     }
 
@@ -437,6 +458,63 @@ static bool gemmRewriteWouldBypassRetainedDescendant(
     return false;
 }
 
+// Marks each FP8_QUANTIZE_BLOCKS whose matrix is a pointwise result the block store can compute itself
+// (ExprNode::fp8_block_fuse_producer): its operand is a pointwise op of the direct-kernel epilogue list, and every value
+// of the pointwise region under it, down to the first values that are not (its leaves), is the matrix's [rows, columns]
+// or a row of it ([columns] or [1, columns]), of FP32, FP16 or BF16, or a constant. A runtime scalar, a per-row value
+// ([rows, 1]) or a one-element tensor leaves the producer a stage of its own.
+static void markFusableFp8BlockProducersInPlace(PhysicalExpression& expr,
+                                                const PhysicalExpression& dtype_view,
+                                                const std::vector<std::vector<uint64_t>>& node_dims) {
+    const auto valueDType = [](const std::optional<DataType>& dtype) {
+        return dtype == DataType::FP32 || dtype == DataType::FP16 || dtype == DataType::BF16;
+    };
+    for (uint32_t q = 0; q < expr.nodes.size(); ++q) {
+        ExprNode& quantize = expr.nodes[q];
+        // A quantization, or a copy a layer stores for its reader (Expression::fp8BlockCopy / fp8BlockScales).
+        if (!(isFp8QuantizeBlocksOp(quantize.op) || isFp8BlockRouteOp(quantize.op)) || quantize.lhs >= expr.nodes.size()) {
+            continue;
+        }
+        quantize.fp8_block_fuse_producer = false;
+        const uint32_t root = quantize.lhs;
+        const std::vector<uint64_t>& matrix = node_dims.at(root);
+        if (matrix.size() != 2 || !isDirectKernelEpilogueOp(expr.nodes[root].op) || expr.nodes[root].op == ExprOp::INPUT ||
+            expr.nodes[root].op == ExprOp::SCALAR_FP) {
+            continue;
+        }
+        const auto fits = [&](uint32_t idx) {
+            const std::vector<uint64_t>& dims = node_dims.at(idx);
+            return dims == matrix || dims == std::vector<uint64_t>{matrix[1]} || dims == std::vector<uint64_t>{1, matrix[1]};
+        };
+        bool fusable = true;
+        std::vector<uint32_t> pending{root};
+        std::vector<uint8_t> seen(expr.nodes.size(), 0);
+        while (fusable && !pending.empty()) {
+            const uint32_t idx = pending.back();
+            pending.pop_back();
+            if (seen[idx]) continue;
+            seen[idx] = 1;
+            const ExprNode& node = expr.nodes[idx];
+            if (node.op == ExprOp::SCALAR_FP) continue;
+            if (node.op == ExprOp::RUNTIME_SCALAR || node.op == ExprOp::TENSOR_RUNTIME_SCALAR || !fits(idx) ||
+                !valueDType(dtype_view.nodes.at(idx).output_dtype)) {
+                fusable = false;
+                break;
+            }
+            if (node.op == ExprOp::INPUT || !isDirectKernelEpilogueOp(node.op)) continue;  // a leaf
+            forEachNodeOperandOfKind(node, [&](uint32_t operand, LogicalDependencyKind kind) {
+                if (operand == UINT32_MAX) return;
+                if (kind != LogicalDependencyKind::Lhs && kind != LogicalDependencyKind::Rhs && kind != LogicalDependencyKind::Aux) {
+                    fusable = false;
+                    return;
+                }
+                pending.push_back(operand);
+            });
+        }
+        quantize.fp8_block_fuse_producer = fusable;
+    }
+}
+
 void fused_equation_parts::optimizeExpressionGemmPatternsInPlace(
     PhysicalExpression& expr,
     const std::unordered_map<uint32_t, RuntimeInputValue>& root_values,
@@ -502,6 +580,8 @@ void fused_equation_parts::optimizeExpressionGemmPatternsInPlace(
             node.backward_compute_dtype = pattern.inherited_backward_compute_dtype.value();
         }
     }
+
+    markFusableFp8BlockProducersInPlace(expr, dtype_view, node_dims);
 }
 
 static std::unordered_map<uint32_t, RuntimeInputValue> runtimeInputValuesForOutputs(

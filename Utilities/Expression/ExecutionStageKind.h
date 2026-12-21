@@ -33,7 +33,10 @@ enum class ExecutionStageKind {
     DirectConv1dBackward,
     TakeAlongAxisBackward,
     DirectConvNd,
-    DirectConvNdBackward
+    DirectConvNdBackward,
+    Fp8BlockStore,
+    Einsum,
+    EinsumBackward
 };
 
 [[nodiscard]] inline std::string executionStageKindName(const ExecutionStageKind kind) {
@@ -90,6 +93,12 @@ enum class ExecutionStageKind {
             return "DirectConvNdBackward";
         case ExecutionStageKind::TakeAlongAxisBackward:
             return "TakeAlongAxisBackward";
+        case ExecutionStageKind::Fp8BlockStore:
+            return "Fp8BlockStore";
+        case ExecutionStageKind::Einsum:
+            return "Einsum";
+        case ExecutionStageKind::EinsumBackward:
+            return "EinsumBackward";
     }
     return "<unknown>";
 }

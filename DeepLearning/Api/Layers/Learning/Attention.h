@@ -286,6 +286,8 @@ class Attention : public CustomLayer, public TrainingDropoutControllable {
     std::optional<RaggedTensor> getRaggedValueInput() const { return raggedValueInput; }
     std::optional<RaggedTensor> getRaggedFeatureOutput() const { return raggedFeatureOutput; }
     DataType getWeightsDataType() const { return weightsDataType; }
+    // Which GEMMs of the four projections run block-scaled FP8 (Builder::fp8BlockScaling); unset, none do.
+    std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> getFp8BlockScaling() const { return fp8BlockScaling; }
     DataType getComputeDataType() const { return computeDataType; }
     DataType getOutputDataType() const { return outputDataType; }
     bool hasEpilogue() const { return epilogue.has_value(); }
@@ -349,6 +351,7 @@ class Attention : public CustomLayer, public TrainingDropoutControllable {
     std::optional<RaggedTensor> raggedFeatureOutput;
     DataType weightsDataType;
     DataType computeDataType;
+    std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8BlockScaling;
     DataType outputDataType;
 };
 
@@ -622,6 +625,20 @@ class Attention::Builder {
         return *this;
     }
 
+    // Block-scaled FP8 GEMMs (Blackwell's 32-element UE8M0 blocks; compute capability 10 or later) for the four
+    // projections, query, key, value and output, each Y = X W: `recipe.forward` for Y, `recipe.lhs_gradient` for the
+    // input gradient dX = dY W^T, `recipe.rhs_gradient` for the weight gradient dW = X^T dY. Each FP8 GEMM reads both
+    // operands quantized (E4M3) and computes in FP32; its output is the layer's dtype. The scaled dot-product attention
+    // between the projections is not FP8: it runs in the layer's dtype as before (cuDNN's FP8 attention has no
+    // backward). The input feature counts, the projection widths (heads x head or value dim) and the output features are
+    // multiples of 16; not with ragged inputs. In an inference-only placement each weight matrix is quantized once
+    // (CustomLayer::quantizeFp8WeightsOnceBeforeCompile).
+    virtual Attention::Builder& fp8BlockScaling(const ThorImplementation::Expression::Fp8MatmulRecipe& recipe) {
+        THOR_THROW_IF_FALSE(!this->_fp8BlockScaling.has_value());
+        this->_fp8BlockScaling = recipe;
+        return *this;
+    }
+
     virtual Attention::Builder& computeDataType(DataType value) {
         THOR_THROW_IF_FALSE(!this->_computeDataType.has_value());
         this->_computeDataType = value;
@@ -714,6 +731,7 @@ class Attention::Builder {
     std::optional<Tensor> _queryRopePositionOffsetsInput;
     std::optional<Tensor> _keyRopePositionOffsetsInput;
     std::optional<DataType> _weightsDataType;
+    std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> _fp8BlockScaling;
     std::optional<DataType> _computeDataType;
     std::optional<DataType> _outputDataType;
     std::optional<ThorImplementation::Expression> _epilogue;

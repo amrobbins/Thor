@@ -106,3 +106,9 @@ TEST(UtilityApiLayers, ScaleGradientBuilderRejectsNonFiniteScale) {
                      .scale(std::numeric_limits<float>::infinity()),
                  std::logic_error);
 }
+
+TEST(UtilityApiLayers, ScaleGradientBuilderRejectsFp64) {
+    // The backward is a fused JIT stage, and fused stages have no FP64.
+    EXPECT_THROW(ScaleGradient::Builder().featureInput(Tensor(DataType::FP64, {4})), std::logic_error);
+    EXPECT_NO_THROW(ScaleGradient::Builder().featureInput(Tensor(DataType::FP8_E5M2, {4})));
+}

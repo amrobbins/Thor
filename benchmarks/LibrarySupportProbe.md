@@ -82,8 +82,9 @@ With `--baseline`, the cases whose status changed are printed last.
   is), and `k-rule` rows test that K is free in NT.
 
 `--sections=cublaslt_time` (not in the default sections) times GEMMs in TN, at 1024^3, 4096^3 and a layer's shapes
-(1024 features in, 4096 out, 8192 rows: its forward, K the features in, and its weight gradient, K the rows): TF32,
-BF16, FP8 tensorwide into BF16, and FP8 under 32-element UE8M0 scales, quantized by Thor's rule, into BF16. Each row
+(1024 features in, 4096 out, 8192 rows: its forward, K the features in, and its weight gradient, K the rows): TF32;
+and BF16, FP8 tensorwide, and FP8 under 32-element UE8M0 scales quantized by Thor's rule, each into BF16 and into
+FP32 (what an FP32 D, twice the bytes written, costs). Each row
 gives the fastest of the algorithms the heuristic returned (best of ten runs each), the heuristic's first, and the
 error of 256 elements of D against the CPU's.
 

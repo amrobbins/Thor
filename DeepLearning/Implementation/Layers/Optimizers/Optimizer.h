@@ -221,6 +221,11 @@ class Optimizer : public Parameterizable {
     ~Optimizer() override = default;
 
     std::optional<Tensor> getWeightsGradient() { return weightsGradient; }
+    // The dtype of the dense gradient buffer compile() makes, where it is not the weights': the layer's weight-gradient
+    // kernel writes it in this dtype (a block-scaled FP8 GEMM writes FP32 for BF16 weights), and the update reads it
+    // at that precision. Before compile.
+    void setDenseGradientDataType(DataType dataType) { denseGradientDataType = dataType; }
+    [[nodiscard]] std::optional<DataType> getDenseGradientDataType() const { return denseGradientDataType; }
     std::optional<SparseRowGradient> getSparseRowGradient() { return sparseRowGradient; }
 
     virtual std::shared_ptr<Optimizer> clone() const = 0;
@@ -231,6 +236,7 @@ class Optimizer : public Parameterizable {
     bool compiled = false;
 
     std::optional<Tensor> weightsGradient;
+    std::optional<DataType> denseGradientDataType;
     std::optional<SparseRowGradient> sparseRowGradient;
 
     std::unique_ptr<StampedExecutionPlan> updateEquationStamped;

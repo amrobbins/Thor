@@ -99,7 +99,8 @@ class LogicalExpressionNode final {
     NamedInput::Kind kind = NamedInput::Kind::Tensor,
     std::optional<DataType> input_tensor_dtype = std::nullopt,
     std::optional<DataType> compute_dtype = std::nullopt,
-    std::optional<DataType> output_dtype = std::nullopt);
+    std::optional<DataType> output_dtype = std::nullopt,
+    std::optional<DataType> gradient_dtype = std::nullopt);
 [[nodiscard]] LogicalExpression makeLogicalScalar(double value,
                                                   std::optional<DataType> compute_dtype = std::nullopt,
                                                   std::optional<DataType> output_dtype = std::nullopt);

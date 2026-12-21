@@ -10,6 +10,7 @@
 #include <initializer_list>
 #include <iomanip>
 #include <memory>
+#include <set>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
@@ -292,6 +293,28 @@ struct RotaryPositionEmbeddingOptions {
     X(uint32_t, attention_scale_o_node, UINT32_MAX, NodeReference, Attention) \
     X(uint32_t, attention_amax_s_node, UINT32_MAX, NodeReference, Attention) \
     X(uint32_t, attention_amax_o_node, UINT32_MAX, NodeReference, Attention) \
+    /* A block-scaled FP8 MATMUL's operand scales: the UINT8 scales (FP8_BLOCK_SCALES_ALONG_*) of the FP8 copy its */ \
+    /* lhs / rhs reads. Set only by the planner's lowering of FP8_QUANTIZE_BLOCKS (Fp8BlockLowering.h), never by an */ \
+    /* authored expression; UINT32_MAX on every other matmul. */ \
+    X(uint32_t, matmul_block_scales_lhs_node, UINT32_MAX, NodeReference, BlockScaledMatmul) \
+    X(uint32_t, matmul_block_scales_rhs_node, UINT32_MAX, NodeReference, BlockScaledMatmul) \
+    /* A MATMUL whose lhs / rhs gradient GEMM runs block-scaled FP8 (Expression::fp8BlockMatmul): its VJP quantizes */ \
+    /* that GEMM's two operands (the upstream gradient and the other forward operand). */ \
+    X(bool, matmul_fp8_lhs_gradient, false, Value, BlockScaledMatmul) \
+    X(bool, matmul_fp8_rhs_gradient, false, Value, BlockScaledMatmul) \
+    /* An FP8_QUANTIZE_BLOCKS whose copies were already stored (by the layer that computed its matrix, which a reading */ \
+    /* layer asked for them at stamping): the FP8 copy along rows and its UINT8 scales, and the copy down the columns */ \
+    /* and its scales, each pair or neither. A matmul that reads the quantization along a stored axis reads the stored */ \
+    /* pair, and no store is made for it (Fp8BlockLowering.h). Never differentiated. */ \
+    X(uint32_t, fp8_stored_rows_node, UINT32_MAX, NodeReference, Fp8StoredBlocks) \
+    X(uint32_t, fp8_stored_rows_scales_node, UINT32_MAX, NodeReference, Fp8StoredBlocks) \
+    X(uint32_t, fp8_stored_columns_node, UINT32_MAX, NodeReference, Fp8StoredBlocks) \
+    X(uint32_t, fp8_stored_columns_scales_node, UINT32_MAX, NodeReference, Fp8StoredBlocks) \
+    /* An FP8_QUANTIZE_BLOCKS (and its routes): the pointwise values that produce its matrix (a GEMM's output, plus a */ \
+    /* bias, through an activation) are computed in the store kernel, ahead of the quantization, instead of a fused */ \
+    /* stage of their own. Set by markFusableFp8BlockProducersInPlace, which knows the dims: every value of that */ \
+    /* pointwise region is the matrix's [rows, columns] or a row of it ([columns] or [1, columns]). */ \
+    X(bool, fp8_block_fuse_producer, false, Value, Fp8BlockQuantize) \
     \
     /* A RoPE node's values; its two optional operand references (below) stay on the node. */ \
     X(std::optional<RopeAttributes>, rope, std::nullopt, Value, Rope) \
@@ -367,11 +390,16 @@ struct RotaryPositionEmbeddingOptions {
     \
     /* For CUDA_KERNEL_OUTPUT nodes only. All output nodes for one custom CUDA */ \
     /* kernel application share cuda_kernel_spec_index and differ by */ \
-    /* cuda_kernel_output_index. cuda_kernel_input_nodes contains the graph */ \
-    /* inputs to the kernel in the user-declared ABI order. */ \
+    /* cuda_kernel_output_index. */ \
     X(uint32_t, cuda_kernel_spec_index, UINT32_MAX, Value, CudaKernel) \
     X(uint32_t, cuda_kernel_output_index, UINT32_MAX, Value, CudaKernel) \
-    X(std::vector<uint32_t>, cuda_kernel_input_nodes, {}, NodeReferenceList, CudaKernel)
+    /* EINSUM and EINSUM_BACKWARD (Expression::einsum): the equation as written, and on a backward the forward */ \
+    /* operand whose gradient it is. */ \
+    X(std::string, einsum_equation, {}, Value, Einsum) \
+    X(uint32_t, einsum_operand_index, UINT32_MAX, Value, Einsum) \
+    /* The operands of an op that takes a list of them, in order: a custom CUDA kernel's inputs in its declared ABI */ \
+    /* order; an EINSUM's operands; an EINSUM_BACKWARD's dOutput, then the forward's operands. */ \
+    X(std::vector<uint32_t>, operand_list_nodes, {}, NodeReferenceList, OperandList)
 
 struct ExprNode {
     ExprOp op;
@@ -384,10 +412,10 @@ struct ExprNode {
 #undef THOR_EXPR_NODE_DECLARE_FIELD
 };
 
-// Every field of ExprNode that names another node of the same expression, in this order. A custom kernel's inputs
-// (cuda_kernel_input_nodes) name nodes too and follow these. LogicalDependencyKind's order is this array's. Not
+// Every field of ExprNode that names another node of the same expression, in this order. An operand list
+// (operand_list_nodes: a custom kernel's inputs, an einsum's operands) names nodes too and follows these. LogicalDependencyKind's order is this array's. Not
 // direct_conv1d_fold_preactivation_node: it names a node of the forward expression a retained value belongs to.
-inline constexpr std::array<uint32_t ExprNode::*, 23> kExprNodeReferenceFields = {{
+inline constexpr std::array<uint32_t ExprNode::*, 29> kExprNodeReferenceFields = {{
     &ExprNode::lhs,
     &ExprNode::rhs,
     &ExprNode::aux,
@@ -411,6 +439,12 @@ inline constexpr std::array<uint32_t ExprNode::*, 23> kExprNodeReferenceFields =
     &ExprNode::attention_scale_o_node,
     &ExprNode::attention_amax_s_node,
     &ExprNode::attention_amax_o_node,
+    &ExprNode::matmul_block_scales_lhs_node,
+    &ExprNode::matmul_block_scales_rhs_node,
+    &ExprNode::fp8_stored_rows_node,
+    &ExprNode::fp8_stored_rows_scales_node,
+    &ExprNode::fp8_stored_columns_node,
+    &ExprNode::fp8_stored_columns_scales_node,
 }};
 
 // The array above orders the references (it fixes LogicalDependencyKind's order); THOR_EXPR_NODE_FIELDS says which
@@ -474,7 +508,7 @@ void forEachNodeReference(ExprNode& node, Fn&& fn) {
     for (size_t i = 0; i < kExprNodeReferenceFields.size(); ++i) {
         fn(node.*kExprNodeReferenceFields[i]);
     }
-    for (uint32_t& input_node : node.cuda_kernel_input_nodes) {
+    for (uint32_t& input_node : node.operand_list_nodes) {
         fn(input_node);
     }
 }
@@ -504,7 +538,7 @@ bool anyOperand(Node& node, Pred&& pred) {
             return true;
         }
     }
-    for (auto& operand : node.cuda_kernel_input_nodes) {
+    for (auto& operand : node.operand_list_nodes) {
         if (pred(operand, LogicalDependencyKind::Count)) {
             return true;
         }
@@ -698,6 +732,11 @@ struct PhysicalOutputs {
     std::shared_ptr<PhysicalExpression> expr;
     std::vector<NamedOutput> outputs;
     std::shared_ptr<PhysicalConditionalOutputs> conditional;
+    // Outputs the forward plan does not write: they stay outputs of the expression (a training backward is seeded
+    // through them, by name), but a stamped forward has no such output. A layer's output whose only reader reads it
+    // through the FP8 copies the layer stores (CustomLayer::shareFp8BlockCopiesBeforeCompile). Set at stamping, never
+    // saved; a backward retaining the value keeps it as it keeps any retained value.
+    std::set<std::string> forward_unwritten_outputs;
 
     [[nodiscard]] bool isConditional() const { return static_cast<bool>(conditional); }
 };
@@ -799,6 +838,8 @@ class Outputs {
 };
 
 #define THOR_EXPR_ATTRIBUTE_DECLARE_FIELD(type, name, default_value) type name = default_value;
+struct StoredFp8Blocks;
+
 struct AttentionOptions {
     THOR_ATTENTION_OPTION_FIELDS(THOR_EXPR_ATTRIBUTE_DECLARE_FIELD)
     // Unset: cuDNN's default, 1 / sqrt(head dim).
@@ -819,9 +860,13 @@ class Expression {
     [[nodiscard]] static Outputs outputs(const std::vector<std::pair<std::string, Expression>>& named_exprs);
     [[nodiscard]] static Outputs outputs(std::initializer_list<std::pair<std::string, Expression>> named_exprs);
 
+    // gradient_dtype: the dtype this input's gradient (`<name>_grad`) is computed and stored in, where it is not the
+    // input's own: the GEMM that computes a weight's gradient writes it directly (a block-scaled FP8 weight-gradient
+    // GEMM writes FP32 for BF16 weights at the cost of a BF16 output), and the optimizer's update reads it.
     [[nodiscard]] static Expression input(const std::string& name,
                                           std::optional<DataType> compute_dtype = std::nullopt,
-                                          std::optional<DataType> output_dtype = std::nullopt);
+                                          std::optional<DataType> output_dtype = std::nullopt,
+                                          std::optional<DataType> gradient_dtype = std::nullopt);
     [[nodiscard]] static Expression runtimeScalar(const std::string& name,
                                                   std::optional<DataType> compute_dtype = std::nullopt,
                                                   std::optional<DataType> output_dtype = std::nullopt);
@@ -882,6 +927,38 @@ class Expression {
     // mask is a function of them and of each element's flat index in this value's dimensions, so it fuses into any
     // pointwise stage and its backward regenerates the same mask. p in [0, 1]; p = 0 is this value unchanged.
     [[nodiscard]] Expression dropout(const Expression& seed, const Expression& sequence, double probability) const;
+    // This value in the forward; in the backward its gradient is the incoming gradient times `scale`. The scale is a
+    // scalar (a constant, a runtime scalar or a tensor runtime scalar) and gets no gradient. A scale of -1 reverses the
+    // gradient (a gradient reversal layer); 0 stops it; 1 is this value unchanged.
+    [[nodiscard]] Expression scaleGradient(const Expression& scale) const;
+    [[nodiscard]] Expression scaleGradient(double scale) const;
+    // This matrix ([rows, columns]) as FP8 by blocks of 32, each with its own power-of-2 scale (UE8M0; Blackwell's
+    // native block-scaled format), for a block-scaled FP8 GEMM to read: only Expression::matmul takes it, as either
+    // operand, and both of a matmul's operands are quantized alike. The scales travel with the tensor, unseen. Which
+    // copies are stored (blocks along the rows, down the columns, or both) is the planner's choice, from the matmuls
+    // that read it; one kernel writes them. element_dtype is FP8_E4M3 (the default) or FP8_E5M2, not both E5M2 in one
+    // matmul. Its gradient is the incoming gradient itself (straight through), and the backward GEMMs of a quantized
+    // matmul read the matrices it quantized (a backward in their dtype).
+    [[nodiscard]] Expression quantizeFp8Blocks(DataType element_dtype = DataType::FP8_E4M3) const;
+    // The same quantization, with copies of it already stored (by the layer that computed this matrix, at the reading
+    // layer's request): a matmul that reads it along a stored axis reads the stored copy and its scales, and no store is
+    // made for that axis. An axis not stored is quantized here from this matrix, as above.
+    [[nodiscard]] Expression quantizeFp8Blocks(DataType element_dtype, const StoredFp8Blocks& stored) const;
+    // One of this matrix's block-scaled FP8 copies, or its scales: its blocks of 32 along its rows (32 columns of a row
+    // share a scale) or down its columns (32 rows of a column). What a layer outputs where a reading layer asked for
+    // its input quantized (StoredFp8Blocks on the reader's side). The copies and scales of one matrix are written by
+    // one kernel, which also computes the matrix where its producer is pointwise. Not differentiable.
+    [[nodiscard]] Expression fp8BlockCopy(bool along_rows, DataType element_dtype = DataType::FP8_E4M3) const;
+    [[nodiscard]] Expression fp8BlockScales(bool along_rows) const;
+
+    // Which of a matmul's three GEMMs run block-scaled FP8 (E4M3, quantizeFp8Blocks): the forward lhs x rhs, the lhs
+    // gradient (upstream gradient x rhs) and the rhs gradient (lhs x upstream gradient). The others run in the operands'
+    // own dtype. For a layer y = x W: forward, input gradient (dX) and weight gradient (dW).
+    struct Fp8MatmulRecipe {
+        bool forward = true;
+        bool lhs_gradient = true;
+        bool rhs_gradient = true;
+    };
 
     [[nodiscard]] Expression abs() const;
     [[nodiscard]] Expression ceil() const;
@@ -1048,6 +1125,15 @@ class Expression {
                                            std::optional<DataType> output_dtype = std::nullopt,
                                            std::optional<uint64_t> packed_row_capacity = std::nullopt,
                                            uint32_t column_groups = 1);
+    // lhs x rhs with the GEMMs the recipe names in block-scaled FP8: the forward reads lhs and rhs quantized
+    // (quantizeFp8Blocks), and the VJP quantizes the operands of the gradient GEMMs it names. Each matrix's columns are a
+    // multiple of 16 (Fp8BlockStore and cuBLASLt's rule), checked when the GEMMs are planned and stamped.
+    [[nodiscard]] static Expression fp8BlockMatmul(const Expression& lhs,
+                                                   const Expression& rhs,
+                                                   bool transpose_lhs,
+                                                   bool transpose_rhs,
+                                                   Fp8MatmulRecipe recipe,
+                                                   std::optional<DataType> output_dtype = std::nullopt);
     [[nodiscard]] static Expression gemm(const Expression& lhs,
                                          const Expression& rhs,
                                          const Expression& addend,
@@ -1102,6 +1188,16 @@ class Expression {
                                        std::optional<uint64_t> packed_row_capacity = std::nullopt) const {
         return layerNorm(*this, scale, bias, normalized_feature_count, epsilon, compute_dtype, output_dtype, packed_row_capacity);
     }
+
+    // An einsum over the operands, as the Einsum layer computes it: its equation has no implicit batch axis (the
+    // operands' own axes, all of them). It runs as a stage of its own, the einsum plan the layer runs (planned when the
+    // shapes are known), so nothing fuses across it; its gradient is the layer's backward, a stage per operand.
+    // Operands are FP32, FP16 or BF16, promoted to one dtype (the stage converts the others); the result is that dtype
+    // unless output_dtype says otherwise. compute_dtype: FP32 (its GEMMs and sums accumulate in FP32), the only one.
+    [[nodiscard]] static Expression einsum(const std::string& equation,
+                                           const std::vector<Expression>& operands,
+                                           std::optional<DataType> compute_dtype = std::nullopt,
+                                           std::optional<DataType> output_dtype = std::nullopt);
 
     [[nodiscard]] static Expression embeddingLookup(const Expression& indices,
                                                     const Expression& weights,
@@ -1456,6 +1552,16 @@ class Expression {
                                                                   const Expression* amax_o = nullptr);
 
     friend class CudaKernelExpression;
+};
+
+// The FP8 copies of a matrix stored before a quantizeFp8Blocks reads it (Expression::quantizeFp8Blocks): along rows, down
+// columns, or both, each an FP8 copy with its UINT8 scales (Expression::fp8BlockCopy / fp8BlockScales of the same
+// matrix, in the layer that computed it).
+struct StoredFp8Blocks {
+    std::optional<Expression> along_rows;
+    std::optional<Expression> along_rows_scales;
+    std::optional<Expression> along_columns;
+    std::optional<Expression> along_columns_scales;
 };
 
 inline Expression Expression::softplus() const {

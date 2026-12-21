@@ -23,7 +23,7 @@ namespace {
 
 constexpr size_t kReferenceKinds = static_cast<size_t>(LogicalDependencyKind::Count);
 
-std::string kindName(size_t kind) { return kind < kReferenceKinds ? kExprNodeReferenceFieldNames[kind] : "cuda_kernel_input_nodes"; }
+std::string kindName(size_t kind) { return kind < kReferenceKinds ? kExprNodeReferenceFieldNames[kind] : "operand_list_nodes"; }
 
 // The owner (THOR_EXPR_NODE_FIELDS' last column) of each reference field, in LogicalDependencyKind order.
 std::vector<ExprNodeFieldOwner> referenceFieldOwners() {
@@ -51,7 +51,9 @@ TEST(ExprOperandRole, FamilyReferencesHaveRolesExactlyOnTheirFamilysOps) {
             const bool has_role = exprOperandRole(info.op, static_cast<LogicalDependencyKind>(kind)) != ExprOperandRole::None;
             EXPECT_EQ(has_role, exprNodeFieldOwnerTakesOp(owners[kind], info.op)) << info.name << " " << kindName(kind);
         }
-        EXPECT_EQ(exprOperandRole(info.op, LogicalDependencyKind::Count) != ExprOperandRole::None, info.op == ExprOp::CUDA_KERNEL_OUTPUT)
+        // The operand list: a custom kernel's inputs and an einsum's operands.
+        EXPECT_EQ(exprOperandRole(info.op, LogicalDependencyKind::Count) != ExprOperandRole::None,
+                  info.op == ExprOp::CUDA_KERNEL_OUTPUT || isAnyEinsumOp(info.op))
             << info.name;
     }
 }
@@ -110,8 +112,8 @@ ReachProbe makeReachProbe(ExprOp op) {
             node.*kExprNodeReferenceFields[kind] = addInput(kind);
         }
     }
-    if (op == ExprOp::CUDA_KERNEL_OUTPUT) {
-        node.cuda_kernel_input_nodes.push_back(addInput(kReferenceKinds));
+    if (op == ExprOp::CUDA_KERNEL_OUTPUT || isAnyEinsumOp(op)) {
+        node.operand_list_nodes.push_back(addInput(kReferenceKinds));
     }
     probe.expr.nodes.push_back(node);
     probe.op_node = static_cast<uint32_t>(probe.expr.nodes.size() - 1);

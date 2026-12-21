@@ -707,7 +707,7 @@ TEST(LogicalExpressionCudaApplicationIdentity, OneApplicationMultipleOutputsShar
     out0.cuda_kernel_spec_index = 0;
     out0.cuda_kernel_output_index = 0;
     out0.output_dtype = DataType::FP32;
-    out0.cuda_kernel_input_nodes = {shared, other, shared};
+    out0.operand_list_nodes = {shared, other, shared};
     expr->nodes.push_back(out0);
     const uint32_t out0_index = static_cast<uint32_t>(expr->nodes.size() - 1);
 
@@ -733,9 +733,9 @@ TEST(LogicalExpressionCudaApplicationIdentity, OneApplicationMultipleOutputsShar
     ASSERT_EQ(round_trip.expr->cuda_kernel_expressions.size(), 1u);
     const ExprNode& result0 = round_trip.expr->nodes.at(round_trip.outputs[0].node_idx);
     const ExprNode& result1 = round_trip.expr->nodes.at(round_trip.outputs[1].node_idx);
-    ASSERT_EQ(result0.cuda_kernel_input_nodes.size(), 3u);
-    EXPECT_EQ(result0.cuda_kernel_input_nodes[0], result0.cuda_kernel_input_nodes[2]);
-    EXPECT_EQ(result0.cuda_kernel_input_nodes, result1.cuda_kernel_input_nodes);
+    ASSERT_EQ(result0.operand_list_nodes.size(), 3u);
+    EXPECT_EQ(result0.operand_list_nodes[0], result0.operand_list_nodes[2]);
+    EXPECT_EQ(result0.operand_list_nodes, result1.operand_list_nodes);
     EXPECT_EQ(result0.cuda_kernel_spec_index, result1.cuda_kernel_spec_index);
     EXPECT_EQ(result0.cuda_kernel_output_index, 0u);
     EXPECT_EQ(result1.cuda_kernel_output_index, 1u);
@@ -761,7 +761,7 @@ TEST(LogicalExpressionCudaApplicationIdentity, SeparatelyAuthoredApplicationsSha
     const ExprNode& physical_a = lowered.expr->nodes.at(lowered.outputs[0].node_idx);
     const ExprNode& physical_b = lowered.expr->nodes.at(lowered.outputs[1].node_idx);
     EXPECT_NE(physical_a.cuda_kernel_spec_index, physical_b.cuda_kernel_spec_index);
-    EXPECT_EQ(physical_a.cuda_kernel_input_nodes, physical_b.cuda_kernel_input_nodes);
+    EXPECT_EQ(physical_a.operand_list_nodes, physical_b.operand_list_nodes);
     EXPECT_EQ(lowered.expr->cuda_kernel_expressions[physical_a.cuda_kernel_spec_index].get(), kernel.get());
     EXPECT_EQ(lowered.expr->cuda_kernel_expressions[physical_b.cuda_kernel_spec_index].get(), kernel.get());
 }
@@ -778,7 +778,7 @@ TEST(LogicalExpressionCudaApplicationIdentity, ImportDistinguishesPhysicalApplic
     application_a_output.cuda_kernel_spec_index = 0;
     application_a_output.cuda_kernel_output_index = 0;
     application_a_output.output_dtype = DataType::FP32;
-    application_a_output.cuda_kernel_input_nodes = {shared, other, shared};
+    application_a_output.operand_list_nodes = {shared, other, shared};
     expr->nodes.push_back(application_a_output);
     const uint32_t output_a = static_cast<uint32_t>(expr->nodes.size() - 1);
 
@@ -811,7 +811,7 @@ TEST(LogicalExpressionCudaApplicationIdentity, PhysicalLogicalPhysicalRoundTripP
     output.op = ExprOp::CUDA_KERNEL_OUTPUT;
     output.cuda_kernel_output_index = 0;
     output.output_dtype = DataType::FP32;
-    output.cuda_kernel_input_nodes = {shared, other, shared};
+    output.operand_list_nodes = {shared, other, shared};
     output.cuda_kernel_spec_index = 0;
     expr->nodes.push_back(output);
     const uint32_t first = static_cast<uint32_t>(expr->nodes.size() - 1);
@@ -827,7 +827,7 @@ TEST(LogicalExpressionCudaApplicationIdentity, PhysicalLogicalPhysicalRoundTripP
     const ExprNode& result_first = round_trip.expr->nodes.at(round_trip.outputs[0].node_idx);
     const ExprNode& result_second = round_trip.expr->nodes.at(round_trip.outputs[1].node_idx);
     EXPECT_NE(result_first.cuda_kernel_spec_index, result_second.cuda_kernel_spec_index);
-    EXPECT_EQ(result_first.cuda_kernel_input_nodes, result_second.cuda_kernel_input_nodes);
+    EXPECT_EQ(result_first.operand_list_nodes, result_second.operand_list_nodes);
     EXPECT_EQ(round_trip.expr->cuda_kernel_expressions[result_first.cuda_kernel_spec_index].get(), kernel.get());
     EXPECT_EQ(round_trip.expr->cuda_kernel_expressions[result_second.cuda_kernel_spec_index].get(), kernel.get());
 }
@@ -844,13 +844,13 @@ TEST(LogicalExpressionCudaApplicationIdentity, ImportRejectsOnePhysicalApplicati
     out0.cuda_kernel_spec_index = 0;
     out0.cuda_kernel_output_index = 0;
     out0.output_dtype = DataType::FP32;
-    out0.cuda_kernel_input_nodes = {a, b, a};
+    out0.operand_list_nodes = {a, b, a};
     expr->nodes.push_back(out0);
     const uint32_t first = static_cast<uint32_t>(expr->nodes.size() - 1);
 
     ExprNode out1 = out0;
     out1.cuda_kernel_output_index = 1;
-    out1.cuda_kernel_input_nodes = {a, a, b};
+    out1.operand_list_nodes = {a, a, b};
     expr->nodes.push_back(out1);
     const uint32_t second = static_cast<uint32_t>(expr->nodes.size() - 1);
 
@@ -950,7 +950,7 @@ extern "C" __global__ void logical_scalar_abi_round_trip(
     output.cuda_kernel_spec_index = 0;
     output.cuda_kernel_output_index = 0;
     output.output_dtype = DataType::FP32;
-    output.cuda_kernel_input_nodes = {x, device_scale, host_scale};
+    output.operand_list_nodes = {x, device_scale, host_scale};
     const uint32_t root = static_cast<uint32_t>(expr->nodes.size());
     expr->nodes.push_back(output);
 
@@ -965,10 +965,10 @@ extern "C" __global__ void logical_scalar_abi_round_trip(
 
     const PhysicalOutputs round_trip = LogicalExpressionLowerer::lower({{"y", logical, {}}});
     const ExprNode& result = round_trip.expr->nodes.at(round_trip.outputs.front().node_idx);
-    ASSERT_EQ(result.cuda_kernel_input_nodes.size(), 3u);
-    EXPECT_EQ(round_trip.expr->nodes[result.cuda_kernel_input_nodes[0]].op, ExprOp::INPUT);
-    EXPECT_EQ(round_trip.expr->nodes[result.cuda_kernel_input_nodes[1]].op, ExprOp::TENSOR_RUNTIME_SCALAR);
-    EXPECT_EQ(round_trip.expr->nodes[result.cuda_kernel_input_nodes[2]].op, ExprOp::RUNTIME_SCALAR);
+    ASSERT_EQ(result.operand_list_nodes.size(), 3u);
+    EXPECT_EQ(round_trip.expr->nodes[result.operand_list_nodes[0]].op, ExprOp::INPUT);
+    EXPECT_EQ(round_trip.expr->nodes[result.operand_list_nodes[1]].op, ExprOp::TENSOR_RUNTIME_SCALAR);
+    EXPECT_EQ(round_trip.expr->nodes[result.operand_list_nodes[2]].op, ExprOp::RUNTIME_SCALAR);
 }
 
 TEST(LogicalExpressionValidation, RejectsCudaAbiKindMismatch) {

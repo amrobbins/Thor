@@ -320,36 +320,46 @@ TEST(Fp8BlockStore, ASpecTheKernelDoesNotRunIsRefused) {
     EXPECT_THROW((void)Fp8BlockStore::emit(spec), std::invalid_argument);
 }
 
-// The source holds what the spec asks for and no more: a tensor's arguments, its scales' rule and place, the shared
-// memory only where a tensor is stored along columns; and the launch covers every tile of the scales.
-TEST(Fp8BlockStore, TheSourceStoresWhatTheSpecAsksFor) {
-    const std::string both = Fp8BlockStore::emit(bothWays(DataType::BF16, 272)).source;
-    EXPECT_EQ(count(both, "__nv_fp8_e4m3* yr, unsigned char* yr_scales"), 1u);
-    EXPECT_EQ(count(both, "__nv_fp8_e4m3* yc, unsigned char* yc_scales"), 1u);
-    EXPECT_EQ(count(both, "thor::rounding::ue8m0ScaleOf("), 2u);
-    // The scale along rows goes to (row, block of columns); the one along columns to (column, block of rows), whose
-    // padded count is the launch's rows'.
-    EXPECT_EQ(count(both, "yr_scales[thor::rounding::ue8m0ScaleOffset(r, tile_column, 12ull)] = sr;"), 1u);
-    EXPECT_EQ(count(both, "yc_scales[thor::rounding::ue8m0ScaleOffset(c, tile_row, thor::rounding::ue8m0PaddedBlocks(rows))] = sc;"), 1u);
-    EXPECT_EQ(count(both, "__shared__ float tiles[8448];"), 1u);  // 8 warps of 32 rows of 33 floats
-    EXPECT_EQ(count(both, "__syncwarp();"), 1u);
-    EXPECT_EQ(count(both, " y,"), 0u);
-    // 16 bytes a store along rows, a row's two halves; a byte a row along columns.
-    EXPECT_EQ(count(both, "*reinterpret_cast<uint4*>(yr + at + "), 2u);
-    EXPECT_EQ(count(both, "] = thor::rounding::toE4m3(w_"), 32u);
+// The source holds what the spec asks for and no more. A lane holds 16 bytes of z of each of its rows, a block's amax is
+// put together from the lanes' parts by the lane that owns it, and a lane's every store of a tensor is its columns of
+// one row; the launch covers every tile of the scales.
+TEST(Fp8BlockStore, TheSourcePutsABlockTogetherFromItsLanesParts) {
+    // 16-bit z: 8 columns a lane, 4 lanes a row, 8 rows a step, 4 steps.
+    const std::string bf16 = Fp8BlockStore::emit(bothWays(DataType::BF16, 272)).source;
+    EXPECT_EQ(count(bf16, "const unsigned int g = lane % 4u;"), 1u);
+    EXPECT_EQ(count(bf16, "const unsigned int p = lane / 4u;"), 1u);
+    EXPECT_EQ(count(bf16, "*reinterpret_cast<const float4*>(z + first + "), 4u);  // a 16-byte load a step
+    EXPECT_EQ(count(bf16, "*reinterpret_cast<const float4*>(e0 + c + 0)"), 1u);   // the bias once a lane
+    EXPECT_EQ(count(bf16, "__shared__ float row_parts[1056];"), 1u);              // 8 warps of 4 steps of 33
+    EXPECT_EQ(count(bf16, "__shared__ float column_parts[2304];"), 1u);           // 8 warps of 8 columns of 36
+    EXPECT_EQ(count(bf16, "__shared__ float row_reciprocals[256];"), 1u);
+    EXPECT_EQ(count(bf16, "__shared__ float column_reciprocals[256];"), 1u);
+    EXPECT_EQ(count(bf16, "__syncwarp();"), 2u);
+    EXPECT_EQ(count(bf16, "thor::rounding::ue8m0ScaleOf("), 2u);  // a lane owns one row's block and one column's
+    EXPECT_EQ(count(bf16, "yr_scales[thor::rounding::ue8m0ScaleOffset(r0 + lane, tile_column, 12ull)] = sr;"), 1u);
+    EXPECT_EQ(count(bf16, "yc_scales[thor::rounding::ue8m0ScaleOffset(c0 + lane, tile_row, thor::rounding::ue8m0PaddedBlocks(rows))] = sc;"), 1u);
+    EXPECT_EQ(count(bf16, "*reinterpret_cast<unsigned long long*>(yr + first + "), 4u);  // 8 bytes a step of each tensor
+    EXPECT_EQ(count(bf16, "*reinterpret_cast<unsigned long long*>(yc + first + "), 4u);
+    EXPECT_EQ(count(bf16, " y,"), 0u);  // no values beside: no argument for them
+    EXPECT_EQ(count(bf16, "thor::rounding::toE4m3x4("), 16u);  // 8 bytes a step of 4 steps, of each of two tensors
 
+    // FP32 z: 4 columns a lane, 8 lanes a row, 4 rows a step, 8 steps; along rows only has no column's shared memory.
     Spec rows_only = bothWays(DataType::FP32, 64);
     rows_only.along_columns.reset();
     rows_only.along_rows = DataType::FP8_E5M2;
     rows_only.values = DataType::BF16;
-    const std::string along_rows = Fp8BlockStore::emit(rows_only).source;
-    EXPECT_EQ(count(along_rows, "__shared__"), 0u);
-    EXPECT_EQ(count(along_rows, "__syncwarp"), 0u);
-    EXPECT_EQ(count(along_rows, "yc"), 0u);
-    EXPECT_EQ(count(along_rows, "__nv_fp8_e5m2* yr, unsigned char* yr_scales"), 1u);
-    EXPECT_EQ(count(along_rows, "thor::rounding::kE5m2Largest"), 1u);
-    EXPECT_EQ(count(along_rows, "thor::rounding::toE5m2x4("), 8u);
-    EXPECT_EQ(count(along_rows, "__nv_bfloat16* y,"), 1u);
+    const std::string fp32 = Fp8BlockStore::emit(rows_only).source;
+    EXPECT_EQ(count(fp32, "const unsigned int g = lane % 8u;"), 1u);
+    EXPECT_EQ(count(fp32, "*reinterpret_cast<const float4*>(z + first + "), 8u);
+    EXPECT_EQ(count(fp32, "__shared__ float row_parts[2112];"), 1u);  // 8 warps of 8 steps of 33
+    EXPECT_EQ(count(fp32, "column_parts"), 0u);
+    EXPECT_EQ(count(fp32, "yc"), 0u);
+    EXPECT_EQ(count(fp32, "*reinterpret_cast<unsigned int*>(yr + first + "), 8u);  // 4 bytes a step
+    EXPECT_EQ(count(fp32, "*reinterpret_cast<unsigned long long*>(y + first + "), 8u);  // 4 BF16 values a step
+    EXPECT_EQ(count(fp32, "__nv_fp8_e5m2* yr, unsigned char* yr_scales"), 1u);
+    EXPECT_EQ(count(fp32, "thor::rounding::kE5m2Largest"), 1u);
+    EXPECT_EQ(count(fp32, "thor::rounding::toE5m2x4("), 8u);
+    EXPECT_EQ(count(fp32, "__nv_bfloat16* y,"), 1u);
 
     // Tiles: rows and columns each to the next multiple of 128, in thirty-twos; 8 tiles a block.
     const Spec spec = bothWays(DataType::BF16, 272);
@@ -381,6 +391,8 @@ TEST(Fp8BlockStore, EveryByteItStoresIsTheRules) {
         {"fp16 both ways with values, 64 by 80", fp16, 64, 70, 80, Activation::BIAS_RELU, fp16, e4m3, e5m2},
         {"bf16 with a value operand, 257 by 160", bf16, 257, 260, 160, Activation::BIAS_RELU_PLUS_VALUE, bf16, e4m3, e4m3},
         {"bf16 both ways, non-finite, 300 by 144", bf16, 300, 300, 144, Activation::BIAS, std::nullopt, e4m3, e4m3, true},
+        {"fp32 with bf16 values, 141 of 150 by 144", fp32, 141, 150, 144, Activation::BIAS_RELU_PLUS_VALUE, bf16, e4m3, e4m3},
+        {"bf16 with fp32 values, 45 by 96", bf16, 45, 45, 96, Activation::BIAS, fp32, e4m3, e5m2},
     };
     uint32_t seed = 2326;
     for (const Case& c : cases) runCase(c, seed++);

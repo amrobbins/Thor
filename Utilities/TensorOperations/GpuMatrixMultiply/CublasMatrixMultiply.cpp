@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include "Utilities/Expression/CudaHelpers.h"
 #include "Utilities/Common/TimingContestHold.h"
+#include "Utilities/Common/Rounding.h"
 
 #include <stdexcept>
 #include "DeepLearning/Implementation/ThorError.h"
@@ -471,25 +472,6 @@ cublasLtHandle_t compileTimeCublasLtHandle(int gpuNum) {
     return it->second.getCublasLtHandle();
 }
 
-void setTensorwideFp8ScaleMode(cublasLtMatmulDesc_t operationDesc, cublasLtMatmulDescAttributes_t attribute) {
-    const cublasLtMatmulMatrixScale_t scaleMode = CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F;
-    CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(operationDesc, attribute, &scaleMode, sizeof(scaleMode)));
-}
-
-void setFp8ScalePointerIfPresent(cublasLtMatmulDesc_t operationDesc,
-                                 cublasLtMatmulDescAttributes_t attribute,
-                                 const float *scaleDevicePointer) {
-    if (scaleDevicePointer != nullptr) {
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(operationDesc, attribute, &scaleDevicePointer, sizeof(scaleDevicePointer)));
-    }
-}
-
-void setFp8AmaxPointerIfPresent(cublasLtMatmulDesc_t operationDesc, cublasLtMatmulDescAttributes_t attribute, float *amaxDevicePointer) {
-    if (amaxDevicePointer != nullptr) {
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(operationDesc, attribute, &amaxDevicePointer, sizeof(amaxDevicePointer)));
-    }
-}
-
 bool usesFp8ColumnMajorLtPath(const OperationType &operationType) { return isCublasLtFp8OperationType(operationType); }
 
 // Sets the MIN_ALIGNMENT search preferences from Thor-order operand alignment.
@@ -602,16 +584,10 @@ cudaDataType_t getLtBDescDataType(const OperationType &operationType) {
 }
 
 CublasMatrixMultiply::Fp8MatmulScales getLtFp8Scales(const OperationType &operationType, CublasMatrixMultiply::Fp8MatmulScales fp8Scales) {
-    if (!usesFp8ColumnMajorLtPath(operationType)) {
-        return fp8Scales;
-    }
-    return CublasMatrixMultiply::Fp8MatmulScales::tensorwide(fp8Scales.BScaleDevicePointer,
-                                                             fp8Scales.AScaleDevicePointer,
-                                                             fp8Scales.CScaleDevicePointer,
-                                                             fp8Scales.DScaleDevicePointer,
-                                                             fp8Scales.DAmaxDevicePointer);
+    return usesFp8ColumnMajorLtPath(operationType) ? fp8Scales.swappedAB() : fp8Scales;
 }
 
+// cublasLtFp8GemmShapeProblem (CublasKernelRequirement.h): the shapes cuBLASLt has no FP8 algorithm for.
 void validateFp8GemmShapeOrThrow(const OperationType &operationType,
                                  int32_t rowsA,
                                  int32_t colsA,
@@ -624,59 +600,24 @@ void validateFp8GemmShapeOrThrow(const OperationType &operationType,
                                  bool transposeA,
                                  bool transposeB,
                                  const std::string &context) {
-    if (!usesFp8ColumnMajorLtPath(operationType)) {
-        return;
-    }
     (void)ldA;
     (void)ldB;
     (void)ldC;
     (void)ldD;
-
-    // cuBLASLt 13.10 runs FP8 in every layout and with padded leading dimensions (thor_library_support_probe). It has
-    // no FP8 algorithm for an odd K, nor for an odd N (cuBLASLt's M), even with its rows padded back to 16 bytes.
-    const int32_t k = transposeA ? rowsA : colsA;
-    const int32_t n = transposeB ? rowsB : colsB;
-    if ((n % 2) != 0) {
-        throw std::runtime_error(context + " FP8 cuBLASLt GEMM requires even N.");
-    }
-    if ((k % 2) != 0) {
-        throw std::runtime_error(context + " FP8 cuBLASLt GEMM requires even K.");
+    const std::optional<std::string> problem = cublasLtFp8GemmShapeProblem(operationType, rowsA, colsA, rowsB, colsB, transposeA, transposeB);
+    if (problem.has_value()) {
+        throw std::runtime_error(context + " " + problem.value());
     }
 }
 
 void configureTensorwideFp8Scales(cublasLtMatmulDesc_t operationDesc,
                                   const OperationType &operationType,
                                   const CublasMatrixMultiply::Fp8MatmulScales &fp8Scales) {
-    const cudaDataType_t ltADataType = getLtADescDataType(operationType);
-    const cudaDataType_t ltBDataType = getLtBDescDataType(operationType);
-    const CublasMatrixMultiply::Fp8MatmulScales ltFp8Scales = getLtFp8Scales(operationType, fp8Scales);
-
-    if (!ltFp8Scales.hasAnyScalePointer() && !isCublasLtFp8CudaType(ltADataType) && !isCublasLtFp8CudaType(ltBDataType) &&
-        !isCublasLtFp8CudaType(operationType.CDataType) && !isCublasLtFp8CudaType(operationType.DDataType)) {
-        return;
-    }
-
-    if (isCublasLtFp8CudaType(ltADataType)) {
-        setTensorwideFp8ScaleMode(operationDesc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE);
-    }
-    if (isCublasLtFp8CudaType(ltBDataType)) {
-        setTensorwideFp8ScaleMode(operationDesc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE);
-    }
-    if (isCublasLtFp8CudaType(operationType.CDataType) || ltFp8Scales.hasCScale()) {
-        setTensorwideFp8ScaleMode(operationDesc, CUBLASLT_MATMUL_DESC_C_SCALE_MODE);
-    }
-    if (isCublasLtFp8CudaType(operationType.DDataType)) {
-        setTensorwideFp8ScaleMode(operationDesc, CUBLASLT_MATMUL_DESC_D_SCALE_MODE);
-    }
-
-    setFp8ScalePointerIfPresent(operationDesc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, ltFp8Scales.AScaleDevicePointer);
-    setFp8ScalePointerIfPresent(operationDesc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, ltFp8Scales.BScaleDevicePointer);
-    setFp8ScalePointerIfPresent(operationDesc, CUBLASLT_MATMUL_DESC_C_SCALE_POINTER, ltFp8Scales.CScaleDevicePointer);
-
-    if (isCublasLtFp8CudaType(operationType.DDataType)) {
-        setFp8ScalePointerIfPresent(operationDesc, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, ltFp8Scales.DScaleDevicePointer);
-        setFp8AmaxPointerIfPresent(operationDesc, CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, ltFp8Scales.DAmaxDevicePointer);
-    }
+    configureCublasLtFp8Scales(operationDesc,
+                               operationType,
+                               getLtADescDataType(operationType),
+                               getLtBDescDataType(operationType),
+                               getLtFp8Scales(operationType, fp8Scales));
 }
 
 void configureLtOperationTransposes(
@@ -905,7 +846,7 @@ bool CublasMatrixMultiply::isSupportedMatmulDataTypes(MatmulDataTypes dataTypes)
     if (!computeType.has_value()) {
         return false;
     }
-    return isSupportedCublasLtOperationType(computeType.value(), CUDA_R_32F, ADataType, BDataType, CDataType, DDataType);
+    return isSupportedCublasLtOperationType(computeType.value(), CUDA_R_32F, ADataType, BDataType, CDataType, DDataType, dataTypes.fp8Scaling);
 }
 
 bool CublasMatrixMultiply::isSupportedSameDataTypeMatmul(DataType ABCDDataType) {
@@ -930,7 +871,7 @@ OperationType CublasMatrixMultiply::makeOperationType(MatmulDataTypes dataTypes)
     }
 
     // Thor's GEMM scale plumbing passes alpha/beta as float host/device pointers, so the cublasLt scale type is CUDA_R_32F.
-    return OperationType(computeType.value(), CUDA_R_32F, ADataType, BDataType, CDataType, DDataType);
+    return OperationType(computeType.value(), CUDA_R_32F, ADataType, BDataType, CDataType, DDataType, dataTypes.fp8Scaling);
 }
 
 std::string CublasMatrixMultiply::dataTypeToString(DataType dataType) {
@@ -959,7 +900,8 @@ std::string CublasMatrixMultiply::dataTypeToString(DataType dataType) {
 std::string CublasMatrixMultiply::dataTypesToString(MatmulDataTypes dataTypes) {
     return std::string("{A=") + dataTypeToString(dataTypes.A) + ", B=" + dataTypeToString(dataTypes.B) +
            ", C=" + dataTypeToString(dataTypes.C) + ", D=" + dataTypeToString(dataTypes.D) +
-           ", compute=" + dataTypeToString(dataTypes.compute) + "}";
+           ", compute=" + dataTypeToString(dataTypes.compute) +
+           (dataTypes.fp8Scaling == CublasFp8Scaling::Blocks32Ue8m0 ? ", FP8 block scales" : "") + "}";
 }
 
 bool CublasMatrixMultiply::isFp8DataType(DataType dataType) { return dataType == DataType::FP8_E4M3 || dataType == DataType::FP8_E5M2; }
@@ -973,6 +915,13 @@ bool CublasMatrixMultiply::isFp8InputsWithFp32Output(MatmulDataTypes dataTypes) 
 }
 
 bool CublasMatrixMultiply::hasRequiredExplicitFp8Scales(MatmulDataTypes dataTypes, Fp8MatmulScales fp8Scales) {
+    // A block-scaled GEMM takes no tensorwide scale; its block scales are the launch's (the timing contest gives its own).
+    if (dataTypes.fp8Scaling == CublasFp8Scaling::Blocks32Ue8m0) {
+        return !fp8Scales.hasAnyTensorwidePointer();
+    }
+    if (fp8Scales.hasAnyBlockScales()) {
+        return false;
+    }
     if (!isFp8InputsWithFp32Output(dataTypes)) {
         return true;
     }
@@ -991,6 +940,13 @@ std::string CublasMatrixMultiply::unsupportedFp8ScaleConfigurationMessage(Matmul
                                                                           const std::string &context) {
     std::string message =
         context + ": FP8 GEMM scale configuration is incomplete for data type combination " + dataTypesToString(dataTypes) + ".";
+
+    if (dataTypes.fp8Scaling == CublasFp8Scaling::Blocks32Ue8m0) {
+        return message + " A block-scaled FP8 GEMM takes A's and B's block scales (Fp8MatmulScales::blocks) and no tensorwide scale.";
+    }
+    if (fp8Scales.hasAnyBlockScales()) {
+        return message + " Block scales are given to a GEMM that is not block-scaled (MatmulDataTypes::fp8BlockScaled).";
+    }
 
     if (isFp8InputsWithFp32Output(dataTypes)) {
         message +=
@@ -1024,6 +980,14 @@ void CublasMatrixMultiply::validateFp8MatmulScaleConfigurationOrThrow(MatmulData
 }
 
 static cublasLtEpilogue_t toCublasLtBackwardEpilogue(CublasMatrixMultiply::BackwardEpilogueFusion epilogue, bool hasBgrad);
+
+// Thor fuses no activation into a cuBLASLt epilogue (its own kernel after the GEMM does it, and stores the next GEMM's
+// FP8 operands by the block there), and a block-scaled GEMM writes no FP8: the epilogue plans take no block scales.
+static void refuseFp8BlockScaledEpilogue(const CublasMatrixMultiply::MatmulDataTypes &dataTypes, const std::string &context) {
+    if (dataTypes.fp8Scaling == CublasFp8Scaling::Blocks32Ue8m0) {
+        throw std::invalid_argument(context + ": cuBLASLt epilogues are not run under FP8 block scales.");
+    }
+}
 
 // FP8 GEMM epilogues. cuBLASLt 13.10 runs bias, ReLU / GELU (+ bias), GELU aux, dReLU / dGELU (+ bias gradient) on FP8 inputs
 // correctly into a BF16 or FP16 D (thor_library_support_probe). Thor runs them there, with C the same type as D. Not with an
@@ -1128,6 +1092,7 @@ std::unique_ptr<CublasMatrixMultiply::LtMatmulPlan> CublasMatrixMultiply::buildG
 
     validateMatmulDataTypesOrThrow(dataTypes, "CublasMatrixMultiply::buildGemmWithEpiloguePlan");
     validateFp8MatmulScaleConfigurationOrThrow(dataTypes, Fp8MatmulScales::none(), "CublasMatrixMultiply::buildGemmWithEpiloguePlan");
+    refuseFp8BlockScaledEpilogue(dataTypes, "CublasMatrixMultiply::buildGemmWithEpiloguePlan");
 
     ScopedGpu scopedGpu(gpuNum);
     OperationType operationType = makeOperationType(dataTypes);
@@ -1253,6 +1218,7 @@ std::unique_ptr<CublasMatrixMultiply::LtMatmulPlan> CublasMatrixMultiply::buildG
     }
     validateMatmulDataTypesOrThrow(dataTypes, "CublasMatrixMultiply::buildGemmWithBackwardEpiloguePlan");
     validateFp8MatmulScaleConfigurationOrThrow(dataTypes, Fp8MatmulScales::none(), "CublasMatrixMultiply::buildGemmWithBackwardEpiloguePlan");
+    refuseFp8BlockScaledEpilogue(dataTypes, "CublasMatrixMultiply::buildGemmWithBackwardEpiloguePlan");
 
     ScopedGpu scopedGpu(gpuNum);
     OperationType operationType = makeOperationType(dataTypes);
@@ -2185,6 +2151,7 @@ std::optional<CublasMatrixMultiply::LtMatmulAlgorithmSelection> CublasMatrixMult
 
     validateMatmulDataTypesOrThrow(dataTypes, "CublasMatrixMultiply::selectGemmWithEpilogueAlgorithm");
     validateFp8MatmulScaleConfigurationOrThrow(dataTypes, Fp8MatmulScales::none(), "CublasMatrixMultiply::selectGemmWithEpilogueAlgorithm");
+    refuseFp8BlockScaledEpilogue(dataTypes, "CublasMatrixMultiply::selectGemmWithEpilogueAlgorithm");
 
     const uint64_t preferredWorkspaceLimitBytes = cublasLtEpiloguePreferredWorkspacePolicyLimitBytes(gpuNum);
     const std::string selectionKey = ltMatmulAlgorithmSelectionKey("forward",
@@ -2401,6 +2368,7 @@ std::optional<CublasMatrixMultiply::LtMatmulAlgorithmSelection> CublasMatrixMult
     validateMatmulDataTypesOrThrow(dataTypes, "CublasMatrixMultiply::selectGemmWithBackwardEpilogueAlgorithm");
     validateFp8MatmulScaleConfigurationOrThrow(
         dataTypes, Fp8MatmulScales::none(), "CublasMatrixMultiply::selectGemmWithBackwardEpilogueAlgorithm");
+    refuseFp8BlockScaledEpilogue(dataTypes, "CublasMatrixMultiply::selectGemmWithBackwardEpilogueAlgorithm");
 
     const uint64_t preferredWorkspaceLimitBytes = cublasLtEpiloguePreferredWorkspacePolicyLimitBytes(gpuNum);
     const std::string selectionKey = ltMatmulAlgorithmSelectionKey("backward",
@@ -3341,6 +3309,24 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
     uint64_t maxMatrixBytes = max({storageA * A_ELEMENT_SIZE, storageB * B_ELEMENT_SIZE, storageC * C_ELEMENT_SIZE, storageD * D_ELEMENT_SIZE});
     const uint64_t maxCublasWorkspaceSizeInBytes = allowWorkspaces ? maxMatrixBytes : 0;
     const uint64_t maxAllowedWorkspaceSizeInBytes = allowWorkspaces ? maxMatrixBytes : 0;
+    // A block-scaled GEMM runs only with its operands' scales, and cuBLASLt's heuristic takes none without them (zip
+    // 2330: INVALID_VALUE with the scale modes set and no pointers). Unless the caller gave them, selection gets scales
+    // of its own, every block 2^0, shared by the heuristic and every contest instance (1/32 of an FP8 operand's bytes).
+    // Both tensors hold every scale of cuBLASLt's tiles, the padding's included: A's by (row of op(A), block of K), B's
+    // by (column of op(B), block of K).
+    Fp8MatmulScales contestFp8Scales = fp8Scales;
+    std::optional<Tensor> contestBlockScalesA;
+    std::optional<Tensor> contestBlockScalesB;
+    if (operationType.isFp8BlockScaled() && !(fp8Scales.hasABlockScales() && fp8Scales.hasBBlockScales())) {
+        const TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, gpuNum);
+        const uint64_t bytesA = thor::rounding::ue8m0ScaleBytes(static_cast<uint64_t>(finalRowsA), static_cast<uint64_t>(finalColsA));
+        const uint64_t bytesB = thor::rounding::ue8m0ScaleBytes(static_cast<uint64_t>(finalColsB), static_cast<uint64_t>(finalColsA));
+        contestBlockScalesA = Tensor(gpuPlacement, TensorDescriptor(DataType::UINT8, {bytesA}));
+        contestBlockScalesB = Tensor(gpuPlacement, TensorDescriptor(DataType::UINT8, {bytesB}));
+        contestBlockScalesA->memsetAsync(stream, 127);
+        contestBlockScalesB->memsetAsync(stream, 127);
+        contestFp8Scales = Fp8MatmulScales::blocks(contestBlockScalesA->getMemPtr<uint8_t>(), contestBlockScalesB->getMemPtr<uint8_t>());
+    }
     float maxWaves = 0.0f;
     vector<CublasKernel> preCheckedKernels;
     preCheckedKernels = getHeuristicGemmKernels(initialContestantCount,
@@ -3361,7 +3347,7 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
                                                 // When set to 0.0f, any number of waves allowed:
                                                 maxWaves,
                                                 dataTypes,
-                                                fp8Scales,
+                                                contestFp8Scales,
                                                 batchConfig,
                                                 alignment);
 
@@ -3371,7 +3357,7 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
         bool kernelWillRunOnGpu;
         CublasKernel cublasKernel = std::move(preCheckedKernels[i]);
 
-        unsigned long workspaceSizeInBytes = cublasKernel.getWorkspaceSizeInBytes(gpuNum, kernelWillRunOnGpu, fp8Scales);
+        unsigned long workspaceSizeInBytes = cublasKernel.getWorkspaceSizeInBytes(gpuNum, kernelWillRunOnGpu, contestFp8Scales);
         if (!kernelWillRunOnGpu) {
             continue;
         }
@@ -3512,7 +3498,7 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
                                                         prunedKernels.size() < initialContestantCount);
              ++i) {
             cublasStatus = kernels[i].runWithoutChecks(
-                A[0], B[0], C[0], D[0], workspace[0], &ONE, &ZERO, stream, CublasScalarPointerMode::Host, fp8Scales);
+                A[0], B[0], C[0], D[0], workspace[0], &ONE, &ZERO, stream, CublasScalarPointerMode::Host, contestFp8Scales);
             if (cublasStatus == CUBLAS_STATUS_SUCCESS) {
                 stream.synchronize();
                 prunedKernels.push_back(std::move(kernels[i]));
@@ -3527,7 +3513,7 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
         const float ZERO = 0.0f;
         for (unsigned int i = 0; i < kernels.size(); ++i) {
             cublasStatus = kernels[i].runWithoutChecks(
-                A[0], B[0], C[0], D[0], workspace[0], &ONE, &ZERO, stream, CublasScalarPointerMode::Host, fp8Scales);
+                A[0], B[0], C[0], D[0], workspace[0], &ONE, &ZERO, stream, CublasScalarPointerMode::Host, contestFp8Scales);
             if (cublasStatus == CUBLAS_STATUS_SUCCESS) {
                 stream.synchronize();
                 prunedKernels.push_back(std::move(kernels[i]));
@@ -3570,7 +3556,7 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
                                                           &ZERO,
                                                           stream,
                                                           CublasScalarPointerMode::Host,
-                                                          fp8Scales);
+                                                          contestFp8Scales);
         tensorInstance += 1;
         if (tensorInstance >= numInstances)
             tensorInstance = 0;
@@ -3602,7 +3588,7 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
                                                               &ZERO,
                                                               stream,
                                                               CublasScalarPointerMode::Host,
-                                                              fp8Scales);
+                                                              contestFp8Scales);
             tensorInstance += 1;
             if (tensorInstance >= numInstances)
                 tensorInstance = 0;
@@ -3635,7 +3621,7 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
                                                                             &ZERO,
                                                                             stream,
                                                                             CublasScalarPointerMode::Host,
-                                                                            fp8Scales);
+                                                                            contestFp8Scales);
         tensorInstance += 1;
         if (tensorInstance >= numInstances)
             tensorInstance = 0;
@@ -3704,11 +3690,11 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
     }
 
     const uint64_t operationBytes = static_cast<uint64_t>(memPerInstance);
-    CublasKernel &bestKernel = selectMeasuredKernelWithWorkspacePolicy(kernels, gpuNum, operationBytes, fp8Scales);
+    CublasKernel &bestKernel = selectMeasuredKernelWithWorkspacePolicy(kernels, gpuNum, operationBytes, contestFp8Scales);
     THOR_THROW_IF_FALSE(!bestKernel.getErrorFlag());
     bestKernel.unstashRunStats();
     bool kernelWillRunOnGpu;
-    bool bestKernelHasWorkspace = bestKernel.getWorkspaceSizeInBytes(gpuNum, kernelWillRunOnGpu, fp8Scales) > 0;
+    bool bestKernelHasWorkspace = bestKernel.getWorkspaceSizeInBytes(gpuNum, kernelWillRunOnGpu, contestFp8Scales) > 0;
     THOR_THROW_IF_FALSE(kernelWillRunOnGpu);
 
     const CublasKernelSelection bestSelection = bestKernel.getSelectionRecipe();

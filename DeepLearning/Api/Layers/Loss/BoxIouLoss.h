@@ -5,7 +5,8 @@
 #include "DeepLearning/Api/Layers/Loss/Loss.h"
 #include "DeepLearning/Api/Layers/Loss/LossShaper.h"
 #include "DeepLearning/Api/Network/Network.h"
-#include "DeepLearning/Implementation/Layers/Loss/BoxIouLoss.h"
+#include "DeepLearning/Implementation/Layers/Loss/BoxIouLossExpression.h"
+#include "DeepLearning/Implementation/Layers/Loss/CustomLoss.h"
 
 #include <memory>
 #include <optional>
@@ -18,9 +19,29 @@ namespace Thor {
 template <typename DerivedBuilder>
 class BoxIouLossBuilderCommon;
 
+// The box IoU losses (IoU, GIoU, DIoU, CIoU) on xyxy boxes. The raw loss is a CustomLoss stamped with
+// boxIouLossExpression (BoxIouLossExpression.h): a fused expression, its gradient AutoDiff's. Predictions and labels are
+// FP32, FP16, BF16, FP8 E4M3 or FP8 E5M2; the loss FP16 or FP32.
 class BoxIouLoss : public Loss {
    public:
-    using Kind = ThorImplementation::BoxIouLoss::Kind;
+    using Kind = ThorImplementation::BoxIouExpressionKind;
+
+    static bool isSupportedBoxDataType(DataType dataType) {
+        switch (dataType) {
+            case DataType::FP32:
+            case DataType::FP16:
+            case DataType::BF16:
+            case DataType::FP8_E4M3:
+            case DataType::FP8_E5M2:
+                return true;
+            default:
+                return false;
+        }
+    }
+    // The loss dtype when the builder is given none: the predictions' when that is FP16 or FP32, else FP32.
+    static DataType defaultLossDataType(DataType predictionsDataType) {
+        return predictionsDataType == DataType::FP16 ? DataType::FP16 : DataType::FP32;
+    }
 
     BoxIouLoss() = default;
     ~BoxIouLoss() override = default;
@@ -67,8 +88,14 @@ class BoxIouLoss : public Loss {
         (void)drivingApiLayer;
         THOR_THROW_IF_FALSE(initialized);
         THOR_THROW_IF_FALSE(connectingApiTensor == predictionsTensor || connectingApiTensor == labelsTensor);
-        std::shared_ptr<ThorImplementation::BoxIouLoss> boxIouLoss =
-            std::make_shared<ThorImplementation::BoxIouLoss>(getKind(), lossDataType, eps, lossWeight);
+        std::shared_ptr<ThorImplementation::CustomLoss> boxIouLoss = std::make_shared<ThorImplementation::CustomLoss>(
+            ThorImplementation::boxIouLossExpression(getKind(), eps, "predictions", "labels", "loss", lossDataType),
+            std::nullopt,
+            "predictions",
+            "labels",
+            "loss",
+            lossDataType,
+            lossWeight);
         boxIouLoss->setConstructForInferenceOnly(inferenceOnly);
         return boxIouLoss;
     }
@@ -190,7 +217,7 @@ class BoxIouLossBuilderCommon {
         THOR_THROW_IF_FALSE(_predictions.value() != _labels.value());
 
         Loss::LossShape effectiveLossShape = _lossShape.value_or(Loss::LossShape::BATCH);
-        DataType effectiveLossDataType = _lossDataType.value_or(_predictions.value().getDataType());
+        DataType effectiveLossDataType = _lossDataType.value_or(BoxIouLoss::defaultLossDataType(_predictions.value().getDataType()));
         float effectiveEps = _eps.value_or(1.0e-7f);
         std::optional<float> effectiveLossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         BoxIouLoss::populateAndAdd(loss,

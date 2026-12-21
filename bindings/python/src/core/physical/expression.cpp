@@ -1086,6 +1086,29 @@ and the result is [N, D_out, H_out, W_out, K].
         "compute_dtype"_a.none() = nb::none());
 
     expr.def_static(
+        "einsum",
+        [](const std::string& equation, nb::args operand_objs, nb::object compute_dtype_obj, nb::object output_dtype_obj) {
+            std::vector<Expression> operands;
+            operands.reserve(nb::len(operand_objs));
+            for (size_t i = 0; i < nb::len(operand_objs); ++i) {
+                const std::string context = "Expression.einsum() operand " + std::to_string(i);
+                operands.push_back(pybind::castOrTypeError<Expression>(operand_objs[i], context, "thor.physical.Expression", false));
+            }
+            std::optional<DataType> compute_dtype = optionalDataTypeFromPython(compute_dtype_obj, "compute_dtype argument");
+            std::optional<DataType> output_dtype = optionalDataTypeFromPython(output_dtype_obj, "output_dtype argument");
+            return Expression::einsum(equation, operands, compute_dtype, output_dtype);
+        },
+        "equation"_a,
+        "operands"_a,
+        "compute_dtype"_a.none() = nb::none(),
+        "output_dtype"_a.none() = nb::none(),
+        R"doc(Einsum over the operand expressions, as thor.einsum's layer computes it, but on the operands' own axes (no
+implicit batch axis). It runs as a stage of its own, the einsum plan the Einsum layer runs, so nothing fuses across
+it; its gradient is the layer's backward, a stage per operand. Operands are fp32, fp16 or bf16, promoted to one dtype;
+the result is that dtype unless output_dtype is given (fp32, fp16 or bf16). compute_dtype: fp32 only.
+compute_dtype and output_dtype are keyword-only.)doc");
+
+    expr.def_static(
         "gemm",
         [](const Expression& a,
            const Expression& b,
@@ -1636,6 +1659,156 @@ Clamp x elementwise to the inclusive expression range [lower_bound, upper_bound]
 The bounds may be scalar expressions or broadcast-compatible expressions. This
 lowers to max(x, lower_bound) followed by min(..., upper_bound), so it remains a
 normal fusable expression graph.
+)nbdoc");
+
+    expr.def_static(
+        "scale_gradient",
+        [](const Expression& x, double scale) { return x.scaleGradient(scale); },
+        "x"_a,
+        "scale"_a,
+        R"nbdoc(
+Return x unchanged in the forward; in the backward, its gradient is the
+incoming gradient times scale.
+
+A scale of -1 reverses the gradient (a gradient reversal layer), 0 stops it,
+and 1 returns x itself. scale is a finite float.
+)nbdoc");
+    expr.def_static(
+        "scale_gradient",
+        [](const Expression& x, const Expression& scale) { return x.scaleGradient(scale); },
+        "x"_a,
+        "scale"_a,
+        R"nbdoc(
+Return x unchanged in the forward; in the backward, its gradient is the
+incoming gradient times scale.
+
+scale is a scalar expression (a constant, a runtime scalar or a tensor runtime
+scalar) and gets no gradient. A scale of -1 reverses the gradient; 0 stops it.
+)nbdoc");
+
+    // Block-scaled FP8 GEMMs (Blackwell's 32-element UE8M0 blocks): which GEMMs of a matmul run FP8, and the quantized
+    // operand itself.
+    using Fp8MatmulRecipe = Expression::Fp8MatmulRecipe;
+    auto fp8_matmul_recipe = nb::class_<Fp8MatmulRecipe>(physical, "Fp8MatmulRecipe");
+    fp8_matmul_recipe.attr("__module__") = "thor.physical";
+    fp8_matmul_recipe
+        .def(
+            "__init__",
+            [](Fp8MatmulRecipe* self, bool forward, bool lhs_gradient, bool rhs_gradient) {
+                new (self) Fp8MatmulRecipe{.forward = forward, .lhs_gradient = lhs_gradient, .rhs_gradient = rhs_gradient};
+            },
+            "forward"_a = true,
+            "lhs_gradient"_a = true,
+            "rhs_gradient"_a = true)
+        .def_rw("forward", &Fp8MatmulRecipe::forward, "The forward GEMM, lhs x rhs (a layer's Y = X W).")
+        .def_rw("lhs_gradient",
+                &Fp8MatmulRecipe::lhs_gradient,
+                "The lhs gradient GEMM, upstream gradient x rhs^T (a layer's input gradient dX = dY W^T).")
+        .def_rw("rhs_gradient",
+                &Fp8MatmulRecipe::rhs_gradient,
+                "The rhs gradient GEMM, lhs^T x upstream gradient (a layer's weight gradient dW = X^T dY).")
+        .def(
+            "__eq__",
+            [](const Fp8MatmulRecipe& a, const Fp8MatmulRecipe& b) {
+                return a.forward == b.forward && a.lhs_gradient == b.lhs_gradient && a.rhs_gradient == b.rhs_gradient;
+            },
+            nb::is_operator())
+        .def(
+            "__ne__",
+            [](const Fp8MatmulRecipe& a, const Fp8MatmulRecipe& b) {
+                return a.forward != b.forward || a.lhs_gradient != b.lhs_gradient || a.rhs_gradient != b.rhs_gradient;
+            },
+            nb::is_operator())
+        .def("__repr__", [](const Fp8MatmulRecipe& self) {
+            const auto name = [](bool value) { return value ? std::string("True") : std::string("False"); };
+            return "Fp8MatmulRecipe(forward=" + name(self.forward) + ", lhs_gradient=" + name(self.lhs_gradient) +
+                   ", rhs_gradient=" + name(self.rhs_gradient) + ")";
+        });
+    fp8_matmul_recipe.attr("__doc__") = R"nbdoc(
+Which of a matmul's three GEMMs run block-scaled FP8: the forward ``lhs @ rhs``,
+the lhs gradient and the rhs gradient. The others run in the operands' own dtype.
+
+For a layer ``Y = X W``: ``forward`` is Y, ``lhs_gradient`` the input gradient
+dX = dY W^T, ``rhs_gradient`` the weight gradient dW = X^T dY. Each FP8 GEMM
+reads both operands quantized to E4M3 by blocks of 32, each block with its own
+power-of-2 scale (UE8M0, Blackwell's block-scaled format; compute capability
+10 or later), and computes in FP32.
+
+Parameters
+----------
+forward : bool, default True
+lhs_gradient : bool, default True
+rhs_gradient : bool, default True
+
+``Fp8MatmulRecipe()`` runs all three in FP8;
+``Fp8MatmulRecipe(lhs_gradient=False, rhs_gradient=False)`` runs the forward
+in FP8 and the backward in the operands' dtype.
+)nbdoc";
+
+    expr.def_static(
+        "quantize_fp8_blocks",
+        [](const Expression& x, nb::object element_dtype_obj) {
+            const std::optional<DataType> element_dtype = optionalDataTypeFromPython(element_dtype_obj, "element_dtype argument");
+            return x.quantizeFp8Blocks(element_dtype.value_or(DataType::FP8_E4M3));
+        },
+        "x"_a,
+        "element_dtype"_a.none() = nb::none(),
+        R"nbdoc(
+Return the matrix x ([rows, columns]) as FP8 by blocks of 32, each block with
+its own power-of-2 scale (UE8M0, Blackwell's block-scaled format), for a
+block-scaled FP8 matmul to read.
+
+Only ``Expression.matmul`` reads it, as either operand, and both of a matmul's
+operands are quantized alike. Which copies are stored (blocks along the rows,
+down the columns, or both) is chosen by the planner from the matmuls that read
+it; the scales travel with the copies. Its gradient is the incoming gradient
+itself (straight through).
+
+Parameters
+----------
+x : thor.physical.Expression
+    An FP32, BF16 or FP16 matrix whose columns are a multiple of 16.
+element_dtype : thor.DataType or None, default None
+    ``thor.DataType.fp8_e4m3`` (the default) or ``thor.DataType.fp8_e5m2``; a
+    matmul's two operands are not both E5M2.
+
+Requires compute capability 10 or later to run.
+)nbdoc");
+
+    expr.def_static(
+        "fp8_block_matmul",
+        [](const Expression& a,
+           const Expression& b,
+           bool transpose_a,
+           bool transpose_b,
+           std::optional<Fp8MatmulRecipe> recipe,
+           nb::object output_dtype_obj) {
+            const std::optional<DataType> output_dtype = optionalDataTypeFromPython(output_dtype_obj, "output_dtype argument");
+            return Expression::fp8BlockMatmul(a, b, transpose_a, transpose_b, recipe.value_or(Fp8MatmulRecipe{}), output_dtype);
+        },
+        "a"_a,
+        "b"_a,
+        "transpose_a"_a = false,
+        "transpose_b"_a = false,
+        "recipe"_a.none() = nb::none(),
+        "output_dtype"_a.none() = nb::none(),
+        R"nbdoc(
+``a @ b`` with the GEMMs the recipe names in block-scaled FP8.
+
+The forward reads a and b quantized (``Expression.quantize_fp8_blocks``, E4M3),
+and the backward quantizes the operands of the gradient GEMMs the recipe names.
+The other GEMMs run in the operands' own dtype.
+
+Parameters
+----------
+a, b : thor.physical.Expression
+    FP32, BF16 or FP16 matrices whose columns are a multiple of 16.
+transpose_a, transpose_b : bool, default False
+recipe : thor.physical.Fp8MatmulRecipe or None, default None
+    None runs all three GEMMs in FP8.
+output_dtype : thor.DataType or None, default None
+
+Requires compute capability 10 or later to run.
 )nbdoc");
 
     expr.def_static(

@@ -158,6 +158,26 @@ void applyPythonEpilogue(FullyConnected::Builder &builder, const nb::object &epi
     builder.epilogue(pybind::castArgument<ThorImplementation::Expression>(
         epilogue, "FullyConnected", "epilogue", "thor.physical.Expression or None", false));
 }
+
+// fp8_block_scaling: None or False, no FP8 GEMMs; True, all three; or a thor.physical.Fp8MatmulRecipe. A recipe naming
+// no GEMM is the same as None.
+std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8RecipeFromPython(const nb::object &setting) {
+    using Recipe = ThorImplementation::Expression::Fp8MatmulRecipe;
+    if (setting.is_none()) {
+        return std::nullopt;
+    }
+    if (nb::isinstance<nb::bool_>(setting)) {
+        return nb::cast<bool>(setting) ? std::optional<Recipe>(Recipe{}) : std::nullopt;
+    }
+    if (nb::isinstance<Recipe>(setting)) {
+        const Recipe recipe = nb::cast<Recipe>(setting);
+        if (!recipe.forward && !recipe.lhs_gradient && !recipe.rhs_gradient) {
+            return std::nullopt;
+        }
+        return recipe;
+    }
+    throw nb::type_error("FullyConnected fp8_block_scaling must be a bool, a thor.physical.Fp8MatmulRecipe, or None.");
+}
 }  // namespace
 
 void bind_fully_connected(nb::module_ &m) {
@@ -186,10 +206,12 @@ void bind_fully_connected(nb::module_ &m) {
            nb::object output_data_type,
            float output_dropout_probability,
            std::optional<int64_t> output_dropout_seed,
-           nb::object residual_input) {
+           nb::object residual_input,
+           nb::object fp8_block_scaling) {
             if (numOutputFeatures == 0) {
                 throw nb::value_error("FullyConnected instance: num_output_features must be > 0.");
             }
+            const std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8Recipe = fp8RecipeFromPython(fp8_block_scaling);
 
             FullyConnected::Builder builder;
             builder.network(network);
@@ -239,6 +261,8 @@ void bind_fully_connected(nb::module_ &m) {
             builder.weightsOptimizer(weights_optimizer);
             builder.biasesOptimizer(biases_optimizer);
             applyConstraints(builder, weights_constraints, biases_constraints);
+            if (fp8Recipe.has_value())
+                builder.fp8BlockScaling(fp8Recipe.value());
 
             FullyConnected built = builder.build();
 
@@ -263,7 +287,8 @@ void bind_fully_connected(nb::module_ &m) {
         "output_data_type"_a.none() = nb::none(),
         "output_dropout_probability"_a = 0.0f,
         "output_dropout_seed"_a.none() = nb::none(),
-        "residual_input"_a.none() = nb::none());
+        "residual_input"_a.none() = nb::none(),
+        "fp8_block_scaling"_a.none() = nb::none());
 
     fully_connected.def_static(
         "epilogue_input",
@@ -290,6 +315,12 @@ void bind_fully_connected(nb::module_ &m) {
     fully_connected.def("get_weights_data_type", &FullyConnected::getWeightsDataType);
     fully_connected.def("get_compute_data_type", &FullyConnected::getComputeDataType);
     fully_connected.def("get_output_data_type", &FullyConnected::getOutputDataType);
+    fully_connected.def("get_fp8_block_scaling",
+                        &FullyConnected::getFp8BlockScaling,
+                        R"nbdoc(
+            Return which of the layer's GEMMs run block-scaled FP8, as a
+            ``thor.physical.Fp8MatmulRecipe``, or None when none do.
+            )nbdoc");
 
     fully_connected.def(
         "get_feature_output",
@@ -362,8 +393,8 @@ void bind_fully_connected(nb::module_ &m) {
             the activation must support standalone ragged execution.
         weights_initializer : thor.initializers.Initializer, default thor.initializers.Glorot()
             Initializer for the weight matrix.
-        biases_initializer : thor.initializers.Initializer, default thor.initializers.Glorot()
-            Initializer for the bias vector.
+        biases_initializer : thor.initializers.Initializer, default thor.initializers.UniformRandom(0.0, 0.0)
+            Initializer for the bias vector. The default is zeros.
         weights_data_type : thor.DataType or None, default None
             Storage type for the weight matrix. When omitted, uses the feature input type.
         compute_data_type : thor.DataType or None, default None
@@ -386,5 +417,19 @@ void bind_fully_connected(nb::module_ &m) {
             Named auxiliary tensors referenced by ``FullyConnected.epilogue_aux_input()``.
             Ragged FullyConnected requires every auxiliary to be a RaggedTensor sharing the exact
             row partition of ``feature_input``.
+        fp8_block_scaling : bool, thor.physical.Fp8MatmulRecipe, or None, default None
+            Which of the layer's GEMMs run block-scaled FP8 (E4M3 by blocks of 32, each with its own
+            power-of-2 scale; compute capability 10 or later). ``True`` runs all three: the forward
+            Y = X W, the input gradient dX = dY W^T (the recipe's ``lhs_gradient``) and the weight
+            gradient dW = X^T dY (``rhs_gradient``). A recipe chooses, e.g.
+            ``thor.physical.Fp8MatmulRecipe(lhs_gradient=False, rhs_gradient=False)`` for an FP8
+            forward with a backward in the weights' dtype. None or False: no FP8 GEMMs.
+            Each FP8 GEMM computes in FP32; its output is the layer's dtype, and the weight gradient
+            of 16-bit weights is FP32. Where the layer computing ``feature_input`` is an expression
+            layer, it stores the input's FP8 copies beside it, and the input itself is not written
+            when every layer that reads it reads only those copies. In an inference-only placement the
+            weights are quantized once, and again only after they change (a load or copy of training
+            state), not every batch. Input and weights FP32, BF16 or FP16; the input's and output's
+            feature counts multiples of 16; not with ragged inputs.
         )nbdoc";
 }

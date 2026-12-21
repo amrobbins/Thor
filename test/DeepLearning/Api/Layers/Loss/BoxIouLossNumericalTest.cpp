@@ -4,7 +4,8 @@
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
 #include "test/DeepLearning/Api/Layers/Loss/LossNumericalTestTolerance.h"
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
-#include "DeepLearning/Implementation/Layers/Loss/BoxIouLoss.h"
+#include "DeepLearning/Implementation/Layers/Loss/BoxIouLossExpression.h"
+#include "DeepLearning/Implementation/Layers/Loss/CustomLoss.h"
 #include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkOutput.h"
@@ -41,7 +42,7 @@ float square(float value) {
     return value * value;
 }
 
-float referenceBoxLoss(Box predictions, Box labels, Impl::BoxIouLoss::Kind kind, float eps) {
+float referenceBoxLoss(Box predictions, Box labels, Impl::BoxIouExpressionKind kind, float eps) {
     const float pW = positiveLength(predictions.x2, predictions.x1);
     const float pH = positiveLength(predictions.y2, predictions.y1);
     const float tW = positiveLength(labels.x2, labels.x1);
@@ -61,9 +62,9 @@ float referenceBoxLoss(Box predictions, Box labels, Impl::BoxIouLoss::Kind kind,
     const float enclosingArea = std::max(enclosingW * enclosingH, eps);
     const float enclosingDiagSq = std::max(square(enclosingW) + square(enclosingH) + eps, eps);
 
-    if (kind == Impl::BoxIouLoss::Kind::GIOU) {
+    if (kind == Impl::BoxIouExpressionKind::GIOU) {
         loss += (enclosingArea - unionArea) / (enclosingArea + eps);
-    } else if (kind == Impl::BoxIouLoss::Kind::DIOU || kind == Impl::BoxIouLoss::Kind::CIOU) {
+    } else if (kind == Impl::BoxIouExpressionKind::DIOU || kind == Impl::BoxIouExpressionKind::CIOU) {
         const float pCx2 = predictions.x1 + predictions.x2;
         const float pCy2 = predictions.y1 + predictions.y2;
         const float tCx2 = labels.x1 + labels.x2;
@@ -71,7 +72,7 @@ float referenceBoxLoss(Box predictions, Box labels, Impl::BoxIouLoss::Kind kind,
         const float centerDistanceSq = (square(pCx2 - tCx2) + square(pCy2 - tCy2)) * 0.25f;
         loss += centerDistanceSq / enclosingDiagSq;
 
-        if (kind == Impl::BoxIouLoss::Kind::CIOU) {
+        if (kind == Impl::BoxIouExpressionKind::CIOU) {
             constexpr float pi = 3.14159265358979323846f;
             const float v = square(std::atan(tW / (tH + eps)) - std::atan(pW / (pH + eps))) * (4.0f / (pi * pi));
             const float alpha = v / ((1.0f - iou) + v + eps);
@@ -91,7 +92,7 @@ vector<float> referenceRawLoss(const vector<float>& predictions,
                                const vector<float>& labels,
                                uint32_t batchSize,
                                uint32_t boxCount,
-                               Impl::BoxIouLoss::Kind kind,
+                               Impl::BoxIouExpressionKind kind,
                                float eps) {
     vector<float> loss(batchSize * boxCount, 0.0f);
     for (uint32_t i = 0; i < batchSize * boxCount; ++i)
@@ -103,7 +104,7 @@ float totalRawLoss(const vector<float>& predictions,
                    const vector<float>& labels,
                    uint32_t batchSize,
                    uint32_t boxCount,
-                   Impl::BoxIouLoss::Kind kind,
+                   Impl::BoxIouExpressionKind kind,
                    float eps) {
     vector<float> raw = referenceRawLoss(predictions, labels, batchSize, boxCount, kind, eps);
     float total = 0.0f;
@@ -116,7 +117,7 @@ vector<float> numericalPredictionsGradient(vector<float> predictions,
                                            const vector<float>& labels,
                                            uint32_t batchSize,
                                            uint32_t boxCount,
-                                           Impl::BoxIouLoss::Kind kind,
+                                           Impl::BoxIouExpressionKind kind,
                                            float eps) {
     constexpr float epsilon = 1.0e-3f;
     vector<float> gradient(predictions.size(), 0.0f);
@@ -190,8 +191,8 @@ BoxLossRunResult runRawBoxLossNetwork(const vector<float>& predictions,
         dynamic_pointer_cast<Impl::NetworkInput>(stampedNetwork.getPhysicalLayerFromApiLayer(labelsInput.getId()));
     shared_ptr<Impl::NetworkOutput> physicalLossOutput =
         dynamic_pointer_cast<Impl::NetworkOutput>(stampedNetwork.getPhysicalLayerFromApiLayer(lossOutput.getId()));
-    shared_ptr<Impl::BoxIouLoss> physicalLoss =
-        dynamic_pointer_cast<Impl::BoxIouLoss>(stampedNetwork.getPhysicalLayerFromApiLayer(loss.getId()));
+    shared_ptr<Impl::CustomLoss> physicalLoss =
+        dynamic_pointer_cast<Impl::CustomLoss>(stampedNetwork.getPhysicalLayerFromApiLayer(loss.getId()));
     THOR_THROW_IF_FALSE(physicalPredictionsInput != nullptr);
     THOR_THROW_IF_FALSE(physicalLabelsInput != nullptr);
     THOR_THROW_IF_FALSE(physicalLossOutput != nullptr);
@@ -237,7 +238,7 @@ void expectClose(const vector<float>& actual, const vector<float>& expected, flo
 }
 
 template <typename LossT>
-void expectForwardAndBackwardMatchReference(Impl::BoxIouLoss::Kind kind) {
+void expectForwardAndBackwardMatchReference(Impl::BoxIouExpressionKind kind) {
     constexpr uint32_t batchSize = 2;
     constexpr uint32_t boxCount = 2;
     constexpr float eps = 1.0e-7f;
@@ -265,17 +266,17 @@ void expectForwardAndBackwardMatchReference(Impl::BoxIouLoss::Kind kind) {
 }  // namespace
 
 TEST(BoxIouLossApi, IoULossNumericalRawLossAndBackwardGradientMatchReference) {
-    expectForwardAndBackwardMatchReference<Api::IoULoss>(Impl::BoxIouLoss::Kind::IOU);
+    expectForwardAndBackwardMatchReference<Api::IoULoss>(Impl::BoxIouExpressionKind::IOU);
 }
 
 TEST(BoxIouLossApi, GIoULossNumericalRawLossAndBackwardGradientMatchReference) {
-    expectForwardAndBackwardMatchReference<Api::GIoULoss>(Impl::BoxIouLoss::Kind::GIOU);
+    expectForwardAndBackwardMatchReference<Api::GIoULoss>(Impl::BoxIouExpressionKind::GIOU);
 }
 
 TEST(BoxIouLossApi, DIoULossNumericalRawLossAndBackwardGradientMatchReference) {
-    expectForwardAndBackwardMatchReference<Api::DIoULoss>(Impl::BoxIouLoss::Kind::DIOU);
+    expectForwardAndBackwardMatchReference<Api::DIoULoss>(Impl::BoxIouExpressionKind::DIOU);
 }
 
 TEST(BoxIouLossApi, CIoULossNumericalRawLossAndBackwardGradientMatchReference) {
-    expectForwardAndBackwardMatchReference<Api::CIoULoss>(Impl::BoxIouLoss::Kind::CIOU);
+    expectForwardAndBackwardMatchReference<Api::CIoULoss>(Impl::BoxIouExpressionKind::CIOU);
 }

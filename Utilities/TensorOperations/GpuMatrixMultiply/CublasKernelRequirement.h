@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -291,22 +292,56 @@ inline bool isCublasLtFloatingCudaType(cudaDataType_t dataType) {
     return dataType == CUDA_R_32F || dataType == CUDA_R_16BF || dataType == CUDA_R_16F || isCublasLtFp8CudaType(dataType);
 }
 
+// How an FP8 GEMM's A and B are scaled, a property of the GEMM (OperationType) and so of its kernel:
+//   Tensorwide     one FP32 scale a tensor (CublasFp8MatmulScales::tensorwide), D may be FP8 with its scale and amax.
+//   Blocks32Ue8m0  a UE8M0 scale (2^(byte - 127)) a block of 32 elements along K, for A and for B, in cuBLASLt's tiles
+//                  (CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0, the shape Blackwell runs; thor/Rounding.h, "Block scales";
+//                  Fp8BlockStore stores a tensor and its scales so). D is FP32, FP16 or BF16, C the same: a block-scaled
+//                  GEMM writes no FP8. Each stored matrix's row count in cuBLASLt's column-major terms (Thor's columns of
+//                  A, of B and of D) times its element size is a multiple of 16 bytes (cublasLtFp8GemmShapeProblem).
+enum class CublasFp8Scaling { Tensorwide, Blocks32Ue8m0 };
+
 struct CublasFp8MatmulScales {
     const float *AScaleDevicePointer = nullptr;
     const float *BScaleDevicePointer = nullptr;
     const float *CScaleDevicePointer = nullptr;
     const float *DScaleDevicePointer = nullptr;
     float *DAmaxDevicePointer = nullptr;
+    // A block-scaled GEMM's: A's scales by (row of op(A), block of K), B's by (column of op(B), block of K), each in
+    // cuBLASLt's tiles. A tensor stored by Fp8BlockStore gives them: an operand whose K runs along its stored columns
+    // (A not transposed, B transposed) is its tensor stored along rows; one whose K runs down its stored rows (A
+    // transposed, B not) is its tensor stored along columns.
+    const uint8_t *ABlockScaleDevicePointer = nullptr;
+    const uint8_t *BBlockScaleDevicePointer = nullptr;
 
     bool hasAScale() const { return AScaleDevicePointer != nullptr; }
     bool hasBScale() const { return BScaleDevicePointer != nullptr; }
     bool hasCScale() const { return CScaleDevicePointer != nullptr; }
     bool hasDScale() const { return DScaleDevicePointer != nullptr; }
     bool hasDAmax() const { return DAmaxDevicePointer != nullptr; }
+    bool hasABlockScales() const { return ABlockScaleDevicePointer != nullptr; }
+    bool hasBBlockScales() const { return BBlockScaleDevicePointer != nullptr; }
 
-    bool hasAnyScalePointer() const { return hasAScale() || hasBScale() || hasCScale() || hasDScale() || hasDAmax(); }
+    bool hasAnyTensorwidePointer() const { return hasAScale() || hasBScale() || hasCScale() || hasDScale() || hasDAmax(); }
+    bool hasAnyBlockScales() const { return hasABlockScales() || hasBBlockScales(); }
+    bool hasAnyScalePointer() const { return hasAnyTensorwidePointer() || hasAnyBlockScales(); }
 
     static CublasFp8MatmulScales none() { return CublasFp8MatmulScales{}; }
+
+    static CublasFp8MatmulScales blocks(const uint8_t *ABlockScaleDevicePointer, const uint8_t *BBlockScaleDevicePointer) {
+        CublasFp8MatmulScales scales;
+        scales.ABlockScaleDevicePointer = ABlockScaleDevicePointer;
+        scales.BBlockScaleDevicePointer = BBlockScaleDevicePointer;
+        return scales;
+    }
+
+    // A's and B's swapped: what cuBLASLt's operands take where Thor runs D^T = op(B)^T op(A)^T (the FP8 path).
+    CublasFp8MatmulScales swappedAB() const {
+        CublasFp8MatmulScales swapped = *this;
+        std::swap(swapped.AScaleDevicePointer, swapped.BScaleDevicePointer);
+        std::swap(swapped.ABlockScaleDevicePointer, swapped.BBlockScaleDevicePointer);
+        return swapped;
+    }
 
     static CublasFp8MatmulScales tensorwide(const float *AScaleDevicePointer,
                                             const float *BScaleDevicePointer,
@@ -356,11 +391,20 @@ inline bool isSupportedCublasLtOperationType(cublasComputeType_t computeDataType
                                              cudaDataType_t ADataType,
                                              cudaDataType_t BDataType,
                                              cudaDataType_t CDataType,
-                                             cudaDataType_t DDataType) {
+                                             cudaDataType_t DDataType,
+                                             CublasFp8Scaling fp8Scaling = CublasFp8Scaling::Tensorwide) {
     // Keep this wrapper float-scale compatible. The public CublasMatrixMultiply API passes alpha/beta as float pointers,
     // so do not admit 16F scale or 32I scale operation types here.
     if (scaleDataType != CUDA_R_32F) {
         return false;
+    }
+
+    // Block scales (thor_library_support_probe, VEC32_UE8M0 on an RTX 5090, cuBLASLt 13.1.0): FP8 A and B but not both
+    // E5M2, FP32 compute, C and D one 16- or 32-bit type.
+    if (fp8Scaling == CublasFp8Scaling::Blocks32Ue8m0) {
+        return computeDataType == CUBLAS_COMPUTE_32F && isCublasLtFp8CudaType(ADataType) && isCublasLtFp8CudaType(BDataType) &&
+               !(ADataType == CUDA_R_8F_E5M2 && BDataType == CUDA_R_8F_E5M2) && CDataType == DDataType &&
+               (DDataType == CUDA_R_32F || DDataType == CUDA_R_16BF || DDataType == CUDA_R_16F);
     }
 
     if (computeDataType == CUBLAS_COMPUTE_32F || computeDataType == CUBLAS_COMPUTE_32F_PEDANTIC ||
@@ -398,14 +442,17 @@ struct OperationType {
                   cudaDataType_t ADataType,
                   cudaDataType_t BDataType,
                   cudaDataType_t CDataType,
-                  cudaDataType_t DDataType)
+                  cudaDataType_t DDataType,
+                  CublasFp8Scaling fp8Scaling = CublasFp8Scaling::Tensorwide)
         : computeDataType(computeDataType),
           scaleDataType(scaleDataType),
           ADataType(ADataType),
           BDataType(BDataType),
           CDataType(CDataType),
-          DDataType(DDataType) {
-        THOR_THROW_IF_FALSE(isSupportedCublasLtOperationType(computeDataType, scaleDataType, ADataType, BDataType, CDataType, DDataType));
+          DDataType(DDataType),
+          fp8Scaling(fp8Scaling) {
+        THOR_THROW_IF_FALSE(
+            isSupportedCublasLtOperationType(computeDataType, scaleDataType, ADataType, BDataType, CDataType, DDataType, fp8Scaling));
     }
 
     const cublasComputeType_t computeDataType;
@@ -414,16 +461,117 @@ struct OperationType {
     const cudaDataType_t BDataType;
     const cudaDataType_t CDataType;
     const cudaDataType_t DDataType;
+    // The kernels of one dtype set differ by it (cuBLASLt's heuristic returns other algorithms under block scales).
+    const CublasFp8Scaling fp8Scaling;
+
+    bool isFp8BlockScaled() const { return fp8Scaling == CublasFp8Scaling::Blocks32Ue8m0; }
 
     inline bool operator==(const OperationType &other) const {
         return computeDataType == other.computeDataType && scaleDataType == other.scaleDataType && ADataType == other.ADataType &&
-               BDataType == other.BDataType && CDataType == other.CDataType && DDataType == other.DDataType;
+               BDataType == other.BDataType && CDataType == other.CDataType && DDataType == other.DDataType &&
+               fp8Scaling == other.fp8Scaling;
     }
 };
 
 inline bool isCublasLtFp8OperationType(const OperationType &operationType) {
     return isCublasLtFp8CudaType(operationType.ADataType) || isCublasLtFp8CudaType(operationType.BDataType) ||
            isCublasLtFp8CudaType(operationType.CDataType) || isCublasLtFp8CudaType(operationType.DDataType);
+}
+
+inline uint64_t cublasLtDataTypeSizeInBytes(cudaDataType_t dataType) {
+    if (dataType == CUDA_R_32F)
+        return 4;
+    if (dataType == CUDA_R_16BF || dataType == CUDA_R_16F)
+        return 2;
+    return 1;
+}
+
+// Why cuBLASLt has no algorithm for an FP8 GEMM of this shape, in Thor's row-major terms; nothing where it has one.
+//   Tensorwide: cuBLASLt 13.10 runs FP8 in every layout and with padded leading dimensions (thor_library_support_probe).
+//     It has no FP8 algorithm for an odd K, nor for an odd N (cuBLASLt's M), even with its rows padded back to 16 bytes.
+//   Block scales: each stored matrix's row count in cuBLASLt's column-major terms (the column count of Thor's A, of B
+//     and of D) times its element size is a multiple of 16 bytes; a padded leading dimension does not help, and the
+//     other dimension is free (thor_library_support_probe, VEC32_UE8M0: 128 cases on an RTX 5090). For a layer's three
+//     GEMMs with every tensor stored as it is, that is its feature counts in sixteens, and any row count.
+inline std::optional<std::string> cublasLtFp8GemmShapeProblem(
+    const OperationType &operationType, int32_t rowsA, int32_t colsA, int32_t rowsB, int32_t colsB, bool transposeA, bool transposeB) {
+    if (!isCublasLtFp8OperationType(operationType)) {
+        return std::nullopt;
+    }
+    const int32_t k = transposeA ? rowsA : colsA;
+    const int32_t n = transposeB ? rowsB : colsB;
+    if (operationType.isFp8BlockScaled()) {
+        const auto sixteens = [](int64_t count, cudaDataType_t dataType) {
+            return (count * static_cast<int64_t>(cublasLtDataTypeSizeInBytes(dataType))) % 16 == 0;
+        };
+        if (!sixteens(colsA, operationType.ADataType))
+            return "block-scaled FP8 cuBLASLt GEMM requires A's columns (" + std::to_string(colsA) + ") to be a multiple of 16 bytes.";
+        if (!sixteens(colsB, operationType.BDataType))
+            return "block-scaled FP8 cuBLASLt GEMM requires B's columns (" + std::to_string(colsB) + ") to be a multiple of 16 bytes.";
+        if (!sixteens(n, operationType.DDataType))
+            return "block-scaled FP8 cuBLASLt GEMM requires D's columns (" + std::to_string(n) + ") to be a multiple of 16 bytes.";
+        return std::nullopt;
+    }
+    if ((n % 2) != 0) {
+        return "FP8 cuBLASLt GEMM requires even N.";
+    }
+    if ((k % 2) != 0) {
+        return "FP8 cuBLASLt GEMM requires even K.";
+    }
+    return std::nullopt;
+}
+
+// An FP8 GEMM's scales on its operation descriptor, in cuBLASLt's operand order (ltScales: Thor's swapped where the
+// FP8 path runs D^T = op(B)^T op(A)^T; ltADataType / ltBDataType: cuBLASLt's operands' types). The scale modes are set
+// whether or not pointers are given: the heuristic and an algorithm's check need them; the pointers are a launch's.
+inline void configureCublasLtFp8Scales(cublasLtMatmulDesc_t desc,
+                                       const OperationType &operationType,
+                                       cudaDataType_t ltADataType,
+                                       cudaDataType_t ltBDataType,
+                                       const CublasFp8MatmulScales &ltScales) {
+    const auto setMode = [&](cublasLtMatmulDescAttributes_t attribute, cublasLtMatmulMatrixScale_t mode) {
+        THOR_THROW_IF_FALSE(cublasLtMatmulDescSetAttribute(desc, attribute, &mode, sizeof(mode)) == CUBLAS_STATUS_SUCCESS);
+    };
+    const auto setPointer = [&](cublasLtMatmulDescAttributes_t attribute, const void *pointer) {
+        if (pointer != nullptr)
+            THOR_THROW_IF_FALSE(cublasLtMatmulDescSetAttribute(desc, attribute, &pointer, sizeof(pointer)) == CUBLAS_STATUS_SUCCESS);
+    };
+
+    if (operationType.isFp8BlockScaled()) {
+        setMode(CUBLASLT_MATMUL_DESC_A_SCALE_MODE, CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0);
+        setMode(CUBLASLT_MATMUL_DESC_B_SCALE_MODE, CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0);
+        setPointer(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, ltScales.ABlockScaleDevicePointer);
+        setPointer(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, ltScales.BBlockScaleDevicePointer);
+        return;
+    }
+
+    if (!ltScales.hasAnyScalePointer() && !isCublasLtFp8CudaType(ltADataType) && !isCublasLtFp8CudaType(ltBDataType) &&
+        !isCublasLtFp8CudaType(operationType.CDataType) && !isCublasLtFp8CudaType(operationType.DDataType)) {
+        return;
+    }
+
+    const cublasLtMatmulMatrixScale_t tensorwide = CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F;
+    if (isCublasLtFp8CudaType(ltADataType)) {
+        setMode(CUBLASLT_MATMUL_DESC_A_SCALE_MODE, tensorwide);
+    }
+    if (isCublasLtFp8CudaType(ltBDataType)) {
+        setMode(CUBLASLT_MATMUL_DESC_B_SCALE_MODE, tensorwide);
+    }
+    if (isCublasLtFp8CudaType(operationType.CDataType) || ltScales.hasCScale()) {
+        setMode(CUBLASLT_MATMUL_DESC_C_SCALE_MODE, tensorwide);
+    }
+    if (isCublasLtFp8CudaType(operationType.DDataType)) {
+        setMode(CUBLASLT_MATMUL_DESC_D_SCALE_MODE, tensorwide);
+    }
+
+    setPointer(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, ltScales.AScaleDevicePointer);
+    setPointer(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, ltScales.BScaleDevicePointer);
+    setPointer(CUBLASLT_MATMUL_DESC_C_SCALE_POINTER, ltScales.CScaleDevicePointer);
+
+    if (isCublasLtFp8CudaType(operationType.DDataType)) {
+        setPointer(CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, ltScales.DScaleDevicePointer);
+        setPointer(CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, ltScales.DAmaxDevicePointer);
+    }
 }
 
 struct CublasKernelRequirement {
@@ -457,6 +605,7 @@ struct hash<OperationType> {
         hashCombine(o.BDataType);
         hashCombine(o.CDataType);
         hashCombine(o.DDataType);
+        hashCombine(o.fp8Scaling);
         return seed;
     }
 };

@@ -109,7 +109,6 @@ class ScaleGradient::Builder {
             case DataType::FP16:
             case DataType::BF16:
             case DataType::FP32:
-            case DataType::FP64:
                 break;
             default:
                 THOR_THROW_LOGIC_ERROR("ScaleGradient requires a floating-point tensor storage type.");
@@ -128,7 +127,6 @@ class ScaleGradient::Builder {
             case DataType::FP16:
             case DataType::BF16:
             case DataType::FP32:
-            case DataType::FP64:
                 break;
             default:
                 THOR_THROW_LOGIC_ERROR("ScaleGradient requires a floating-point ragged values storage type.");

@@ -493,6 +493,21 @@ class DynamicExpression {
     [[nodiscard]] const std::vector<std::string>& getExpectedOutputNames() const { return expected_output_names_; }
     [[nodiscard]] std::shared_ptr<const ExpressionDefinition> getSerializedDefinition() const { return serialized_definition_; }
 
+    // A change to every build, after the builder's build is validated (and its serialized definition kept): this
+    // expression, with `transform` run on each build after those it already runs. For what a layer adds to its
+    // expression at stamping and its builder does not know of, such as the FP8 copies of an output a reading layer
+    // asked for (CustomLayer). The transform keeps the build consistent itself: an output it adds is in every execution
+    // variant's equation.
+    using BuildTransform = std::function<void(DynamicExpressionBuild&)>;
+    [[nodiscard]] DynamicExpression withBuildTransform(BuildTransform transform) const {
+        if (!transform) {
+            throw std::invalid_argument("DynamicExpression::withBuildTransform requires a transform.");
+        }
+        DynamicExpression transformed = *this;
+        transformed.build_transforms_.push_back(std::move(transform));
+        return transformed;
+    }
+
     // Compiled with each stamp's inputs through sinkReshapesInUserExpression, so a pointwise op written after a reshape
     // of a matmul's result can fold into the GEMM. The definition kept for serialization stays as written.
     [[nodiscard]] static DynamicExpression fromExpressionDefinition(const ExpressionDefinition& definition) {
@@ -551,6 +566,7 @@ class DynamicExpression {
         DynamicExpressionBuild build = builder_(inputs, outputs, stream);
         validateBuild(build, outputs);
         rememberSerializedDefinition(build);
+        for (const BuildTransform& transform : build_transforms_) transform(build);
         return build;
     }
 
@@ -565,6 +581,7 @@ class DynamicExpression {
         DynamicExpressionBuild build = builder_(inputs, outputs, stream);
         validateBuild(build, outputs);
         rememberSerializedDefinition(build);
+        for (const BuildTransform& transform : build_transforms_) transform(build);
         return PreparedDynamicExpression(std::move(build), stream);
     }
 
@@ -830,6 +847,7 @@ class DynamicExpression {
     std::vector<std::string> expected_input_names_;
     std::vector<std::string> expected_output_names_;
     BuilderFn builder_;
+    std::vector<BuildTransform> build_transforms_;
     mutable std::shared_ptr<const ExpressionDefinition> serialized_definition_ = nullptr;
 };
 

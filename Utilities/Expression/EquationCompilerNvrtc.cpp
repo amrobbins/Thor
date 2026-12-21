@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -206,6 +208,50 @@ void ensureCudaContextCurrent(int device_num) {
     }
 }
 
+// THOR_FUSED_KERNEL_DUMP=<directory>: every fused kernel compiled is written there as it is loaded: its source
+// (<kernel>.<hash>.cu), its device code (.cubin, which cuobjdump -sass lists) and what the device holds of it
+// (.occupancy: registers a thread, local bytes, blocks of 256 threads an SM holds, SMs). The hash is of what the kernel
+// was compiled from. benchmarks/fused_kernel_sass.py turns the directory into SASS listings and a summary. For reading
+// what the compiler made of a kernel; nothing else reads the files.
+static void dumpFusedKernel(const string& cuda_src,
+                            const string& kernel_name,
+                            const EquationSignature& sig,
+                            const vector<char>& cubin,
+                            CUfunction kernel) {
+    const char* directory = std::getenv("THOR_FUSED_KERNEL_DUMP");
+    if (directory == nullptr || directory[0] == '\0')
+        return;
+    std::filesystem::create_directories(directory);
+    char hash[17];
+    const string key = cuda_src + "|sm" + std::to_string(sig.sm_major) + std::to_string(sig.sm_minor) +
+                       (sig.use_fast_math ? "|fast" : "") + (sig.stochastic_rounding ? "|sr" : "");
+    std::snprintf(hash, sizeof(hash), "%016llx", static_cast<unsigned long long>(std::hash<string>{}(key)));
+    const string stem = (std::filesystem::path(directory) / (kernel_name + "." + hash)).string();
+    auto write = [](const string& path, const char* data, size_t bytes) {
+        std::ofstream file(path, std::ios::binary | std::ios::trunc);
+        file.write(data, static_cast<std::streamsize>(bytes));
+        file.close();
+        if (!file)
+            throw std::runtime_error("Could not write " + path + " (THOR_FUSED_KERNEL_DUMP).");
+    };
+    write(stem + ".cu", cuda_src.data(), cuda_src.size());
+    write(stem + ".cubin", cubin.data(), cubin.size());
+    int registers = 0;
+    int local_bytes = 0;
+    int blocks_per_sm = 0;
+    int sm_count = 0;
+    CU_CHECK(cuFuncGetAttribute(&registers, CU_FUNC_ATTRIBUTE_NUM_REGS, kernel));
+    CU_CHECK(cuFuncGetAttribute(&local_bytes, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, kernel));
+    CU_CHECK(cuOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, 256, 0));
+    CUdevice device;
+    CU_CHECK(cuDeviceGet(&device, sig.device_num));
+    CU_CHECK(cuDeviceGetAttribute(&sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device));
+    const string occupancy = "registers=" + std::to_string(registers) + "\nlocal_bytes=" + std::to_string(local_bytes) +
+                             "\nblocks_per_sm=" + std::to_string(blocks_per_sm) + "\nsm_count=" + std::to_string(sm_count) +
+                             "\nthreads_per_block=256\n";
+    write(stem + ".occupancy", occupancy.data(), occupancy.size());
+}
+
 shared_ptr<const FusedKernelBinary> EquationCompiler::loadFusedKernel(const string& cuda_src,
                                                                      const string& kernel_name,
                                                                      const EquationSignature& sig) {
@@ -224,6 +270,7 @@ shared_ptr<const FusedKernelBinary> EquationCompiler::loadFusedKernel(const stri
         binary->module = LoadedCudaModule::load(cubin, sig.device_num);
         binary->kernel = binary->module.function(kernel_name.c_str());
     }
+    dumpFusedKernel(cuda_src, kernel_name, sig, cubin, binary->kernel);
     shared_ptr<const FusedKernelBinary> loaded = std::move(binary);
     fusedKernelCache.put(std::move(key), loaded);
     return loaded;

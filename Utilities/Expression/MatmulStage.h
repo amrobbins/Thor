@@ -56,6 +56,12 @@ struct CompiledMatmul : public CompiledStagePayload {
     const uint64_t ragged_batch_size;
     // ExprNode::matmul_column_groups: 1, or the groups of a packed-row MATMUL by column group.
     const uint32_t column_groups;
+    // A block-scaled FP8 MATMUL (Fp8BlockLowering.h): the stage inputs holding its lhs's and rhs's UINT8 block scales,
+    // which it passes to cuBLASLt (CublasFp8Scaling::Blocks32Ue8m0). UINT32_MAX on every other matmul.
+    const uint32_t lhs_block_scales_input_slot;
+    const uint32_t rhs_block_scales_input_slot;
+
+    [[nodiscard]] bool fp8BlockScaled() const noexcept { return lhs_block_scales_input_slot != UINT32_MAX; }
 
     [[nodiscard]] constexpr RaggedPartitionRequirement raggedPartitionRequirement() const noexcept override {
         return ragged_offsets_input_slot != UINT32_MAX ? RaggedPartitionRequirement::HOST_EXTENT
@@ -82,7 +88,9 @@ struct CompiledMatmul : public CompiledStagePayload {
                    uint64_t packed_row_capacity = 0,
                    uint32_t ragged_offsets_input_slot = UINT32_MAX,
                    uint64_t ragged_batch_size = 0,
-                   uint32_t column_groups = 1)
+                   uint32_t column_groups = 1,
+                   uint32_t lhs_block_scales_input_slot = UINT32_MAX,
+                   uint32_t rhs_block_scales_input_slot = UINT32_MAX)
         : op(op),
           transpose_lhs(transpose_lhs),
           transpose_rhs(transpose_rhs),
@@ -101,7 +109,9 @@ struct CompiledMatmul : public CompiledStagePayload {
           packed_row_capacity(packed_row_capacity),
           ragged_offsets_input_slot(ragged_offsets_input_slot),
           ragged_batch_size(ragged_batch_size),
-          column_groups(column_groups) {}
+          column_groups(column_groups),
+          lhs_block_scales_input_slot(lhs_block_scales_input_slot),
+          rhs_block_scales_input_slot(rhs_block_scales_input_slot) {}
 
     [[nodiscard]] DataType stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const override;
     void addStageParameterFans(StageParameterFanContext& context) const override;
@@ -138,6 +148,8 @@ struct MatmulCacheKey {
     const DataType d_dtype;
     const DataType compute_dtype;
     const int device_num;
+    // A block-scaled FP8 GEMM is a different cuBLASLt operation from an unscaled one of the same dtypes.
+    const bool fp8_block_scaled = false;
 
     bool operator==(const MatmulCacheKey& other) const = default;
 
@@ -160,7 +172,8 @@ struct MatmulCacheKey {
                    DataType c_dtype,
                    DataType d_dtype,
                    DataType compute_dtype,
-                   int device_num)
+                   int device_num,
+                   bool fp8_block_scaled = false)
         : op(op),
           a_rows(a_rows),
           a_cols(a_cols),
@@ -180,7 +193,8 @@ struct MatmulCacheKey {
           c_dtype(c_dtype),
           d_dtype(d_dtype),
           compute_dtype(compute_dtype),
-          device_num(device_num) {}
+          device_num(device_num),
+          fp8_block_scaled(fp8_block_scaled) {}
 };
 
 struct BuiltMatmul : AcceleratorBackendLocalExecutionStateTag {
@@ -233,7 +247,8 @@ class StampedMatmul final : public StampedStage {
                   std::optional<Tensor> alpha_device_scratch,
                   std::optional<Tensor> beta_device_scratch,
                   std::optional<Tensor> row_partition_offsets = std::nullopt,
-                  const std::optional<MatmulOperands>& group = std::nullopt);
+                  const std::optional<MatmulOperands>& group = std::nullopt,
+                  std::optional<std::pair<Tensor, Tensor>> block_scales = std::nullopt);
 
     [[nodiscard]] std::optional<std::string> alphaRuntimeName() const { return alpha_runtime_name; }
     [[nodiscard]] std::optional<std::string> betaRuntimeName() const { return beta_runtime_name; }
@@ -289,6 +304,8 @@ class StampedMatmul final : public StampedStage {
     // a host value joining a device one, or (in a conditional graph) a host runtime scalar the conditional writes.
     const std::optional<Tensor> alpha_device_scratch;
     const std::optional<Tensor> beta_device_scratch;
+    // A block-scaled FP8 MATMUL's lhs and rhs scales (CompiledMatmul::fp8BlockScaled).
+    const std::optional<std::pair<Tensor, Tensor>> block_scales;
 };
 
 // A plain MATMUL whose matrices are a row by a column (M = N = 1), stamped as Thor's batched dot product
@@ -350,6 +367,7 @@ struct hash<ThorImplementation::MatmulCacheKey> {
         hashCombine(h, hash<ThorImplementation::DataType>{}(k.d_dtype));
         hashCombine(h, hash<ThorImplementation::DataType>{}(k.compute_dtype));
         hashCombine(h, hash<int>{}(k.device_num));
+        hashCombine(h, hash<bool>{}(k.fp8_block_scaled));
         return h;
     }
 };

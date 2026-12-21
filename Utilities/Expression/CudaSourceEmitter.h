@@ -32,6 +32,8 @@ enum class FusedKernelForm : uint8_t {
     BroadcastWideScalar,
     BroadcastWideVector,
     BroadcastRopePair,
+    // One thread per element of the views whose gradients tile their source (viewTilingRowsPlan).
+    BroadcastViewTilingRows,
     BroadcastIndexMapped,
     BroadcastTiledTranspose,
     BroadcastTiledLogicalTransposeConsumer,

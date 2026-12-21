@@ -533,6 +533,11 @@ struct GemmCase {
     // Timed: every algorithm the heuristic returns is run, the best of ten runs each, and the row says the fastest and
     // the heuristic's first. For shapes whose CPU reference would take minutes: 256 elements of D are checked.
     bool timeOnly = false;
+    // How Thor's GEMM wrapper asks for algorithms (the run of zip 2330: its heuristic query under VEC32_UE8M0 failed
+    // with INVALID_VALUE): the scale pointers set only after the heuristic, as Thor's selection gave them; and Thor's
+    // search preferences (host pointer mode set, MAX_WAVES_COUNT 0) beside the probe's.
+    bool scalePointersAfterHeuristic = false;
+    bool thorSearchPreferences = false;
     std::string label;
 };
 
@@ -841,10 +846,12 @@ class CublasLtProbe {
             }
             setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, modeA, "A_SCALE_MODE");
             setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, modeB, "B_SCALE_MODE");
-            const void* pointerA = scalesA.getMemPtr();
-            const void* pointerB = scalesB.getMemPtr();
-            setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, pointerA, "A_SCALE");
-            setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, pointerB, "B_SCALE");
+            if (!c.scalePointersAfterHeuristic) {
+                const void* pointerA = scalesA.getMemPtr();
+                const void* pointerB = scalesB.getMemPtr();
+                setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, pointerA, "A_SCALE");
+                setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, pointerB, "B_SCALE");
+            }
         } else if (isFp8(c.a) || isFp8(c.b)) {
             setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, scale, "A_SCALE");
             setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, scale, "B_SCALE");
@@ -879,6 +886,13 @@ class CublasLtProbe {
         checkLt(cublasLtMatmulPreferenceSetAttribute(
                     lt.preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspaceBytes, sizeof(workspaceBytes)),
                 "workspace preference");
+        if (c.thorSearchPreferences) {
+            const cublasLtPointerMode_t hostPointerMode = CUBLASLT_POINTER_MODE_HOST;
+            setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, hostPointerMode, "POINTER_MODE");
+            const float maxWaves = 0.0f;
+            checkLt(cublasLtMatmulPreferenceSetAttribute(lt.preference, CUBLASLT_MATMUL_PREF_MAX_WAVES_COUNT, &maxWaves, sizeof(maxWaves)),
+                    "max waves preference");
+        }
 
         cublasLtMatmulHeuristicResult_t results[8] = {};
         int returned = 0;
@@ -886,6 +900,12 @@ class CublasLtProbe {
                 "cublasLtMatmulAlgoGetHeuristic");
         if (returned == 0)
             throw LtFailure("cublasLtMatmulAlgoGetHeuristic returned no algorithm", CUBLAS_STATUS_NOT_SUPPORTED);
+        if (c.scalePointersAfterHeuristic) {
+            const void* pointerA = scalesA.getMemPtr();
+            const void* pointerB = scalesB.getMemPtr();
+            setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, pointerA, "A_SCALE");
+            setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, pointerB, "B_SCALE");
+        }
 
         const float alpha = 1.0f;
         const float beta = 0.0f;
@@ -1242,6 +1262,19 @@ void runCublasLtSection(const DeviceData& data, Report& report) {
         }
         for (DataType d : {f32, f16, e4m3})
             probe.run(scaled(d, 256, vec32, "vec32_ue8m0 unit"));
+        // What Thor's selection asks the heuristic (zip 2330: INVALID_VALUE): without the scale pointers, with Thor's
+        // search preferences, and both; each into BF16 and FP32.
+        for (DataType d : {bf16, f32}) {
+            for (const auto& [after, thorPreferences, name] : std::vector<std::tuple<bool, bool, const char*>>{
+                     {true, false, "vec32_ue8m0 heuristic without-scale-pointers"},
+                     {false, true, "vec32_ue8m0 heuristic thor-preferences"},
+                     {true, true, "vec32_ue8m0 heuristic without-scale-pointers thor-preferences"}}) {
+                GemmCase g = scaled(d, 256, vec32, name);
+                g.scalePointersAfterHeuristic = after;
+                g.thorSearchPreferences = thorPreferences;
+                probe.run(g);
+            }
+        }
         for (const auto& [a, b] : std::vector<std::pair<DataType, DataType>>{{e5m2, e5m2}, {e4m3, e5m2}}) {
             GemmCase g = scaled(bf16, 256, vec32, "vec32_ue8m0 unit");
             g.a = a;
@@ -1421,14 +1454,17 @@ void runCublasLtTimeSection(const DeviceData& data, Report& report) {
             return g;
         };
         probe.run(timed(f32, f32, CUBLAS_COMPUTE_32F_FAST_TF32, "timed"));
-        probe.run(timed(bf16, bf16, CUBLAS_COMPUTE_32F, "timed"));
-        probe.run(timed(e4m3, bf16, CUBLAS_COMPUTE_32F, "timed scales=tensorwide"));
-        GemmCase g = timed(e4m3, bf16, CUBLAS_COMPUTE_32F, "timed scales=vec32_ue8m0 thor-quantized");
-        g.scaleMode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
-        g.scales = GemmCase::Scales::FROM_DATA;
-        g.scaleLayout = GemmCase::ScaleLayout::TILED;
-        g.scalesGarbage = GemmCase::Garbage::BOTH;
-        probe.run(g);
+        // Each into BF16 and into FP32 (zip 2331's question: what an FP32 D costs; it writes twice the bytes).
+        for (const DataType out : {bf16, f32}) {
+            probe.run(timed(bf16, out, CUBLAS_COMPUTE_32F, "timed"));
+            probe.run(timed(e4m3, out, CUBLAS_COMPUTE_32F, "timed scales=tensorwide"));
+            GemmCase g = timed(e4m3, out, CUBLAS_COMPUTE_32F, "timed scales=vec32_ue8m0 thor-quantized");
+            g.scaleMode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+            g.scales = GemmCase::Scales::FROM_DATA;
+            g.scaleLayout = GemmCase::ScaleLayout::TILED;
+            g.scalesGarbage = GemmCase::Garbage::BOTH;
+            probe.run(g);
+        }
     }
 }
 

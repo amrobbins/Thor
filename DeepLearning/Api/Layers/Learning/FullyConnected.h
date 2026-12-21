@@ -197,6 +197,8 @@ class FullyConnected : public TrainableLayer, public TrainingDropoutControllable
         return additionalRaggedResidualInputs[index - 1];
     }
     bool getUseResidual() const { return residualInput.has_value(); }
+    // Which of the layer's GEMMs run block-scaled FP8 (Builder::fp8BlockScaling); unset, none do.
+    std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> getFp8BlockScaling() const { return fp8BlockScaling; }
     std::optional<RaggedTensor> getRaggedFeatureInput(uint32_t index = 0) const {
         if (index >= raggedFeatureInputs.size()) return std::nullopt;
         return raggedFeatureInputs[index];
@@ -233,6 +235,7 @@ class FullyConnected : public TrainableLayer, public TrainingDropoutControllable
     mutable std::optional<ThorImplementation::ExpressionDefinition> serializableEpilogue;
     float outputDropoutProbability = 0.0f;
     std::optional<int64_t> outputDropoutSeed;
+    std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8BlockScaling;
     // The given seed, or the stamp's (Layer::stampRandomSeed).
     int64_t resolvedOutputDropoutSeed() const {
         return outputDropoutSeed.has_value() ? outputDropoutSeed.value() : stampRandomSeed("output_dropout");
@@ -458,6 +461,19 @@ class FullyConnected::Builder {
         return *this;
     }
 
+    // Block-scaled FP8 GEMMs (Blackwell's 32-element UE8M0 blocks; compute capability 10 or later): `recipe.forward`
+    // for Y = X W, `recipe.lhs_gradient` for the input gradient dX = dY W^T, `recipe.rhs_gradient` for the weight gradient
+    // dW = X^T dY. Each FP8 GEMM reads both operands quantized (E4M3) and computes in FP32; its output is the layer's
+    // dtype. Where the layer computing X is an expression layer, it stores X's copies beside X and this layer reads them
+    // (CustomLayer::shareFp8BlockCopiesBeforeCompile). In an inference-only placement W is quantized once, and again only
+    // after its values change (CustomLayer::quantizeFp8WeightsOnceBeforeCompile). Input and weights FP32, BF16 or FP16;
+    // not with ragged inputs.
+    virtual FullyConnected::Builder &fp8BlockScaling(const ThorImplementation::Expression::Fp8MatmulRecipe &recipe) {
+        THOR_THROW_IF_FALSE(!this->_fp8BlockScaling.has_value());
+        this->_fp8BlockScaling = recipe;
+        return *this;
+    }
+
     virtual FullyConnected::Builder &residualInput(Tensor input) {
         THOR_THROW_IF_FALSE(!this->_residualInput.has_value());
         THOR_THROW_IF_FALSE(!this->_raggedResidualInput.has_value());
@@ -536,6 +552,7 @@ class FullyConnected::Builder {
     std::optional<DataType> _outputDataType;
     std::optional<float> _outputDropoutProbability;
     std::optional<int64_t> _outputDropoutSeed;
+    std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> _fp8BlockScaling;
     std::optional<Tensor> _residualInput;
     std::optional<RaggedTensor> _raggedResidualInput;
     std::vector<RaggedTensor> _additionalRaggedResidualInputs;

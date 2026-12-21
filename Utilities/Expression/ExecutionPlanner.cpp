@@ -1,9 +1,11 @@
 #include "Utilities/Expression/ExecutionPlanner.h"
 
 #include "Utilities/Expression/CudaKernelExpression.h"
+#include "Utilities/Expression/DirectConv1dEpilogue.h"
 #include "Utilities/Expression/EquationCompilerInternal.h"
 #include "Utilities/Expression/ExprNodeFields.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
+#include "Utilities/Expression/Fp8BlockLowering.h"
 #include "Utilities/Expression/FusedEquation.h"
 #include "Utilities/Expression/InPlaceRopeStage.h"
 #include "Utilities/Expression/LogicalExpression.h"
@@ -597,6 +599,13 @@ static std::string directConvNdBackwardMergeKey(const PhysicalExecutionStage& st
     return key;
 }
 
+// The routes of one quantized tensor (the same matrix read) become one stage: one launch stores every copy its GEMMs read.
+static std::string fp8BlockStoreMergeKey(const PhysicalExecutionStage& stage) {
+    std::string key = "fp8_block_store";
+    for (uint32_t value_id : stage.input_value_ids) key += ":" + std::to_string(value_id);
+    return key;
+}
+
 static std::string layerNormBackwardMergeKey(const PhysicalExecutionStage& stage) {
     const ExprNode& node = stage.expr.nodes.at(stage.expr.output_node);
     std::string key = "layernorm_bwd";
@@ -724,6 +733,95 @@ static uint32_t addFusedStageScalar(PhysicalExpression& stage_expr, const ExprNo
     scalar.aux = UINT32_MAX;
     stage_expr.nodes.push_back(std::move(scalar));
     return static_cast<uint32_t>(stage_expr.nodes.size() - 1);
+}
+
+// An FP8 block store whose matrix is the one output of a fused pointwise stage, marked fusable
+// (ExprNode::fp8_block_fuse_producer: every value there is the matrix or a row of it), takes that stage in: its
+// expression becomes the store's, ahead of the routes, so one kernel computes the values (a GEMM's output plus a bias,
+// through an activation) and quantizes them, and the matrix is not written and read back in between. Where another
+// stage reads the matrix too, the store writes it as well (its values output), at the pointwise stage's place. A
+// matrix that is a plan output or has an alias stays its own stage's.
+static void fuseFp8BlockStoreProducers(PlannedExecution& planned) {
+    std::vector<PhysicalExecutionStage>& stages = planned.stages;
+    std::unordered_map<uint32_t, uint32_t> uses;
+    for (const PhysicalExecutionStage& stage : stages) {
+        for (const uint32_t value_id : stage.input_value_ids) ++uses[value_id];
+    }
+    // A matrix that is a plan output is written beside its copies (a layer outputs its value and the copies a reader
+    // asked for); one with an alias is left alone.
+    std::unordered_set<uint32_t> plan_outputs;
+    for (const CompiledStageOutput& output : planned.final_outputs) plan_outputs.insert(output.value_id);
+    std::unordered_set<uint32_t> aliased;
+    for (const CompiledValueAlias& alias : planned.value_aliases) {
+        aliased.insert(alias.value_id);
+        aliased.insert(alias.source_value_id);
+    }
+    std::unordered_map<uint32_t, size_t> producer;
+    for (size_t i = 0; i < stages.size(); ++i) {
+        for (const CompiledStageOutput& output : stages[i].outputs) producer[output.value_id] = i;
+    }
+    const auto pointwise = [](const PhysicalExecutionStage& stage) {
+        for (const ExprNode& node : stage.expr.nodes) {
+            if (!isDirectKernelEpilogueOp(node.op)) return false;
+        }
+        for (const NamedInput& input : stage.expr.inputs) {
+            if (input.kind != NamedInput::Kind::Tensor) return false;
+        }
+        return true;
+    };
+
+    std::vector<bool> removed(stages.size(), false);
+    for (size_t s = 0; s < stages.size(); ++s) {
+        PhysicalExecutionStage& store = stages[s];
+        if (store.kind != PhysicalExecutionStage::Kind::Fp8BlockStore || store.input_value_ids.size() != 1 || store.outputs.empty()) {
+            continue;
+        }
+        bool marked = true;
+        for (const CompiledStageOutput& output : store.outputs) {
+            const ExprNode& route = store.expr.nodes.at(output.local_node_idx);
+            marked = marked && isFp8BlockRouteOp(route.op) && route.fp8_block_fuse_producer;
+        }
+        const uint32_t matrix_id = store.input_value_ids[0];
+        const auto made = producer.find(matrix_id);
+        if (!marked || aliased.contains(matrix_id) || made == producer.end() || made->second >= s || removed[made->second]) {
+            continue;
+        }
+        const size_t f = made->second;
+        PhysicalExecutionStage& fused = stages[f];
+        if (fused.kind != PhysicalExecutionStage::Kind::FusedKernel || fused.outputs.size() != 1 ||
+            fused.outputs[0].local_node_idx >= fused.expr.nodes.size() ||
+            fused.outputs[0].materialized_layout != MaterializedTensorLayout::RowMajor || !pointwise(fused)) {
+            continue;
+        }
+
+        PhysicalExecutionStage merged{
+            .kind = PhysicalExecutionStage::Kind::Fp8BlockStore,
+            .expr = fused.expr,
+            .input_value_ids = fused.input_value_ids,
+            .outputs = {},
+        };
+        const uint32_t matrix_local = fused.outputs[0].local_node_idx;
+        for (const CompiledStageOutput& output : store.outputs) {
+            ExprNode route = store.expr.nodes.at(output.local_node_idx);
+            route.lhs = matrix_local;
+            merged.expr.nodes.push_back(std::move(route));
+            CompiledStageOutput routed = output;
+            routed.local_node_idx = static_cast<uint32_t>(merged.expr.nodes.size() - 1);
+            merged.outputs.push_back(std::move(routed));
+        }
+        merged.expr.output_node = merged.outputs.front().local_node_idx;
+        if (uses.at(matrix_id) > 1 || plan_outputs.contains(matrix_id)) {
+            merged.outputs.push_back(fused.outputs[0]);  // the matrix itself, for its other readers or as a plan output
+        }
+        stages[f] = std::move(merged);
+        removed[s] = true;
+    }
+    std::vector<PhysicalExecutionStage> kept_stages;
+    kept_stages.reserve(stages.size());
+    for (size_t i = 0; i < stages.size(); ++i) {
+        if (!removed[i]) kept_stages.push_back(std::move(stages[i]));
+    }
+    stages = std::move(kept_stages);
 }
 
 static void fuseMixConv1dStages(PlannedExecution& planned, uint32_t root_input_count) {
@@ -1614,6 +1712,7 @@ class ExecutionPlanner {
             }
         }
         requireResolvedDTypes(expr);
+        lowerFp8BlockQuantization(expr, requested_outputs);
         lowerOutputStorageDTypes(expr, requested_outputs);
         readPastRedundantInnerRaggedExtents(expr, requested_outputs);
         mergeIdenticalPlanValues(expr, requested_outputs);
@@ -1652,7 +1751,9 @@ class ExecutionPlanner {
             {isLayerNormBackwardOp, builderOf(buildLayerNormBackwardStage)},
             {isRmsNormBackwardOp, builderOf(buildRmsNormBackwardStage)},
             {isEmbeddingLookupOp, builderOf(buildEmbeddingLookupStage)},
+            {isAnyEinsumOp, builderOf(buildEinsumStage)},
             {isTakeAlongAxisBackwardOp, builderOf(buildTakeAlongAxisBackwardStage)},
+            {isFp8BlockRouteOp, builderOf(buildFp8BlockStoreStage)},
             {isMatmulOp, builderOf(buildMatmulStage)},
             {isAttentionForwardOp, builderOf(buildAttentionStage)},
             {isAttentionBackwardOp, builderOf(buildAttentionBackwardStage)},
@@ -1681,7 +1782,9 @@ class ExecutionPlanner {
         mergeRouteStages(planned.stages, PhysicalExecutionStage::Kind::DirectConvNdBackward, directConvNdBackwardMergeKey);
         mergeRouteStages(planned.stages, PhysicalExecutionStage::Kind::RmsNormBackward, rmsNormBackwardMergeKey);
         mergeRouteStages(planned.stages, PhysicalExecutionStage::Kind::AttentionBackward, attentionBackwardMergeKey);
+        mergeRouteStages(planned.stages, PhysicalExecutionStage::Kind::Fp8BlockStore, fp8BlockStoreMergeKey);
         fuseMixConv1dStages(planned, expr.numInputs());
+        fuseFp8BlockStoreProducers(planned);
 
         // Planner invariant: every staged input must be either a root input, an
         // alias of an already-available value, or an output of an earlier stage.
@@ -2187,7 +2290,7 @@ class ExecutionPlanner {
         for (uint32_t node_idx = 0; node_idx < expr.nodes.size(); ++node_idx) {
             const ExprNode& candidate = expr.nodes[node_idx];
             if (candidate.op == ExprOp::CUDA_KERNEL_OUTPUT && candidate.cuda_kernel_spec_index == spec_idx &&
-                candidate.cuda_kernel_input_nodes == root.cuda_kernel_input_nodes) {
+                candidate.operand_list_nodes == root.operand_list_nodes) {
                 kernel_output_nodes.push_back(node_idx);
                 if (node_output_value_id.find(node_idx) == node_output_value_id.end()) {
                     already_emitted = false;
@@ -2198,7 +2301,7 @@ class ExecutionPlanner {
             return;
         }
 
-        for (uint32_t input_node_idx : root.cuda_kernel_input_nodes) {
+        for (uint32_t input_node_idx : root.operand_list_nodes) {
             if (input_node_idx >= expr.nodes.size()) {
                 throw std::runtime_error("CudaKernelExpression input dependency node index out of range.");
             }

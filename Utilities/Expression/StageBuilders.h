@@ -188,6 +188,13 @@ PhysicalExecutionStage buildEmbeddingRootFusedStage(const PhysicalExpression& ex
                                                           const std::string& output_name,
                                                           const std::unordered_map<uint32_t, uint32_t>& node_output_value_id);
 
+// An EINSUM or EINSUM_BACKWARD node's stage: an INPUT per operand of its operand list, in order, and the node.
+PhysicalExecutionStage buildEinsumStage(const PhysicalExpression& expr,
+                                        uint32_t node_idx,
+                                        uint32_t output_value_id,
+                                        const std::string& output_name,
+                                        const std::unordered_map<uint32_t, uint32_t>& node_output_value_id);
+
 PhysicalExecutionStage buildEmbeddingLookupStage(const PhysicalExpression& expr,
                                                  uint32_t node_idx,
                                                  uint32_t output_value_id,
@@ -199,6 +206,12 @@ PhysicalExecutionStage buildTakeAlongAxisBackwardStage(const PhysicalExpression&
                                                        uint32_t output_value_id,
                                                        const std::string& output_name,
                                                        const std::unordered_map<uint32_t, uint32_t>& node_output_value_id);
+
+PhysicalExecutionStage buildFp8BlockStoreStage(const PhysicalExpression& expr,
+                                               uint32_t node_idx,
+                                               uint32_t output_value_id,
+                                               const std::string& output_name,
+                                               const std::unordered_map<uint32_t, uint32_t>& node_output_value_id);
 
 // A stage that stores parent's value (an input or an already materialized value) transposed: the tiled transposed
 // materializer over a lone input. transposed_vector_as_row: CompiledStageOutput's.

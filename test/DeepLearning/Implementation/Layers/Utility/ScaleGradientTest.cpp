@@ -1,5 +1,4 @@
 #include "DeepLearning/Implementation/Layers/Utility/ScaleGradient.h"
-#include "DeepLearning/Implementation/Layers/Utility/ScaleGradientKernel.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/LowPrecisionFloat.h"
 
@@ -79,88 +78,71 @@ TEST(ScaleGradient, ZeroScaleProducesZeroGradient) { expectBackwardScale<float>(
 
 namespace {
 
+// FP32 math, one rounding to the storage dtype.
 template <typename T>
 T scaleGradientReference(T value, float scale) {
-    if constexpr (std::is_same_v<T, double>) {
-        return value * static_cast<double>(scale);
-    } else {
-        return ThorLowPrecision::castToStorage<T>(static_cast<float>(value) * scale);
-    }
+    return ThorLowPrecision::castToStorage<T>(static_cast<float>(value) * scale);
 }
 
-// The kernel on `count` elements starting `offset` elements into the buffers, against the element formula bit for bit,
-// with the elements before and after left as they were. An offset of 1 puts the pointers off the 16-byte boundary for
-// every type (the element path); counts around a packet leave tails.
+// The layer's backward (a stamped JIT stage) against the element formula bit for bit. It matched the precompiled
+// kernel it replaced bit for bit and in time (zip 2327, thor_scale_gradient_benchmark), and that kernel was deleted.
 template <typename T>
-void expectKernelMatchesReference(DataType dtype, bool inPlace) {
+void expectLayerBackwardMatchesReference(DataType dtype) {
     TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
     TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
     Stream stream(0);
-    constexpr uint64_t guard = 40;
-    for (const uint64_t count : {1ULL, 2ULL, 3ULL, 15ULL, 16ULL, 17ULL, 31ULL, 255ULL, 4099ULL, (1ULL << 20) + 7}) {
-        for (const uint64_t offset : {0ULL, 1ULL}) {
-            for (const float scale : {-1.0f, 0.5f, 0.0f, 1.0f, 3.0f, -0.3f}) {
-                SCOPED_TRACE(TensorDescriptor::getElementTypeName(dtype) + " count=" + std::to_string(count) + " offset=" +
-                             std::to_string(offset) + " scale=" + std::to_string(scale) + (inPlace ? " in place" : ""));
-                const uint64_t total = offset + count + guard;
-                TensorDescriptor descriptor(dtype, {total});
-                Tensor sourceCpu(cpuPlacement, descriptor);
-                Tensor destCpu(cpuPlacement, descriptor);
-                T *source = sourceCpu.getMemPtr<T>();
-                T *dest = destCpu.getMemPtr<T>();
-                for (uint64_t i = 0; i < total; ++i) {
-                    const float value = static_cast<float>(static_cast<int>((i * 29) % 41) - 20) * 0.25f + 0.125f;
-                    if constexpr (std::is_same_v<T, double>) {
-                        source[i] = static_cast<double>(value) + 1.0e-9 * static_cast<double>(i % 7);
-                        dest[i] = 77.0;
-                    } else {
-                        source[i] = ThorLowPrecision::castToStorage<T>(value);
-                        dest[i] = ThorLowPrecision::castToStorage<T>(1.5f);
-                    }
-                }
-                std::vector<T> destBefore(dest, dest + total);
-
-                Tensor sourceGpu(gpuPlacement, descriptor);
-                Tensor destGpu(gpuPlacement, descriptor);
-                sourceGpu.copyFromAsync(sourceCpu, stream);
-                destGpu.copyFromAsync(destCpu, stream);
-                Tensor &written = inPlace ? sourceGpu : destGpu;
-                launchScaleGradient(sourceGpu.getMemPtr<T>() + offset, written.getMemPtr<T>() + offset, dtype, scale, count, stream);
-                Tensor resultCpu(cpuPlacement, descriptor);
-                resultCpu.copyFromAsync(written, stream);
-                stream.synchronize();
-
-                const T *result = resultCpu.getMemPtr<T>();
-                const T *untouched = inPlace ? source : destBefore.data();
-                uint64_t wrong = 0;
-                for (uint64_t i = 0; i < total; ++i) {
-                    const bool scaled = i >= offset && i < offset + count;
-                    const T expected = scaled ? scaleGradientReference<T>(source[i], scale) : untouched[i];
-                    if (std::memcmp(&result[i], &expected, sizeof(T)) != 0 && wrong++ < 6) {
-                        ADD_FAILURE() << "element " << i << (scaled ? " (scaled)" : " (outside the range)");
-                    }
-                }
-                ASSERT_EQ(wrong, 0u);
+    for (const uint64_t count : {1ULL, 3ULL, 17ULL, 4099ULL, (1ULL << 20) + 7}) {
+        for (const float scale : {-1.0f, 0.5f, 0.0f, 3.0f, -0.3f}) {
+            SCOPED_TRACE(TensorDescriptor::getElementTypeName(dtype) + " count=" + std::to_string(count) +
+                         " scale=" + std::to_string(scale));
+            TensorDescriptor descriptor(dtype, {count});
+            Tensor sourceCpu(cpuPlacement, descriptor);
+            T *source = sourceCpu.getMemPtr<T>();
+            for (uint64_t i = 0; i < count; ++i) {
+                source[i] = ThorLowPrecision::castToStorage<T>(static_cast<float>(static_cast<int>((i * 29) % 41) - 20) * 0.25f +
+                                                               0.125f);
             }
+            Tensor sourceGpu(gpuPlacement, descriptor);
+            Tensor destGpu(gpuPlacement, descriptor);
+            sourceGpu.copyFromAsync(sourceCpu, stream);
+
+            ScaleGradient layer(scale);
+            layer.backProp(std::nullopt, sourceGpu, destGpu, stream);
+            layer.backProp(std::nullopt, sourceGpu, destGpu, stream);  // the second run reuses the stamped plan
+            Tensor resultCpu(cpuPlacement, descriptor);
+            resultCpu.copyFromAsync(destGpu, stream);
+            stream.synchronize();
+
+            const T *result = resultCpu.getMemPtr<T>();
+            uint64_t wrong = 0;
+            for (uint64_t i = 0; i < count; ++i) {
+                const T expected = scaleGradientReference<T>(source[i], scale);
+                if (std::memcmp(&result[i], &expected, sizeof(T)) != 0 && wrong++ < 6) {
+                    ADD_FAILURE() << "element " << i << ": " << static_cast<float>(result[i]) << " != " << static_cast<float>(expected);
+                }
+            }
+            ASSERT_EQ(wrong, 0u);
         }
     }
 }
 
 }  // namespace
 
-TEST(ScaleGradient, KernelMatchesTheElementFormulaFp32) { expectKernelMatchesReference<float>(DataType::FP32, false); }
-TEST(ScaleGradient, KernelMatchesTheElementFormulaFp16) { expectKernelMatchesReference<half>(DataType::FP16, false); }
-TEST(ScaleGradient, KernelMatchesTheElementFormulaBf16) { expectKernelMatchesReference<__nv_bfloat16>(DataType::BF16, false); }
-TEST(ScaleGradient, KernelMatchesTheElementFormulaFp64) { expectKernelMatchesReference<double>(DataType::FP64, false); }
-TEST(ScaleGradient, KernelMatchesTheElementFormulaFp8E4M3) {
-    expectKernelMatchesReference<__nv_fp8_e4m3>(DataType::FP8_E4M3, false);
+TEST(ScaleGradient, LayerBackwardMatchesTheElementFormulaFp32) { expectLayerBackwardMatchesReference<float>(DataType::FP32); }
+TEST(ScaleGradient, LayerBackwardMatchesTheElementFormulaFp16) { expectLayerBackwardMatchesReference<half>(DataType::FP16); }
+TEST(ScaleGradient, LayerBackwardMatchesTheElementFormulaBf16) {
+    expectLayerBackwardMatchesReference<__nv_bfloat16>(DataType::BF16);
 }
-TEST(ScaleGradient, KernelMatchesTheElementFormulaFp8E5M2) {
-    expectKernelMatchesReference<__nv_fp8_e5m2>(DataType::FP8_E5M2, false);
+TEST(ScaleGradient, LayerBackwardMatchesTheElementFormulaFp8E4M3) {
+    expectLayerBackwardMatchesReference<__nv_fp8_e4m3>(DataType::FP8_E4M3);
 }
-TEST(ScaleGradient, KernelScalesInPlace) {
-    expectKernelMatchesReference<float>(DataType::FP32, true);
-    expectKernelMatchesReference<__nv_fp8_e4m3>(DataType::FP8_E4M3, true);
+TEST(ScaleGradient, LayerBackwardMatchesTheElementFormulaFp8E5M2) {
+    expectLayerBackwardMatchesReference<__nv_fp8_e5m2>(DataType::FP8_E5M2);
+}
+
+TEST(ScaleGradient, LayerDoesNotTakeFp64) {
+    EXPECT_FALSE(ScaleGradient::supportsDataType(DataType::FP64));
+    EXPECT_TRUE(ScaleGradient::supportsDataType(DataType::FP8_E4M3));
 }
 
 TEST(ScaleGradient, RejectsNonFiniteScale) {

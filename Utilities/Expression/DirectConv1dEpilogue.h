@@ -16,6 +16,11 @@ namespace ThorImplementation {
 // kernel's store.
 inline constexpr const char* kDirectConv1dEpilogueInput = "z";
 
+// Whether op may be part of an epilogue a direct kernel runs (above): pointwise arithmetic, comparisons, logic, where,
+// min / max, casts and the unary math functions, an input and a constant. The FP8 block store's producer
+// (Fp8BlockStoreStage.h) is held to the same list.
+[[nodiscard]] bool isDirectKernelEpilogueOp(ExprOp op);
+
 // What ExprNode::direct_conv1d_epilogue stores for `epilogue`: the JSON of its ExpressionDefinition (one output, "y").
 // Empty when the epilogue is z itself. Throws std::invalid_argument for an epilogue the kernel cannot run.
 [[nodiscard]] std::string directConv1dEpilogueJson(const Expression& epilogue);

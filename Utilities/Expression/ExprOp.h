@@ -179,6 +179,28 @@ enum class ExprOp : uint16_t {
     DIRECT_CONVND_BACKWARD_X,
     DIRECT_CONVND_BACKWARD_FILTER,
     DIRECT_CONVND_BACKWARD_BIAS,
+    // Elementwise (value, scale): the value itself in the forward; its gradient is the incoming gradient times the
+    // scale (Expression::scaleGradient). The scale is a scalar (a constant, a runtime scalar or a tensor runtime
+    // scalar) and is never differentiated. A scale of -1 is a gradient reversal; 0 stops the gradient.
+    SCALE_GRADIENT,
+    // x as FP8 stored by blocks of 32 with a UE8M0 scale each (Expression::quantizeFp8Blocks): what a block-scaled
+    // FP8 GEMM reads. The node's output_dtype is the element type (FP8_E4M3 or FP8_E5M2); its scales travel with it,
+    // unseen. Only a MATMUL reads it: the planner lowers it (Fp8BlockLowering.h) to the routes below, the copies and
+    // scales each reading GEMM needs, and gives the GEMM the scales.
+    FP8_QUANTIZE_BLOCKS,
+    // The routes of one quantized tensor (lhs: the tensor quantized), one Fp8BlockStore stage writing them all: the
+    // FP8 copy whose blocks run along its rows (32 columns of a row share a scale), that copy's UINT8 scales in
+    // cuBLASLt's tiles, and the same down its columns (32 rows of a column share a scale).
+    FP8_BLOCKS_ALONG_ROWS,
+    FP8_BLOCK_SCALES_ALONG_ROWS,
+    FP8_BLOCKS_ALONG_COLUMNS,
+    FP8_BLOCK_SCALES_ALONG_COLUMNS,
+    // Expression::einsum: its operands in operand_list_nodes, its equation in einsum_equation. Its own stage
+    // (EinsumStage.h) runs the einsum the Einsum layer runs (Einsum::stampResolvedEquation), so nothing fuses across it.
+    EINSUM,
+    // An EINSUM operand's gradient (einsum_operand_index): operand_list_nodes holds dOutput, then the forward's operands.
+    // Its stage runs the Einsum layer's backward for that operand (StampedEinsumOperandBackward).
+    EINSUM_BACKWARD,
 };
 
 // ---- What each op is: one row per op, in enum order.
@@ -261,6 +283,8 @@ inline constexpr ExprOpOperandRoles kWhereRoles{.lhs = ExprOperandRole::Control,
                                                 .aux = ExprOperandRole::Value};
 // EMBEDDING_LOOKUP: lhs the indices, rhs the table.
 inline constexpr ExprOpOperandRoles kEmbeddingLookupRoles{.lhs = ExprOperandRole::Index, .rhs = ExprOperandRole::Value};
+// SCALE_GRADIENT: lhs the value, rhs the scale (a scalar the gradient is multiplied by, never differentiated).
+inline constexpr ExprOpOperandRoles kScaleGradientRoles{.lhs = ExprOperandRole::Value, .rhs = ExprOperandRole::Control};
 // DROPOUT: lhs the value, rhs / aux the seed and sequence.
 inline constexpr ExprOpOperandRoles kDropoutRoles{.lhs = ExprOperandRole::Value,
                                                   .rhs = ExprOperandRole::Control,
@@ -324,7 +348,7 @@ struct ExprOpInfo {
 };
 
 // {op, opName, external name, fused tag, operands, stage boundary, operand roles}
-inline constexpr std::array<ExprOpInfo, 137> kExprOpInfo = {{
+inline constexpr std::array<ExprOpInfo, 145> kExprOpInfo = {{
     {ExprOp::INPUT, "IN", "input", "IN", ExprOpOperands::Leaf, false, kNoOperandRoles},
     {ExprOp::RUNTIME_SCALAR, "RIN", "runtime_scalar", "RSC", ExprOpOperands::Leaf, false, kNoOperandRoles},
     {ExprOp::TENSOR_RUNTIME_SCALAR, "TRIN", "tensor_runtime_scalar", "TRSC", ExprOpOperands::Leaf, false, kNoOperandRoles},
@@ -490,6 +514,19 @@ inline constexpr std::array<ExprOpInfo, 137> kExprOpInfo = {{
      "DIRECT_CONVND_BW_FILTER", ExprOpOperands::Ternary, true, kDirectConvNdBackwardRoles},
     {ExprOp::DIRECT_CONVND_BACKWARD_BIAS, "DIRECT_CONVND_BW_BIAS", "direct_convnd_backward_bias",
      "DIRECT_CONVND_BW_BIAS", ExprOpOperands::Ternary, true, kDirectConvNdBackwardRoles},
+    {ExprOp::SCALE_GRADIENT, "SCALE_GRAD", "scale_gradient", "SCALE_GRAD", ExprOpOperands::Binary, false, kScaleGradientRoles},
+    {ExprOp::FP8_QUANTIZE_BLOCKS, "FP8_QUANT_BLOCKS", "quantize_fp8_blocks", "FP8_QUANT_BLOCKS", ExprOpOperands::Unary, true,
+     kUnaryValueRoles},
+    {ExprOp::FP8_BLOCKS_ALONG_ROWS, "FP8_BLOCKS_ROWS", "fp8_blocks_along_rows", "FP8_BLOCKS_ROWS", ExprOpOperands::Unary, true,
+     kUnaryValueRoles},
+    {ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS, "FP8_SCALES_ROWS", "fp8_block_scales_along_rows", "FP8_SCALES_ROWS",
+     ExprOpOperands::Unary, true, kUnaryValueRoles},
+    {ExprOp::FP8_BLOCKS_ALONG_COLUMNS, "FP8_BLOCKS_COLS", "fp8_blocks_along_columns", "FP8_BLOCKS_COLS", ExprOpOperands::Unary,
+     true, kUnaryValueRoles},
+    {ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS, "FP8_SCALES_COLS", "fp8_block_scales_along_columns", "FP8_SCALES_COLS",
+     ExprOpOperands::Unary, true, kUnaryValueRoles},
+    {ExprOp::EINSUM, "EINSUM", "einsum", nullptr, ExprOpOperands::Other, true, kNoOperandRoles},
+    {ExprOp::EINSUM_BACKWARD, "EINSUM_BWD", "einsum_backward", nullptr, ExprOpOperands::Other, true, kNoOperandRoles},
 }};
 
 // Whether op is one of the enum's ops. Lists every op and has no default, so that an op added to the enum and not
@@ -633,6 +670,14 @@ inline constexpr std::array<ExprOpInfo, 137> kExprOpInfo = {{
         case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
         case ExprOp::DROPOUT:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::SCALE_GRADIENT:
+        case ExprOp::FP8_QUANTIZE_BLOCKS:
+        case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+        case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
+        case ExprOp::EINSUM:
+        case ExprOp::EINSUM_BACKWARD:
             return true;
     }
     return false;
@@ -757,7 +802,22 @@ inline bool isRmsNormBackwardOp(ExprOp op) {
     return op == ExprOp::RMSNORM_BACKWARD_X || op == ExprOp::RMSNORM_BACKWARD_SCALE;
 }
 inline bool isEmbeddingLookupOp(ExprOp op) { return op == ExprOp::EMBEDDING_LOOKUP; }
+inline bool isEinsumOp(ExprOp op) { return op == ExprOp::EINSUM; }
+inline bool isEinsumBackwardOp(ExprOp op) { return op == ExprOp::EINSUM_BACKWARD; }
+inline bool isAnyEinsumOp(ExprOp op) { return isEinsumOp(op) || isEinsumBackwardOp(op); }
 inline bool isTakeAlongAxisBackwardOp(ExprOp op) { return op == ExprOp::TAKE_ALONG_AXIS_BACKWARD; }
+inline bool isFp8QuantizeBlocksOp(ExprOp op) { return op == ExprOp::FP8_QUANTIZE_BLOCKS; }
+// A route of an Fp8BlockStore stage.
+inline bool isFp8BlockRouteOp(ExprOp op) {
+    return op == ExprOp::FP8_BLOCKS_ALONG_ROWS || op == ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS || op == ExprOp::FP8_BLOCKS_ALONG_COLUMNS ||
+           op == ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS;
+}
+inline bool isFp8BlockScalesRouteOp(ExprOp op) {
+    return op == ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS || op == ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS;
+}
+inline bool isFp8BlockAlongRowsRouteOp(ExprOp op) {
+    return op == ExprOp::FP8_BLOCKS_ALONG_ROWS || op == ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS;
+}
 inline bool isAttentionForwardOp(ExprOp op) { return op == ExprOp::ATTENTION; }
 inline bool isAttentionBackwardOp(ExprOp op) {
     return op == ExprOp::ATTENTION_BACKWARD_Q || op == ExprOp::ATTENTION_BACKWARD_K || op == ExprOp::ATTENTION_BACKWARD_V ||
@@ -875,6 +935,7 @@ inline bool isPointwiseOp(ExprOp op) {
         case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
         case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
         case ExprOp::DROPOUT:
+        case ExprOp::SCALE_GRADIENT:
             return true;
         case ExprOp::ROPE:
         case ExprOp::SOFTMAX:
@@ -945,6 +1006,13 @@ inline bool isPointwiseOp(ExprOp op) {
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::FP8_QUANTIZE_BLOCKS:
+        case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+        case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
+        case ExprOp::EINSUM:
+        case ExprOp::EINSUM_BACKWARD:
             return false;
     }
     return false;

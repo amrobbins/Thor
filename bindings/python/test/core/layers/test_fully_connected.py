@@ -527,3 +527,53 @@ def test_fully_connected_ragged_epilogue_auxiliary_is_active_prefix_aware_and_ro
     loaded_result, loaded_output = run(loaded_placed, loaded_offsets, loaded_values)
     np.testing.assert_array_equal(loaded_result.offsets.numpy(), np.asarray(loaded_offsets, dtype=np_offsets_dtype))
     np.testing.assert_allclose(loaded_output[:7], np.maximum(loaded_values, 0.0), rtol=0.0, atol=0.0)
+
+
+def test_fully_connected_fp8_block_scaling_takes_a_bool_or_a_recipe_and_serializes_it():
+    recipe = thor.physical.Fp8MatmulRecipe
+    cases = [
+        (None, None),
+        (False, None),
+        (recipe(forward=False, lhs_gradient=False, rhs_gradient=False), None),
+        (True, (True, True, True)),
+        (recipe(), (True, True, True)),
+        (recipe(lhs_gradient=False, rhs_gradient=False), (True, False, False)),
+        (recipe(rhs_gradient=False), (True, True, False)),
+    ]
+    for setting, expected in cases:
+        n = _net()
+        x = _input_tensor(n, 32, thor.DataType.bf16)
+        fc = thor.layers.FullyConnected(n, x, 64, True, activation=None, fp8_block_scaling=setting)
+        got = fc.get_fp8_block_scaling()
+        arch = _only_layer_architecture(n, "fully_connected")
+        if expected is None:
+            assert got is None, setting
+            assert "fp8_block_scaling" not in arch, setting
+        else:
+            assert isinstance(got, recipe)
+            assert (got.forward, got.lhs_gradient, got.rhs_gradient) == expected, setting
+            assert arch["fp8_block_scaling"] == {
+                "forward": expected[0],
+                "input_gradient": expected[1],
+                "weights_gradient": expected[2],
+            }
+
+
+def test_fully_connected_fp8_block_scaling_rejects_other_types_and_ragged_inputs():
+    n = _net()
+    x = _input_tensor(n, 32, thor.DataType.bf16)
+    for bad in (1, "yes", {"forward": True}):
+        with pytest.raises(TypeError, match="fp8_block_scaling"):
+            thor.layers.FullyConnected(n, x, 64, True, activation=None, fp8_block_scaling=bad)
+
+    ragged_network = thor.Network("test_net_fully_connected_fp8_ragged")
+    tokens = thor.layers.RaggedNetworkInput(
+        ragged_network,
+        "tokens",
+        thor.DataType.bf16,
+        [32],
+        max_values_per_row=5,
+        offsets_data_type=thor.DataType.uint64,
+    )
+    with pytest.raises(ValueError, match="ragged"):
+        thor.layers.FullyConnected(ragged_network, tokens, 64, True, activation=None, fp8_block_scaling=True)

@@ -57,6 +57,7 @@ inline bool isRecomputableElementwiseOp(ExprOp op) {
     // Exhaustive over ExprOp (no default): a new op fails the build here until it is handled.
     switch (op) {
         case ExprOp::DROPOUT:
+        case ExprOp::SCALE_GRADIENT:  // the value itself; its scale is a scalar the backward reads anyway
         case ExprOp::ADD:
         case ExprOp::SUB:
         case ExprOp::MUL:
@@ -166,6 +167,8 @@ inline bool isRecomputableElementwiseOp(ExprOp op) {
         case ExprOp::ATTENTION_BACKWARD_BIAS:
         case ExprOp::EMBEDDING_LOOKUP:
         case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::EINSUM:
+        case ExprOp::EINSUM_BACKWARD:
         case ExprOp::SEGMENTED_SCAN:
         case ExprOp::SEGMENTED_REDUCE_SUM:
         case ExprOp::SEGMENTED_REDUCE_MIN:
@@ -194,6 +197,11 @@ inline bool isRecomputableElementwiseOp(ExprOp op) {
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
+        case ExprOp::FP8_QUANTIZE_BLOCKS:
+        case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+        case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
             return false;
     }
     throwExprOpOutsideEnum(op, "isRecomputableElementwiseOp");
@@ -640,6 +648,8 @@ class BackwardGraphBuilder {
             case ExprOp::ATTENTION_BACKWARD_BIAS:
             case ExprOp::EMBEDDING_LOOKUP:
             case ExprOp::CUDA_KERNEL_OUTPUT:
+            case ExprOp::EINSUM:
+            case ExprOp::EINSUM_BACKWARD:
             case ExprOp::REDUCE_SUM_SQUARES:
             case ExprOp::RAGGED_SOFTMAX_BACKWARD:
             case ExprOp::LAYERNORM_BACKWARD_X:
@@ -654,11 +664,17 @@ class BackwardGraphBuilder {
             case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
             case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
             case ExprOp::DROPOUT:
+            case ExprOp::SCALE_GRADIENT:
             case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
             case ExprOp::DIRECT_CONVND:
             case ExprOp::DIRECT_CONVND_BACKWARD_X:
             case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
             case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
+            case ExprOp::FP8_QUANTIZE_BLOCKS:
+            case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+            case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+            case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+            case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
                 return std::nullopt;
         }
         throwExprOpOutsideEnum(n.op, "tryInferKnownGradientDims");
@@ -1034,6 +1050,8 @@ class BackwardGraphBuilder {
             case ExprOp::ATTENTION_BACKWARD_BIAS:
             case ExprOp::EMBEDDING_LOOKUP:
             case ExprOp::CUDA_KERNEL_OUTPUT:
+            case ExprOp::EINSUM:
+            case ExprOp::EINSUM_BACKWARD:
             case ExprOp::SEGMENTED_SCAN:
             case ExprOp::SEGMENTED_REDUCE_SUM:
             case ExprOp::SEGMENTED_REDUCE_MIN:
@@ -1058,11 +1076,17 @@ class BackwardGraphBuilder {
             case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
             case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
             case ExprOp::DROPOUT:
+            case ExprOp::SCALE_GRADIENT:
             case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
             case ExprOp::DIRECT_CONVND:
             case ExprOp::DIRECT_CONVND_BACKWARD_X:
             case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
             case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
+            case ExprOp::FP8_QUANTIZE_BLOCKS:
+            case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+            case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+            case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+            case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
                 return false;
         }
         throwExprOpOutsideEnum(node.op, "tryGetConstantLike");
@@ -1113,6 +1137,33 @@ class BackwardGraphBuilder {
         node.op = ExprOp::CAST;
         node.lhs = lhs;
         node.output_dtype = dtype;
+        return push(std::move(node));
+    }
+
+    // lhs as block-scaled FP8 (Expression::quantizeFp8Blocks), for a gradient GEMM a recipe runs FP8.
+    uint32_t quantizeFp8Blocks(uint32_t lhs, DataType element_dtype = DataType::FP8_E4M3) {
+        ExprNode node{};
+        node.op = ExprOp::FP8_QUANTIZE_BLOCKS;
+        node.lhs = lhs;
+        node.output_dtype = element_dtype;
+        node.compute_dtype = DataType::FP32;
+        return push(std::move(node));
+    }
+
+    // lhs quantized as forward_quantize (a forward FP8_QUANTIZE_BLOCKS of the same matrix) is: its element dtype and the
+    // copies stored for it, read as the forward's own (stored by the layer that computed the matrix), so a gradient GEMM
+    // that reads the matrix along a stored axis stores nothing.
+    uint32_t quantizeFp8BlocksLike(uint32_t lhs, const ExprNode& forward_quantize) {
+        ExprNode node{};
+        node.op = ExprOp::FP8_QUANTIZE_BLOCKS;
+        node.lhs = lhs;
+        node.output_dtype = forward_quantize.output_dtype.value_or(DataType::FP8_E4M3);
+        node.compute_dtype = DataType::FP32;
+        const auto stored = [&](uint32_t forward_ref) { return forward_ref == UINT32_MAX ? UINT32_MAX : forwardValue(forward_ref); };
+        node.fp8_stored_rows_node = stored(forward_quantize.fp8_stored_rows_node);
+        node.fp8_stored_rows_scales_node = stored(forward_quantize.fp8_stored_rows_scales_node);
+        node.fp8_stored_columns_node = stored(forward_quantize.fp8_stored_columns_node);
+        node.fp8_stored_columns_scales_node = stored(forward_quantize.fp8_stored_columns_scales_node);
         return push(std::move(node));
     }
 
@@ -2120,7 +2171,7 @@ class BackwardGraphBuilder {
             node.op = ExprOp::CUDA_KERNEL_OUTPUT;
             node.cuda_kernel_spec_index = spec_index;
             node.cuda_kernel_output_index = output_idx;
-            node.cuda_kernel_input_nodes = ordered_inputs;
+            node.operand_list_nodes = ordered_inputs;
             node.output_dtype = kernel.outputs()[output_idx].dtype;
             node.compute_dtype = kernel.outputs()[output_idx].dtype;
             node.backward_output_dtype = kernel.outputs()[output_idx].dtype;
@@ -2129,6 +2180,28 @@ class BackwardGraphBuilder {
             outputs.emplace(kernel.outputs()[output_idx].name, node_idx);
         }
         return outputs;
+    }
+
+    // An EINSUM operand's gradient (EINSUM_BACKWARD): dOutput, then the forward's operands, in its operand list. Its
+    // stage plans the gradient when it is stamped, so the node needs no dims.
+    uint32_t einsumBackward(const ExprNode& forward_einsum,
+                            uint32_t operand_index,
+                            uint32_t grad,
+                            const std::vector<uint32_t>& operands,
+                            std::optional<DataType> output_dtype) {
+        if (forward_einsum.op != ExprOp::EINSUM || operand_index >= operands.size()) {
+            throw std::runtime_error("einsumBackward builder received a malformed einsum or operand index.");
+        }
+        ExprNode node;
+        node.op = ExprOp::EINSUM_BACKWARD;
+        node.einsum_equation = forward_einsum.einsum_equation;
+        node.einsum_operand_index = operand_index;
+        node.operand_list_nodes.reserve(operands.size() + 1);
+        node.operand_list_nodes.push_back(grad);
+        node.operand_list_nodes.insert(node.operand_list_nodes.end(), operands.begin(), operands.end());
+        node.output_dtype = output_dtype;
+        node.compute_dtype = DataType::FP32;
+        return push(std::move(node));
     }
 
     // Return a primal value needed by a VJP. Roots/constants and non-executing

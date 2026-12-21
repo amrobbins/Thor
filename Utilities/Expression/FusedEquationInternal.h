@@ -333,6 +333,17 @@ struct FusedEquation::StampContext {
                                          std::vector<uint32_t>& dependency_stage_indices,
                                          uint64_t stage_flops,
                                          uint64_t logical_stage_bytes);
+    void stampFp8BlockStoreStage(const CompiledExecutionStage& stage,
+                                 std::vector<RuntimeInputValue>& stageInputs,
+                                 std::vector<uint32_t>& dependency_stage_indices,
+                                 uint64_t stage_flops,
+                                 uint64_t logical_stage_bytes);
+    // An einsum stage, forward or backward (EinsumStage.cpp).
+    void stampEinsumStage(const CompiledExecutionStage& stage,
+                          std::vector<RuntimeInputValue>& stageInputs,
+                          std::vector<uint32_t>& dependency_stage_indices,
+                          uint64_t stage_flops,
+                          uint64_t logical_stage_bytes);
 
     // stampImpl's arguments.
     const FusedEquation& equation;
@@ -367,6 +378,21 @@ struct FusedEquation::StampContext {
     std::vector<std::vector<uint64_t>> external_read_tensor_ids_by_stage;
     std::vector<std::vector<uint64_t>> preallocated_write_tensor_ids_by_stage;
     std::unordered_set<uint64_t> aliased_preallocated_tensor_ids;
+
+    // The plain quantizations stamped so far (stampFp8BlockStoreStage: a store of a matrix as it is, computing nothing):
+    // the matrix read and the routes written. A later store of the same value, or of the same storage where both read
+    // inputs of the plan (two of an expression's inputs bound to one tensor: self-attention's query, key and value),
+    // takes the earlier one's routes and runs no kernel.
+    struct StampedFp8BlockQuantization {
+        uint32_t value_id = 0;
+        bool reads_plan_input = false;
+        Tensor matrix;
+        std::optional<DataType> along_rows;
+        std::optional<DataType> along_columns;
+        std::map<ExprOp, Tensor> routes;
+        uint32_t stage_index = 0;
+    };
+    std::vector<StampedFp8BlockQuantization> stamped_fp8_block_quantizations;
 
     // A span value that a consumer of dense storage reads (every consumer but fused kernels, plain MATMUL operands and
     // reductions) is copied once into a dense tensor of its own, which all such consumers then read; the layers are

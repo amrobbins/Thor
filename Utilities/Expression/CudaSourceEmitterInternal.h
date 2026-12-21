@@ -497,4 +497,21 @@ void emitFp8PairedOutputStore(std::ostringstream& ss,
 std::optional<uint32_t> ropePairPerThreadNode(const CompiledExecutionStage& stage,
                                              const std::vector<SpecializedBroadcastGroup>& groups);
 
+// A stage whose strided-view gradients tile their source: every STRIDED_VIEW_BACKWARD in it has the same source dims S,
+// view dims V and strides, and their offsets 0, d, 2d, ... place the K views so that each source element is in exactly
+// one (BoxIoU's four box coordinates, K = 4, d = 1; a GLU's two halves, K = 2, d = H). The BroadcastViewTilingRows form
+// runs one thread per view element: it evaluates each view's gradient there once (they share the derivative chain) and
+// writes the K source elements, and writes the stage's outputs of dims V at the same index. Every group's outputs are of
+// dims S or V, and at least one group's are S.
+struct ViewTilingRows {
+    std::vector<uint64_t> source_dims;
+    std::vector<uint64_t> view_dims;
+    std::vector<uint64_t> view_strides;
+    // The STRIDED_VIEW_BACKWARD nodes, by offset, and their offsets.
+    std::vector<uint32_t> scatter_nodes;
+    std::vector<uint64_t> offsets;
+};
+std::optional<ViewTilingRows> viewTilingRowsPlan(const CompiledExecutionStage& stage,
+                                                 const std::vector<SpecializedBroadcastGroup>& groups);
+
 }  // namespace ThorImplementation

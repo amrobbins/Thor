@@ -3534,3 +3534,55 @@ def test_compile_backward_rejects_scan_with_indices_mixed_value_and_index_output
                 "indices": "__grad_indices",
             },
         )
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("dtype", FLOAT_DTYPES)
+def test_compile_backward_scale_gradient_numerical(dtype: thor.DataType):
+    # scale_gradient is the value itself in the forward; in the backward its gradient is multiplied by the scale.
+    x = ex.input("x")
+    y = ex.input("y")
+    upstream_name = "__grad_output"
+
+    out = ex.scale_gradient(x * y, -0.5) + ex.scale_gradient(y, 0.0)
+
+    fwd_eq = ex.compile(out, device_num=0)
+    bwd_eq = fwd_eq.compile_backward(["x", "y"], error_input_name=upstream_name)
+
+    storage_dtype = _numpy_storage_dtype(dtype)
+    x_np = np.array([[1.0, 2.0, 3.0], [1.5, 2.5, 3.5]], dtype=np.float32).astype(storage_dtype)
+    y_np = np.array([[2.5, 3.5, 4.0], [1.75, 2.25, 2.75]], dtype=np.float32).astype(storage_dtype)
+    grad_np = np.array([[0.5, -1.0, 0.25], [1.5, -0.75, 2.0]], dtype=np.float32).astype(storage_dtype)
+    x_ref = x_np.astype(np.float32)
+    y_ref = y_np.astype(np.float32)
+    grad_ref = grad_np.astype(np.float32)
+
+    expected = {
+        "x_grad": (grad_ref * y_ref * -0.5).astype(storage_dtype),
+        "y_grad": (grad_ref * x_ref * -0.5).astype(storage_dtype),
+    }
+
+    stream = Stream(gpu_num=0)
+    inputs_gpu = {
+        "x": _host_to_gpu(x_np, dtype, stream),
+        "y": _host_to_gpu(y_np, dtype, stream),
+        upstream_name: _host_to_gpu(grad_np, dtype, stream),
+    }
+    forward_stamped, stamped = bwd_eq.stamp_forward_backward_pair(inputs_gpu, stream)
+    forward_stamped.run()
+    stamped.run()
+
+    fwd_out = forward_stamped.output(fwd_eq.output_names()[0])
+    fwd_host = _cpu_tensor(list(fwd_out.dimensions), thor.DataType.fp32)
+    fwd_host.copy_from_async(fwd_out, stream)
+    stream.synchronize()
+    _assert_close(fwd_host.numpy().copy(), (x_ref * y_ref + y_ref).astype(storage_dtype), dtype)
+
+    for name in ("x_grad", "y_grad"):
+        out_gpu = stamped.output(name)
+        out_host = _cpu_tensor(list(out_gpu.dimensions), thor.DataType.fp32)
+        out_host.copy_from_async(out_gpu, stream)
+        stream.synchronize()
+        got = out_host.numpy().copy()
+        assert got.shape == expected[name].shape
+        _assert_close(got, expected[name], dtype)

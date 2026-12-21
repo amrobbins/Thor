@@ -2541,6 +2541,21 @@ target_compile_options(thor_einsum_benchmark PRIVATE
         $<$<CONFIG:Debug>:-O0 -ggdb>
 )
 
+add_executable(thor_expression_einsum_benchmark EXCLUDE_FROM_ALL
+        benchmarks/ExpressionEinsumBenchmark.cpp
+)
+thor_apply_linker_settings(thor_expression_einsum_benchmark)
+thor_enable_release_host_lto(thor_expression_einsum_benchmark)
+thor_enable_release_no_semantic_interposition(thor_expression_einsum_benchmark)
+target_link_libraries(thor_expression_einsum_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_expression_einsum_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_expression_einsum_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_expression_einsum_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0 -ggdb>
+)
+
 add_executable(thor_gemm_selection_benchmark EXCLUDE_FROM_ALL
         benchmarks/GemmSelectionBenchmark.cpp
 )
@@ -2749,6 +2764,20 @@ target_link_libraries(thor_conv_production_benchmark PRIVATE PkgConfig::LIBURING
 # The ragged rows feed their row offsets through StampedNetwork's test accessor, as thor_tests does.
 target_compile_definitions(thor_conv_production_benchmark PRIVATE THOR_GTEST)
 target_compile_options(thor_conv_production_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0 -ggdb>
+)
+
+# Two FullyConnected layers, BF16 against block-scaled FP8 (self-quantizing, with stored copies, FP8 forward only).
+add_executable(thor_fp8_fc_benchmark EXCLUDE_FROM_ALL
+        benchmarks/Fp8FullyConnectedBenchmark.cpp
+)
+thor_apply_linker_settings(thor_fp8_fc_benchmark)
+target_link_libraries(thor_fp8_fc_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_fp8_fc_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_fp8_fc_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_fp8_fc_benchmark PRIVATE
         $<$<CONFIG:Release>:-O3>
         $<$<CONFIG:RelWithDebInfo>:-O3>
         $<$<CONFIG:Debug>:-O0 -ggdb>

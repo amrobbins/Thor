@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <compare>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -57,6 +58,14 @@ class RowPartitionRuntime;
  * views. Part of a tensor is addressed as a TensorSpan (consecutive elements) or a
  * StridedSpan (dimensions with strides, or bytes read as another dtype).
  */
+
+// One block-scaled FP8 copy of a matrix (Tensor::getFp8BlockCopy): its blocks of 32 elements run along its rows (32
+// columns of a row share a scale) or down its columns (32 rows of a column), in an FP8 element dtype.
+struct Fp8BlockCopyKey {
+    bool along_rows = true;
+    DataType element_dtype = DataType::FP8_E4M3;
+    auto operator<=>(const Fp8BlockCopyKey&) const = default;
+};
 
 class Tensor {
     friend class TypeConverter;
@@ -190,6 +199,31 @@ class Tensor {
     // These functions perform the operation on the source tensor and write into this tensor
     // Both tensors must be on the same device.
 
+    // Block-scaled FP8. The scales travel inside the tensor: a block-scaled FP8 matrix carries its UE8M0 scales (one
+    // UINT8 a block of 32, in cuBLASLt's tiles), and a matrix carries the block-scaled FP8 copies stored of it, each
+    // with its own scales. Like the row-partition host state, they belong to the allocation, so every handle of the
+    // tensor has them (a layer's output handle, a fanout's, the reading layer's input handle). Set while a network is
+    // stamped (CustomLayer::shareFp8BlockCopiesBeforeCompile), never while it runs.
+    //
+    // This FP8 [rows, columns] tensor's block scales, and the way its blocks run.
+    void setFp8BlockScales(bool alongRows, const Tensor &scales);
+    [[nodiscard]] bool hasFp8BlockScales() const;
+    [[nodiscard]] Tensor getFp8BlockScales() const;
+    [[nodiscard]] bool fp8BlocksRunAlongRows() const;
+    // The copies layers reading this matrix ask the layer computing it to store beside it; joined over its readers.
+    void requestFp8BlockCopies(const std::set<Fp8BlockCopyKey> &copies);
+    [[nodiscard]] std::set<Fp8BlockCopyKey> getFp8BlockCopyRequests() const;
+    // A block-scaled FP8 copy of this matrix (a tensor with its scales set, of this tensor's dimensions and
+    // placement), by the way its blocks run and its element dtype.
+    void setFp8BlockCopy(const Tensor &copy);
+    [[nodiscard]] std::optional<Tensor> getFp8BlockCopy(Fp8BlockCopyKey key) const;
+
+    // Gives this tensor's memory back: for a tensor nothing writes or reads any more (a layer's output that only its
+    // block-scaled FP8 copies are read of). Every handle keeps the tensor's identity, its descriptor and its block-scaled
+    // FP8 state; taking its memory pointer throws from here on.
+    void releaseValues();
+    [[nodiscard]] bool valuesReleased() const;
+
     bool operator==(const Tensor &other) const;
     bool operator!=(const Tensor &other) const;
     bool operator<(const Tensor &other) const;
@@ -313,6 +347,8 @@ class Tensor {
         return backingMemory->rowPartitionHostState->sumSquaredRowLengths;
     }
     TensorPlacement placement;
+    // The block-scaled FP8 state of an allocation (above); made when first set.
+    struct Fp8BlockState;
     struct BackingMemory {
         explicit BackingMemory(TensorPlacement placement) : placement(placement) {}
         ~BackingMemory() noexcept;
@@ -379,6 +415,7 @@ class Tensor {
         // Set for a tensor made by onBorrowedMemory: what keeps `mem` valid. Never freed by this BackingMemory.
         std::shared_ptr<void> externalOwner;
         std::shared_ptr<RowPartitionHostState> rowPartitionHostState;
+        std::shared_ptr<Fp8BlockState> fp8BlockState;
 
         // Most tensor allocations are not row-partition telemetry carriers.
         // Allocate this only when stamping discovers a consumer that needs one

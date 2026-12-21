@@ -610,6 +610,13 @@ class StampedExecutionPlan {
 
     // The stream the plan was stamped on: a plan with cuDNN convolution or stream plan temporaries runs only there.
     [[nodiscard]] const Stream& stampingStream() const { return stream; }
+    // For a stage that runs this plan inside another plan captured as a CUDA graph (an einsum stage): each stage's
+    // scratch made its own (StampedStage::privatizeScratchForGraphCapture). Allocates: outside capture only.
+    void privatizeScratchForGraphCapture() const {
+        for (const StampedExecutionStage& stage : steps) {
+            stage.privatizeScratchForGraphCapture();
+        }
+    }
     // Whether runOn takes only the stamping stream (a cuDNN convolution stage, or temporaries in that stream's arena).
     [[nodiscard]] bool runsOnlyOnStampingStream() const {
         if (uses_stream_plan_temporaries) return true;

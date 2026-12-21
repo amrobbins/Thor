@@ -897,3 +897,44 @@ def test_attention_ragged_query_dense_kv_infers_mixed_mode():
     assert len(arch["row_partitions"]) == 1
     assert "ragged_query_input" not in arch and "ragged_feature_output" not in arch
     assert arch["rope_key_position_offset"] == 40
+
+
+def test_attention_fp8_block_scaling_takes_a_bool_or_a_recipe_and_serializes_it():
+    recipe = thor.physical.Fp8MatmulRecipe
+    cases = [
+        (None, None),
+        (False, None),
+        (recipe(forward=False, lhs_gradient=False, rhs_gradient=False), None),
+        (True, (True, True, True)),
+        (recipe(lhs_gradient=False, rhs_gradient=False), (True, False, False)),
+    ]
+    for setting, expected in cases:
+        n = _net("test_net_attention_fp8")
+        x = _input_tensor(n, "tokens", [16, 64], thor.DataType.bf16)
+        attention = thor.layers.Attention(n, x, x, x, num_heads=4, fp8_block_scaling=setting)
+        got = attention.get_fp8_block_scaling()
+        arch = _only_layer_architecture(n, "attention")
+        if expected is None:
+            assert got is None, setting
+            assert "fp8_block_scaling" not in arch, setting
+        else:
+            assert isinstance(got, recipe)
+            assert (got.forward, got.lhs_gradient, got.rhs_gradient) == expected, setting
+            assert arch["fp8_block_scaling"] == {
+                "forward": expected[0],
+                "input_gradient": expected[1],
+                "weights_gradient": expected[2],
+            }
+
+
+def test_attention_fp8_block_scaling_rejects_other_types_and_widths_not_multiples_of_16():
+    n = _net("test_net_attention_fp8_rejects")
+    x = _input_tensor(n, "tokens", [16, 64], thor.DataType.bf16)
+    for bad in (1, "yes", {"forward": True}):
+        with pytest.raises(TypeError, match="fp8_block_scaling"):
+            thor.layers.Attention(n, x, x, x, num_heads=4, fp8_block_scaling=bad)
+
+    # 40 features over 4 heads: a head dim of 10 and a projection width of 40.
+    narrow = _input_tensor(n, "narrow_tokens", [16, 40], thor.DataType.bf16)
+    with pytest.raises(ValueError, match="multiple of 16"):
+        thor.layers.Attention(n, narrow, narrow, narrow, num_heads=4, fp8_block_scaling=True)

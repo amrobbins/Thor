@@ -66,4 +66,10 @@ class UniformRandom::Builder : public Initializer::Builder {
     std::optional<float> _maxValue;
 };
 
+// What a layer starts its biases with when none is given: zeros. The default was Glorot, which goes by a parameter's
+// fans, and a bias's are 1 and its outputs per element (1 and 1 for a FullyConnected's): uniform in +-sqrt(3), a
+// variance of 1, several times what the layer's weights contribute to its output
+// (plans/Thor_Convolution_Performance_Log154).
+inline std::shared_ptr<Initializer> defaultBiasInitializer() { return UniformRandom::Builder().minValue(0.0f).maxValue(0.0f).build(); }
+
 }  // namespace Thor

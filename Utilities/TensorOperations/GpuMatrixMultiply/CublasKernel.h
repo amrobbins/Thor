@@ -535,28 +535,6 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
 
     static std::map<cublasLtMatmulTile_t, std::string> tileEnumToString;
 
-    static void setTensorwideFp8ScaleMode(cublasLtMatmulDesc_t desc, cublasLtMatmulDescAttributes_t attribute) {
-        const cublasLtMatmulMatrixScale_t scaleMode = CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F;
-        cublasStatus_t cublasStatus = cublasLtMatmulDescSetAttribute(desc, attribute, &scaleMode, sizeof(scaleMode));
-        THOR_THROW_IF_FALSE(cublasStatus == CUBLAS_STATUS_SUCCESS);
-    }
-
-    static void setFp8ScalePointerIfPresent(cublasLtMatmulDesc_t desc,
-                                            cublasLtMatmulDescAttributes_t attribute,
-                                            const float *scaleDevicePointer) {
-        if (scaleDevicePointer != nullptr) {
-            cublasStatus_t cublasStatus = cublasLtMatmulDescSetAttribute(desc, attribute, &scaleDevicePointer, sizeof(scaleDevicePointer));
-            THOR_THROW_IF_FALSE(cublasStatus == CUBLAS_STATUS_SUCCESS);
-        }
-    }
-
-    static void setFp8AmaxPointerIfPresent(cublasLtMatmulDesc_t desc, cublasLtMatmulDescAttributes_t attribute, float *amaxDevicePointer) {
-        if (amaxDevicePointer != nullptr) {
-            cublasStatus_t cublasStatus = cublasLtMatmulDescSetAttribute(desc, attribute, &amaxDevicePointer, sizeof(amaxDevicePointer));
-            THOR_THROW_IF_FALSE(cublasStatus == CUBLAS_STATUS_SUCCESS);
-        }
-    }
-
     bool usesFp8ColumnMajorLtPath() const { return isCublasLtFp8OperationType(state->cublasKernelRequirement.operationType); }
 
     cudaDataType_t getLtADescDataType() const {
@@ -570,36 +548,34 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
     }
 
     CublasFp8MatmulScales getLtFp8Scales(CublasFp8MatmulScales fp8Scales) const {
-        if (!usesFp8ColumnMajorLtPath()) {
-            return fp8Scales;
-        }
-        return CublasFp8MatmulScales::tensorwide(fp8Scales.BScaleDevicePointer,
-                                                 fp8Scales.AScaleDevicePointer,
-                                                 fp8Scales.CScaleDevicePointer,
-                                                 fp8Scales.DScaleDevicePointer,
-                                                 fp8Scales.DAmaxDevicePointer);
+        return usesFp8ColumnMajorLtPath() ? fp8Scales.swappedAB() : fp8Scales;
     }
 
-    // cuBLASLt 13.10 runs FP8 in every layout and with padded leading dimensions (thor_library_support_probe). It has
-    // no FP8 algorithm for an odd K, nor for an odd N (cuBLASLt's M), even with its rows padded back to 16 bytes.
+    // cublasLtFp8GemmShapeProblem (CublasKernelRequirement.h): the shapes cuBLASLt has no FP8 algorithm for.
     void validateFp8GemmShapeOrThrow(const std::string &context) const {
-        if (!usesFp8ColumnMajorLtPath()) {
-            return;
-        }
         const KernelRequirement &kr = state->cublasKernelRequirement.kernelRequirement;
-        const int k = kr.transposeA ? kr.rowsA : kr.colsA;
-        const int n = kr.transposeB ? kr.rowsB : kr.colsB;
-        if ((n % 2) != 0) {
-            throw std::runtime_error(context + " FP8 cuBLASLt GEMM requires even N.");
-        }
-        if ((k % 2) != 0) {
-            throw std::runtime_error(context + " FP8 cuBLASLt GEMM requires even K.");
+        const std::optional<std::string> problem = cublasLtFp8GemmShapeProblem(
+            state->cublasKernelRequirement.operationType, kr.rowsA, kr.colsA, kr.rowsB, kr.colsB, kr.transposeA, kr.transposeB);
+        if (problem.has_value()) {
+            throw std::runtime_error(context + " " + problem.value());
         }
     }
 
     // FP8 inputs into an FP32 C and D run only with explicit tensorwide A and B scales, as chooseOptimalGemmKernel selects them.
+    // A block-scaled GEMM runs only with A's and B's block scales, and with no tensorwide scale.
     void requireFp8InputScalesForFp32Output(CublasFp8MatmulScales fp8Scales) const {
         const OperationType &operationType = state->cublasKernelRequirement.operationType;
+        if (operationType.isFp8BlockScaled()) {
+            if (!fp8Scales.hasABlockScales() || !fp8Scales.hasBBlockScales() || fp8Scales.hasAnyTensorwidePointer()) {
+                throw std::invalid_argument(
+                    "CublasKernel: a block-scaled FP8 GEMM runs with A's and B's block scales (CublasFp8MatmulScales::blocks) and "
+                    "no tensorwide scale.");
+            }
+            return;
+        }
+        if (fp8Scales.hasAnyBlockScales()) {
+            throw std::invalid_argument("CublasKernel: block scales are given to a GEMM that is not block-scaled.");
+        }
         if (operationType.CDataType != CUDA_R_32F || operationType.DDataType != CUDA_R_32F) {
             return;
         }
@@ -613,37 +589,8 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
     size_t totalWorkspaceSizeInBytes() const { return static_cast<size_t>(state->cublasKernelOptions.workspaceSizeInBytes); }
 
     void configureTensorwideFp8Scales(cublasLtMatmulDesc_t desc, CublasFp8MatmulScales fp8Scales) {
-        const OperationType &operationType = state->cublasKernelRequirement.operationType;
-        const cudaDataType_t ltADataType = getLtADescDataType();
-        const cudaDataType_t ltBDataType = getLtBDescDataType();
-        const CublasFp8MatmulScales ltFp8Scales = getLtFp8Scales(fp8Scales);
-
-        if (!ltFp8Scales.hasAnyScalePointer() && !isCublasLtFp8CudaType(ltADataType) && !isCublasLtFp8CudaType(ltBDataType) &&
-            !isCublasLtFp8CudaType(operationType.CDataType) && !isCublasLtFp8CudaType(operationType.DDataType)) {
-            return;
-        }
-
-        if (isCublasLtFp8CudaType(ltADataType)) {
-            setTensorwideFp8ScaleMode(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE);
-        }
-        if (isCublasLtFp8CudaType(ltBDataType)) {
-            setTensorwideFp8ScaleMode(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE);
-        }
-        if (isCublasLtFp8CudaType(operationType.CDataType) || ltFp8Scales.hasCScale()) {
-            setTensorwideFp8ScaleMode(desc, CUBLASLT_MATMUL_DESC_C_SCALE_MODE);
-        }
-        if (isCublasLtFp8CudaType(operationType.DDataType)) {
-            setTensorwideFp8ScaleMode(desc, CUBLASLT_MATMUL_DESC_D_SCALE_MODE);
-        }
-
-        setFp8ScalePointerIfPresent(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, ltFp8Scales.AScaleDevicePointer);
-        setFp8ScalePointerIfPresent(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, ltFp8Scales.BScaleDevicePointer);
-        setFp8ScalePointerIfPresent(desc, CUBLASLT_MATMUL_DESC_C_SCALE_POINTER, ltFp8Scales.CScaleDevicePointer);
-
-        if (isCublasLtFp8CudaType(operationType.DDataType)) {
-            setFp8ScalePointerIfPresent(desc, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, ltFp8Scales.DScaleDevicePointer);
-            setFp8AmaxPointerIfPresent(desc, CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, ltFp8Scales.DAmaxDevicePointer);
-        }
+        configureCublasLtFp8Scales(desc, state->cublasKernelRequirement.operationType, getLtADescDataType(), getLtBDescDataType(),
+                                   getLtFp8Scales(fp8Scales));
     }
 
     void allocateCublasResources() {

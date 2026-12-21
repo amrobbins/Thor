@@ -4,6 +4,8 @@
 #include "Utilities/Common/RoundingSource.h"
 #include "Utilities/Expression/DirectConvSourceText.h"
 
+#include <algorithm>
+#include <functional>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -50,6 +52,7 @@ uint64_t alongRowsScaleBytes(const Spec& spec, uint64_t rows) { return thor::rou
 
 uint64_t alongColumnsScaleBytes(const Spec& spec, uint64_t rows) { return thor::rounding::ue8m0ScaleBytes(spec.columns, rows); }
 
+// Value k of a lane is its row of step k / P, its column k % P.
 Source emit(const Spec& spec) {
     validate(spec);
     const DirectConv1d::Epilogue& epilogue = spec.epilogue;
@@ -59,6 +62,16 @@ Source emit(const Spec& spec) {
     const bool columns_store = spec.along_columns.has_value();
     const thor::rounding::Fp8BlockStoreText yr{"yr", rows_store && spec.along_rows.value() == DataType::FP8_E5M2};
     const thor::rounding::Fp8BlockStoreText yc{"yc", columns_store && spec.along_columns.value() == DataType::FP8_E5M2};
+    const uint32_t P = packetElements(spec.input_dtype);  // columns a lane holds: 16 bytes of z
+    const uint32_t lanes_a_row = kTile / P;
+    const uint32_t rows_a_step = P;        // kTile / lanes_a_row
+    const uint32_t steps = lanes_a_row;    // kTile / rows_a_step
+    // Shared memory a warp, in floats. A row block's parts: step i's of lane L at i * 33 + L. A column block's parts:
+    // column q's of lane L at q * (32 + lanes a row) + L. Then what each block's values are multiplied by: the tile's
+    // rows', and its columns'. Each layout puts a warp's writes and its owners' reads in a bank a lane.
+    const uint32_t row_parts = steps * (kTile + 1);
+    const uint32_t column_stride = kTile + lanes_a_row;
+    const uint32_t column_parts = P * column_stride;
 
     std::vector<DataType> dtypes = {spec.input_dtype};
     dtypes.insert(dtypes.end(), epilogue.channel_operands.begin(), epilogue.channel_operands.end());
@@ -80,106 +93,154 @@ Source emit(const Spec& spec) {
     if (columns_store) ss << ", " << yc.arguments();
     ss << ", unsigned long long rows) {\n";
 
-    ss << "    // A warp a tile of " << kTile << " rows by " << kTile << " columns, a lane a row.\n";
+    ss << "    // A warp a tile of " << kTile << " rows by " << kTile << " columns; " << lanes_a_row << " lanes a row, " << P
+       << " columns each; " << rows_a_step << " rows a step, " << steps << " steps.\n";
     ss << "    const unsigned int lane = threadIdx.x & " << kTile - 1 << "u;\n";
     ss << "    const unsigned int warp = threadIdx.x >> 5;\n";
     ss << "    const unsigned long long tile = static_cast<unsigned long long>(blockIdx.x) * " << kWarpsPerBlock << "ull + warp;\n";
     ss << "    const unsigned long long tile_row = tile / " << paddedColumns(spec) / kTile << "ull;\n";
     ss << "    const unsigned long long tile_column = tile % " << paddedColumns(spec) / kTile << "ull;\n";
     ss << "    if (tile_row * " << kTile << "ull >= (rows + 127ull) / 128ull * 128ull) return;\n";
-    ss << "    const unsigned long long r = tile_row * " << kTile << "ull + lane;\n";
+    ss << "    const unsigned int g = lane % " << lanes_a_row << "u;  // which of a row's lanes\n";
+    ss << "    const unsigned int p = lane / " << lanes_a_row << "u;  // which of a step's rows\n";
+    ss << "    const unsigned long long r0 = tile_row * " << kTile << "ull;\n";
     ss << "    const unsigned long long c0 = tile_column * " << kTile << "ull;\n";
-    ss << "    const bool row_in = r < rows;\n";
-    ss << "    const unsigned long long at = r * " << spec.columns << "ull + c0;\n";
+    ss << "    const unsigned long long c = c0 + g * " << P << "u;  // the lane's first column\n";
+    ss << "    const bool column_in = c < " << spec.columns << "ull;\n";
+    ss << "    const unsigned long long first = (r0 + p) * " << spec.columns << "ull + c;  // its elements of its first row\n";
+    const uint64_t step_elements = static_cast<uint64_t>(rows_a_step) * spec.columns;
+    for (uint32_t i = 0; i < steps; ++i)
+        ss << "    const bool row_in_" << i << " = column_in && r0 + p + " << i * rows_a_step << "ull < rows;\n";
     for (uint32_t k = 0; k < kTile; ++k) ss << (k % 8 == 0 ? "    float " : "") << "u_" << k << " = 0.0f" << (k % 8 == 7 ? ";\n" : ", ");
 
-    // The lane's row, 16 columns at a time (a row is whole sixteens): loads in 16-byte packets, the epilogue, the values
-    // beside. What is outside the matrix stays 0.
-    for (uint32_t half = 0; half < 2; ++half) {
-        const uint32_t first = half * 16;
-        ss << "    if (row_in && c0 + " << first << "ull < " << spec.columns << "ull) {\n";
-        const std::string indent = "        ";
-        // name_k (FP32) for the 16 elements from `pointer`, in packets.
-        const auto load = [&](const std::string& name, const std::string& pointer, DataType dtype) {
-            const uint32_t per = packetElements(dtype);
-            const std::string packet_type = packetType(16, dtype);
-            for (uint32_t p = 0; p < 16 / per; ++p) {
-                const std::string packet = name + "_packet_" + index(first + p * per);
-                ss << indent << "const " << packet_type << " " << packet << " = *reinterpret_cast<const " << packet_type << "*>(" << pointer << " + "
-                   << first + p * per << ");\n";
-                for (uint32_t q = 0; q < per; ++q)
-                    ss << indent << "const float " << name << "_" << first + p * per + q << " = "
-                       << decode(packetLane(packet, 16, dtype, q, /*for_write=*/false), dtype) << ";\n";
-            }
-        };
-        load("acc", "z + at", spec.input_dtype);
-        for (size_t i = 0; i < operands; ++i) load("e" + index(i), "e" + index(i) + " + c0", epilogue.channel_operands[i]);
-        for (size_t i = 0; i < values; ++i) load("v" + index(i), "v" + index(i) + " + at", epilogue.value_operands[i]);
-        for (uint32_t k = first; k < first + 16; ++k) {
+    // P FP32 values named by `name` (name(q) for q < P) from P elements of dtype at `pointer`: packets of 16 bytes, or
+    // of 8 where P elements are no more.
+    const auto load = [&](const std::string& indent, const std::function<std::string(uint32_t)>& name, const std::string& tag,
+                          const std::string& pointer, DataType dtype) {
+        const uint32_t packet_bytes = std::min(16U, P * elementBytes(dtype));
+        const uint32_t per = packet_bytes / elementBytes(dtype);
+        const std::string packet_type = packetType(packet_bytes, dtype);
+        for (uint32_t first_element = 0; first_element < P; first_element += per) {
+            const std::string packet = tag + "_packet_" + index(first_element);
+            ss << indent << "const " << packet_type << " " << packet << " = *reinterpret_cast<const " << packet_type << "*>(" << pointer << " + "
+               << first_element << ");\n";
+            for (uint32_t q = 0; q < per; ++q)
+                ss << indent << "const float " << name(first_element + q) << " = "
+                   << decode(packetLane(packet, packet_bytes, dtype, q, /*for_write=*/false), dtype) << ";\n";
+        }
+    };
+
+    ss << "    if (column_in) {\n";
+    // A channel operand's P values are the lane's for every row.
+    for (size_t n = 0; n < operands; ++n)
+        load("        ", [&](uint32_t q) { return "e" + index(n) + "_column_" + index(q); }, "e" + index(n), "e" + index(n) + " + c",
+             epilogue.channel_operands[n]);
+    for (uint32_t i = 0; i < steps; ++i) {
+        ss << "        if (row_in_" << i << ") {\n";
+        const std::string indent = "            ";
+        const std::string at = "first + " + std::to_string(i * step_elements) + "ull";
+        load(indent, [&](uint32_t q) { return "acc_" + index(i * P + q); }, "acc_" + index(i), "z + " + at, spec.input_dtype);
+        for (size_t n = 0; n < values; ++n)
+            load(indent, [&](uint32_t q) { return "v" + index(n) + "_" + index(i * P + q); }, "v" + index(n) + "_" + index(i),
+                 "v" + index(n) + " + " + at, epilogue.value_operands[n]);
+        for (uint32_t q = 0; q < P; ++q) {
+            const uint32_t k = i * P + q;
+            for (size_t n = 0; n < operands; ++n)
+                ss << indent << "const float e" << n << "_" << k << " = e" << n << "_column_" << q << ";\n";
             for (const std::string& statement : epilogue.statements) ss << indent << substitute(statement, k, operands) << "\n";
             ss << indent << "u_" << k << " = " << substitute(epilogue.result, k, operands) << ";\n";
         }
         if (spec.values.has_value()) {
             const DataType dtype = spec.values.value();
-            const uint32_t per = packetElements(dtype);
-            for (uint32_t p = 0; p < 16 / per; ++p) {
-                const uint32_t k0 = first + p * per;
+            const uint32_t packet_bytes = std::min(16U, P * elementBytes(dtype));
+            const uint32_t per = packet_bytes / elementBytes(dtype);
+            for (uint32_t first_element = 0; first_element < P; first_element += per) {
                 ss << indent << "{\n";
-                encodePacket(ss, indent + "    ", per, dtype, "y_packet", [&](uint32_t q) { return "u_" + index(k0 + q); });
-                ss << indent << "    " << storeAt("y + at + " + index(k0), 16, dtype) << "y_packet;\n";
+                encodePacket(ss, indent + "    ", per, dtype, "y_packet", [&](uint32_t q) { return "u_" + index(i * P + first_element + q); });
+                ss << indent << "    " << storeAt("y + " + at + " + " + index(first_element), packet_bytes, dtype) << "y_packet;\n";
                 ss << indent << "}\n";
             }
         }
-        ss << "    }\n";
-    }
-
-    const auto tileValues = [&](const std::string& prefix) {
-        std::vector<std::string> names;
-        for (uint32_t k = 0; k < kTile; ++k) names.push_back(prefix + index(k));
-        return names;
-    };
-
-    if (rows_store) {
-        ss << "    // Along rows: the lane's 32 values are a block. Its scale goes to (row, block of columns), in or out of the\n";
-        ss << "    // matrix; its bytes where the matrix has them.\n";
-        ss << "    {\n";
-        ss << yr.scale("sr", tileValues("u_"), "        ");
-        ss << "        " << yr.storeScale("sr", "r", "tile_column", index(thor::rounding::ue8m0PaddedBlocks(spec.columns)) + "ull") << "\n";
-        for (uint32_t half = 0; half < 2; ++half) {
-            const uint32_t first = half * 16;
-            ss << "        if (row_in && c0 + " << first << "ull < " << spec.columns << "ull) {\n";
-            ss << "            uint4 bytes;\n";
-            static const char* const components[4] = {"x", "y", "z", "w"};
-            for (uint32_t q = 0; q < 4; ++q) {
-                const uint32_t k = first + q * 4;
-                ss << "            bytes." << components[q] << " = "
-                   << yr.encodedQuad("u_" + index(k), "u_" + index(k + 1), "u_" + index(k + 2), "u_" + index(k + 3), "sr") << ";\n";
-            }
-            ss << "            *reinterpret_cast<uint4*>(yr + at + " << first << ") = bytes;\n";
-            ss << "        }\n";
-        }
-        ss << "    }\n";
-    }
-
-    if (columns_store) {
-        ss << "    // Along columns: the tile through shared memory, 33 floats a row; then the lane is a column.\n";
-        ss << "    __shared__ float tiles[" << kWarpsPerBlock * kTile * (kTile + 1) << "];\n";
-        ss << "    float* const mine = tiles + warp * " << kTile * (kTile + 1) << "u;\n";
-        for (uint32_t k = 0; k < kTile; ++k) ss << "    mine[lane * " << kTile + 1 << "u + " << k << "u] = u_" << k << ";\n";
-        ss << "    __syncwarp();\n";
-        for (uint32_t i = 0; i < kTile; ++i) ss << "    const float w_" << i << " = mine[" << i * (kTile + 1) << "u + lane];\n";
-        ss << "    {\n";
-        ss << "        const unsigned long long c = c0 + lane;\n";
-        ss << yc.scale("sc", tileValues("w_"), "        ");
-        ss << "        " << yc.storeScale("sc", "c", "tile_row", "thor::rounding::ue8m0PaddedBlocks(rows)") << "\n";
-        ss << "        if (c < " << spec.columns << "ull) {\n";
-        ss << "            const unsigned long long r0 = tile_row * " << kTile << "ull;\n";
-        ss << "            const unsigned long long here = r0 < rows ? rows - r0 : 0ull;  // the tile's rows in the matrix\n";
-        ss << "            " << yc.storage() << "* const column = yc + r0 * " << spec.columns << "ull + c;\n";
-        for (uint32_t i = 0; i < kTile; ++i)
-            ss << "            if (" << i << "ull < here) column[" << i << "ull * " << spec.columns << "ull] = " << yc.encoded("w_" + index(i), "sc")
-               << ";\n";
         ss << "        }\n";
+    }
+    ss << "    }\n";
+
+    // The amax of the lane's part of each block, to shared memory.
+    if (rows_store) {
+        ss << "    __shared__ float row_parts[" << kWarpsPerBlock * row_parts << "];\n";
+        ss << "    __shared__ float row_reciprocals[" << kWarpsPerBlock * kTile << "];\n";
+        ss << "    float* const rp = row_parts + warp * " << row_parts << "u;\n";
+        ss << "    float* const rr = row_reciprocals + warp * " << kTile << "u;\n";
+        for (uint32_t i = 0; i < steps; ++i) {
+            std::vector<std::string> part;
+            for (uint32_t q = 0; q < P; ++q) part.push_back("u_" + index(i * P + q));
+            ss << yr.amax("row_part_" + index(i), part, "    ");
+            ss << "    rp[" << i * (kTile + 1) << "u + lane] = row_part_" << i << ";\n";
+        }
+    }
+    if (columns_store) {
+        ss << "    __shared__ float column_parts[" << kWarpsPerBlock * column_parts << "];\n";
+        ss << "    __shared__ float column_reciprocals[" << kWarpsPerBlock * kTile << "];\n";
+        ss << "    float* const cp = column_parts + warp * " << column_parts << "u;\n";
+        ss << "    float* const cr = column_reciprocals + warp * " << kTile << "u;\n";
+        for (uint32_t q = 0; q < P; ++q) {
+            std::vector<std::string> part;
+            for (uint32_t i = 0; i < steps; ++i) part.push_back("u_" + index(i * P + q));
+            ss << yc.amax("column_part_" + index(q), part, "    ");
+            ss << "    cp[" << q * column_stride << "u + lane] = column_part_" << q << ";\n";
+        }
+    }
+    ss << "    __syncwarp();\n";
+
+    // Lane L owns the tile's row L and its column L: each block's parts together, its scale stored, in or out of the
+    // matrix, and what its values are multiplied by left for the lanes that hold them.
+    ss << "    {\n";
+    ss << "        const unsigned int high = lane / " << P << "u, low = lane % " << P << "u;\n";
+    if (rows_store) {
+        // Row L is step L / (rows a step)'s, of the lanes whose p is L % (rows a step).
+        std::vector<std::string> parts;
+        for (uint32_t other = 0; other < lanes_a_row; ++other)
+            parts.push_back("rp[high * " + index(kTile + 1) + "u + low * " + index(lanes_a_row) + "u + " + index(other) + "u]");
+        ss << yr.amax("row_amax", parts, "        ");
+        ss << yr.scaleOf("sr", "row_amax", "        ");
+        ss << "        " << yr.storeScale("sr", "r0 + lane", "tile_column", index(thor::rounding::ue8m0PaddedBlocks(spec.columns)) + "ull") << "\n";
+        ss << "        rr[lane] = " << yr.reciprocal("sr") << ";\n";
+    }
+    if (columns_store) {
+        // Column L is column L % P of the lanes whose g is L / P.
+        std::vector<std::string> parts;
+        for (uint32_t other = 0; other < rows_a_step; ++other)
+            parts.push_back("cp[low * " + index(column_stride) + "u + " + index(other * lanes_a_row) + "u + high]");
+        ss << yc.amax("column_amax", parts, "        ");
+        ss << yc.scaleOf("sc", "column_amax", "        ");
+        ss << "        " << yc.storeScale("sc", "c0 + lane", "tile_row", "thor::rounding::ue8m0PaddedBlocks(rows)") << "\n";
+        ss << "        cr[lane] = " << yc.reciprocal("sc") << ";\n";
+    }
+    ss << "    }\n";
+    ss << "    __syncwarp();\n";
+
+    // The lane's bytes of each tensor: P a step, under its row's scale along rows, each under its column's along columns.
+    if (rows_store)
+        for (uint32_t i = 0; i < steps; ++i) ss << "    const float row_reciprocal_" << i << " = rr[" << i * rows_a_step << "u + p];\n";
+    if (columns_store)
+        for (uint32_t q = 0; q < P; ++q) ss << "    const float column_reciprocal_" << q << " = cr[g * " << P << "u + " << q << "u];\n";
+    const auto storeBytes = [&](const thor::rounding::Fp8BlockStoreText& text, uint32_t i, const std::function<std::string(uint32_t)>& reciprocal) {
+        const auto quad = [&](uint32_t q0) {
+            const auto scaled = [&](uint32_t q) { return "u_" + index(i * P + q) + " * " + reciprocal(q); };
+            return text.encodedQuad(scaled(q0), scaled(q0 + 1), scaled(q0 + 2), scaled(q0 + 3));
+        };
+        const std::string at = text.tensor + " + first + " + std::to_string(i * step_elements) + "ull";
+        if (P == 4) {
+            ss << "        *reinterpret_cast<unsigned int*>(" << at << ") = " << quad(0) << ";\n";
+        } else {
+            ss << "        *reinterpret_cast<unsigned long long*>(" << at << ") = static_cast<unsigned long long>(" << quad(0)
+               << ") | static_cast<unsigned long long>(" << quad(4) << ") << 32;\n";
+        }
+    };
+    for (uint32_t i = 0; i < steps; ++i) {
+        ss << "    if (row_in_" << i << ") {\n";
+        if (rows_store) storeBytes(yr, i, [&](uint32_t) { return "row_reciprocal_" + index(i); });
+        if (columns_store) storeBytes(yc, i, [&](uint32_t q) { return "column_reciprocal_" + index(q); });
         ss << "    }\n";
     }
     ss << "}\n";

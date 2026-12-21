@@ -1459,6 +1459,7 @@ static std::string emitFlatImpl(const PhysicalExecutionStage& stage,
         case FusedKernelForm::BroadcastWideScalar:
         case FusedKernelForm::BroadcastWideVector:
         case FusedKernelForm::BroadcastRopePair:
+        case FusedKernelForm::BroadcastViewTilingRows:
         case FusedKernelForm::BroadcastIndexMapped:
         case FusedKernelForm::BroadcastTiledTranspose:
         case FusedKernelForm::BroadcastTiledLogicalTransposeConsumer:
@@ -2423,6 +2424,271 @@ static std::string emitTiledLogicalTransposeConsumerSpecializedBroadcast(const C
 }
 
 // ---------------------------------------------------------------------------
+// Strided-view gradients that tile their source, one thread per view element.
+//
+// AutoDiff through K views of one tensor that split it (a box's four coordinates, a GLU's two halves) gives the tensor's
+// gradient as the sum of K STRIDED_VIEW_BACKWARD scatters. The index-mapped form runs a thread per source element, and
+// each thread evaluates every scatter: K views' gradient chains, each at its own view index (and all but one thrown
+// away), so a view element's chain is computed K * K times (BoxIoU, zip 2332: CIOU training 4.5x the kernel it
+// replaces). Here a thread owns one view element: it evaluates each view's gradient there once, sharing what the K
+// chains have in common, and evaluates every output of dims S at the K source elements of that view element. At
+// source element s_k (in view k only), scatter j is view k's gradient when j == k and 0 otherwise, which the thread
+// knows without decoding anything; those values are seeded into the per-index scope, so an output evaluated at s_k
+// reads them instead of evaluating the scatters. Outputs of dims V (a loss computed from the same views) are evaluated
+// at the view element itself, in the same scope.
+
+static uint64_t viewTilingNumel(const std::vector<uint64_t>& dims) {
+    uint64_t numel = 1;
+    for (uint64_t d : dims) numel *= d;
+    return numel;
+}
+
+// Whether K views of dims V and strides T at offsets 0, d, ..., (K - 1) d place every element of a packed source of
+// numel_s elements exactly once: the views' axes plus the offsets as an axis (K, d), ordered by stride, are a packed
+// layout of numel_s elements.
+static bool viewsTileTheirSource(uint64_t numel_s,
+                                 const std::vector<uint64_t>& view_dims,
+                                 const std::vector<uint64_t>& view_strides,
+                                 const std::vector<uint64_t>& offsets) {
+    const uint64_t k = offsets.size();
+    if (k < 2 || offsets.front() != 0 || viewTilingNumel(view_dims) * k != numel_s) return false;
+    const uint64_t d = offsets[1];
+    if (d == 0) return false;
+    for (uint64_t i = 0; i < k; ++i) {
+        if (offsets[i] != i * d) return false;
+    }
+    std::vector<std::pair<uint64_t, uint64_t>> axes;  // (stride, dim)
+    for (size_t axis = 0; axis < view_dims.size(); ++axis) {
+        if (view_dims[axis] > 1) axes.emplace_back(view_strides[axis], view_dims[axis]);
+    }
+    axes.emplace_back(d, k);
+    std::sort(axes.begin(), axes.end());
+    uint64_t expected_stride = 1;
+    for (const auto& [stride, dim] : axes) {
+        if (stride != expected_stride) return false;
+        expected_stride *= dim;
+    }
+    return expected_stride == numel_s;
+}
+
+std::optional<ViewTilingRows> viewTilingRowsPlan(const CompiledExecutionStage& stage,
+                                                 const std::vector<SpecializedBroadcastGroup>& groups) {
+    if (stage.kind != CompiledExecutionStage::Kind::FusedKernel || groups.empty() ||
+        stageHasTransposedMaterializedOutput(stage.outputs) || findRaggedValuewiseExtentSpec(stage.expr).has_value() ||
+        expressionHasAnyOp(stage.expr, {ExprOp::ROPE, ExprOp::DROPOUT})) {
+        return std::nullopt;
+    }
+    ViewTilingRows plan;
+    std::vector<std::pair<uint64_t, uint32_t>> by_offset;
+    for (uint32_t i = 0; i < stage.expr.nodes.size(); ++i) {
+        const ExprNode& n = stage.expr.nodes[i];
+        if (n.op != ExprOp::STRIDED_VIEW_BACKWARD) continue;
+        if (n.view_dims.empty() || n.view_dims.size() != n.view_strides.size() || n.fill_dims.empty() || n.lhs == UINT32_MAX) {
+            return std::nullopt;
+        }
+        if (by_offset.empty()) {
+            plan.source_dims = n.fill_dims;
+            plan.view_dims = n.view_dims;
+            plan.view_strides = n.view_strides;
+        } else if (n.fill_dims != plan.source_dims || n.view_dims != plan.view_dims || n.view_strides != plan.view_strides) {
+            return std::nullopt;
+        }
+        by_offset.emplace_back(n.view_element_offset, i);
+    }
+    if (by_offset.size() < 2) return std::nullopt;
+    std::sort(by_offset.begin(), by_offset.end());
+    for (const auto& [offset, node] : by_offset) {
+        plan.offsets.push_back(offset);
+        plan.scatter_nodes.push_back(node);
+    }
+    const uint64_t numel_s = viewTilingNumel(plan.source_dims);
+    if (!viewsTileTheirSource(numel_s, plan.view_dims, plan.view_strides, plan.offsets)) return std::nullopt;
+
+    const uint64_t numel_v = viewTilingNumel(plan.view_dims);
+    bool has_source_group = false;
+    for (const SpecializedBroadcastGroup& group : groups) {
+        if (group.node_dims.size() != stage.expr.nodes.size()) return std::nullopt;
+        const bool source_group = group.output_dims == plan.source_dims && group.numel == numel_s;
+        if (!source_group && !(group.output_dims == plan.view_dims && group.numel == numel_v)) {
+            return std::nullopt;
+        }
+        has_source_group = has_source_group || source_group;
+        // A group's node dims cover the nodes its outputs reach: the scatters and their operands are the S groups'.
+        for (uint32_t scatter : plan.scatter_nodes) {
+            const std::vector<uint64_t>& scatter_dims = group.node_dims[scatter];
+            if (scatter_dims.empty() && !source_group) continue;
+            if (scatter_dims != plan.source_dims || group.node_dims[stage.expr.nodes[scatter].lhs] != plan.view_dims) {
+                return std::nullopt;
+            }
+        }
+    }
+    if (!has_source_group) return std::nullopt;
+    return plan;
+}
+
+static std::string emitViewTilingRowsSpecializedBroadcast(const CompiledExecutionStage& stage,
+                                                          const std::vector<SpecializedBroadcastGroup>& groups,
+                                                          const std::string& kernel_name) {
+    requireNoDropOut(stage.expr, "a stage whose strided-view gradients tile their source");
+    const std::optional<ViewTilingRows> plan_opt = viewTilingRowsPlan(stage, groups);
+    if (!plan_opt.has_value()) {
+        throw runtime_error("emitViewTilingRowsSpecializedBroadcast called on a stage viewTilingRowsPlan does not accept.");
+    }
+    const ViewTilingRows& plan = plan_opt.value();
+
+    const std::vector<DataType> input_dtypes = collectInputSlotDTypes(stage.expr);
+    const std::vector<DataType> output_dtypes = collectOutputDTypes(stage);
+    const bool use_uint32_index_math = groupsSupportUInt32IndexMath(groups);
+    const std::string index_type = emittedIndexType(use_uint32_index_math);
+    const uint64_t numel_v = viewTilingNumel(plan.view_dims);
+
+    std::ostringstream ss;
+    emitRequiredHeaders(stage.expr, ss);
+    emitKernelSignature(ss, stage.expr, input_dtypes, scalarStorageTypes(output_dtypes), kernel_name, KernelPointerAliasing::MayAlias);
+    ss << "  const " << index_type << " row = " << emitFlatThreadIndexExpr(use_uint32_index_math) << ";\n";
+    ss << "  if (row < " << emitUnsignedLiteral(numel_v, use_uint32_index_math) << ") {\n";
+    const std::string indent = "    ";
+
+    // The view element's source offset: its row-major coordinates in V through the views' strides.
+    ss << indent << index_type << " view_rest = row;\n";
+    ss << indent << index_type << " view_source = 0;\n";
+    for (size_t axis = plan.view_dims.size(); axis-- > 0;) {
+        const uint64_t dim = plan.view_dims[axis];
+        if (dim == 1) continue;
+        ss << indent << "view_source += (view_rest % " << emitUnsignedLiteral(dim, use_uint32_index_math) << ") * "
+           << emitUnsignedLiteral(plan.view_strides[axis], use_uint32_index_math) << ";\n";
+        ss << indent << "view_rest /= " << emitUnsignedLiteral(dim, use_uint32_index_math) << ";\n";
+    }
+    std::vector<std::string> source_idx(plan.offsets.size());
+    for (size_t k = 0; k < plan.offsets.size(); ++k) {
+        source_idx[k] = "source_idx_" + std::to_string(k);
+        ss << indent << "const " << index_type << " " << source_idx[k] << " = view_source + "
+           << emitUnsignedLiteral(plan.offsets[k], use_uint32_index_math) << ";\n";
+    }
+
+    // The group whose outputs are of dims S evaluates the scatters' operands (its input layouts cover what they read).
+    const SpecializedBroadcastGroup* source_group = nullptr;
+    for (const SpecializedBroadcastGroup& group : groups) {
+        if (group.output_dims == plan.source_dims) {
+            source_group = &group;
+            break;
+        }
+    }
+
+    // Every output is evaluated before any is stored (an output may share storage with a root input), all in one scope.
+    PerIndexValueScope scope;
+    const std::string emission_scope = "_vt";
+    std::vector<std::pair<std::string, std::string>> stores;  // (target, value)
+
+    // Outputs of dims V first, then each view's gradient at the view element: the loss's forward values are the ones
+    // the gradient chains read.
+    for (const SpecializedBroadcastGroup& group : groups) {
+        if (group.output_dims == plan.source_dims) continue;
+        for (uint32_t out_idx : group.output_indices) {
+            const CompiledStageOutput& output = stage.outputs.at(out_idx);
+            const DataType output_dtype = requireNodeOutputDType(stage.expr.nodes.at(output.local_node_idx));
+            const std::string value = emitIndexMappedScalarValue(
+                ss, stage.expr, group, output.local_node_idx, "row", plan.view_dims, indent, use_uint32_index_math, emission_scope, scope);
+            stores.emplace_back("out" + std::to_string(out_idx) + "[row]",
+                                castScalarExpr(value, emittedScalarNodeValueDType(stage.expr.nodes[output.local_node_idx]), output_dtype));
+        }
+    }
+
+    std::vector<std::string> view_gradient(plan.scatter_nodes.size());
+    for (size_t k = 0; k < plan.scatter_nodes.size(); ++k) {
+        const ExprNode& scatter = stage.expr.nodes[plan.scatter_nodes[k]];
+        const std::string value = emitIndexMappedScalarValue(
+            ss, stage.expr, *source_group, scatter.lhs, "row", plan.view_dims, indent, use_uint32_index_math, emission_scope, scope);
+        view_gradient[k] = castScalarExpr(value, emittedScalarNodeValueDType(stage.expr.nodes[scatter.lhs]), emittedScalarNodeValueDType(scatter));
+    }
+    for (size_t k = 0; k < plan.scatter_nodes.size(); ++k) {
+        for (size_t j = 0; j < plan.scatter_nodes.size(); ++j) {
+            const ExprNode& scatter = stage.expr.nodes[plan.scatter_nodes[j]];
+            const std::string zero = castScalarExpr("0.0f", DataType::FP32, emittedScalarNodeValueDType(scatter));
+            scope.remember(plan.scatter_nodes[j], source_idx[k], plan.source_dims, indent, j == k ? view_gradient[k] : zero);
+        }
+    }
+
+    // Each output of dims S: its K values, by view.
+    std::vector<std::pair<uint32_t, std::vector<std::string>>> source_outputs;
+    for (const SpecializedBroadcastGroup& group : groups) {
+        if (group.output_dims != plan.source_dims) continue;
+        for (uint32_t out_idx : group.output_indices) {
+            source_outputs.emplace_back(out_idx, std::vector<std::string>(plan.offsets.size()));
+        }
+    }
+    auto source_values_of = [&](uint32_t out_idx) -> std::vector<std::string>& {
+        for (auto& [idx, values] : source_outputs) {
+            if (idx == out_idx) return values;
+        }
+        throw runtime_error("emitViewTilingRowsSpecializedBroadcast lost an output of the source's dims.");
+    };
+    for (const SpecializedBroadcastGroup& group : groups) {
+        if (group.output_dims != plan.source_dims) continue;
+        for (size_t k = 0; k < plan.offsets.size(); ++k) {
+            for (uint32_t out_idx : group.output_indices) {
+                const CompiledStageOutput& output = stage.outputs.at(out_idx);
+                const DataType output_dtype = requireNodeOutputDType(stage.expr.nodes.at(output.local_node_idx));
+                const std::string value = emitIndexMappedScalarValue(ss,
+                                                                      stage.expr,
+                                                                      group,
+                                                                      output.local_node_idx,
+                                                                      source_idx[k],
+                                                                      plan.source_dims,
+                                                                      indent,
+                                                                      use_uint32_index_math,
+                                                                      emission_scope,
+                                                                      scope);
+                source_values_of(out_idx)[k] =
+                    castScalarExpr(value, emittedScalarNodeValueDType(stage.expr.nodes[output.local_node_idx]), output_dtype);
+            }
+        }
+    }
+
+    for (const auto& [target, value] : stores) {
+        ss << indent << target << " = " << value << ";\n";
+    }
+    // The K values of an output of dims S. Adjacent (d = 1) in 4, 8 or 16 bytes (four FP32 or 16-bit coordinates, two
+    // 16-bit halves): one vector store where the address is aligned to it, which the thread checks; else one store
+    // each.
+    const uint64_t k_values = plan.offsets.size();
+    for (const auto& [out_idx, values] : source_outputs) {
+        const CompiledStageOutput& output = stage.outputs.at(out_idx);
+        const DataType output_dtype = requireNodeOutputDType(stage.expr.nodes.at(output.local_node_idx));
+        const uint64_t bytes = k_values * static_cast<uint64_t>(TensorDescriptor::getElementSizeInBytes(output_dtype));
+        const std::string out = "out" + std::to_string(out_idx);
+        const bool vector = plan.offsets[1] == 1 && (bytes == 4 || bytes == 8 || bytes == 16);
+        if (!vector) {
+            for (uint64_t k = 0; k < k_values; ++k) {
+                ss << indent << out << "[" << source_idx[k] << "] = " << values[k] << ";\n";
+            }
+            continue;
+        }
+        const std::string storage = scalarStorageType(output_dtype);
+        const std::string word = bytes == 4 ? "unsigned int" : bytes == 8 ? "uint2" : "uint4";
+        const std::string packed = "packed_out" + std::to_string(out_idx);
+        ss << indent << "{\n";
+        ss << indent << "  alignas(" << bytes << ") " << storage << " " << packed << "[" << k_values << "] = {";
+        for (uint64_t k = 0; k < k_values; ++k) {
+            ss << (k == 0 ? "" : ", ") << values[k];
+        }
+        ss << "};\n";
+        ss << indent << "  " << storage << "* const dst = " << out << " + " << source_idx[0] << ";\n";
+        ss << indent << "  if ((reinterpret_cast<unsigned long long>(dst) & " << (bytes - 1) << "ULL) == 0ULL) {\n";
+        ss << indent << "    *reinterpret_cast<" << word << "*>(dst) = *reinterpret_cast<const " << word << "*>(" << packed << ");\n";
+        ss << indent << "  } else {\n";
+        for (uint64_t k = 0; k < k_values; ++k) {
+            ss << indent << "    dst[" << k << "] = " << packed << "[" << k << "];\n";
+        }
+        ss << indent << "  }\n";
+        ss << indent << "}\n";
+    }
+    ss << "  }\n";
+    ss << "}\n";
+    return ss.str();
+}
+
+// ---------------------------------------------------------------------------
 // RoPE, one thread per rotation pair.
 //
 // The per-element RoPE path makes every output element compute its own frequency (powf) and
@@ -2660,6 +2926,8 @@ static std::string emitSpecializedBroadcastImpl(const CompiledExecutionStage& st
                 "consumer can read, and the planner did not make it a stage boundary.");
         case FusedKernelForm::BroadcastIndexMapped:
             return emitIndexMappedSpecializedBroadcast(stage, groups, kernel_name);
+        case FusedKernelForm::BroadcastViewTilingRows:
+            return emitViewTilingRowsSpecializedBroadcast(stage, groups, kernel_name);
         case FusedKernelForm::BroadcastRopePair:
             return emitRopePairSpecializedBroadcast(stage, groups.front(), selection.rope_node, kernel_name);
         case FusedKernelForm::BroadcastWideVector:

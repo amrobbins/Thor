@@ -153,6 +153,7 @@ static uint64_t perElementSemanticFlops(ExprOp op) {
             // The keep test and the scale (a quarter of a Philox call is integer work, not counted).
             return 2;
         case ExprOp::BROADCAST_TO:
+        case ExprOp::SCALE_GRADIENT:  // the value itself
             return 0;
 
         case ExprOp::POW:
@@ -240,6 +241,8 @@ static uint64_t perElementSemanticFlops(ExprOp op) {
         case ExprOp::ATTENTION_BACKWARD_BIAS:
         case ExprOp::EMBEDDING_LOOKUP:
         case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::EINSUM:
+        case ExprOp::EINSUM_BACKWARD:
         case ExprOp::SEGMENTED_SCAN:
         case ExprOp::SEGMENTED_REDUCE_SUM:
         case ExprOp::SEGMENTED_REDUCE_MIN:
@@ -262,6 +265,11 @@ static uint64_t perElementSemanticFlops(ExprOp op) {
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
+        case ExprOp::FP8_QUANTIZE_BLOCKS:
+        case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+        case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
             throw std::runtime_error("Unsupported per-element op while computing FLOPs.");
     }
     throwExprOpOutsideEnum(op, "perElementSemanticFlops");
@@ -314,6 +322,7 @@ std::vector<std::vector<uint64_t>> fused_equation_parts::inferFusedStageNodeDims
             case ExprOp::STOCHASTIC_ROUND_FP16:
             case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
             case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
+            case ExprOp::SCALE_GRADIENT:
             case ExprOp::MAX_GRAD_RIGHT: {
                 try {
                     node_dims[i] = inferNodeOutputDims(expr, static_cast<uint32_t>(i), node_dims);
@@ -383,6 +392,11 @@ std::vector<std::vector<uint64_t>> fused_equation_parts::inferFusedStageNodeDims
             case ExprOp::DIRECT_CONVND_BACKWARD_X:
             case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
             case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
+            case ExprOp::FP8_QUANTIZE_BLOCKS:
+            case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+            case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+            case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+            case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
             case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
                 throw std::runtime_error("inferFusedStageNodeDimsForReachable encountered unknown ExprOp.");
             default:
@@ -483,6 +497,7 @@ static uint64_t computeFusedStageNodeFlops(const PhysicalExpression& expr,
         case ExprOp::STOCHASTIC_ROUND_FP16:
         case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
         case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
+        case ExprOp::SCALE_GRADIENT:
         case ExprOp::MAX_GRAD_RIGHT:
             return checkedMulU64(
                 numelFromDims(node_dims[node_idx]), perElementSemanticFlops(node.op), "computeFusedStageFlops");
@@ -503,6 +518,8 @@ static uint64_t computeFusedStageNodeFlops(const PhysicalExpression& expr,
         }
 
         case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::EINSUM:
+        case ExprOp::EINSUM_BACKWARD:
         case ExprOp::SCAN:
         case ExprOp::SEGMENTED_SCAN:
         case ExprOp::SEGMENTED_REDUCE_SUM:
@@ -534,6 +551,11 @@ static uint64_t computeFusedStageNodeFlops(const PhysicalExpression& expr,
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
+        case ExprOp::FP8_QUANTIZE_BLOCKS:
+        case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+        case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
         case ExprOp::RMSNORM:
         case ExprOp::LAYERNORM:
         case ExprOp::RMSNORM_BACKWARD_X:

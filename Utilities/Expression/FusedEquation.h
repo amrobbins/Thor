@@ -16,6 +16,8 @@
 #include "Utilities/Expression/CudaKernelStage.h"
 #include "Utilities/Expression/DirectConv1dStage.h"
 #include "Utilities/Expression/DirectConvNdStage.h"
+#include "Utilities/Expression/EinsumStage.h"
+#include "Utilities/Expression/Fp8BlockStoreStage.h"
 #include "Utilities/Expression/EmbeddingLookupStage.h"
 #include "Utilities/Expression/EquationRunner.h"
 #include "Utilities/Expression/ExecutionStageKind.h"
@@ -93,6 +95,9 @@ struct CompiledExecutionStage {
     const std::shared_ptr<CompiledDirectConvNd> direct_convnd = nullptr;
     const std::shared_ptr<CompiledDirectConvNdBackward> direct_convnd_backward = nullptr;
     const std::shared_ptr<CompiledTakeAlongAxisBackward> take_along_axis_backward = nullptr;
+    const std::shared_ptr<CompiledFp8BlockStore> fp8_block_store = nullptr;
+    // An einsum stage, forward (Kind::Einsum) or one operand's gradient (Kind::EinsumBackward).
+    const std::shared_ptr<CompiledEinsum> einsum = nullptr;
     // The one of the pointers above that this stage's kind uses, as its payload: what answers for the kind. Null only
     // where that pointer is (a fused stage built before its kernel is compiled, as the emitter tests build them).
     const std::shared_ptr<const CompiledStagePayload> payload = nullptr;
@@ -439,6 +444,30 @@ struct CompiledExecutionStage {
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
+
+    CompiledExecutionStage(const std::shared_ptr<CompiledFp8BlockStore>& fp8_block_store,
+                           std::vector<uint32_t> input_value_ids,
+                           std::vector<CompiledStageOutput> outputs,
+                           std::vector<ParameterFanOverride> parameter_fan_overrides = {})
+        : kind(Kind::Fp8BlockStore),
+          fp8_block_store(fp8_block_store),
+          payload(fp8_block_store),
+          input_value_ids(std::move(input_value_ids)),
+          outputs(std::move(outputs)),
+          parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
+
+    CompiledExecutionStage(const PhysicalExpression& expr,
+                           const std::shared_ptr<CompiledEinsum>& einsum,
+                           std::vector<uint32_t> input_value_ids,
+                           std::vector<CompiledStageOutput> outputs,
+                           std::vector<ParameterFanOverride> parameter_fan_overrides = {})
+        : kind(einsum != nullptr && einsum->backward ? Kind::EinsumBackward : Kind::Einsum),
+          expr(expr),
+          einsum(einsum),
+          payload(einsum),
+          input_value_ids(std::move(input_value_ids)),
+          outputs(std::move(outputs)),
+          parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
 };
 
 struct CompiledValueAlias {
@@ -692,6 +721,11 @@ class FusedEquation {
     std::vector<std::string> getOutputNames() const;
 
     [[nodiscard]] const PhysicalOutputs& physicalOutputs() const { return outputs_template; }
+    // `outputs` compiled as this equation was (its device and fast-math setting): an equation compiled again from
+    // changed outputs (CustomLayer's FP8 block copies).
+    [[nodiscard]] FusedEquation compiledLike(const PhysicalOutputs& outputs) const {
+        return compileWithOptions(outputs, device_num, use_fast_math);
+    }
 
     [[nodiscard]] std::vector<std::string> filterTensorInputNamesReachableFromOutputs(
         const std::vector<std::string>& input_names, const std::unordered_set<std::string>& output_names) const;
@@ -861,7 +895,9 @@ class FusedEquation {
                                                              const std::optional<Tensor>& preallocatedOutput,
                                                              const Stream& stream,
                                                              const std::optional<Tensor>& rowPartitionOffsets = std::nullopt,
-                                                             const std::optional<MatmulOperands>& group = std::nullopt) const;
+                                                             const std::optional<MatmulOperands>& group = std::nullopt,
+                                                             const std::optional<std::pair<Tensor, Tensor>>& blockScales =
+                                                                 std::nullopt) const;
 
     [[nodiscard]] std::shared_ptr<StampedAttention> stampAttention(const std::shared_ptr<CompiledAttention>& compiledStage,
                                                                    const Tensor& q,

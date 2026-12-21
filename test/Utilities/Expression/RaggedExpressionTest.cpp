@@ -194,6 +194,23 @@ void expectNear(const std::vector<float>& actual, const std::vector<float>& expe
     }
 }
 
+// For a caller-provided output that the test filled with a marker: the first activeElements values are checked always,
+// the kept marker past them only when THOR_RAGGED_POISON_TAILS is not 2. At 2 the plan fills a caller's output past
+// the active values with NaN before each run (RaggedTailPoison.h): keeping the marker is a stronger promise than the
+// ragged contract makes, and the mode checks that nothing relies on it.
+void expectNearActiveThenKeptMarker(const std::vector<float>& actual,
+                                    const std::vector<float>& expected,
+                                    uint64_t activeElements,
+                                    float atol) {
+    ASSERT_EQ(actual.size(), expected.size());
+    ASSERT_LE(activeElements, actual.size());
+    const bool callerTailsPoisoned = raggedTailPoison() == RaggedTailPoison::FloatingPointAndCallerOutputs;
+    const size_t checked = callerTailsPoisoned ? static_cast<size_t>(activeElements) : actual.size();
+    for (size_t i = 0; i < checked; ++i) {
+        EXPECT_NEAR(actual[i], expected[i], atol) << "index " << i;
+    }
+}
+
 void expectNearRelative(const std::vector<float>& actual,
                         const std::vector<float>& expected,
                         float atol,
@@ -2232,7 +2249,7 @@ TEST(RaggedExpression, OrdinarySoftmaxExecutionUsesExactActivePrefixAndFinalAxis
             for (uint64_t c = 0; c < channels; ++c) expected[base + c] = std::exp(packed[base + c] - maximum) / sum;
         }
     }
-    expectNear(actual, expected, 2.0e-5F);
+    expectNearActiveThenKeptMarker(actual, expected, active_values * outer_per_value * channels, 2.0e-5F);
 
     Tensor segmented = runExpressionOutput(ragged.segment_softmax().getValues(),
                                            {{"x.values", x}, {"x.offsets", offsets}},
@@ -2271,7 +2288,7 @@ TEST(RaggedExpression, OrdinarySoftmaxExecutionUsesExactActivePrefixAndFinalAxis
             }
         }
     }
-    expectNear(actual_dx, expected_dx, 3.0e-5F);
+    expectNearActiveThenKeptMarker(actual_dx, expected_dx, active_values * outer_per_value * channels, 3.0e-5F);
 }
 
 TEST(RaggedExpression, OrdinarySoftmaxReusesOneStampedStateAcrossShortLongAllEmptyShortActivePrefixes) {
@@ -2332,7 +2349,7 @@ TEST(RaggedExpression, OrdinarySoftmaxReusesOneStampedStateAcrossShortLongAllEmp
                 expected[base + c] = std::exp(packed[base + c] - maximum) / denominator;
             }
         }
-        expectNear(actual, expected, 3.0e-5F);
+        expectNearActiveThenKeptMarker(actual, expected, active_values * channels, 3.0e-5F);
     };
 
     run_case({0U, 1U, 1U, 2U}, 1);  // short, with an interleaved empty row
@@ -2415,7 +2432,7 @@ TEST(RaggedExpression, OrdinaryLogSoftmaxExecutionSupportsUint64OffsetsAndDedica
             expected[base + 1] = packed[base + 1] - log_denom;
         }
     }
-    expectNear(actual, expected, 3.0e-5F);
+    expectNearActiveThenKeptMarker(actual, expected, active_values * outer_per_value * channels, 3.0e-5F);
 
     std::vector<float> dy_values(capacity * outer_per_value * channels, std::numeric_limits<float>::quiet_NaN());
     for (uint64_t i = 0; i < active_values * outer_per_value * channels; ++i) {
@@ -2442,7 +2459,7 @@ TEST(RaggedExpression, OrdinaryLogSoftmaxExecutionSupportsUint64OffsetsAndDedica
             }
         }
     }
-    expectNear(actual_dx, expected_dx, 4.0e-5F);
+    expectNearActiveThenKeptMarker(actual_dx, expected_dx, active_values * outer_per_value * channels, 4.0e-5F);
 }
 
 TEST(RaggedExpression, SegmentSoftmaxPreservesOffsetsAndRuntimeExtentForScalarValues) {

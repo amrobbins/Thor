@@ -7,6 +7,7 @@
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
 
 #include "DeepLearning/Api/Initializers/Glorot.h"
+#include "DeepLearning/Api/Initializers/UniformRandom.h"
 #include "DeepLearning/Api/Parameter/ParameterSpecification.h"
 #include "Utilities/Expression/DynamicExpression.h"
 #include "Utilities/Expression/FusedEquation.h"
@@ -428,6 +429,38 @@ AttentionEpilogueInputDataTypes attentionEpilogueInputDataTypes(
     return resolved;
 }
 
+// What block-scaled FP8 projections need (Attention::Builder::fp8BlockScaling): dense inputs, and every stored matrix's
+// columns a multiple of 16 (Fp8BlockStore and cuBLASLt): the inputs' features, the projections' widths and the output's.
+void requireFp8BlockScalingGeometry(bool anyRagged,
+                                    uint64_t queryInputFeatures,
+                                    uint64_t keyInputFeatures,
+                                    uint64_t valueInputFeatures,
+                                    uint64_t queryWidth,
+                                    uint64_t keyWidth,
+                                    uint64_t valueWidth,
+                                    uint64_t mergedWidth,
+                                    uint64_t outputFeatures) {
+    if (anyRagged) {
+        throw std::invalid_argument("Attention fp8BlockScaling does not yet take ragged inputs.");
+    }
+    const std::vector<std::pair<const char*, uint64_t>> widths = {
+        {"query input features", queryInputFeatures},
+        {"key input features", keyInputFeatures},
+        {"value input features", valueInputFeatures},
+        {"query projection width (numHeads x headDim)", queryWidth},
+        {"key projection width (numKeyValueHeads x headDim)", keyWidth},
+        {"value projection width (numKeyValueHeads x valueDim)", valueWidth},
+        {"merged head width (numHeads x valueDim)", mergedWidth},
+        {"output features", outputFeatures},
+    };
+    for (const auto& [name, width] : widths) {
+        if (width % 16 != 0) {
+            throw std::invalid_argument(std::string("Attention fp8BlockScaling needs every width to be a multiple of 16; ") + name +
+                                        " is " + std::to_string(width) + ".");
+        }
+    }
+}
+
 ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuerySequenceLength,
                                                               uint64_t modelKeyValueSequenceLength,
                                                               uint64_t queryMaxSequenceLength,
@@ -472,7 +505,8 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
                                                               DataType computeDType,
                                                               DataType outputDType,
                                                               std::optional<ThorImplementation::Expression> epilogue,
-                                                              std::vector<std::string> epilogueAuxInputNames) {
+                                                              std::vector<std::string> epilogueAuxInputNames,
+                                                              std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8BlockScaling) {
     using ThorImplementation::AttentionOptions;
     using ThorImplementation::AttentionTensorLayout;
     using ThorImplementation::DynamicExpression;
@@ -567,6 +601,7 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
          computeDType,
          outputDType,
          epilogue,
+         fp8BlockScaling,
          epilogueAuxInputNames = std::move(epilogueAuxInputNames)](const DynamicExpression::TensorMap& inputs,
                       const DynamicExpression::TensorMap& outputs,
                       Stream& stream) -> DynamicExpressionBuild {
@@ -830,15 +865,16 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
             Expression kw = Expression::input("key_weights", weightsDType, weightsDType);
             Expression vw = Expression::input("value_weights", weightsDType, weightsDType);
 
-            Expression q = Expression::matmul(
-                qx, qw, false, false, computeDType, outputDType,
-                queryRagged ? std::optional<uint64_t>(querySequenceLength) : std::nullopt);
-            Expression k = Expression::matmul(
-                kx, kw, false, false, computeDType, outputDType,
-                keyValueRagged ? std::optional<uint64_t>(keyValueSequenceLength) : std::nullopt);
-            Expression v = Expression::matmul(
-                vx, vw, false, false, computeDType, outputDType,
-                keyValueRagged ? std::optional<uint64_t>(keyValueSequenceLength) : std::nullopt);
+            // A projection, x w. With Builder::fp8BlockScaling the recipe's GEMMs quantize both operands by blocks and
+            // compute in FP32 (dense inputs only: the builder refuses ragged ones).
+            const auto project = [&](const Expression& x, const Expression& w, std::optional<uint64_t> packedRowCapacity) {
+                return fp8BlockScaling.has_value()
+                           ? Expression::fp8BlockMatmul(x, w, false, false, fp8BlockScaling.value(), outputDType)
+                           : Expression::matmul(x, w, false, false, computeDType, outputDType, packedRowCapacity);
+            };
+            Expression q = project(qx, qw, queryRagged ? std::optional<uint64_t>(querySequenceLength) : std::nullopt);
+            Expression k = project(kx, kw, keyValueRagged ? std::optional<uint64_t>(keyValueSequenceLength) : std::nullopt);
+            Expression v = project(vx, vw, keyValueRagged ? std::optional<uint64_t>(keyValueSequenceLength) : std::nullopt);
             if (hasBias) {
                 q = q + Expression::input("query_bias", weightsDType, weightsDType);
                 k = k + Expression::input("key_bias", weightsDType, weightsDType);
@@ -1067,14 +1103,8 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
                         offsets, batch, querySequenceLength, mergedWidth);
                 }
                 Expression outputWeights = Expression::input("output_weights", weightsDType, weightsDType);
-                Expression out = Expression::matmul(
-                    merged,
-                    outputWeights,
-                    false,
-                    false,
-                    computeDType,
-                    outputDType,
-                    queryRagged ? std::optional<uint64_t>(querySequenceLength) : std::nullopt);
+                Expression out =
+                    project(merged, outputWeights, queryRagged ? std::optional<uint64_t>(querySequenceLength) : std::nullopt);
                 if (hasBias) {
                     out = out + Expression::input("output_bias", weightsDType, weightsDType);
                 }
@@ -1750,7 +1780,7 @@ Attention Attention::Builder::build() {
     if (!_computeDataType.has_value()) _computeDataType = DataType::FP32;
     if (!_outputDataType.has_value() && _queryInput.has_value()) _outputDataType = _queryInput->getDataType();
     if (_weightsInitializer == nullptr) _weightsInitializer = Glorot::Builder().build();
-    if (_biasInitializer == nullptr) _biasInitializer = Glorot::Builder().build();
+    if (_biasInitializer == nullptr) _biasInitializer = defaultBiasInitializer();
 
     verifyConfig();
 
@@ -1774,6 +1804,17 @@ Attention Attention::Builder::build() {
     const uint64_t kvKeyWidth = checkedMul(_numKeyValueHeads.value(), _headDim.value(), "key projection width");
     const uint64_t kvValueWidth = checkedMul(_numKeyValueHeads.value(), _valueDim.value(), "value projection width");
     const uint64_t mergedWidth = checkedMul(_numHeads.value(), _valueDim.value(), "merged head width");
+    if (_fp8BlockScaling.has_value()) {
+        requireFp8BlockScalingGeometry(_raggedQueryInput.has_value() || _raggedKeyInput.has_value(),
+                                       queryInputFeatures,
+                                       keyInputFeatures,
+                                       valueInputFeatures,
+                                       qWidth,
+                                       kvKeyWidth,
+                                       kvValueWidth,
+                                       mergedWidth,
+                                       _outputFeatures.value());
+    }
 
     const bool useScoreBias = _scoreBiasInput.has_value();
     const bool useSequenceLengths = _querySequenceLengthsInput.has_value();
@@ -1856,7 +1897,8 @@ Attention Attention::Builder::build() {
                                             _computeDataType.value(),
                                             _outputDataType.value(),
                                             _epilogue,
-                                            epilogueAuxNames),
+                                            epilogueAuxNames,
+                                            _fp8BlockScaling),
                     publicAttentionInputNames(useScoreBias,
                                               useSequenceLengths,
                                               queryRagged,
@@ -1919,6 +1961,7 @@ Attention Attention::Builder::build() {
                     _weightsDataType.value(),
                     _computeDataType.value(),
                     _outputDataType.value());
+    layer.fp8BlockScaling = _fp8BlockScaling;
 
     layer.addToNetwork(_network.value());
     return layer;
@@ -1972,6 +2015,11 @@ json Attention::architectureJson() const {
     j["weights_data_type"] = weightsDataType;
     j["compute_data_type"] = computeDataType;
     j["output_data_type"] = outputDataType;
+    // Absent: no FP8 GEMMs (and files written before it load as they were). The same key and fields as FullyConnected's.
+    if (fp8BlockScaling.has_value())
+        j["fp8_block_scaling"] = {{"forward", fp8BlockScaling->forward},
+                                  {"input_gradient", fp8BlockScaling->lhs_gradient},
+                                  {"weights_gradient", fp8BlockScaling->rhs_gradient}};
 
     if (epilogue.has_value()) {
         if (!serializableEpilogue.has_value()) {
@@ -2058,11 +2106,12 @@ void Attention::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
     if (j.at("use_ragged").get<bool>() != (queryRagged || keyValueRagged)) {
         throw std::runtime_error("Attention use_ragged must equal query_ragged || key_value_ragged.");
     }
-    // A ragged side adds its row partition index; either adds the row_partitions table.
+    // A ragged side adds its row partition index; either adds the row_partitions table. fp8_block_scaling is written only
+    // when set (records from before it have none).
     const size_t expectedKeys = 43 + (useResidual ? 1 : 0) + (useScoreBias ? 1 : 0) + (useSequenceLengths ? 2 : 0) +
                                 (useQueryRopePositionOffsets ? 1 : 0) + (useKeyRopePositionOffsets ? 1 : 0) +
                                 (queryRagged ? 1 : 0) + (keyValueRagged ? 1 : 0) +
-                                (queryRagged || keyValueRagged ? 1 : 0);
+                                (queryRagged || keyValueRagged ? 1 : 0) + (j.is_object() && j.contains("fp8_block_scaling") ? 1 : 0);
     if (!j.is_object() || j.size() != expectedKeys || j.at("factory") != Layer::Factory::Learning.value()) {
         throw std::runtime_error("Attention record has unexpected or missing fields.");
     }
@@ -2211,6 +2260,26 @@ void Attention::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
     const uint64_t queryInputFeatures = queryInput.getDimensions().at(1);
     const uint64_t keyInputFeatures = keyInput.getDimensions().at(1);
     const uint64_t valueInputFeatures = valueInput.getDimensions().at(1);
+    std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8BlockScaling;
+    if (j.contains("fp8_block_scaling") && !j.at("fp8_block_scaling").is_null()) {
+        const json& recipe = j.at("fp8_block_scaling");
+        fp8BlockScaling = ThorImplementation::Expression::Fp8MatmulRecipe{.forward = recipe.at("forward").get<bool>(),
+                                                                          .lhs_gradient = recipe.at("input_gradient").get<bool>(),
+                                                                          .rhs_gradient = recipe.at("weights_gradient").get<bool>()};
+        try {
+            requireFp8BlockScalingGeometry(queryRagged || keyValueRagged,
+                                           queryInputFeatures,
+                                           keyInputFeatures,
+                                           valueInputFeatures,
+                                           static_cast<uint64_t>(numHeads) * headDim,
+                                           static_cast<uint64_t>(numKeyValueHeads) * headDim,
+                                           static_cast<uint64_t>(numKeyValueHeads) * valueDim,
+                                           static_cast<uint64_t>(numHeads) * valueDim,
+                                           outputFeatures);
+        } catch (const std::invalid_argument& e) {
+            throw std::runtime_error(std::string("Attention serialized fp8_block_scaling is invalid: ") + e.what());
+        }
+    }
     if (featureOutput.getDimensions() != std::vector<uint64_t>{querySequenceLength, outputFeatures} ||
         featureOutput.getDataType() != outputDataType) {
         throw std::runtime_error("Attention serialized feature_output does not match query length/output configuration.");
@@ -2353,7 +2422,8 @@ void Attention::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
                                             computeDataType,
                                             outputDataType,
                                             epilogue,
-                                            epilogueAuxInputNames),
+                                            epilogueAuxInputNames,
+                                            fp8BlockScaling),
                     publicAttentionInputNames(useScoreBias,
                                               useSequenceLengths,
                                               queryRagged,
@@ -2416,6 +2486,7 @@ void Attention::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
                     weightsDataType,
                     computeDataType,
                     outputDataType);
+    layer.fp8BlockScaling = fp8BlockScaling;
     layer.addToNetwork(network);
 }
 

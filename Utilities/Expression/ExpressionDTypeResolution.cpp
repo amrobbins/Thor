@@ -78,6 +78,18 @@ static bool isPassthroughViewOp(ExprOp op) {
 }
 
 DataType toSupportedComputeDType(ExprOp op, DataType requested_compute_dtype) {
+    if (isFp8BlockScalesRouteOp(op) && requested_compute_dtype == DataType::UINT8) {
+        // An FP8 copy's scales (Expression::fp8BlockScales): bytes, as the planner's own routes carry them
+        // (Fp8BlockLowering.h). The store computes them in FP32 whatever this says.
+        return DataType::UINT8;
+    }
+    if (isAnyEinsumOp(op)) {
+        // The einsum stage computes as the Einsum layer does: FP32 GEMMs and FP32 sums, whatever the storage dtype.
+        if (!isSupportedFusionFloatingType(requested_compute_dtype)) {
+            throw std::runtime_error("Unsupported einsum compute dtype in toSupportedComputeDType.");
+        }
+        return DataType::FP32;
+    }
     if (op == ExprOp::DROPOUT) {
         // The keep test and the scale are FP32 work whatever the value's dtype; never a packed 16-bit path.
         if (!isSupportedFusionFloatingType(requested_compute_dtype)) {
@@ -523,6 +535,14 @@ static DataType resolveNodeLogicalInputDType(const ExprNode& node,
         return resolved_output_dtypes[node.lhs];
     }
 
+    if (node.op == ExprOp::SCALE_GRADIENT) {
+        // The scale acts on the gradient only and takes no part in promotion.
+        if (node.lhs >= resolved_output_dtypes.size()) {
+            throw std::runtime_error("scaleGradient node has parent index out of range in resolveNodeLogicalInputDType.");
+        }
+        return resolved_output_dtypes[node.lhs];
+    }
+
     if (node.op == ExprOp::CUDA_KERNEL_OUTPUT) {
         if (!node.output_dtype.has_value()) {
             throw std::runtime_error("CudaKernelExpression output node is missing output dtype.");
@@ -537,7 +557,8 @@ static DataType resolveNodeLogicalInputDType(const ExprNode& node,
         return resolved_output_dtypes[node.rhs];
     }
 
-    if (node.op == ExprOp::CAST) {
+    // A block quantization and its routes read their operand as a cast does.
+    if (node.op == ExprOp::CAST || isFp8QuantizeBlocksOp(node.op) || isFp8BlockRouteOp(node.op)) {
         if (node.lhs >= resolved_output_dtypes.size()) {
             throw std::runtime_error("Cast node has parent index out of range in resolveNodeLogicalInputDType.");
         }
@@ -783,6 +804,14 @@ static DataType resolveNodeOutputDType(const ExprNode& node,
         return node.output_dtype.has_value() ? node.output_dtype.value() : resolved_output_dtypes[node.lhs];
     }
 
+    if (node.op == ExprOp::SCALE_GRADIENT) {
+        // The value itself: the value's dtype (the scale is a control scalar).
+        if (node.lhs >= resolved_output_dtypes.size()) {
+            throw std::runtime_error("scaleGradient node has parent index out of range in resolveNodeOutputDType.");
+        }
+        return node.output_dtype.has_value() ? node.output_dtype.value() : resolved_output_dtypes[node.lhs];
+    }
+
     if (node.op == ExprOp::CUDA_KERNEL_OUTPUT) {
         if (!node.output_dtype.has_value()) {
             throw std::runtime_error("CudaKernelExpression output node is missing output dtype.");
@@ -798,7 +827,9 @@ static DataType resolveNodeOutputDType(const ExprNode& node,
         return node.output_dtype.has_value() ? node.output_dtype.value() : weights_dtype;
     }
 
-    if (node.op == ExprOp::CAST) {
+    // A block quantization's output dtype is its FP8 element type, its routes' their own (the scales' UINT8), as a
+    // cast's is its target.
+    if (node.op == ExprOp::CAST || isFp8QuantizeBlocksOp(node.op) || isFp8BlockRouteOp(node.op)) {
         if (!node.output_dtype.has_value()) {
             throw std::runtime_error("Cast node is missing output dtype in resolveNodeOutputDType.");
         }
@@ -1178,7 +1209,7 @@ static void propagateMaterializedOutputComputeDTypes(PhysicalExpression& expr,
             }
         };
 
-        if (node.op == ExprOp::CAST) {
+        if (node.op == ExprOp::CAST || isFp8QuantizeBlocksOp(node.op) || isFp8BlockRouteOp(node.op)) {
             // Cast is an explicit dtype-conversion boundary. Do not force the
             // source expression to compute in the destination dtype.
         } else if (isReductionOp(node.op) || isSegmentedReduceOp(node.op)) {
@@ -1332,7 +1363,7 @@ static void resolveExpressionDTypesInPlace(PhysicalExpression& expr,
 
         DataType requested_compute_dtype;
         if (node.op == ExprOp::EMBEDDING_LOOKUP || node.op == ExprOp::CAST || isPassthroughViewOp(node.op) ||
-            isBroadcastToOp(node.op)) {
+            isBroadcastToOp(node.op) || isFp8QuantizeBlocksOp(node.op) || isFp8BlockRouteOp(node.op)) {
             requested_compute_dtype = output_dtype;
         } else if (isExactUnsignedSubtractOp(node.op) && isExactUnsignedPointwiseDType(logical_input_dtype) &&
                    logical_input_dtype == output_dtype) {

@@ -5,6 +5,7 @@
 #include "DeepLearning/Implementation/Layers/DistinctTargetStreamFanout.h"
 #include "Utilities/TensorOperations/Einsum/Einsum.h"
 #include "Utilities/TensorOperations/Einsum/EinsumBackwardPlanner.h"
+#include "Utilities/TensorOperations/Einsum/EinsumOperandBackward.h"
 #include "Utilities/TensorOperations/Einsum/EinsumParser.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/FusedEquation.h"
@@ -33,9 +34,11 @@ namespace ThorImplementation {
  * backend.
  *
  * Forward and backward contractions are both lowered through the production
- * Einsum/Expression backend. Backward metadata comes from EinsumBackwardPlanner;
- * shape restoration uses centralized Expression reductions/broadcasting and
- * STRIDED_VIEW_BACKWARD for repeated-label diagonal scatter.
+ * Einsum/Expression backend. Each operand's backward is a
+ * StampedEinsumOperandBackward (EinsumOperandBackward.h): the gradient
+ * contraction EinsumBackwardPlanner plans, then the shape restoration
+ * (Expression reductions / broadcasting, STRIDED_VIEW_BACKWARD for
+ * repeated-label diagonal scatter), with this layer's batch axis leading.
  */
 class EinsumLayer : public MultiConnectionLayer {
    public:
@@ -72,14 +75,14 @@ class EinsumLayer : public MultiConnectionLayer {
     }
     [[nodiscard]] std::shared_ptr<StampedEinsum> getStampedForwardExecution() const { return stampedForward; }
     [[nodiscard]] std::shared_ptr<StampedEinsum> getStampedBackwardContraction(uint32_t operand_index) const {
-        if (operand_index >= stampedBackward.size() || !stampedBackward[operand_index].has_value()) {
+        if (operand_index >= stampedBackward.size() || stampedBackward[operand_index] == nullptr) {
             return nullptr;
         }
-        return stampedBackward[operand_index]->contraction;
+        return stampedBackward[operand_index]->getContraction();
     }
     [[nodiscard]] bool backwardOperandHasPostprocess(uint32_t operand_index) const {
-        return operand_index < stampedBackward.size() && stampedBackward[operand_index].has_value() &&
-               stampedBackward[operand_index]->postprocess != nullptr;
+        return operand_index < stampedBackward.size() && stampedBackward[operand_index] != nullptr &&
+               stampedBackward[operand_index]->hasPostprocess();
     }
 
     Stream getStream() override {
@@ -224,15 +227,8 @@ class EinsumLayer : public MultiConnectionLayer {
             if (!errorOutputs[operandIndex].has_value()) {
                 continue;
             }
-            THOR_THROW_IF_FALSE(stampedBackward[operandIndex].has_value());
-            StampedOperandBackwardExecution& execution = stampedBackward[operandIndex].value();
-            THOR_THROW_IF_FALSE(execution.contraction != nullptr);
-
-            Stream& runStream = streams[operandIndex];
-            execution.contraction->runOn(runStream);
-            if (execution.postprocess != nullptr) {
-                execution.postprocess->runOn(runStream);
-            }
+            THOR_THROW_IF_FALSE(stampedBackward[operandIndex] != nullptr);
+            stampedBackward[operandIndex]->runOn(streams[operandIndex]);
 
             if (previousLayers[operandIndex].has_value()) {
                 previousLayers[operandIndex].value()->backward(errorOutputs[operandIndex], resolvedBatchSize);
@@ -338,197 +334,6 @@ class EinsumLayer : public MultiConnectionLayer {
     }
 
    private:
-    struct StampedOperandBackwardExecution {
-        std::shared_ptr<StampedEinsum> contraction;
-        std::shared_ptr<StampedExecutionPlan> postprocess;
-    };
-
-    static uint64_t checkedMultiply(uint64_t lhs, uint64_t rhs, const char* what) {
-        if (lhs != 0 && rhs > std::numeric_limits<uint64_t>::max() / lhs) {
-            throw std::overflow_error(std::string("EinsumLayer ") + what + " overflows uint64_t.");
-        }
-        return lhs * rhs;
-    }
-
-    static uint64_t mergeBroadcastDimension(uint64_t current, uint64_t incoming) {
-        if (current == 0 || current == incoming) {
-            return incoming;
-        }
-        if (current == 1) {
-            return incoming;
-        }
-        if (incoming == 1) {
-            return current;
-        }
-        throw std::logic_error("EinsumLayer backward contraction inputs are not broadcast-compatible.");
-    }
-
-    static bool needsPostprocess(const EinsumOperandBackwardPlan& gradient) {
-        return !gradient.broadcast_reductions.empty() || !gradient.existing_axis_expansions.empty() ||
-               !gradient.missing_axis_expansions.empty() || !gradient.diagonal_scatters.empty();
-    }
-
-    std::vector<Tensor> backwardContractionInputs(const EinsumOperandBackwardPlan& gradient) const {
-        THOR_THROW_IF_FALSE(errorInputs.size() == 1 && errorInputs[0].has_value());
-        std::vector<Tensor> inputs;
-        inputs.reserve(1 + gradient.contraction.other_operand_indices.size());
-        inputs.push_back(errorInputs[0].value());
-        for (uint32_t operandIndex : gradient.contraction.other_operand_indices) {
-            THOR_THROW_IF_FALSE(operandIndex < featureInputs.size());
-            THOR_THROW_IF_FALSE(featureInputs[operandIndex].has_value());
-            inputs.push_back(featureInputs[operandIndex].value());
-        }
-        return inputs;
-    }
-
-    ResolvedEinsumEquation makePhysicalBackwardContractionEquation(
-        const EinsumOperandBackwardPlan& gradient,
-        const std::vector<Tensor>& contractionInputs) const {
-        THOR_THROW_IF_FALSE(backwardPlan.has_value());
-        THOR_THROW_IF_FALSE(contractionInputs.size() == gradient.contraction.physical_input_axis_labels.size());
-
-        ResolvedEinsumEquation resolved;
-        resolved.inputs.reserve(contractionInputs.size());
-        if (backwardPlan->feature_equation.label_dimensions.size() >=
-            static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-            throw std::logic_error("EinsumLayer cannot allocate an internal backward batch label id.");
-        }
-        const int32_t batchLabel = static_cast<int32_t>(backwardPlan->feature_equation.label_dimensions.size());
-        resolved.label_dimensions.resize(static_cast<size_t>(batchLabel) + 1, 0);
-
-        auto physicalLabel = [batchLabel](int32_t label) -> int32_t {
-            return EinsumLayerBatchContract::isImplicitBatchLabel(label) ? batchLabel : label;
-        };
-
-        for (size_t inputIndex = 0; inputIndex < contractionInputs.size(); ++inputIndex) {
-            const std::vector<uint64_t>& dimensions = contractionInputs[inputIndex].getDimensions();
-            const std::vector<int32_t>& plannedLabels = gradient.contraction.physical_input_axis_labels[inputIndex];
-            THOR_THROW_IF_FALSE(dimensions.size() == plannedLabels.size());
-
-            ResolvedEinsumOperand operand;
-            operand.axis_labels.reserve(plannedLabels.size());
-            for (size_t axis = 0; axis < plannedLabels.size(); ++axis) {
-                const int32_t label = physicalLabel(plannedLabels[axis]);
-                THOR_THROW_IF_FALSE(label >= 0 && static_cast<size_t>(label) < resolved.label_dimensions.size());
-                operand.axis_labels.push_back(label);
-                resolved.label_dimensions[label] =
-                    mergeBroadcastDimension(resolved.label_dimensions[label], dimensions[axis]);
-            }
-            resolved.inputs.push_back(std::move(operand));
-        }
-
-        resolved.output_labels.reserve(gradient.contraction.physical_output_axis_labels.size());
-        for (int32_t label : gradient.contraction.physical_output_axis_labels) {
-            resolved.output_labels.push_back(physicalLabel(label));
-        }
-        resolved.output_dimensions = EinsumLayerBatchContract::prependBatchDimension(
-            batchCapacity(), gradient.contraction.output_feature_dimensions);
-        THOR_THROW_IF_FALSE(resolved.output_labels.size() == resolved.output_dimensions.size());
-        for (size_t axis = 0; axis < resolved.output_labels.size(); ++axis) {
-            const int32_t label = resolved.output_labels[axis];
-            THOR_THROW_IF_FALSE(label >= 0 && static_cast<size_t>(label) < resolved.label_dimensions.size());
-            THOR_THROW_IF_FALSE(resolved.label_dimensions[label] == resolved.output_dimensions[axis]);
-        }
-
-        std::unordered_set<int32_t> outputLabels(resolved.output_labels.begin(), resolved.output_labels.end());
-        std::unordered_set<int32_t> recordedReductions;
-        for (const ResolvedEinsumOperand& operand : resolved.inputs) {
-            for (int32_t label : operand.axis_labels) {
-                if (outputLabels.count(label) == 0 && recordedReductions.insert(label).second) {
-                    resolved.reduction_labels.push_back(label);
-                }
-            }
-        }
-        resolved.explicit_output = true;
-        return resolved;
-    }
-
-    std::vector<uint64_t> diagonalViewStrides(const EinsumOperandBackwardPlan& gradient) const {
-        THOR_THROW_IF_FALSE(backwardPlan.has_value());
-        THOR_THROW_IF_FALSE(gradient.operand_index < backwardPlan->feature_equation.inputs.size());
-        const std::vector<int32_t>& targetAxisLabels =
-            backwardPlan->feature_equation.inputs[gradient.operand_index].axis_labels;
-        THOR_THROW_IF_FALSE(targetAxisLabels.size() == gradient.final_feature_dimensions.size());
-
-        const std::vector<uint64_t> denseDimensions = EinsumLayerBatchContract::prependBatchDimension(
-            batchCapacity(), gradient.final_feature_dimensions);
-        std::vector<uint64_t> denseStrides(denseDimensions.size(), 1);
-        for (int64_t axis = static_cast<int64_t>(denseDimensions.size()) - 2; axis >= 0; --axis) {
-            denseStrides[axis] = checkedMultiply(denseStrides[axis + 1], denseDimensions[axis + 1], "dense gradient stride");
-        }
-
-        std::vector<uint64_t> viewStrides;
-        viewStrides.reserve(gradient.target_unique_feature_labels.size() + 1);
-        viewStrides.push_back(denseStrides[0]);
-        for (int32_t label : gradient.target_unique_feature_labels) {
-            uint64_t stride = 0;
-            for (size_t featureAxis = 0; featureAxis < targetAxisLabels.size(); ++featureAxis) {
-                if (targetAxisLabels[featureAxis] != label) {
-                    continue;
-                }
-                const uint64_t addend = denseStrides[featureAxis + 1];
-                if (stride > std::numeric_limits<uint64_t>::max() - addend) {
-                    throw std::overflow_error("EinsumLayer diagonal view stride overflows uint64_t.");
-                }
-                stride += addend;
-            }
-            THOR_THROW_IF_FALSE(stride != 0);
-            viewStrides.push_back(stride);
-        }
-        return viewStrides;
-    }
-
-    std::shared_ptr<StampedExecutionPlan> stampBackwardPostprocess(const EinsumOperandBackwardPlan& gradient,
-                                                                   const Tensor& rawGradient,
-                                                                   const Tensor& finalGradient,
-                                                                   Stream& stream) const {
-        constexpr const char* kRawGradientName = "raw_gradient";
-        constexpr const char* kFinalGradientName = "operand_gradient";
-
-        Expression current = Expression::input(kRawGradientName, rawGradient.getDataType(), rawGradient.getDataType());
-
-        if (!gradient.broadcast_reductions.empty()) {
-            std::vector<uint64_t> reductionAxes;
-            reductionAxes.reserve(gradient.broadcast_reductions.size());
-            for (const EinsumBackwardBroadcastReductionPlan& reduction : gradient.broadcast_reductions) {
-                reductionAxes.push_back(static_cast<uint64_t>(reduction.contraction_output_feature_axis) + 1);
-            }
-            current = current.reduce_sum(reductionAxes, {}, DataType::FP32);
-        }
-
-        if (!gradient.missing_axis_expansions.empty()) {
-            std::vector<uint64_t> unsqueezeAxes;
-            unsqueezeAxes.reserve(gradient.missing_axis_expansions.size());
-            for (const EinsumBackwardMissingAxisExpansionPlan& expansion : gradient.missing_axis_expansions) {
-                unsqueezeAxes.push_back(static_cast<uint64_t>(expansion.target_unique_feature_axis) + 1);
-            }
-            current = current.unsqueeze(unsqueezeAxes);
-        }
-
-        if (!gradient.existing_axis_expansions.empty() || !gradient.missing_axis_expansions.empty()) {
-            const std::vector<uint64_t> uniquePhysicalDimensions = EinsumLayerBatchContract::prependBatchDimension(
-                batchCapacity(), gradient.target_unique_feature_dimensions);
-            current = current.broadcastTo(uniquePhysicalDimensions);
-        }
-
-        if (!gradient.diagonal_scatters.empty()) {
-            const std::vector<uint64_t> densePhysicalDimensions = EinsumLayerBatchContract::prependBatchDimension(
-                batchCapacity(), gradient.final_feature_dimensions);
-            const std::vector<uint64_t> uniquePhysicalDimensions = EinsumLayerBatchContract::prependBatchDimension(
-                batchCapacity(), gradient.target_unique_feature_dimensions);
-            current = current.stridedViewBackward(
-                densePhysicalDimensions, uniquePhysicalDimensions, diagonalViewStrides(gradient), 0);
-        }
-        current = current.withOutputDType(finalGradient.getDataType());
-
-        FusedEquation equation = FusedEquation::compile(
-            Expression::outputs({{kFinalGradientName, current}}).physicalOutputs(), finalGradient.getPlacement().getDeviceNum());
-        std::unordered_map<std::string, Tensor> inputs{{kRawGradientName, rawGradient}};
-        std::unordered_map<std::string, Tensor> outputs{{kFinalGradientName, finalGradient}};
-        StampedExecutionPlan stamped = equation.stamp(inputs, stream, {}, outputs);
-        THOR_THROW_IF_FALSE(stamped.output(kFinalGradientName) == finalGradient);
-        return std::make_shared<StampedExecutionPlan>(std::move(stamped));
-    }
 
     void stampBackwardExecutions() {
         stampedBackward.clear();
@@ -539,35 +344,19 @@ class EinsumLayer : public MultiConnectionLayer {
         THOR_THROW_IF_FALSE(backwardPlan.has_value());
         THOR_THROW_IF_FALSE(backwardPlan->operand_gradients.size() == expectedNumInputs);
 
+        const std::vector<Tensor> operands = concreteFeatureInputs();
         for (uint32_t operandIndex = 0; operandIndex < expectedNumInputs; ++operandIndex) {
             if (!errorOutputs[operandIndex].has_value()) {
                 continue;
             }
-            const EinsumOperandBackwardPlan& gradient = backwardPlan->operand_gradients[operandIndex];
-            THOR_THROW_IF_FALSE(gradient.operand_index == operandIndex);
-            THOR_THROW_IF_FALSE(errorOutputs[operandIndex]->getDimensions() == featureInputs[operandIndex]->getDimensions());
-
-            std::vector<Tensor> contractionInputs = backwardContractionInputs(gradient);
-            const ResolvedEinsumEquation contractionEquation =
-                makePhysicalBackwardContractionEquation(gradient, contractionInputs);
-
-            const bool postprocessRequired = needsPostprocess(gradient);
-            Tensor contractionOutput = postprocessRequired
-                                           ? Tensor(errorOutputs[operandIndex]->getPlacement(),
-                                                    TensorDescriptor(errorOutputs[operandIndex]->getDataType(),
-                                                                     contractionEquation.output_dimensions))
-                                           : errorOutputs[operandIndex].value();
-
-            StampedOperandBackwardExecution execution;
-            execution.contraction = Einsum::stampResolvedEquation(
-                contractionEquation, contractionInputs, contractionOutput, streams[operandIndex]);
-            THOR_THROW_IF_FALSE(execution.contraction != nullptr);
-            THOR_THROW_IF_FALSE(execution.contraction->getOutputTensor() == contractionOutput);
-            if (postprocessRequired) {
-                execution.postprocess = stampBackwardPostprocess(
-                    gradient, contractionOutput, errorOutputs[operandIndex].value(), streams[operandIndex]);
-            }
-            stampedBackward[operandIndex] = std::move(execution);
+            stampedBackward[operandIndex] = StampedEinsumOperandBackward::stamp(backwardPlan.value(),
+                                                                                operandIndex,
+                                                                                batchCapacity(),
+                                                                                errorInputs[0].value(),
+                                                                                operands,
+                                                                                errorOutputs[operandIndex].value(),
+                                                                                streams[operandIndex]);
+            THOR_THROW_IF_FALSE(stampedBackward[operandIndex] != nullptr);
         }
     }
 
@@ -678,7 +467,7 @@ class EinsumLayer : public MultiConnectionLayer {
     uint32_t expectedNumInputs = 0;
     std::optional<EinsumLayerBackwardPlan> backwardPlan;
     std::shared_ptr<StampedEinsum> stampedForward;
-    std::vector<std::optional<StampedOperandBackwardExecution>> stampedBackward;
+    std::vector<std::shared_ptr<StampedEinsumOperandBackward>> stampedBackward;
 
     std::set<uint64_t> allFeatureInputTensorIds;
     std::set<uint64_t> stillWaitingForFeatureInputTensorIds;

@@ -37,6 +37,12 @@ enum class LogicalDependencyKind : uint8_t {
     AttentionScaleO,
     AttentionAmaxS,
     AttentionAmaxO,
+    MatmulBlockScalesLhs,
+    MatmulBlockScalesRhs,
+    Fp8StoredRows,
+    Fp8StoredRowsScales,
+    Fp8StoredColumns,
+    Fp8StoredColumnsScales,
     Count,
 };
 

@@ -80,6 +80,8 @@ class EquationCompiler {
     static std::shared_ptr<CompiledReduceMinMaxBackward> compileReduceMinMaxBackward(const PhysicalExpression& expr);
     static std::shared_ptr<CompiledScanMinMaxBackward> compileScanMinMaxBackward(const PhysicalExpression& expr);
     static std::shared_ptr<CompiledTakeAlongAxisBackward> compileTakeAlongAxisBackward(const PhysicalExpression& expr);
+    static std::shared_ptr<CompiledFp8BlockStore> compileFp8BlockStore(const PhysicalExpression& expr,
+                                                                       const std::vector<CompiledStageOutput>& outputs);
     static std::shared_ptr<CompiledEquation> compileSpecializedBroadcastStage(const CompiledExecutionStage& stage,
                                                                               const EquationSignature& sig,
                                                                               const std::vector<SpecializedBroadcastGroup>& groups);

@@ -511,6 +511,8 @@ static std::string emitUnaryComputeExpr(ExprOp op, const std::string& x, DataTyp
         case ExprOp::ATTENTION_BACKWARD_BIAS:
         case ExprOp::EMBEDDING_LOOKUP:
         case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::EINSUM:
+        case ExprOp::EINSUM_BACKWARD:
         case ExprOp::SEGMENTED_SCAN:
         case ExprOp::SEGMENTED_REDUCE_SUM:
         case ExprOp::SEGMENTED_REDUCE_MIN:
@@ -534,11 +536,17 @@ static std::string emitUnaryComputeExpr(ExprOp op, const std::string& x, DataTyp
         case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
         case ExprOp::DROPOUT:
+        case ExprOp::SCALE_GRADIENT:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
         case ExprOp::DIRECT_CONVND:
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
+        case ExprOp::FP8_QUANTIZE_BLOCKS:
+        case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+        case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
             throw runtime_error("Unsupported unary op in fused stage emitter.");
     }
     throwExprOpOutsideEnum(op, "emitUnaryComputeExpr");
@@ -622,6 +630,10 @@ static std::string emitBinaryComputeExpr(ExprOp op, const std::string& a, const 
         case ExprOp::MAX_GRAD_RIGHT:
             return castScalarExpr(
                 "((" + a_f + " < " + b_f + ") ? 1.0f : ((" + a_f + " > " + b_f + ") ? 0.0f : 0.5f))", DataType::FP32, compute_dtype);
+
+        case ExprOp::SCALE_GRADIENT:
+            // The value itself: the scale acts on the gradient only (AutoDiffVjp).
+            return a;
 
         case ExprOp::STOCHASTIC_ROUND_BF16:
         case ExprOp::STOCHASTIC_ROUND_FP16:
@@ -723,6 +735,8 @@ static std::string emitBinaryComputeExpr(ExprOp op, const std::string& a, const 
         case ExprOp::ATTENTION_BACKWARD_BIAS:
         case ExprOp::EMBEDDING_LOOKUP:
         case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::EINSUM:
+        case ExprOp::EINSUM_BACKWARD:
         case ExprOp::SEGMENTED_SCAN:
         case ExprOp::SEGMENTED_REDUCE_SUM:
         case ExprOp::SEGMENTED_REDUCE_MIN:
@@ -748,6 +762,11 @@ static std::string emitBinaryComputeExpr(ExprOp op, const std::string& a, const 
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
+        case ExprOp::FP8_QUANTIZE_BLOCKS:
+        case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+        case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
             throw runtime_error("Unsupported binary op in fused stage emitter.");
     }
     throwExprOpOutsideEnum(op, "emitBinaryComputeExpr");

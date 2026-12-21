@@ -297,6 +297,7 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
             case ExprOp::NEG:
             case ExprOp::ABS:
             case ExprOp::DROPOUT:
+            case ExprOp::SCALE_GRADIENT:
             case ExprOp::WHERE:
             case ExprOp::CEIL:
             case ExprOp::FLOOR:
@@ -316,6 +317,7 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
             case ExprOp::MAX_GRAD_LEFT:
             case ExprOp::MAX_GRAD_RIGHT:
             case ExprOp::CAST:
+            case ExprOp::FP8_QUANTIZE_BLOCKS:
             case ExprOp::STOCHASTIC_ROUND_BF16:
             case ExprOp::STOCHASTIC_ROUND_FP16:
             case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
@@ -377,6 +379,11 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
                 cudaKernelVjp(ctx, node_idx, node, grad, node_dims);
                 break;
 
+            case ExprOp::EINSUM:
+            case ExprOp::EINSUM_BACKWARD:
+                einsumVjp(ctx, node_idx, node, grad, node_dims);
+                break;
+
             case ExprOp::ROPE:
             case ExprOp::SOFTMAX:
             case ExprOp::RAGGED_SOFTMAX_BACKWARD:
@@ -404,6 +411,13 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
             case ExprOp::REDUCE_MAX_BACKWARD:
                 reductionVjp(ctx, node_idx, node, grad, node_dims);
                 break;
+
+            case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+            case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+            case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+            case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
+                throw std::runtime_error("An FP8 block copy or its scales (Expression::fp8BlockCopy / fp8BlockScales, or the planner's "
+                                         "Fp8BlockLowering.h) is not differentiable: a reading layer's gradient reaches the matrix itself.");
 
             case ExprOp::MATMUL:
             case ExprOp::CONV2D:
@@ -1520,7 +1534,7 @@ std::map<std::pair<std::string, std::string>, std::string> identityGradientPathR
         for (size_t f = 0; f < kExprNodeReferenceFields.size(); ++f) {
             visit(node.*kExprNodeReferenceFields[f]);
         }
-        for (uint32_t operand : node.cuda_kernel_input_nodes) {
+        for (uint32_t operand : node.operand_list_nodes) {
             visit(operand);
         }
     }
@@ -1572,8 +1586,8 @@ std::map<std::pair<std::string, std::string>, std::string> identityGradientPathR
                 const uint32_t operand = node.*kExprNodeReferenceFields[f];
                 found = operand != UINT32_MAX && reachesInput(operand);
             }
-            for (size_t k = 0; k < node.cuda_kernel_input_nodes.size() && !found; ++k) {
-                found = reachesInput(node.cuda_kernel_input_nodes[k]);
+            for (size_t k = 0; k < node.operand_list_nodes.size() && !found; ++k) {
+                found = reachesInput(node.operand_list_nodes[k]);
             }
             reaches_input[n] = found ? 1 : 0;
             return found;
@@ -1686,7 +1700,7 @@ std::vector<std::pair<std::string, std::string>> equalGradientInputPairs(const P
         for (size_t f = 0; f < kExprNodeReferenceFields.size(); ++f) {
             visit(node.*kExprNodeReferenceFields[f]);
         }
-        for (uint32_t operand : node.cuda_kernel_input_nodes) {
+        for (uint32_t operand : node.operand_list_nodes) {
             visit(operand);
         }
     }

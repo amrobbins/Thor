@@ -107,6 +107,26 @@ std::optional<DataType> optionalDataTypeFromPython(const nb::object& obj,
     return pybind::castArgument<DataType>(obj, functionName, argumentName, "thor.DataType or None", false);
 }
 
+// fp8_block_scaling: None or False, no FP8 GEMMs; True, all three of each projection; or a thor.physical.Fp8MatmulRecipe.
+// A recipe naming no GEMM is the same as None. (FullyConnected's argument, the same way.)
+std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8RecipeFromPython(const nb::object& setting) {
+    using Recipe = ThorImplementation::Expression::Fp8MatmulRecipe;
+    if (setting.is_none()) {
+        return std::nullopt;
+    }
+    if (nb::isinstance<nb::bool_>(setting)) {
+        return nb::cast<bool>(setting) ? std::optional<Recipe>(Recipe{}) : std::nullopt;
+    }
+    if (nb::isinstance<Recipe>(setting)) {
+        const Recipe recipe = nb::cast<Recipe>(setting);
+        if (!recipe.forward && !recipe.lhs_gradient && !recipe.rhs_gradient) {
+            return std::nullopt;
+        }
+        return recipe;
+    }
+    throw nb::type_error("Attention fp8_block_scaling must be a bool, a thor.physical.Fp8MatmulRecipe, or None.");
+}
+
 ThorImplementation::Expression makePythonEpilogueInput(const nb::object& outputDTypeObj, const nb::object& computeDTypeObj) {
     std::optional<DataType> outputDType = optionalDataTypeFromPython(outputDTypeObj, "Attention.epilogue_input", "output_dtype");
     std::optional<DataType> computeDType = optionalDataTypeFromPython(computeDTypeObj, "Attention.epilogue_input", "compute_dtype");
@@ -206,10 +226,12 @@ void bind_attention(nb::module_& layers) {
            std::optional<Tensor> rope_key_position_offsets,
            float output_dropout_probability,
            std::optional<int64_t> output_dropout_seed,
-           nb::object residual_input) {
+           nb::object residual_input,
+           nb::object fp8_block_scaling) {
             if (num_heads == 0) {
                 throw nb::value_error("Attention instance: num_heads must be > 0.");
             }
+            const std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8Recipe = fp8RecipeFromPython(fp8_block_scaling);
             if (num_key_value_heads.has_value() && num_key_value_heads.value() == 0) {
                 throw nb::value_error("Attention instance: num_key_value_heads must be > 0.");
             }
@@ -367,6 +389,9 @@ void bind_attention(nb::module_& layers) {
             if (optimizer != nullptr) {
                 builder.optimizer(std::move(optimizer));
             }
+            if (fp8Recipe.has_value()) {
+                builder.fp8BlockScaling(fp8Recipe.value());
+            }
 
             new (self) Attention(std::move(builder.build()));
         },
@@ -422,6 +447,7 @@ void bind_attention(nb::module_& layers) {
         "output_dropout_probability"_a = 0.0f,
         "output_dropout_seed"_a.none() = nb::none(),
         "residual_input"_a = nb::none(),
+        "fp8_block_scaling"_a.none() = nb::none(),
         R"nbdoc(
 Public transformer attention layer built from learned Q/K/V/O projections and the
 cuDNN scaled-dot-product attention stage.
@@ -436,9 +462,22 @@ Supported production dtype surface:
 
 * FP16 and BF16 forward/backward are the first-class training path.  Q/K/V/O use
   one FP16 or BF16 storage dtype and attention compute/intermediate dtype is FP32.
-* FP8 attention is not exposed by this high-level learned-projection layer.  Use
-  ``thor.layers.ScaledDotProductAttention`` for the experimental FP8 forward-only
-  low-level SDPA path.
+* ``fp8_block_scaling`` (bool, ``thor.physical.Fp8MatmulRecipe``, or None; default
+  None) runs the four projections' GEMMs in block-scaled FP8: E4M3 by blocks of 32,
+  each with its own power-of-2 scale (compute capability 10 or later).  ``True`` runs
+  all three GEMMs of each projection: the forward Y = X W, the input gradient
+  dX = dY W^T (the recipe's ``lhs_gradient``) and the weight gradient dW = X^T dY
+  (``rhs_gradient``).  ``thor.physical.Fp8MatmulRecipe(lhs_gradient=False,
+  rhs_gradient=False)`` gives an FP8 forward with a backward in the weights' dtype.
+  Each FP8 GEMM computes in FP32 and writes the layer's FP16/BF16 dtype; a weight
+  gradient is FP32.  The input feature counts, the projection widths (heads x head
+  or value dim) and ``output_features`` must be multiples of 16; ragged inputs are
+  not supported.  In an inference-only placement each weight matrix is quantized
+  once, and again only after it changes.
+* The scaled dot-product attention between the projections is not FP8 in this
+  layer: it runs in the FP16/BF16 dtype (cuDNN's FP8 attention has no backward).
+  Use ``thor.layers.ScaledDotProductAttention`` for the experimental FP8
+  forward-only low-level SDPA path.
 
 Supported features for FP16/BF16:
 
@@ -588,6 +627,12 @@ Important combination rules:
     attention.def("get_weights_data_type", &Attention::getWeightsDataType);
     attention.def("get_compute_data_type", &Attention::getComputeDataType);
     attention.def("get_output_data_type", &Attention::getOutputDataType);
+    attention.def("get_fp8_block_scaling",
+                  &Attention::getFp8BlockScaling,
+                  R"nbdoc(
+Return which GEMMs of the four projections run block-scaled FP8, as a
+``thor.physical.Fp8MatmulRecipe``, or None when none do.
+)nbdoc");
     attention.def("get_has_epilogue", &Attention::hasEpilogue);
     attention.def("get_epilogue_input_names", [](Attention& self) {
         std::vector<std::string> names;

@@ -2024,3 +2024,55 @@ TEST(Tensor, FillRandomRefusesARangeOutsideTheElementType) {
         }
     }
 }
+
+// Block-scaled FP8 state travels inside the tensor: a copy carries its scales, a matrix carries its copies and the
+// requests for them, and every handle of the tensor has them (they belong to the allocation); a clone, a new
+// allocation, has none.
+TEST(TensorFp8Blocks, ScalesCopiesAndRequestsBelongToTheAllocation) {
+    const TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
+    Tensor matrix(cpuPlacement, TensorDescriptor(DataType::BF16, {64, 96}));
+    const Tensor otherHandle = matrix;
+    const Fp8BlockCopyKey rows{true, DataType::FP8_E4M3};
+    const Fp8BlockCopyKey columns{false, DataType::FP8_E4M3};
+
+    EXPECT_TRUE(otherHandle.getFp8BlockCopyRequests().empty());
+    matrix.requestFp8BlockCopies({rows});
+    matrix.requestFp8BlockCopies({columns});
+    EXPECT_EQ(otherHandle.getFp8BlockCopyRequests(), (std::set<Fp8BlockCopyKey>{rows, columns}));
+
+    Tensor copy(cpuPlacement, TensorDescriptor(DataType::FP8_E4M3, {64, 96}));
+    EXPECT_FALSE(copy.hasFp8BlockScales());
+    EXPECT_THROW((void)copy.getFp8BlockScales(), std::runtime_error);
+    EXPECT_THROW(matrix.setFp8BlockCopy(copy), std::invalid_argument) << "a copy carries its scales";
+    const Tensor scales(cpuPlacement, TensorDescriptor(DataType::UINT8, {384}));
+    copy.setFp8BlockScales(true, scales);
+    EXPECT_TRUE(copy.hasFp8BlockScales());
+    EXPECT_TRUE(copy.fp8BlocksRunAlongRows());
+    EXPECT_TRUE(copy.getFp8BlockScales() == scales);
+
+    matrix.setFp8BlockCopy(copy);
+    ASSERT_TRUE(otherHandle.getFp8BlockCopy(rows).has_value());
+    EXPECT_TRUE(otherHandle.getFp8BlockCopy(rows).value() == copy);
+    EXPECT_TRUE(otherHandle.getFp8BlockCopy(rows)->getFp8BlockScales() == scales);
+    EXPECT_FALSE(otherHandle.getFp8BlockCopy(columns).has_value());
+    EXPECT_FALSE(matrix.clone().getFp8BlockCopy(rows).has_value());
+
+    // A tensor whose values are released keeps its identity, its descriptor and its copies on every handle.
+    EXPECT_FALSE(otherHandle.valuesReleased());
+    matrix.releaseValues();
+    EXPECT_TRUE(otherHandle.valuesReleased());
+    EXPECT_TRUE(otherHandle == matrix);
+    EXPECT_EQ(otherHandle.getDimensions(), (std::vector<uint64_t>{64, 96}));
+    ASSERT_TRUE(otherHandle.getFp8BlockCopy(rows).has_value());
+    EXPECT_FALSE(otherHandle.getFp8BlockCopy(rows)->valuesReleased());
+    EXPECT_ANY_THROW((void)otherHandle.getMemPtr<void>());
+    matrix.releaseValues();  // again: nothing to do
+
+    // Scales are of an FP8 matrix and are UINT8; a copy has its matrix's dimensions.
+    EXPECT_THROW(matrix.setFp8BlockScales(true, scales), std::invalid_argument);
+    EXPECT_THROW(copy.setFp8BlockScales(true, Tensor(cpuPlacement, TensorDescriptor(DataType::FP32, {384}))), std::invalid_argument);
+    Tensor wrongShape(cpuPlacement, TensorDescriptor(DataType::FP8_E4M3, {64, 32}));
+    wrongShape.setFp8BlockScales(false, scales);
+    EXPECT_THROW(matrix.setFp8BlockCopy(wrongShape), std::invalid_argument);
+    EXPECT_THROW(Tensor(cpuPlacement, TensorDescriptor(DataType::BF16, {64})).requestFp8BlockCopies({rows}), std::invalid_argument);
+}

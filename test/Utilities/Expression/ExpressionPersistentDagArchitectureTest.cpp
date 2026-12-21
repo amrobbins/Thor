@@ -219,7 +219,7 @@ void expectEquivalentPhysicalTopology(const PhysicalOutputs& lhs, const Physical
             EXPECT_EQ(a.*kExprNodeReferenceFields[field], b.*kExprNodeReferenceFields[field])
                 << "node " << i << " " << kExprNodeReferenceFieldNames[field];
         }
-        EXPECT_EQ(a.cuda_kernel_input_nodes, b.cuda_kernel_input_nodes) << "node " << i;
+        EXPECT_EQ(a.operand_list_nodes, b.operand_list_nodes) << "node " << i;
     }
 
     EXPECT_EQ(canonicalize(lhs), canonicalize(rhs));
@@ -2612,9 +2612,9 @@ TEST(ExpressionPersistentDagInvariant, CustomCudaRepeatedInputPreservesSharedPro
     ASSERT_EQ(outputs.expr->cuda_kernel_expressions.size(), 1u);
     const ExprNode& kernel_output = outputs.expr->nodes.at(outputs.outputs.front().node_idx);
     ASSERT_EQ(kernel_output.op, ExprOp::CUDA_KERNEL_OUTPUT);
-    ASSERT_EQ(kernel_output.cuda_kernel_input_nodes.size(), 2u);
+    ASSERT_EQ(kernel_output.operand_list_nodes.size(), 2u);
     EXPECT_EQ(countLinearBoundaryNodes(outputs), 1u);
-    EXPECT_EQ(kernel_output.cuda_kernel_input_nodes[0], kernel_output.cuda_kernel_input_nodes[1]);
+    EXPECT_EQ(kernel_output.operand_list_nodes[0], kernel_output.operand_list_nodes[1]);
 }
 
 // One apply() call is one application identity, shared by all of its outputs.
@@ -2662,9 +2662,9 @@ TEST(ExpressionPersistentDagInvariant, CustomCudaApplicationIdentityAndAbiOrderA
     const ExprNode& physical_second0 = lowered.expr->nodes.at(lowered.outputs[2].node_idx);
     EXPECT_EQ(physical_first0.cuda_kernel_spec_index, physical_first1.cuda_kernel_spec_index);
     EXPECT_NE(physical_first0.cuda_kernel_spec_index, physical_second0.cuda_kernel_spec_index);
-    EXPECT_EQ(physical_first0.cuda_kernel_input_nodes, physical_first1.cuda_kernel_input_nodes);
-    ASSERT_EQ(physical_first0.cuda_kernel_input_nodes.size(), 2u);
-    EXPECT_EQ(physical_first0.cuda_kernel_input_nodes, physical_second0.cuda_kernel_input_nodes);
+    EXPECT_EQ(physical_first0.operand_list_nodes, physical_first1.operand_list_nodes);
+    ASSERT_EQ(physical_first0.operand_list_nodes.size(), 2u);
+    EXPECT_EQ(physical_first0.operand_list_nodes, physical_second0.operand_list_nodes);
 
     resolveOutputsDTypesInPlace(lowered, {DataType::FP32, DataType::FP32});
     detail::EquationCompilerPlanForTests plan = planForTest(lowered);
@@ -3042,10 +3042,10 @@ TEST(ExpressionPersistentDagInvariant, CustomCudaRuntimeScalarAbiDTypeAdaptation
 
     const PhysicalOutputs lowered = applied.physicalOutputs();
     const ExprNode& physical_output = lowered.expr->nodes.at(lowered.outputs.front().node_idx);
-    ASSERT_EQ(physical_output.cuda_kernel_input_nodes.size(), 3u);
-    EXPECT_EQ(lowered.expr->nodes.at(physical_output.cuda_kernel_input_nodes[0]).op, ExprOp::INPUT);
-    const ExprNode& physical_seed = lowered.expr->nodes.at(physical_output.cuda_kernel_input_nodes[1]);
-    const ExprNode& physical_scale = lowered.expr->nodes.at(physical_output.cuda_kernel_input_nodes[2]);
+    ASSERT_EQ(physical_output.operand_list_nodes.size(), 3u);
+    EXPECT_EQ(lowered.expr->nodes.at(physical_output.operand_list_nodes[0]).op, ExprOp::INPUT);
+    const ExprNode& physical_seed = lowered.expr->nodes.at(physical_output.operand_list_nodes[1]);
+    const ExprNode& physical_scale = lowered.expr->nodes.at(physical_output.operand_list_nodes[2]);
     EXPECT_EQ(physical_seed.op, ExprOp::TENSOR_RUNTIME_SCALAR);
     EXPECT_EQ(physical_scale.op, ExprOp::RUNTIME_SCALAR);
     expectAllDTypes(physical_seed, DataType::INT64);

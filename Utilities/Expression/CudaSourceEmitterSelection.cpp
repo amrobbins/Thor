@@ -1224,6 +1224,13 @@ FusedKernelFormSelection CudaSourceEmitter::selectBroadcastForm(const CompiledEx
         selection.launch_kind = CompiledEquation::LaunchKind::Flat;
     }
 
+    if (const std::optional<ViewTilingRows> tiling = viewTilingRowsPlan(stage, groups); tiling.has_value()) {
+        // One thread per view element, writing its K source elements: the launch counts the largest group (dims S) in
+        // K-element packets.
+        selection.form = FusedKernelForm::BroadcastViewTilingRows;
+        selection.elements_per_thread = static_cast<uint32_t>(tiling->offsets.size());
+        return selection;
+    }
     if (specializedBroadcastUsesIndexMappedEmission(stage, groups)) {
         selection.form = FusedKernelForm::BroadcastIndexMapped;  // one element per thread
         selection.elements_per_thread = 1;

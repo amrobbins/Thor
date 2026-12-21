@@ -5,6 +5,7 @@
 #include "Utilities/Common/GpuMemoryDiagnostics.h"
 #include "Utilities/Common/GpuTailPageAllocation.h"
 #include <cmath>
+#include <map>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -257,6 +258,90 @@ bool Tensor::sharesMemoryWith(const Tensor &other) const {
                                                                    : tensor.backingMemory.get();
     };
     return ownerOf(*this) == ownerOf(other);
+}
+
+void Tensor::releaseValues() {
+    THOR_THROW_IF_FALSE(!uninitialized());
+    backingMemory->releaseChecked();
+}
+
+bool Tensor::valuesReleased() const {
+    THOR_THROW_IF_FALSE(!uninitialized());
+    return backingMemory->mem == nullptr;
+}
+
+struct Tensor::Fp8BlockState {
+    // This tensor as a block-scaled FP8 copy: the way its blocks run, and its scales.
+    std::optional<bool> blocksAlongRows;
+    Tensor scales;
+    // This tensor's copies: asked for, and stored.
+    std::set<Fp8BlockCopyKey> requested;
+    std::map<Fp8BlockCopyKey, Tensor> copies;
+};
+
+void Tensor::setFp8BlockScales(bool alongRows, const Tensor &scales) {
+    THOR_THROW_IF_FALSE(!uninitialized());
+    THOR_THROW_IF_FALSE(!scales.uninitialized());
+    const DataType dataType = descriptor.getDataType();
+    if ((dataType != DataType::FP8_E4M3 && dataType != DataType::FP8_E5M2) || descriptor.getNumDimensions() != 2) {
+        throw std::invalid_argument("Tensor::setFp8BlockScales: block scales are of an FP8 [rows, columns] tensor, not " +
+                                    descriptor.toString() + ".");
+    }
+    if (scales.getDataType() != DataType::UINT8 || scales.getNumDimensions() != 1 || scales.getPlacement() != placement) {
+        throw std::invalid_argument("Tensor::setFp8BlockScales: block scales are a UINT8 vector on the tensor's device.");
+    }
+    if (backingMemory->fp8BlockState == nullptr) backingMemory->fp8BlockState = std::make_shared<Fp8BlockState>();
+    backingMemory->fp8BlockState->blocksAlongRows = alongRows;
+    backingMemory->fp8BlockState->scales = scales;
+}
+
+bool Tensor::hasFp8BlockScales() const {
+    THOR_THROW_IF_FALSE(!uninitialized());
+    return backingMemory->fp8BlockState != nullptr && backingMemory->fp8BlockState->blocksAlongRows.has_value();
+}
+
+Tensor Tensor::getFp8BlockScales() const {
+    if (!hasFp8BlockScales()) throw std::runtime_error("Tensor::getFp8BlockScales: the tensor is not a block-scaled FP8 tensor.");
+    return backingMemory->fp8BlockState->scales;
+}
+
+bool Tensor::fp8BlocksRunAlongRows() const {
+    if (!hasFp8BlockScales()) throw std::runtime_error("Tensor::fp8BlocksRunAlongRows: the tensor is not a block-scaled FP8 tensor.");
+    return backingMemory->fp8BlockState->blocksAlongRows.value();
+}
+
+void Tensor::requestFp8BlockCopies(const std::set<Fp8BlockCopyKey> &copies) {
+    THOR_THROW_IF_FALSE(!uninitialized());
+    if (copies.empty()) return;
+    if (descriptor.getNumDimensions() != 2) {
+        throw std::invalid_argument("Tensor::requestFp8BlockCopies: block-scaled FP8 copies are of a [rows, columns] tensor, not " +
+                                    descriptor.toString() + ".");
+    }
+    if (backingMemory->fp8BlockState == nullptr) backingMemory->fp8BlockState = std::make_shared<Fp8BlockState>();
+    backingMemory->fp8BlockState->requested.insert(copies.begin(), copies.end());
+}
+
+std::set<Fp8BlockCopyKey> Tensor::getFp8BlockCopyRequests() const {
+    THOR_THROW_IF_FALSE(!uninitialized());
+    return backingMemory->fp8BlockState == nullptr ? std::set<Fp8BlockCopyKey>{} : backingMemory->fp8BlockState->requested;
+}
+
+void Tensor::setFp8BlockCopy(const Tensor &copy) {
+    THOR_THROW_IF_FALSE(!uninitialized());
+    THOR_THROW_IF_FALSE(!copy.uninitialized());
+    if (!copy.hasFp8BlockScales() || copy.getDimensions() != descriptor.getDimensions() || copy.getPlacement() != placement) {
+        throw std::invalid_argument(
+            "Tensor::setFp8BlockCopy: a copy is a block-scaled FP8 tensor (its scales set) of this tensor's dimensions and placement.");
+    }
+    if (backingMemory->fp8BlockState == nullptr) backingMemory->fp8BlockState = std::make_shared<Fp8BlockState>();
+    backingMemory->fp8BlockState->copies.insert_or_assign(Fp8BlockCopyKey{copy.fp8BlocksRunAlongRows(), copy.getDataType()}, copy);
+}
+
+std::optional<Tensor> Tensor::getFp8BlockCopy(Fp8BlockCopyKey key) const {
+    THOR_THROW_IF_FALSE(!uninitialized());
+    if (backingMemory->fp8BlockState == nullptr) return std::nullopt;
+    const auto found = backingMemory->fp8BlockState->copies.find(key);
+    return found == backingMemory->fp8BlockState->copies.end() ? std::nullopt : std::optional<Tensor>(found->second);
 }
 
 bool Tensor::operator==(const Tensor &other) const {

@@ -266,4 +266,13 @@ void cudaKernelVjp(VjpContext& ctx,
                    uint32_t grad,
                    const std::vector<uint64_t>& node_dims);
 
+// An EINSUM's gradient: an EINSUM_BACKWARD for each operand that reaches a requested input, whose stage runs the Einsum
+// layer's backward for that operand (StampedEinsumOperandBackward), from the upstream gradient and the forward's
+// operands. An EINSUM_BACKWARD's own gradient (second order) is refused.
+void einsumVjp(VjpContext& ctx,
+               int64_t node_idx,
+               const ExprNode& node,
+               uint32_t grad,
+               const std::vector<uint64_t>& node_dims);
+
 }  // namespace ThorImplementation::autodiff_detail

@@ -1118,6 +1118,48 @@ Network::StatusCode Network::stampNetwork(uint32_t gpuNum,
         // incoming gradient hands that tensor upstream in place of one of its own (CustomLayer identity gradients: a
         // residual add's gradient, an add's operands'); and two inputs whose gradients are one value take one tensor
         // (CustomLayer equal gradients: the operands of an add a nonlinearity reads); then pool the error tensors.
+        // FP8 block copies, first (CustomLayer::shareFp8BlockCopiesBeforeCompile): a layer whose block-scaled FP8 GEMMs
+        // read an input reads the copies the expression layer computing that input stores beside it, written by the
+        // kernel that writes the output, and quantizes nothing itself. Training and inference alike.
+        // THOR_FP8_INPUT_COPIES=0 turns it off (a reference for tests and for bisecting).
+        {
+            const char *fp8CopiesSetting = std::getenv("THOR_FP8_INPUT_COPIES");
+            if (fp8CopiesSetting == nullptr || std::string(fp8CopiesSetting) != "0") {
+                std::vector<ThorImplementation::CustomLayer *> customLayers;
+                std::unordered_set<ThorImplementation::CustomLayer *> seen;
+                for (const shared_ptr<Layer> &apiLayer : stampedApiLayers) {
+                    auto physicalIt = stampedNetwork.apiLayerToPhysicalLayerShared.find(apiLayer->getId());
+                    if (physicalIt == stampedNetwork.apiLayerToPhysicalLayerShared.end() || physicalIt->second == nullptr)
+                        continue;
+                    if (auto *customLayer = dynamic_cast<ThorImplementation::CustomLayer *>(physicalIt->second.get())) {
+                        if (seen.insert(customLayer).second)
+                            customLayers.push_back(customLayer);
+                    }
+                }
+                ThorImplementation::CustomLayer::shareFp8BlockCopiesBeforeCompile(customLayers);
+            }
+        }
+        // FP8 weights, in an inference-only placement (CustomLayer::quantizeFp8WeightsOnceBeforeCompile): a layer whose
+        // block-scaled FP8 GEMMs read a parameter only quantized quantizes it once, and again only when its values
+        // change, not every batch. THOR_FP8_WEIGHT_COPIES=0 turns it off (a reference for tests and benchmarks).
+        if (inferenceOnly) {
+            const char *fp8WeightCopiesSetting = std::getenv("THOR_FP8_WEIGHT_COPIES");
+            if (fp8WeightCopiesSetting == nullptr || std::string(fp8WeightCopiesSetting) != "0") {
+                std::vector<ThorImplementation::CustomLayer *> customLayers;
+                std::unordered_set<ThorImplementation::CustomLayer *> seen;
+                for (const shared_ptr<Layer> &apiLayer : stampedApiLayers) {
+                    auto physicalIt = stampedNetwork.apiLayerToPhysicalLayerShared.find(apiLayer->getId());
+                    if (physicalIt == stampedNetwork.apiLayerToPhysicalLayerShared.end() || physicalIt->second == nullptr)
+                        continue;
+                    if (auto *customLayer = dynamic_cast<ThorImplementation::CustomLayer *>(physicalIt->second.get())) {
+                        if (seen.insert(customLayer).second)
+                            customLayers.push_back(customLayer);
+                    }
+                }
+                ThorImplementation::CustomLayer::quantizeFp8WeightsOnceBeforeCompile(customLayers);
+            }
+        }
+
         if (!inferenceOnly) {
             // THOR_IDENTITY_GRADIENT_SHARING=0 turns it off (a reference for tests and for bisecting).
             const char *identitySharingSetting = std::getenv("THOR_IDENTITY_GRADIENT_SHARING");

@@ -241,6 +241,21 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
                     take_along_axis_backward, stage.input_value_ids, stage.outputs, stage.parameter_fan_overrides);
                 break;
             }
+            case PhysicalExecutionStage::Kind::Einsum:
+            case PhysicalExecutionStage::Kind::EinsumBackward: {
+                std::shared_ptr<CompiledEinsum> einsum = compileEinsumStage(stage.expr);
+                if (einsum->backward != (stage.kind == PhysicalExecutionStage::Kind::EinsumBackward) || stage.outputs.size() != 1 ||
+                    stage.input_value_ids.size() != einsum->operand_dtypes.size()) {
+                    throw std::runtime_error("Einsum compiler stage kind, input or output count does not match its compiled binding.");
+                }
+                compiled->stages.emplace_back(stage.expr, einsum, stage.input_value_ids, stage.outputs, stage.parameter_fan_overrides);
+                break;
+            }
+            case PhysicalExecutionStage::Kind::Fp8BlockStore: {
+                std::shared_ptr<CompiledFp8BlockStore> fp8_block_store = compileFp8BlockStore(stage.expr, stage.outputs);
+                compiled->stages.emplace_back(fp8_block_store, stage.input_value_ids, stage.outputs, stage.parameter_fan_overrides);
+                break;
+            }
             default:
                 throw std::runtime_error("Unknown stage kind in EquationCompiler::compile(PhysicalOutputs).");
         }

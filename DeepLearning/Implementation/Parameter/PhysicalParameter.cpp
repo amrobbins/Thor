@@ -57,6 +57,7 @@ void PhysicalParameter::clearStorage() { storage.reset(); }
 void PhysicalParameter::initialize(Stream initStream) {
     THOR_THROW_IF_FALSE(hasInitializer());
     initializer->initialize(initStream);
+    noteValuesChanged();
 }
 
 bool PhysicalParameter::applyGradient(uint32_t batchSize) {

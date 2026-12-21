@@ -43,7 +43,10 @@ enum class StampedStageKind {
     DirectConv1dBackward,
     TakeAlongAxisBackward,
     DirectConvNd,
-    DirectConvNdBackward
+    DirectConvNdBackward,
+    Fp8BlockStore,
+    Einsum,
+    EinsumBackward
 };
 
 [[nodiscard]] inline std::string stampedStageKindName(const StampedStageKind kind) {
@@ -110,6 +113,12 @@ enum class StampedStageKind {
             return "DirectConvNdBackward";
         case StampedStageKind::TakeAlongAxisBackward:
             return "TakeAlongAxisBackward";
+        case StampedStageKind::Fp8BlockStore:
+            return "Fp8BlockStore";
+        case StampedStageKind::Einsum:
+            return "Einsum";
+        case StampedStageKind::EinsumBackward:
+            return "EinsumBackward";
     }
     return "<unknown>";
 }

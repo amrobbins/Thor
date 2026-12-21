@@ -493,6 +493,7 @@ static std::unordered_map<uint32_t, std::set<std::vector<uint64_t>>> collectEffe
         case ExprOp::STOCHASTIC_ROUND_FP16:
         case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
         case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
+        case ExprOp::SCALE_GRADIENT:
         case ExprOp::MAX_GRAD_RIGHT:
         case ExprOp::EQUAL:
         case ExprOp::NOT_EQUAL:
@@ -543,6 +544,8 @@ static std::unordered_map<uint32_t, std::set<std::vector<uint64_t>>> collectEffe
         case ExprOp::ATTENTION_BACKWARD_BIAS:
         case ExprOp::EMBEDDING_LOOKUP:
         case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::EINSUM:
+        case ExprOp::EINSUM_BACKWARD:
         case ExprOp::SEGMENTED_SCAN:
         case ExprOp::SEGMENTED_REDUCE_SUM:
         case ExprOp::SEGMENTED_REDUCE_MIN:
@@ -564,6 +567,11 @@ static std::unordered_map<uint32_t, std::set<std::vector<uint64_t>>> collectEffe
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
+        case ExprOp::FP8_QUANTIZE_BLOCKS:
+        case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+        case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
             throw std::runtime_error("collectEffectiveInputDimsForNode encountered unknown ExprOp.");
     }
     throwExprOpOutsideEnum(node.op, "collectEffectiveInputDimsForNode");

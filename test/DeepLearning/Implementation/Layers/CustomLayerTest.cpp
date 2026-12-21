@@ -585,6 +585,15 @@ DynamicExpression buildSingleInputSingleOutputExpression(const TensorPlacement& 
 }
 
 
+// feature_output = einsum("bf,bf->bf", x, x): x squared through an einsum stage, the one operand passed twice. Built
+// from an ExpressionDefinition, so the CustomLayer reads the einsum back from its saved form.
+DynamicExpression buildEinsumSquareExpression() {
+    const Expression x = Expression::input("feature_input", DataType::FP32, DataType::FP32);
+    ExpressionDefinition definition =
+        ExpressionDefinition::fromOutputs(Expression::outputs({{"feature_output", Expression::einsum("bf,bf->bf", {x, x})}}));
+    return DynamicExpression::fromExpressionDefinition(std::move(definition));
+}
+
 DynamicExpression buildCudaSquareWithExplicitBackwardExpression() {
     auto backward = CudaKernelExpression::builder("custom_layer_square_backward")
                         .source(R"cuda(
@@ -1281,6 +1290,49 @@ TEST(CustomLayer, CudaKernelExplicitBackwardPropagatesNumericallyThroughCustomLa
     GradientRivet gradientRivet;
     CountingPassthrough bridge;
     CustomLayer custom(buildCudaSquareWithExplicitBackwardExpression(), gpuPlacement, {}, false);
+    CountingPassthrough sink;
+
+    input.connectToNextLayer(&gradientRivet);
+    gradientRivet.connectToNextLayer(&bridge);
+    bridge.connectToNextLayer(&custom);
+    custom.connectToNextLayer(&sink);
+    compileAndInitialize({&input, &gradientRivet, &bridge, &custom, &sink});
+
+    input.forward(featureIn_h, false, batchSize);
+    ASSERT_TRUE(sink.getFeatureInput().has_value());
+    Tensor result_h = copyTensorToCpu(sink.getFeatureInput().value(), custom.getStreams()[0]);
+    expectAllClose(readCpuTensor(result_h), {1.0f, 4.0f, 9.0f, 16.0f, 25.0f, 36.0f});
+
+    Tensor gradOut_h(cpuPlacement, descriptor);
+    writeCpuTensor(gradOut_h, {0.5f, 1.0f, -2.0f, 3.0f, -0.25f, 4.0f});
+    ASSERT_TRUE(sink.getErrorOutput().has_value());
+    sink.getErrorOutput().value().copyFromAsync(gradOut_h, custom.getStreams()[0]);
+    custom.getStreams()[0].synchronize();
+
+    sink.backward(sink.getErrorOutput(), batchSize);
+    ASSERT_EQ(bridge.backwardCalls, 1);
+    ASSERT_EQ(custom.getErrorOutputs().size(), 1u);
+    ASSERT_TRUE(custom.getErrorOutputs()[0].has_value());
+    Tensor inputGradient_h = copyTensorToCpu(custom.getErrorOutputs()[0].value(), custom.getStreams()[0]);
+    expectAllClose(readCpuTensor(inputGradient_h), {1.0f, -4.0f, -12.0f, 24.0f, 2.5f, 48.0f});
+
+    cleanupLayers({&input, &gradientRivet, &bridge, &custom, &sink});
+}
+
+// Expression::einsum inside a CustomLayer: the forward runs the einsum stage, and the backward the einsum's gradient
+// stages, each operand's term (2 x dy, the one input passed twice) summed.
+TEST(CustomLayer, EinsumForwardAndBackwardRunNumericallyThroughCustomLayer) {
+    const uint64_t batchSize = 2;
+    const uint64_t features = 3;
+
+    TensorDescriptor descriptor(DataType::FP32, {batchSize, features});
+    Tensor featureIn_h(cpuPlacement, descriptor);
+    writeCpuTensor(featureIn_h, {1.0f, -2.0f, 3.0f, 4.0f, -5.0f, 6.0f});
+
+    NetworkInput input(gpuPlacement, DataType::FP32, descriptor.getDimensions());
+    GradientRivet gradientRivet;
+    CountingPassthrough bridge;
+    CustomLayer custom(buildEinsumSquareExpression(), gpuPlacement, {}, false);
     CountingPassthrough sink;
 
     input.connectToNextLayer(&gradientRivet);

@@ -126,6 +126,8 @@ bool isPointwiseEpilogueOp(ExprOp op) {
         case ExprOp::ATTENTION_BACKWARD_BIAS:
         case ExprOp::EMBEDDING_LOOKUP:
         case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::EINSUM:
+        case ExprOp::EINSUM_BACKWARD:
         case ExprOp::SEGMENTED_SCAN:
         case ExprOp::SEGMENTED_REDUCE_SUM:
         case ExprOp::SEGMENTED_REDUCE_MIN:
@@ -150,11 +152,17 @@ bool isPointwiseEpilogueOp(ExprOp op) {
         case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
         case ExprOp::DROPOUT:
+        case ExprOp::SCALE_GRADIENT:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
         case ExprOp::DIRECT_CONVND:
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
+        case ExprOp::FP8_QUANTIZE_BLOCKS:
+        case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+        case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
             return false;
     }
     throwExprOpOutsideEnum(op, "isPointwiseEpilogueOp");
@@ -240,6 +248,8 @@ std::string floatLiteral(double value) {
 }
 
 }  // namespace
+
+bool isDirectKernelEpilogueOp(ExprOp op) { return isPointwiseEpilogueOp(op); }
 
 std::string directConv1dEpilogueJson(const Expression& epilogue) {
     const ExpressionDefinition definition = ExpressionDefinition::fromOutputs(Expression::outputs({{"y", epilogue}}));

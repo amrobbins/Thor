@@ -31,7 +31,7 @@ void requireNoPhysicalReferences(const ExprNode& node) {
         throw std::invalid_argument(
             "LogicalExpressionNode semantic ragged runtime-offset slot must be represented by a logical input binding.");
     }
-    if (!node.cuda_kernel_input_nodes.empty()) {
+    if (!node.operand_list_nodes.empty()) {
         throw std::invalid_argument("LogicalExpressionNode semantic CUDA input indices must be represented as logical dependencies.");
     }
 }
@@ -67,20 +67,40 @@ void validateBasicArity(ExprOp op, const std::vector<LogicalDependency>& depende
         if (lhs || rhs || aux) {
             throw std::invalid_argument("Logical CUDA kernel output uses ordered CUDA input dependencies, not lhs/rhs/aux.");
         }
+    } else if (isAnyEinsumOp(op)) {
+        // An einsum's operands are its operand list (kind Count, ordinals 0, 1, ...): one at least, and an einsum
+        // backward's dOutput and one forward operand at least.
+        if (lhs || rhs || aux) {
+            throw std::invalid_argument("Logical einsum uses its operand list, not lhs/rhs/aux.");
+        }
+        uint32_t listed = 0;
+        for (const LogicalDependency& dependency : dependencies) {
+            if (dependency.kind == LogicalDependencyKind::Count) {
+                if (dependency.ordinal != listed) {
+                    throw std::invalid_argument("Logical einsum operand list must be ordinals 0, 1, ... without gaps.");
+                }
+                ++listed;
+            }
+        }
+        if (listed < (op == ExprOp::EINSUM_BACKWARD ? 2u : 1u)) {
+            throw std::invalid_argument("Logical einsum has too few operands.");
+        }
     } else {
         throw std::invalid_argument("Unsupported ExprOp in logical DAG core.");
     }
 }
 
-std::vector<LogicalDependency> normalizeDependencies(std::vector<LogicalDependency> dependencies) {
+// Count is the operand list (operand_list_nodes): an einsum's operands, each with its ordinal. A custom kernel's inputs
+// are its LogicalCudaKernelApplication's, never dependencies. Every other kind names one node reference: ordinal 0.
+std::vector<LogicalDependency> normalizeDependencies(ExprOp op, std::vector<LogicalDependency> dependencies) {
     for (const LogicalDependency& dependency : dependencies) {
-        if (dependency.kind == LogicalDependencyKind::Count) {
-            throw std::invalid_argument("Logical dependency kind cannot be the Count sentinel.");
+        if (dependency.kind == LogicalDependencyKind::Count && !isAnyEinsumOp(op)) {
+            throw std::invalid_argument("Logical dependency kind Count (an operand list) is an einsum's only.");
         }
         if (!dependency.node) {
             throw std::invalid_argument("Logical dependency cannot be null.");
         }
-        if (dependency.ordinal != 0) {
+        if (dependency.ordinal != 0 && dependency.kind != LogicalDependencyKind::Count) {
             throw std::invalid_argument("Logical scalar dependency ordinals must be zero.");
         }
     }
@@ -143,7 +163,7 @@ LogicalExpression LogicalExpressionNode::create(ExprNode semantics,
                                                 std::optional<LogicalInputBinding> ragged_runtime_offsets_binding,
                                                 LogicalCudaKernelApplicationPtr cuda_kernel_application) {
     requireNoPhysicalReferences(semantics);
-    dependencies = normalizeDependencies(std::move(dependencies));
+    dependencies = normalizeDependencies(semantics.op, std::move(dependencies));
     validateBasicArity(semantics.op, dependencies);
 
     if (isInputOp(semantics.op) != input_binding.has_value()) {
@@ -204,12 +224,14 @@ LogicalExpression makeLogicalInput(std::string name,
                                    NamedInput::Kind kind,
                                    std::optional<DataType> input_tensor_dtype,
                                    std::optional<DataType> compute_dtype,
-                                   std::optional<DataType> output_dtype) {
+                                   std::optional<DataType> output_dtype,
+                                   std::optional<DataType> gradient_dtype) {
     ExprNode semantics{};
     semantics.op = inputOpForKind(kind);
     semantics.input_tensor_dtype = input_tensor_dtype;
     semantics.compute_dtype = compute_dtype;
     semantics.output_dtype = output_dtype;
+    semantics.backward_output_dtype = gradient_dtype;
     return LogicalExpressionNode::create(std::move(semantics), {}, LogicalInputBinding{std::move(name), kind});
 }
 
@@ -252,6 +274,14 @@ LogicalExpression makeLogicalTernary(ExprOp op,
 namespace {
 
 void assignPhysicalDependency(ExprNode& node, LogicalDependencyKind kind, uint32_t ordinal, uint32_t physical_index) {
+    if (kind == LogicalDependencyKind::Count) {
+        // An operand list entry. The dependencies arrive sorted by ordinal (normalizeDependencies), without gaps.
+        if (ordinal != node.operand_list_nodes.size()) {
+            throw std::runtime_error("Logical operand list ordinals must arrive in order while lowering.");
+        }
+        node.operand_list_nodes.push_back(physical_index);
+        return;
+    }
     if (ordinal != 0) {
         throw std::runtime_error("Logical scalar dependency ordinal must be zero while lowering.");
     }
@@ -313,7 +343,7 @@ struct LogicalLoweringState {
                 it = cuda_applications.emplace(identity, spec_index).first;
             }
             node.cuda_kernel_spec_index = it->second;
-            node.cuda_kernel_input_nodes = std::move(lowered_cuda_inputs);
+            node.operand_list_nodes = std::move(lowered_cuda_inputs);
         }
 
         const uint32_t physical_index = static_cast<uint32_t>(physical->nodes.size());
@@ -370,6 +400,12 @@ std::vector<PhysicalDependencyReference> enumeratePhysicalDependencies(const Exp
             dependencies.push_back({static_cast<LogicalDependencyKind>(i), 0, node_index});
         }
     }
+    // An einsum's operand list (a custom kernel's inputs are its CUDA application's, imported below).
+    if (isAnyEinsumOp(node.op)) {
+        for (uint32_t ordinal = 0; ordinal < node.operand_list_nodes.size(); ++ordinal) {
+            dependencies.push_back({LogicalDependencyKind::Count, ordinal, node.operand_list_nodes[ordinal]});
+        }
+    }
     return dependencies;
 }
 
@@ -380,7 +416,7 @@ ExprNode semanticSnapshotFromPhysical(const ExprNode& source) {
     }
     semantics.input_slot = UINT32_MAX;
     semantics.cuda_kernel_spec_index = UINT32_MAX;
-    semantics.cuda_kernel_input_nodes.clear();
+    semantics.operand_list_nodes.clear();
     semantics.ragged_runtime_offsets_input_slot = UINT32_MAX;
     return semantics;
 }
@@ -448,15 +484,15 @@ LogicalExpression LogicalExpressionImporter::importNode(uint32_t node_index) {
         }
 
         if (cuda_applications_[spec_index]) {
-            if (cuda_application_input_nodes_[spec_index] != source_node.cuda_kernel_input_nodes) {
+            if (cuda_application_input_nodes_[spec_index] != source_node.operand_list_nodes) {
                 throw std::runtime_error(
                     "Physical CUDA outputs sharing one application index must have identical ABI input nodes.");
             }
             cuda_kernel_application = cuda_applications_[spec_index];
         } else {
             std::vector<LogicalExpression> application_inputs;
-            application_inputs.reserve(source_node.cuda_kernel_input_nodes.size());
-            for (uint32_t input_node : source_node.cuda_kernel_input_nodes) {
+            application_inputs.reserve(source_node.operand_list_nodes.size());
+            for (uint32_t input_node : source_node.operand_list_nodes) {
                 if (input_node >= source_.nodes.size()) {
                     throw std::runtime_error("Physical CUDA kernel application references an out-of-range ABI input node.");
                 }
@@ -465,9 +501,10 @@ LogicalExpression LogicalExpressionImporter::importNode(uint32_t node_index) {
             cuda_kernel_application = LogicalCudaKernelApplication::create(
                 source_.cuda_kernel_expressions[spec_index], std::move(application_inputs));
             cuda_applications_[spec_index] = cuda_kernel_application;
-            cuda_application_input_nodes_[spec_index] = source_node.cuda_kernel_input_nodes;
+            cuda_application_input_nodes_[spec_index] = source_node.operand_list_nodes;
         }
-    } else if (source_node.cuda_kernel_spec_index != UINT32_MAX || !source_node.cuda_kernel_input_nodes.empty()) {
+    } else if (source_node.cuda_kernel_spec_index != UINT32_MAX ||
+               (!source_node.operand_list_nodes.empty() && !isAnyEinsumOp(source_node.op))) {
         throw std::runtime_error("Non-CUDA physical expression node unexpectedly references CUDA application state.");
     }
 
@@ -533,8 +570,18 @@ bool dependencyAllowedForOp(ExprOp op, LogicalDependencyKind kind) {
         case LogicalDependencyKind::AttentionAmaxS:
         case LogicalDependencyKind::AttentionAmaxO:
             return op == ExprOp::ATTENTION;
-        case LogicalDependencyKind::Count:
+        case LogicalDependencyKind::MatmulBlockScalesLhs:
+        case LogicalDependencyKind::MatmulBlockScalesRhs:
+            // Physical only: the planner sets them (Fp8BlockLowering.h); no logical expression carries them.
             return false;
+        case LogicalDependencyKind::Fp8StoredRows:
+        case LogicalDependencyKind::Fp8StoredRowsScales:
+        case LogicalDependencyKind::Fp8StoredColumns:
+        case LogicalDependencyKind::Fp8StoredColumnsScales:
+            return op == ExprOp::FP8_QUANTIZE_BLOCKS;
+        case LogicalDependencyKind::Count:
+            // The operand list: an einsum's (a custom kernel's inputs are its CUDA application's).
+            return isAnyEinsumOp(op);
     }
     return false;
 }
@@ -706,7 +753,7 @@ const char* logicalDependencyKindName(LogicalDependencyKind kind) {
     if (index < kExprNodeReferenceFieldNames.size()) {
         return kExprNodeReferenceFieldNames[index];
     }
-    return kind == LogicalDependencyKind::Count ? "cuda_kernel_input_nodes" : "unknown";
+    return kind == LogicalDependencyKind::Count ? "operand_list_nodes" : "unknown";
 }
 
 }  // namespace ThorImplementation

@@ -427,8 +427,8 @@ void bind_convolution_2d(nb::module_ &m) {
             purely linear.
         weights_initializer : thor.initializers.Initializer, default thor.initializers.Glorot()
             Initializer for the convolution kernel weights.
-        biases_initializer : thor.initializers.Initializer, default thor.initializers.Glorot()
-            Initializer for the bias vector.
+        biases_initializer : thor.initializers.Initializer, default thor.initializers.UniformRandom(0.0, 0.0)
+            Initializer for the bias vector. The default is zeros.
         epilogue : thor.physical.Expression or None, default None
             Optional expression applied after convolution, bias, and activation.
             Build it from ``Convolution2d.epilogue_input()`` and, when needed,

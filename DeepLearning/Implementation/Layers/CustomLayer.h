@@ -6,6 +6,7 @@
 #include "DeepLearning/Implementation/Parameter/PhysicalParameter.h"
 #include "Utilities/Expression/DynamicExpression.h"
 #include "Utilities/Expression/AutoDiff.h"
+#include "Utilities/Expression/Fp8BlockCopies.h"
 #include "Utilities/TensorOperations/Masking/BatchValidity.h"
 #include "Utilities/Expression/FusedEquation.h"
 #include "Utilities/Expression/StampedEquation.h"
@@ -146,6 +147,35 @@ class CustomLayer : public TrainableLayer {
     // second input's upstream layer reads the first's. The backward then writes the value once instead of copying it.
     // Returns how many inputs now share.
     uint32_t shareEqualGradientsBeforeCompile();
+    // FP8 block copies (2349, 2353). After every edge is connected, before compile and before identity-gradient
+    // sharing, over the network's expression layers:
+    //   1. Request. A layer whose block-scaled FP8 matmuls read an input (quantizeFp8Blocks of the input itself) asks
+    //      for the copies it reads on the input's tensor (Tensor::requestFp8BlockCopies; Fp8BlockCopies.h: along the
+    //      rows for a forward GEMM, down the columns for a weight gradient its recipe runs FP8). The tensor joins the
+    //      requests of all its readers.
+    //   2. Grant. The layer computing a tensor stores what was asked of it beside the tensor, on the tensor
+    //      (Tensor::setFp8BlockCopy; each copy carries its scales), as outputs of its forward: one store kernel, which
+    //      computes the output too where its producer is pointwise. A layer that cannot leaves its readers quantizing
+    //      for themselves: one not an expression layer, compiled, with more than one application, with a conditional
+    //      expression, or whose output is not a dense float matrix [rows, columns].
+    //   3. Read. Each reader reads the copies it asked for off its input's tensor (StoredFp8Blocks) and quantizes
+    //      nothing it was given.
+    //   4. Prune. The layers reading a tensor's values are counted: every layer the tensor reaches (through fanouts)
+    //      but an expression layer that reads it only through the copies (forward, and in training the gradient GEMM
+    //      that reads it, both FP8 on stored copies: fp8BlockInputReadOnlyThroughCopies). With none, the computing
+    //      layer's forward does not write the tensor (PhysicalOutputs::forward_unwritten_outputs): its gradient still
+    //      flows back through it, and a backward that needs its value retains it as any retained value.
+    // Returns how many inputs now read stored copies. THOR_EXPRESSION_PLAN_AUDIT reports each request and its outcome.
+    static uint32_t shareFp8BlockCopiesBeforeCompile(const std::vector<CustomLayer*>& layers);
+    // In inference-only layers, before they compile: a parameter that the layer's block-scaled FP8 GEMMs read only
+    // quantized (FullyConnected's weights) is quantized once, not every batch. Its copies go on the parameter's own tensor
+    // and the forward reads them, as it reads copies a producing layer stores. A plan of its own writes them before the
+    // first forward, and again only when the parameter's values have changed since (PhysicalParameter::
+    // getValuesGeneration: initialization, and PlacedNetwork's copies and loads of training state). Returns how many
+    // parameters are quantized once. THOR_EXPRESSION_PLAN_AUDIT reports each.
+    static uint32_t quantizeFp8WeightsOnceBeforeCompile(const std::vector<CustomLayer*>& layers);
+    // How many times this layer has quantized its weights (quantizeFp8WeightsOnceBeforeCompile), for tests and diagnostics.
+    [[nodiscard]] uint64_t fp8WeightQuantizationsForDiagnostics() const { return fp8WeightQuantizations; }
     bool passesErrorTensorThrough(const Tensor& errorTensor) const override;
     void errorInputIsReadByOtherLayers(const Tensor& errorInput) override;
 
@@ -613,6 +643,61 @@ class CustomLayer : public TrainableLayer {
     void stopSharingIdentityGradientOfInput(uint32_t inputFlat);
     // Error inputs (output flat indices) another layer reads too (errorInputIsReadByOtherLayers): never poisoned.
     std::set<uint32_t> errorInputFlatsReadByOtherLayers;
+
+    // FP8 block copies (shareFp8BlockCopiesBeforeCompile): which copies this layer stores of its outputs, by output
+    // name, and reads of its inputs as stored, by input name; the copies themselves are on the edge's tensor. The
+    // layer's expression carries a build transform (installed with the state) that adds them to every build: the stored
+    // as outputs (written into the tensor's copies), the read as inputs.
+    struct Fp8BlockCopyState {
+        struct Edge {
+            Tensor tensor;
+            std::set<Fp8BlockCopyKey> copies;
+        };
+        std::map<std::string, Edge> stored;
+        std::map<std::string, Edge> read;
+        // Outputs the forward does not write (no layer reads their values).
+        std::set<std::string> unwritten;
+    };
+    std::shared_ptr<Fp8BlockCopyState> fp8BlockCopies;
+    Fp8BlockCopyState& fp8BlockCopyState();
+    using Fp8BlockCopyNote = std::function<void(CustomLayer*, const std::string&)>;
+    // The parameters this inference-only layer quantizes once (quantizeFp8WeightsOnceBeforeCompile): each one's copies,
+    // the plan that writes them all, and the values generation each was last quantized at.
+    struct Fp8WeightCopies {
+        struct Parameter {
+            std::shared_ptr<PhysicalParameter> parameter;
+            std::set<Fp8BlockCopyKey> copies;
+            std::optional<uint64_t> quantizedGeneration;
+        };
+        std::map<std::string, Parameter> parameters;
+        std::shared_ptr<StampedExecutionPlan> plan;
+    };
+    std::shared_ptr<Fp8WeightCopies> fp8WeightCopies;
+    uint64_t fp8WeightQuantizations = 0;
+    // This layer's part of quantizeFp8WeightsOnceBeforeCompile: how many of its parameters it quantizes once.
+    uint32_t quantizeFp8WeightsOnceBeforeCompile(const Fp8BlockCopyNote& note);
+    // Stamps the plan that writes the weights' copies (end of compileImpl).
+    void stampFp8WeightQuantization();
+    // Runs that plan, on the forward's stream, when a quantized parameter's values changed since it last ran.
+    void quantizeFp8WeightsIfChanged();
+    // The copies this layer's expression reads of each input port, by port (application 0, one application only). Keeps
+    // its forward prepare for compile (preparedBeforeCompile). `refusal` says why there are none, where it matters.
+    std::map<uint32_t, std::set<Fp8BlockCopyKey>> fp8BlockCopyRequestsBeforeCompile(std::string& refusal);
+    // Stores the copies asked of this layer's output tensors on them.
+    void grantRequestedFp8BlockCopiesBeforeCompile(const Fp8BlockCopyNote& note);
+    // Stores `copies` of output port outputPort (application 0) on its tensor; returns why not, or nothing.
+    std::string grantFp8BlockCopiesBeforeCompile(uint32_t outputPort, const std::set<Fp8BlockCopyKey>& copies);
+    void readFp8BlockCopiesBeforeCompile(uint32_t inputPort, const std::set<Fp8BlockCopyKey>& copies);
+    // Whether this layer reads input port inputPort only through the copies it reads off its tensor, in every variant.
+    bool readsFp8BlockInputOnlyThroughCopiesBeforeCompile(uint32_t inputPort);
+    // Whether this layer reads `tensor` (an input of one or more of its ports) only through its copies.
+    bool readsTensorOnlyThroughFp8BlockCopiesBeforeCompile(const Tensor& tensor);
+    // Leaves unwritten each output it stores copies of whose values no layer reads.
+    void leaveOutputsOnlyReadAsFp8CopiesUnwrittenBeforeCompile(const Fp8BlockCopyNote& note);
+    // The forward's output tensors that its plan writes (forwardOutputsByName less the unwritten).
+    PreparedDynamicExpression::TensorMap writtenForwardOutputs(const PreparedDynamicExpression::TensorMap& outputs) const;
+    // The forward plan's outputs: the layer's, and the copies it stores.
+    std::vector<std::string> forwardPlanOutputNames() const;
 };
 
 }  // namespace ThorImplementation

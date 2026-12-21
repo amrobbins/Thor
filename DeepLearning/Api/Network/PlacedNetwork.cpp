@@ -958,6 +958,7 @@ void PlacedNetwork::copyTrainingStateFrom(PlacedNetwork& source) {
             const std::string description = "api layer " + std::to_string(parameterReference.getParameterizableId()) +
                                             " parameter '" + parameterReference.getParameterName() + "'";
             ThorImplementation::Tensor destinationStorage = destinationParameter->getStorage().value();
+            destinationParameter->noteValuesChanged();
             Stream copyStream = Stream::getNextUploadStream(destinationStorage.getPlacement().getDeviceNum());
             copyTensorState(destinationStorage, sourceParameter->getStorage().value(), copyStream, description);
 
@@ -1040,6 +1041,7 @@ void PlacedNetwork::copyMatchingTrainingStateFrom(PlacedNetwork& source) {
             const std::string description = "state key '" + matchedKey + "' parameter '" +
                                             destinationReference.getParameterName() + "'";
             ThorImplementation::Tensor destinationStorage = destinationParameter->getStorage().value();
+            destinationParameter->noteValuesChanged();
             Stream copyStream = Stream::getNextUploadStream(destinationStorage.getPlacement().getDeviceNum());
             copyTensorState(destinationStorage, sourceParameter->getStorage().value(), copyStream, description);
 
@@ -1153,6 +1155,7 @@ void PlacedNetwork::loadTrainingStateFromSameNetworkArtifact(const std::string& 
             const std::string description = "stable layer-position state key '" + destinationKey + "' parameter '" +
                                             destinationReference.getParameterName() + "'";
             ThorImplementation::Tensor destinationStorage = destinationParameter->getStorage().value();
+            destinationParameter->noteValuesChanged();
             registerArchiveTensorReadWithSizeCheck(*archiveReader,
                                                    sourceIt->second.storageFile,
                                                    destinationStorage,
@@ -1229,6 +1232,7 @@ void PlacedNetwork::loadMatchingTrainingStateFromArtifact(const std::string& art
             const std::string description = "state key '" + matchedKey + "' parameter '" +
                                             destinationReference.getParameterName() + "'";
             ThorImplementation::Tensor destinationStorage = destinationParameter->getStorage().value();
+            destinationParameter->noteValuesChanged();
             registerArchiveTensorReadWithSizeCheck(*archiveReader,
                                                    sourceIt->second.storageFile,
                                                    destinationStorage,

@@ -9,6 +9,7 @@
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/ExprShapeRules.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
+#include "Utilities/Expression/Fp8BlockCopies.h"
 #include "Utilities/Expression/SqueezeAxes.h"
 
 #include <algorithm>
@@ -1316,10 +1317,9 @@ std::vector<std::string> FusedEquation::filterTensorInputNamesReachableFromOutpu
         reaches_selected_output[node_idx] = true;
 
         const ExprNode& node = expr.nodes[node_idx];
-        if (node.op == ExprOp::CUDA_KERNEL_OUTPUT) {
-            for (uint32_t input_node : node.cuda_kernel_input_nodes) {
-                push_child(input_node);
-            }
+        // An operand list: a custom kernel's inputs, an einsum's operands.
+        for (uint32_t input_node : node.operand_list_nodes) {
+            push_child(input_node);
         }
         push_child(node.lhs);
         push_child(node.rhs);
@@ -2022,6 +2022,19 @@ static void elideKeyConstantAttentionBiasesForRootValues(PhysicalExpression& exp
     elideKeyConstantAttentionBiases(expr, autodiff_detail::inferForwardNodeDims(expr, input_dims));
 }
 
+// A forward plan writes no output named in forward_unwritten_outputs (PhysicalOutputs); a retained value at its node is
+// then retained as any other is (appendRetainedForwardOutputs, after this).
+static void dropForwardUnwrittenOutputs(PhysicalOutputs& outputs) {
+    if (outputs.forward_unwritten_outputs.empty()) {
+        return;
+    }
+    std::erase_if(outputs.outputs, [&](const NamedOutput& output) { return outputs.forward_unwritten_outputs.contains(output.name); });
+    if (outputs.outputs.empty()) {
+        throw std::runtime_error("A forward plan writes none of its outputs: every one is marked unwritten.");
+    }
+    outputs.forward_unwritten_outputs.clear();
+}
+
 std::shared_ptr<CompiledOutputs> FusedEquation::compileForRootValues(
     const std::unordered_map<uint32_t, RuntimeInputValue>& root_values) const {
     if (outputs_template.isConditional()) {
@@ -2052,6 +2065,7 @@ std::shared_ptr<CompiledOutputs> FusedEquation::compileForRootValues(
 
         PhysicalOutputs resolved_outputs = outputs_template;
         resolved_outputs.expr = std::make_shared<PhysicalExpression>(*outputs_template.expr);
+        dropForwardUnwrittenOutputs(resolved_outputs);
         appendRetainedForwardOutputs(resolved_outputs, retained_forward_value_node_indices);
         resolveOutputsDTypesInPlace(resolved_outputs, dtype_cache_key.root_input_dtypes);
 
@@ -2069,6 +2083,7 @@ std::shared_ptr<CompiledOutputs> FusedEquation::compileForRootValues(
     PhysicalOutputs resolved_outputs = backward_config.has_value() ? buildShapeSpecializedOutputs(root_values) : outputs_template;
     resolved_outputs.expr = std::make_shared<PhysicalExpression>(*resolved_outputs.expr);
     if (!backward_config.has_value()) {
+        dropForwardUnwrittenOutputs(resolved_outputs);
         appendRetainedForwardOutputs(resolved_outputs, retained_forward_value_node_indices);
     }
 
@@ -2933,6 +2948,23 @@ FusedEquation::ParameterFanOverrideMap FusedEquation::getParameterFanOverrides(
     // The packed GEMMs seen so far, for the folds that read their output as tap planes.
     std::unordered_map<uint32_t, FoldPlanesGemm> gemm_by_output_value;
 
+    // A block-scaled FP8 GEMM reads its operands' FP8 copies, which a store writes: the copy of a root input stands for
+    // that input, so a parameter read quantized gets the fans of the GEMM that reads its copy. (Without this an FP8
+    // layer's weights were initialized with fans of 1: about 20 times too large at 256 x 512, zip 2357.)
+    std::unordered_map<uint32_t, std::string> root_input_name_with_fp8_copies = root_input_name_by_slot;
+    // A copy stored before the plan runs (StoredFp8Blocks: one a producing layer stores, or a parameter's quantized once
+    // in an inference-only layer) is a root input of its own, named for the tensor it copies (fp8BlockCopyName): it
+    // stands for that tensor too.
+    for (const NamedInput& input : root_inputs) {
+        if (input.kind != NamedInput::Kind::Tensor) {
+            continue;
+        }
+        const std::optional<std::string> copied = fp8BlockCopySourceName(input.name);
+        if (copied.has_value()) {
+            root_input_name_with_fp8_copies[input.slot] = copied.value();
+        }
+    }
+
     for (const CompiledExecutionStage& stage : compiled_outputs->stages) {
         std::vector<std::vector<uint64_t>> stage_input_dims;
         stage_input_dims.reserve(stage.input_value_ids.size());
@@ -2954,11 +2986,24 @@ FusedEquation::ParameterFanOverrideMap FusedEquation::getParameterFanOverrides(
             resolved_stage_output_dims.push_back(resolveOutputDimsForStageOutput(stage, output_idx, stage_input_dims));
         }
 
+        if (stage.kind == CompiledExecutionStage::Kind::Fp8BlockStore && stage.input_value_ids.size() == 1) {
+            const auto source = root_input_name_with_fp8_copies.find(stage.input_value_ids[0]);
+            if (source != root_input_name_with_fp8_copies.end()) {
+                const std::string name = source->second;
+                for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
+                    // A copy has its matrix's dimensions; its scales are a vector.
+                    if (resolved_stage_output_dims[output_idx] == stage_input_dims[0]) {
+                        root_input_name_with_fp8_copies.emplace(stage.outputs[output_idx].value_id, name);
+                    }
+                }
+            }
+        }
+
         StageParameterFanContext fan_context{
             .stage = stage,
             .stage_input_dims = stage_input_dims,
             .stage_output_dims = resolved_stage_output_dims,
-            .root_input_name_by_slot = root_input_name_by_slot,
+            .root_input_name_by_slot = root_input_name_with_fp8_copies,
             .root_input_name_through_reshapes = root_input_name_through_reshapes,
             .parameter_names = parameter_names,
             .gemm_by_output_value = gemm_by_output_value,

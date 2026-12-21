@@ -277,7 +277,7 @@ class AdaptiveLayerNorm(MultiConnectionLayer):
     def get_use_ragged(self) -> bool: ...
 
 class Attention(CustomLayer):
-    def __init__(self, network: thor.Network, query_input: object, key_input: object, value_input: object, num_heads: int, num_key_value_heads: int | None = None, head_dim: int | None = None, value_dim: int | None = None, output_features: int | None = None, has_bias: bool | None = False, mask_kind: str = 'none', diagonal_left_bound: int = 0, diagonal_right_bound: int = 0, use_alibi_mask: bool = False, attention_scale: float | None = None, use_rope: bool | None = False, rope_rotary_dim: int = 0, rope_base: float = 10000.0, rope_position_offset: int = 0, rope_interleaved: bool = False, rope_scaling_kind: str = 'none', rope_scaling_factor: float = 1.0, rope_original_max_position_embeddings: int = 0, rope_attention_factor: float | None = None, rope_yarn_beta_fast: float | None = 32.0, rope_yarn_beta_slow: float = 1.0, rope_llama3_low_freq_factor: float = 1.0, rope_llama3_high_freq_factor: float = 4.0, rope_long_rope_short_factors: Sequence[float] = [], rope_long_rope_long_factors: Sequence[float] = [], weights_data_type: thor.DataType | None = None, compute_data_type: thor.DataType | None = thor.DataType.fp32, output_data_type: thor.DataType | None = None, weights_initializer: thor.initializers.Initializer | None = None, bias_initializer: thor.initializers.Initializer | None = None, optimizer: thor.optimizers.Optimizer | None = None, rope_in_place: bool = False, sdpa_dropout_probability: float = 0.0, sdpa_dropout_seed: int | None = None, sdpa_dropout_offset: int | None = 0, query_sequence_lengths: thor.Tensor | None = None, key_value_sequence_lengths: thor.Tensor | None = None, score_bias_input: thor.Tensor | None = None, epilogue: object | None = None, epilogue_inputs: object | None = None, rope_query_position_offset: int | None = None, rope_key_position_offset: int | None = None, rope_query_position_offsets: thor.Tensor | None = None, rope_key_position_offsets: thor.Tensor | None = None, output_dropout_probability: float | None = 0.0, output_dropout_seed: int | None = None, residual_input: object | None = None) -> None:
+    def __init__(self, network: thor.Network, query_input: object, key_input: object, value_input: object, num_heads: int, num_key_value_heads: int | None = None, head_dim: int | None = None, value_dim: int | None = None, output_features: int | None = None, has_bias: bool | None = False, mask_kind: str = 'none', diagonal_left_bound: int = 0, diagonal_right_bound: int = 0, use_alibi_mask: bool = False, attention_scale: float | None = None, use_rope: bool | None = False, rope_rotary_dim: int = 0, rope_base: float = 10000.0, rope_position_offset: int = 0, rope_interleaved: bool = False, rope_scaling_kind: str = 'none', rope_scaling_factor: float = 1.0, rope_original_max_position_embeddings: int = 0, rope_attention_factor: float | None = None, rope_yarn_beta_fast: float | None = 32.0, rope_yarn_beta_slow: float = 1.0, rope_llama3_low_freq_factor: float = 1.0, rope_llama3_high_freq_factor: float = 4.0, rope_long_rope_short_factors: Sequence[float] = [], rope_long_rope_long_factors: Sequence[float] = [], weights_data_type: thor.DataType | None = None, compute_data_type: thor.DataType | None = thor.DataType.fp32, output_data_type: thor.DataType | None = None, weights_initializer: thor.initializers.Initializer | None = None, bias_initializer: thor.initializers.Initializer | None = None, optimizer: thor.optimizers.Optimizer | None = None, rope_in_place: bool = False, sdpa_dropout_probability: float = 0.0, sdpa_dropout_seed: int | None = None, sdpa_dropout_offset: int | None = 0, query_sequence_lengths: thor.Tensor | None = None, key_value_sequence_lengths: thor.Tensor | None = None, score_bias_input: thor.Tensor | None = None, epilogue: object | None = None, epilogue_inputs: object | None = None, rope_query_position_offset: int | None = None, rope_key_position_offset: int | None = None, rope_query_position_offsets: thor.Tensor | None = None, rope_key_position_offsets: thor.Tensor | None = None, output_dropout_probability: float | None = 0.0, output_dropout_seed: int | None = None, residual_input: object | None = None, fp8_block_scaling: object | None = None) -> None:
         """
         Public transformer attention layer built from learned Q/K/V/O projections and the
         cuDNN scaled-dot-product attention stage.
@@ -292,9 +292,22 @@ class Attention(CustomLayer):
 
         * FP16 and BF16 forward/backward are the first-class training path.  Q/K/V/O use
           one FP16 or BF16 storage dtype and attention compute/intermediate dtype is FP32.
-        * FP8 attention is not exposed by this high-level learned-projection layer.  Use
-          ``thor.layers.ScaledDotProductAttention`` for the experimental FP8 forward-only
-          low-level SDPA path.
+        * ``fp8_block_scaling`` (bool, ``thor.physical.Fp8MatmulRecipe``, or None; default
+          None) runs the four projections' GEMMs in block-scaled FP8: E4M3 by blocks of 32,
+          each with its own power-of-2 scale (compute capability 10 or later).  ``True`` runs
+          all three GEMMs of each projection: the forward Y = X W, the input gradient
+          dX = dY W^T (the recipe's ``lhs_gradient``) and the weight gradient dW = X^T dY
+          (``rhs_gradient``).  ``thor.physical.Fp8MatmulRecipe(lhs_gradient=False,
+          rhs_gradient=False)`` gives an FP8 forward with a backward in the weights' dtype.
+          Each FP8 GEMM computes in FP32 and writes the layer's FP16/BF16 dtype; a weight
+          gradient is FP32.  The input feature counts, the projection widths (heads x head
+          or value dim) and ``output_features`` must be multiples of 16; ragged inputs are
+          not supported.  In an inference-only placement each weight matrix is quantized
+          once, and again only after it changes.
+        * The scaled dot-product attention between the projections is not FP8 in this
+          layer: it runs in the FP16/BF16 dtype (cuDNN's FP8 attention has no backward).
+          Use ``thor.layers.ScaledDotProductAttention`` for the experimental FP8
+          forward-only low-level SDPA path.
 
         Supported features for FP16/BF16:
 
@@ -460,6 +473,12 @@ class Attention(CustomLayer):
     def get_compute_data_type(self) -> thor.DataType: ...
 
     def get_output_data_type(self) -> thor.DataType: ...
+
+    def get_fp8_block_scaling(self) -> thor.physical.Fp8MatmulRecipe | None:
+        """
+        Return which GEMMs of the four projections run block-scaled FP8, as a
+        ``thor.physical.Fp8MatmulRecipe``, or None when none do.
+        """
 
     def get_has_epilogue(self) -> bool: ...
 
@@ -692,8 +711,8 @@ class Convolution2d(TrainableLayer):
         purely linear.
     weights_initializer : thor.initializers.Initializer, default thor.initializers.Glorot()
         Initializer for the convolution kernel weights.
-    biases_initializer : thor.initializers.Initializer, default thor.initializers.Glorot()
-        Initializer for the bias vector.
+    biases_initializer : thor.initializers.Initializer, default thor.initializers.UniformRandom(0.0, 0.0)
+        Initializer for the bias vector. The default is zeros.
     epilogue : thor.physical.Expression or None, default None
         Optional expression applied after convolution, bias, and activation.
         Build it from ``Convolution2d.epilogue_input()`` and, when needed,
@@ -961,8 +980,8 @@ class FullyConnected(TrainableLayer):
         the activation must support standalone ragged execution.
     weights_initializer : thor.initializers.Initializer, default thor.initializers.Glorot()
         Initializer for the weight matrix.
-    biases_initializer : thor.initializers.Initializer, default thor.initializers.Glorot()
-        Initializer for the bias vector.
+    biases_initializer : thor.initializers.Initializer, default thor.initializers.UniformRandom(0.0, 0.0)
+        Initializer for the bias vector. The default is zeros.
     weights_data_type : thor.DataType or None, default None
         Storage type for the weight matrix. When omitted, uses the feature input type.
     compute_data_type : thor.DataType or None, default None
@@ -985,9 +1004,23 @@ class FullyConnected(TrainableLayer):
         Named auxiliary tensors referenced by ``FullyConnected.epilogue_aux_input()``.
         Ragged FullyConnected requires every auxiliary to be a RaggedTensor sharing the exact
         row partition of ``feature_input``.
+    fp8_block_scaling : bool, thor.physical.Fp8MatmulRecipe, or None, default None
+        Which of the layer's GEMMs run block-scaled FP8 (E4M3 by blocks of 32, each with its own
+        power-of-2 scale; compute capability 10 or later). ``True`` runs all three: the forward
+        Y = X W, the input gradient dX = dY W^T (the recipe's ``lhs_gradient``) and the weight
+        gradient dW = X^T dY (``rhs_gradient``). A recipe chooses, e.g.
+        ``thor.physical.Fp8MatmulRecipe(lhs_gradient=False, rhs_gradient=False)`` for an FP8
+        forward with a backward in the weights' dtype. None or False: no FP8 GEMMs.
+        Each FP8 GEMM computes in FP32; its output is the layer's dtype, and the weight gradient
+        of 16-bit weights is FP32. Where the layer computing ``feature_input`` is an expression
+        layer, it stores the input's FP8 copies beside it, and the input itself is not written
+        when every layer that reads it reads only those copies. In an inference-only placement the
+        weights are quantized once, and again only after they change (a load or copy of training
+        state), not every batch. Input and weights FP32, BF16 or FP16; the input's and output's
+        feature counts multiples of 16; not with ragged inputs.
     """
 
-    def __init__(self, network: thor.Network, feature_input: object, num_output_features: int, has_bias: bool = True, activation: object | None = '__thor_default_activation__', weights_initializer: thor.initializers.Initializer | None = None, biases_initializer: thor.initializers.Initializer | None = None, weights_optimizer: thor.optimizers.Optimizer | None = None, biases_optimizer: thor.optimizers.Optimizer | None = None, epilogue: object | None = None, epilogue_inputs: object | None = None, preserve_prefix_dimensions: bool | None = None, weights_constraints: object | None = None, biases_constraints: object | None = None, weights_data_type: object | None = None, compute_data_type: object | None = None, output_data_type: object | None = None, output_dropout_probability: float = 0.0, output_dropout_seed: int | None = None, residual_input: object | None = None) -> None: ...
+    def __init__(self, network: thor.Network, feature_input: object, num_output_features: int, has_bias: bool = True, activation: object | None = '__thor_default_activation__', weights_initializer: thor.initializers.Initializer | None = None, biases_initializer: thor.initializers.Initializer | None = None, weights_optimizer: thor.optimizers.Optimizer | None = None, biases_optimizer: thor.optimizers.Optimizer | None = None, epilogue: object | None = None, epilogue_inputs: object | None = None, preserve_prefix_dimensions: bool | None = None, weights_constraints: object | None = None, biases_constraints: object | None = None, weights_data_type: object | None = None, compute_data_type: object | None = None, output_data_type: object | None = None, output_dropout_probability: float = 0.0, output_dropout_seed: int | None = None, residual_input: object | None = None, fp8_block_scaling: object | None = None) -> None: ...
 
     @staticmethod
     def epilogue_input(output_dtype: object | None = None, compute_dtype: object | None = None) -> thor.physical.Expression:
@@ -1009,6 +1042,12 @@ class FullyConnected(TrainableLayer):
     def get_compute_data_type(self) -> thor.DataType: ...
 
     def get_output_data_type(self) -> thor.DataType: ...
+
+    def get_fp8_block_scaling(self) -> thor.physical.Fp8MatmulRecipe | None:
+        """
+        Return which of the layer's GEMMs run block-scaled FP8, as a
+        ``thor.physical.Fp8MatmulRecipe``, or None when none do.
+        """
 
     def get_feature_output(self) -> object:
         """

@@ -119,6 +119,8 @@ class StampedEinsum {
    public:
     void run();
     void runOn(Stream& run_stream) const;
+    // For a stage that runs this einsum inside a plan captured as a CUDA graph (StampedStage::privatizeScratchForGraphCapture).
+    void privatizeScratchForGraphCapture() const;
 
     [[nodiscard]] Tensor getOutputTensor() const { return output; }
     [[nodiscard]] const EinsumPlan& getPlan() const { return plan; }

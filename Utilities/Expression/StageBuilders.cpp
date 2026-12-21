@@ -74,6 +74,7 @@ static bool isStageLocalCseEligibleOp(ExprOp op) {
         case ExprOp::STOCHASTIC_ROUND_FP16:
         case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
         case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
+        case ExprOp::SCALE_GRADIENT:
 
         case ExprOp::NEG:
         case ExprOp::ABS:
@@ -168,6 +169,8 @@ static bool isStageLocalCseEligibleOp(ExprOp op) {
         case ExprOp::ATTENTION_BACKWARD_BIAS:
         case ExprOp::EMBEDDING_LOOKUP:
         case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::EINSUM:
+        case ExprOp::EINSUM_BACKWARD:
         case ExprOp::SEGMENTED_SCAN:
         case ExprOp::SEGMENTED_REDUCE_SUM:
         case ExprOp::SEGMENTED_REDUCE_MIN:
@@ -191,6 +194,11 @@ static bool isStageLocalCseEligibleOp(ExprOp op) {
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
+        case ExprOp::FP8_QUANTIZE_BLOCKS:
+        case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+        case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
             return false;
     }
     throwExprOpOutsideEnum(op, "isStageLocalCseEligibleOp");
@@ -419,7 +427,19 @@ void collectFusableRegionStoppingAt(const PhysicalExpression& expr,
     }
 
     auto canTraverseInternalStridedView = [&](uint32_t view_idx) -> bool {
-        if (!allow_internal_strided_view || view_idx >= expr.nodes.size() || expr.nodes[view_idx].op != ExprOp::STRIDED_VIEW) {
+        if (view_idx >= expr.nodes.size() || expr.nodes[view_idx].op != ExprOp::STRIDED_VIEW) {
+            return false;
+        }
+        // A view straight over an input stored in another dtype than its node's (an FP16 tensor read as an FP32
+        // input): as a storage alias it needs that input materialized in the node's dtype first, a stage of its own
+        // that writes a converted copy of the whole tensor (BoxIoU on FP16 boxes, zip 2333: one such stage an input).
+        // Inside the region the view is an index mapping and the read converts, as any input read does.
+        const uint32_t view_source_idx = expr.nodes[view_idx].lhs;
+        if (view_source_idx < expr.nodes.size() && expr.nodes[view_source_idx].op == ExprOp::INPUT &&
+            inputRequiresMaterialization(expr.nodes[view_source_idx])) {
+            return true;
+        }
+        if (!allow_internal_strided_view) {
             return false;
         }
 
@@ -471,10 +491,10 @@ void collectFusableRegion(const PhysicalExpression& expr, uint32_t root_idx, std
     collectFusableRegionStoppingAt(expr, root_idx, no_forced_boundaries, region_nodes);
 }
 
-// CudaKernelExpression outputs are opaque stage boundaries. Their dependencies are emitted/materialized separately
-// through cuda_kernel_input_nodes rather than lhs/rhs, so logical-transpose analysis must not descend through them.
+// CudaKernelExpression outputs and einsums are opaque stage boundaries. Their dependencies are emitted/materialized
+// separately through operand_list_nodes rather than lhs/rhs, so logical-transpose analysis must not descend through them.
 static bool descendForLogicalTranspose(const PhysicalExpression& expr, uint32_t node_idx) {
-    return expr.nodes[node_idx].op != ExprOp::CUDA_KERNEL_OUTPUT;
+    return expr.nodes[node_idx].op != ExprOp::CUDA_KERNEL_OUTPUT && !isAnyEinsumOp(expr.nodes[node_idx].op);
 }
 
 bool subgraphContainsLogicalTranspose(const PhysicalExpression& expr, uint32_t root_idx) {
@@ -750,9 +770,9 @@ PhysicalExecutionStage buildCudaKernelStage(const PhysicalExpression& expr,
 
     std::vector<uint32_t> stage_input_value_ids;
     std::vector<uint32_t> local_input_node_indices;
-    local_input_node_indices.reserve(first_output.cuda_kernel_input_nodes.size());
+    local_input_node_indices.reserve(first_output.operand_list_nodes.size());
 
-    for (uint32_t input_idx : first_output.cuda_kernel_input_nodes) {
+    for (uint32_t input_idx : first_output.operand_list_nodes) {
         if (input_idx >= expr.nodes.size()) {
             throw std::runtime_error("buildCudaKernelStage input node index out of range.");
         }
@@ -804,13 +824,13 @@ PhysicalExecutionStage buildCudaKernelStage(const PhysicalExpression& expr,
         if (old_node.op != ExprOp::CUDA_KERNEL_OUTPUT || old_node.cuda_kernel_spec_index != spec_idx) {
             throw std::runtime_error("buildCudaKernelStage requested output does not belong to the same CUDA kernel spec.");
         }
-        if (old_node.cuda_kernel_input_nodes != first_output.cuda_kernel_input_nodes) {
+        if (old_node.operand_list_nodes != first_output.operand_list_nodes) {
             throw std::runtime_error("buildCudaKernelStage requested outputs have mismatched input ABI nodes.");
         }
 
         ExprNode new_node = old_node;
         new_node.cuda_kernel_spec_index = 0;
-        new_node.cuda_kernel_input_nodes = local_input_node_indices;
+        new_node.operand_list_nodes = local_input_node_indices;
         const uint32_t local_node_idx = static_cast<uint32_t>(stage_expr.nodes.size());
         stage_expr.nodes.push_back(std::move(new_node));
         stage_outputs.push_back(CompiledStageOutput{
@@ -1694,6 +1714,36 @@ struct StageLocalInputs {
 
 }  // namespace
 
+// One route of an FP8 block store (FP8_BLOCKS_ALONG_* / FP8_BLOCK_SCALES_ALONG_*) as a stage; the planner merges a
+// quantized tensor's routes into one (mergeRouteStages). Local input: the matrix quantized (0).
+PhysicalExecutionStage buildFp8BlockStoreStage(const PhysicalExpression& expr,
+                                               uint32_t node_idx,
+                                               uint32_t output_value_id,
+                                               const std::string& output_name,
+                                               const std::unordered_map<uint32_t, uint32_t>& node_output_value_id) {
+    const ExprNode& node = expr.nodes.at(node_idx);
+    if (!isFp8BlockRouteOp(node.op)) {
+        throw std::runtime_error("buildFp8BlockStoreStage called on a node that is not an FP8 block store route.");
+    }
+    if (node.lhs >= expr.nodes.size()) {
+        throw std::runtime_error("An FP8 block store route is missing the matrix it quantizes.");
+    }
+    PhysicalExpression stage_expr;
+    std::vector<uint32_t> input_value_ids;
+    StageLocalInputs local_inputs{expr, node_output_value_id, stage_expr, input_value_ids};
+    ExprNode route = node;
+    route.lhs = local_inputs.add(node.lhs, "an FP8 block store's matrix");
+    stage_expr.nodes.push_back(std::move(route));
+    const uint32_t local_node_idx = static_cast<uint32_t>(stage_expr.nodes.size() - 1);
+    stage_expr.output_node = local_node_idx;
+    return PhysicalExecutionStage{
+        .kind = PhysicalExecutionStage::Kind::Fp8BlockStore,
+        .expr = std::move(stage_expr),
+        .input_value_ids = std::move(input_value_ids),
+        .outputs = {CompiledStageOutput{.name = output_name, .local_node_idx = local_node_idx, .value_id = output_value_id}},
+    };
+}
+
 // One DIRECT_CONVND node as a stage. Local inputs: x (0), the filter (1), and the bias when it is a tensor (2). A
 // constant bias stays a local SCALAR_FP.
 PhysicalExecutionStage buildDirectConvNdStage(const PhysicalExpression& expr,
@@ -2222,6 +2272,78 @@ PhysicalExecutionStage buildEmbeddingLookupStage(const PhysicalExpression& expr,
                                   .outputs = std::move(stage_outputs)};
 }
 
+PhysicalExecutionStage buildEinsumStage(const PhysicalExpression& expr,
+                                        uint32_t node_idx,
+                                        uint32_t output_value_id,
+                                        const std::string& output_name,
+                                        const std::unordered_map<uint32_t, uint32_t>& node_output_value_id) {
+    const ExprNode& node = expr.nodes[node_idx];
+    if (!isAnyEinsumOp(node.op)) {
+        throw std::runtime_error("buildEinsumStage called on a node that is not an einsum.");
+    }
+    if (node.operand_list_nodes.empty()) {
+        throw std::runtime_error("Einsum node has no operands.");
+    }
+
+    PhysicalExpression stage_expr;
+    std::vector<uint32_t> input_value_ids;
+    input_value_ids.reserve(node.operand_list_nodes.size());
+    std::vector<uint32_t> local_operands;
+    local_operands.reserve(node.operand_list_nodes.size());
+    for (const uint32_t parent_idx : node.operand_list_nodes) {
+        if (parent_idx >= expr.nodes.size()) {
+            throw std::runtime_error("Einsum operand node index out of range.");
+        }
+        const ExprNode& parent = expr.nodes[parent_idx];
+        uint32_t value_id = UINT32_MAX;
+        std::optional<DataType> actual_input_dtype = std::nullopt;
+        if (auto out_it = node_output_value_id.find(parent_idx); out_it != node_output_value_id.end()) {
+            value_id = out_it->second;
+            actual_input_dtype = parent.output_dtype;
+        } else if (parent.op == ExprOp::INPUT) {
+            value_id = parent.input_slot;
+            actual_input_dtype = parent.input_tensor_dtype;
+        } else if (parent.op == ExprOp::SCALAR_FP || parent.op == ExprOp::RUNTIME_SCALAR) {
+            throw std::runtime_error("An einsum operand must be a tensor, not a scalar constant or runtime scalar.");
+        } else {
+            throw std::runtime_error("Missing value id for an einsum operand.");
+        }
+        if (!actual_input_dtype.has_value() || !parent.output_dtype.has_value()) {
+            throw std::runtime_error("An einsum operand is missing resolved dtype metadata.");
+        }
+
+        // One stage input per operand occurrence: an operand passed twice is bound twice, as Einsum takes it.
+        const uint32_t local_slot = static_cast<uint32_t>(input_value_ids.size());
+        input_value_ids.push_back(value_id);
+        stage_expr.inputs.push_back(NamedInput{std::string("__arg") + std::to_string(local_slot), local_slot, NamedInput::Kind::Tensor});
+        ExprNode input_node;
+        input_node.op = ExprOp::INPUT;
+        input_node.input_slot = local_slot;
+        input_node.input_tensor_dtype = actual_input_dtype.value();
+        input_node.output_dtype = parent.output_dtype.value();
+        input_node.compute_dtype = parent.compute_dtype.value_or(parent.output_dtype.value());
+        input_node.backward_output_dtype = parent.backward_output_dtype.value_or(parent.output_dtype.value());
+        input_node.backward_compute_dtype = parent.backward_compute_dtype.value_or(input_node.compute_dtype.value());
+        local_operands.push_back(static_cast<uint32_t>(stage_expr.nodes.size()));
+        stage_expr.nodes.push_back(std::move(input_node));
+    }
+
+    ExprNode einsum = node;
+    einsum.operand_list_nodes = std::move(local_operands);
+    const uint32_t einsum_local_idx = static_cast<uint32_t>(stage_expr.nodes.size());
+    stage_expr.nodes.push_back(std::move(einsum));
+    stage_expr.output_node = einsum_local_idx;
+
+    std::vector<CompiledStageOutput> stage_outputs;
+    stage_outputs.push_back(CompiledStageOutput{.name = output_name, .local_node_idx = einsum_local_idx, .value_id = output_value_id});
+
+    return PhysicalExecutionStage{.kind = isEinsumBackwardOp(node.op) ? PhysicalExecutionStage::Kind::EinsumBackward
+                                                                      : PhysicalExecutionStage::Kind::Einsum,
+                                  .expr = std::move(stage_expr),
+                                  .input_value_ids = std::move(input_value_ids),
+                                  .outputs = std::move(stage_outputs)};
+}
+
 PhysicalExecutionStage buildTakeAlongAxisBackwardStage(const PhysicalExpression& expr,
                                                        uint32_t node_idx,
                                                        uint32_t output_value_id,
@@ -2519,6 +2641,19 @@ PhysicalExecutionStage buildMatmulStage(const PhysicalExpression& expr,
         ragged_offsets_local_slot = static_cast<uint32_t>(stage_expr.inputs.size());
         bind_parent_to_local_tensor_input(ragged_extent->offsets_node, ragged_offsets_local_slot);
     }
+    // A block-scaled FP8 MATMUL's operand scales, last (Fp8BlockLowering.h).
+    uint32_t lhs_block_scales_local = UINT32_MAX;
+    uint32_t rhs_block_scales_local = UINT32_MAX;
+    if (node.matmul_block_scales_lhs_node != UINT32_MAX || node.matmul_block_scales_rhs_node != UINT32_MAX) {
+        if (node.matmul_block_scales_lhs_node == UINT32_MAX || node.matmul_block_scales_rhs_node == UINT32_MAX ||
+            absorbed_lhs_transpose || absorbed_rhs_transpose || ragged_extent.has_value()) {
+            throw std::runtime_error("A block-scaled FP8 MATMUL reads both operands' scales, and its operands as stored.");
+        }
+        bind_parent_to_local_tensor_input(node.matmul_block_scales_lhs_node, static_cast<uint32_t>(stage_expr.inputs.size()));
+        lhs_block_scales_local = static_cast<uint32_t>(stage_expr.nodes.size() - 1);
+        bind_parent_to_local_tensor_input(node.matmul_block_scales_rhs_node, static_cast<uint32_t>(stage_expr.inputs.size()));
+        rhs_block_scales_local = static_cast<uint32_t>(stage_expr.nodes.size() - 1);
+    }
 
     ExprNode route = node;
     route.lhs = lhs_local;
@@ -2526,6 +2661,8 @@ PhysicalExecutionStage buildMatmulStage(const PhysicalExpression& expr,
     route.aux = aux_local;
     route.alpha_node = alpha_local;
     route.beta_node = beta_local;
+    route.matmul_block_scales_lhs_node = lhs_block_scales_local;
+    route.matmul_block_scales_rhs_node = rhs_block_scales_local;
     if (ragged_extent.has_value()) {
         route.ragged_runtime_offsets_input_slot = ragged_offsets_local_slot;
         route.ragged_runtime_batch_size = ragged_extent->batch_size;

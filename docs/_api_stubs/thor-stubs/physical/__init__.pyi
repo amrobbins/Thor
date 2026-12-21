@@ -1020,6 +1020,16 @@ class Expression:
     def matmul(a: Expression, b: Expression, transpose_a: bool = False, transpose_b: bool = False, output_dtype: object | None = None, compute_dtype: object | None = None) -> Expression: ...
 
     @staticmethod
+    def einsum(equation: str, *operands: Expression, compute_dtype: object | None = None, output_dtype: object | None = None) -> Expression:
+        """
+        Einsum over the operand expressions, as thor.einsum's layer computes it, but on the operands' own axes (no
+        implicit batch axis). It runs as a stage of its own, the einsum plan the Einsum layer runs, so nothing fuses across
+        it; its gradient is the layer's backward, a stage per operand. Operands are fp32, fp16 or bf16, promoted to one dtype;
+        the result is that dtype unless output_dtype is given (fp32, fp16 or bf16). compute_dtype: fp32 only.
+        compute_dtype and output_dtype are keyword-only.
+        """
+
+    @staticmethod
     def gemm(a: Expression, b: Expression, c: Expression, alpha: Expression = 1.0, beta: Expression = 1.0, transpose_a: bool = False, transpose_b: bool = False, transpose_c: bool = False, output_dtype: object | None = None, compute_dtype: object | None = None) -> Expression: ...
 
     @staticmethod
@@ -1130,6 +1140,73 @@ class Expression:
         The bounds may be scalar expressions or broadcast-compatible expressions. This
         lowers to max(x, lower_bound) followed by min(..., upper_bound), so it remains a
         normal fusable expression graph.
+        """
+
+    @overload
+    @staticmethod
+    def scale_gradient(x: Expression, scale: float) -> Expression:
+        """
+        Return x unchanged in the forward; in the backward, its gradient is the
+        incoming gradient times scale.
+
+        A scale of -1 reverses the gradient (a gradient reversal layer), 0 stops it,
+        and 1 returns x itself. scale is a finite float.
+        """
+
+    @overload
+    @staticmethod
+    def scale_gradient(x: Expression, scale: Expression) -> Expression:
+        """
+        Return x unchanged in the forward; in the backward, its gradient is the
+        incoming gradient times scale.
+
+        scale is a scalar expression (a constant, a runtime scalar or a tensor runtime
+        scalar) and gets no gradient. A scale of -1 reverses the gradient; 0 stops it.
+        """
+
+    @staticmethod
+    def quantize_fp8_blocks(x: Expression, element_dtype: object | None = None) -> Expression:
+        """
+        Return the matrix x ([rows, columns]) as FP8 by blocks of 32, each block with
+        its own power-of-2 scale (UE8M0, Blackwell's block-scaled format), for a
+        block-scaled FP8 matmul to read.
+
+        Only ``Expression.matmul`` reads it, as either operand, and both of a matmul's
+        operands are quantized alike. Which copies are stored (blocks along the rows,
+        down the columns, or both) is chosen by the planner from the matmuls that read
+        it; the scales travel with the copies. Its gradient is the incoming gradient
+        itself (straight through).
+
+        Parameters
+        ----------
+        x : thor.physical.Expression
+            An FP32, BF16 or FP16 matrix whose columns are a multiple of 16.
+        element_dtype : thor.DataType or None, default None
+            ``thor.DataType.fp8_e4m3`` (the default) or ``thor.DataType.fp8_e5m2``; a
+            matmul's two operands are not both E5M2.
+
+        Requires compute capability 10 or later to run.
+        """
+
+    @staticmethod
+    def fp8_block_matmul(a: Expression, b: Expression, transpose_a: bool = False, transpose_b: bool = False, recipe: Fp8MatmulRecipe | None = None, output_dtype: object | None = None) -> Expression:
+        """
+        ``a @ b`` with the GEMMs the recipe names in block-scaled FP8.
+
+        The forward reads a and b quantized (``Expression.quantize_fp8_blocks``, E4M3),
+        and the backward quantizes the operands of the gradient GEMMs the recipe names.
+        The other GEMMs run in the operands' own dtype.
+
+        Parameters
+        ----------
+        a, b : thor.physical.Expression
+            FP32, BF16 or FP16 matrices whose columns are a multiple of 16.
+        transpose_a, transpose_b : bool, default False
+        recipe : thor.physical.Fp8MatmulRecipe or None, default None
+            None runs all three GEMMs in FP8.
+        output_dtype : thor.DataType or None, default None
+
+        Requires compute capability 10 or later to run.
         """
 
     @staticmethod
@@ -1619,6 +1696,61 @@ class Expression:
     @overload
     @staticmethod
     def compile(expr: Outputs, device_num: int = 0) -> FusedEquation: ...
+
+class Fp8MatmulRecipe:
+    """
+    Which of a matmul's three GEMMs run block-scaled FP8: the forward ``lhs @ rhs``,
+    the lhs gradient and the rhs gradient. The others run in the operands' own dtype.
+
+    For a layer ``Y = X W``: ``forward`` is Y, ``lhs_gradient`` the input gradient
+    dX = dY W^T, ``rhs_gradient`` the weight gradient dW = X^T dY. Each FP8 GEMM
+    reads both operands quantized to E4M3 by blocks of 32, each block with its own
+    power-of-2 scale (UE8M0, Blackwell's block-scaled format; compute capability
+    10 or later), and computes in FP32.
+
+    Parameters
+    ----------
+    forward : bool, default True
+    lhs_gradient : bool, default True
+    rhs_gradient : bool, default True
+
+    ``Fp8MatmulRecipe()`` runs all three in FP8;
+    ``Fp8MatmulRecipe(lhs_gradient=False, rhs_gradient=False)`` runs the forward
+    in FP8 and the backward in the operands' dtype.
+    """
+
+    def __init__(self, forward: bool = True, lhs_gradient: bool = True, rhs_gradient: bool = True) -> None: ...
+
+    @property
+    def forward(self) -> bool:
+        """The forward GEMM, lhs x rhs (a layer's Y = X W)."""
+
+    @forward.setter
+    def forward(self, arg: bool, /) -> None: ...
+
+    @property
+    def lhs_gradient(self) -> bool:
+        """
+        The lhs gradient GEMM, upstream gradient x rhs^T (a layer's input gradient dX = dY W^T).
+        """
+
+    @lhs_gradient.setter
+    def lhs_gradient(self, arg: bool, /) -> None: ...
+
+    @property
+    def rhs_gradient(self) -> bool:
+        """
+        The rhs gradient GEMM, lhs^T x upstream gradient (a layer's weight gradient dW = X^T dY).
+        """
+
+    @rhs_gradient.setter
+    def rhs_gradient(self, arg: bool, /) -> None: ...
+
+    def __eq__(self, arg: Fp8MatmulRecipe, /) -> bool: ...
+
+    def __ne__(self, arg: Fp8MatmulRecipe, /) -> bool: ...
+
+    def __repr__(self) -> str: ...
 
 class Outputs:
     def compile(self, device_num: int = 0) -> FusedEquation: ...

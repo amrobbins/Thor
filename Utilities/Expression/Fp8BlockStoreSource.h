@@ -15,15 +15,24 @@
 // a 16- or 32-bit type where something else reads them. An FP8 GEMM under block scales writes 16 or 32 bits, never
 // FP8, so this kernel is where a GEMM's FP8 operand comes from, in the store that had to happen anyway.
 //
-// The kernel works in tiles of 32 rows by 32 columns, a warp a tile, a lane a row:
-//   - a lane loads its row's 32 elements (and operands) in packets, runs the epilogue, and holds the 32 values;
-//   - along rows, that is a block: the lane takes its amax and scale and stores 32 bytes and the scale;
-//   - along columns, the tile goes through shared memory (33 floats a row, so neither the rows' writes nor the
-//     columns' reads meet in a bank), lane j takes column j's 32 values, and stores its block the same way, a byte
-//     a row (a row's 32 bytes are the warp's one store).
-// The grid covers the rows and the columns each to the next multiple of 128, so every scale of both tensors' tiles is
-// written by exactly one lane, the padding's as the scale of no values, 0 (cuBLASLt reads the scales of K's padding).
-// Values outside the matrix are 0 in a block's amax and are not stored.
+// The kernel works in tiles of 32 rows by 32 columns, a warp a tile. A lane holds 16 bytes of z of each of several
+// rows, so that a warp's every load and store is whole rows of the tile side by side: whole 32-byte sectors, each read
+// or written once, by one instruction. With P the elements of 16 bytes of z (8 for 16 bits, 4 for FP32), 32 / P lanes
+// hold a row, a step (an instruction) covers P rows, and 32 / P steps the tile: a lane holds P columns of 32 / P rows,
+// 32 values.
+//   - A block (a row's 32 columns, or a column's 32 rows) is spread over lanes. Each lane writes the amax of its part
+//     of each block it holds to shared memory; lane L, the owner of the tile's row L and column L, puts the parts
+//     together, stores those two blocks' scales, and leaves what their values are multiplied by in shared memory;
+//     every lane reads that for its blocks and stores its bytes, P at a time. Two warp barriers, about 2 KB of shared
+//     memory a warp, no shuffles and no atomics; every shared access a bank a lane.
+//   - The grid covers the rows and the columns each to the next multiple of 128, so every scale of both tensors' tiles
+//     is written by exactly one lane, the padding's as the scale of no values, 0 (cuBLASLt reads the scales of K's
+//     padding). Values outside the matrix are 0 in a block's amax and are not stored.
+// Why this shape (an RTX 5090, zips 2326 and 2327): what a store instruction covers decides the kernel's time. A first
+// form with a lane a row (16 bytes a lane at 32 rows an instruction, each sector written half at a time, and read so)
+// took 1.4 to 2.5 times this one's time at shapes that stay in L2 with fewer instructions; and of that form's own two
+// tensors, the one whose stores were a row's 32 contiguous bytes was the faster with 40% more instructions and less
+// than half the blocks on an SM.
 //
 // Columns must be a multiple of 16: the FP8 GEMMs that read either tensor refuse another count (the columns are the
 // rows of a matrix they are handed, and cuBLASLt takes those in multiples of 16 bytes), and with it a row starts on 16

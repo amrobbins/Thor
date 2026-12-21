@@ -138,6 +138,13 @@ class PhysicalParameter {
     bool needsExpressionRecompile() const { return needExpressionRecompile; }
     void informExpressionRecompiled() { needExpressionRecompile = false; }
 
+    // Counts the writes of the values from outside the layer's own plans: initialize(), and PlacedNetwork's copies and
+    // loads of training state. A layer that keeps something derived from the values (an inference-only layer's FP8
+    // copies of its weights, quantized once) compares it to know when to derive it again. Whoever writes the storage
+    // any other way calls noteValuesChanged().
+    void noteValuesChanged() { ++valuesGeneration; }
+    [[nodiscard]] uint64_t getValuesGeneration() const { return valuesGeneration; }
+
    protected:
     const std::string name;
     std::optional<Tensor> storage;
@@ -146,6 +153,7 @@ class PhysicalParameter {
     bool inferenceOnly = false;
     bool expressionBased = false;
     bool needExpressionRecompile = false;
+    uint64_t valuesGeneration = 0;
 
     std::shared_ptr<Optimizer> optimizer;
     std::shared_ptr<Initializer> initializer;

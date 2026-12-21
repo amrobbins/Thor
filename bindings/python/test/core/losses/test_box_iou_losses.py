@@ -160,6 +160,18 @@ def test_box_iou_loss_constructs_with_box_format_eps_loss_dtype_and_shape(_, los
     assert loss.eps == pytest.approx(1.0e-5)
 
 
+@pytest.mark.parametrize("dtype", ["bf16", "fp8_e4m3", "fp8_e5m2"])
+@pytest.mark.parametrize("_, loss_cls", _LOSS_CLASSES)
+def test_box_iou_loss_constructs_with_bf16_and_fp8_boxes(dtype, _, loss_cls):
+    n = _net()
+    predictions = _tensor([3, 4], getattr(thor.DataType, dtype))
+    labels = _tensor([3, 4], getattr(thor.DataType, dtype))
+
+    # The loss defaults to fp32 for boxes whose dtype is not a loss dtype.
+    loss = loss_cls(n, predictions, labels)
+    assert isinstance(loss, loss_cls)
+
+
 @pytest.mark.parametrize("shape", ["batch", "per_output", "per_example", "raw"])
 @pytest.mark.parametrize("_, loss_cls", _LOSS_CLASSES)
 def test_box_iou_loss_reported_loss_shape_variants_construct(shape, _, loss_cls):
@@ -187,7 +199,7 @@ def test_box_iou_loss_rejects_invalid_shapes_dtype_format_eps_and_duplicate_tens
         loss_cls(n, predictions, labels, "xyxy", 0.0)
     with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
         loss_cls(n, predictions, labels, "xyxy", 1.0e-7, thor.DataType.int32)
-    with pytest.raises(ValueError, match=r"predictions must use fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"predictions must use fp32, fp16, bf16, fp8_e4m3 or fp8_e5m2 dtype"):
         loss_cls(n, _tensor([2, 4], thor.DataType.uint8), labels)
     with pytest.raises(ValueError, match=r"predictions and labels must be distinct tensors"):
         loss_cls(n, predictions, predictions)

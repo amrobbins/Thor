@@ -1418,6 +1418,61 @@ def test_python_custom_layer_tokenwise_linear_preserves_sequence_axis():
     assert any(node["reshape_dims"] == [thor.physical.INFER_DIM, 5, 7] for node in reshape_nodes)
 
 
+@pytest.mark.cuda
+def test_python_custom_layer_einsum_runs_numerically_after_save_load(tmp_path):
+    # build() projects with Expression.einsum (an einsum stage, the Einsum layer's plan) and adds a residual. The layer
+    # saves its expression with the einsum in it, and the loaded network computes the same result.
+    dtype = thor.DataType.fp32
+    batch_size, sequence, hidden = 2, 3, 4
+    weight = 0.25
+    network = thor.Network("custom-layer-einsum-residual")
+    x = thor.layers.NetworkInput(network, "input", [sequence, hidden], dtype).get_feature_output()
+
+    weights = thor.parameters.ParameterSpecification(
+        name="weights",
+        shape=[hidden, hidden],
+        dtype=dtype,
+        initializer=thor.initializers.UniformRandom(weight, weight),
+        trainable=True,
+    )
+
+    def build(context: thor.layers.CustomLayerBuildContext) -> dict[str, thor.physical.Expression]:
+        feature_input = context.input("feature_input")
+        projected = thor.physical.Expression.einsum("bsh,hk->bsk", feature_input, context.param("weights"))
+        return {"feature_output": projected + feature_input}
+
+    layer = thor.layers.CustomLayer(network=network, inputs=x, parameters=[weights], build=build)
+    thor.layers.NetworkOutput(network, "output", layer["feature_output"], dtype)
+
+    values = (np.arange(batch_size * sequence * hidden, dtype=np.float32).reshape(batch_size, sequence, hidden) % 7 - 3) * 0.25
+    expected = values.sum(axis=2, keepdims=True) * np.float32(weight) + values
+
+    placed = _place_for_custom_layer_test(network, batch_size=batch_size, inference_only=True)
+    outputs = placed.infer({"input": _cpu_tensor_from_numpy(values, dtype)})
+    np.testing.assert_allclose(np.array(outputs["output"].numpy(), copy=True), expected, rtol=0.0, atol=1.0e-5)
+
+    architecture = json.loads(network.get_architecture_json())
+    custom_layers = [layer_json for layer_json in architecture["layers"] if layer_json["layer_type"] == "custom_layer"]
+    assert len(custom_layers) == 1
+    expression = custom_layers[0]["expression"]
+    assert [node["einsum_equation"] for node in expression["nodes"] if node["einsum_equation"]] == ["bsh,hk->bsk"]
+
+    save_dir = tmp_path / "custom_layer_einsum"
+    network.save(str(save_dir), overwrite=False)
+    loaded = thor.Network("custom-layer-einsum-residual")
+    loaded.load(str(save_dir))
+    loaded_architecture = json.loads(loaded.get_architecture_json())
+    loaded_custom_layers = [
+        layer_json for layer_json in loaded_architecture["layers"] if layer_json["layer_type"] == "custom_layer"
+    ]
+    assert loaded_custom_layers[0]["expression"] == expression
+
+    loaded_placed = _place_for_custom_layer_test(loaded, batch_size=batch_size, inference_only=True)
+    loaded_outputs = loaded_placed.infer({"input": _cpu_tensor_from_numpy(values, dtype)})
+    np.testing.assert_array_equal(np.array(loaded_outputs["output"].numpy(), copy=True),
+                                  np.array(outputs["output"].numpy(), copy=True))
+
+
 def test_python_custom_layer_matmul_reshaped_before_a_residual_and_activation_runs_numerically():
     # build() reshapes a matmul's result back to [batch, sequence, features] before adding a residual, and activation=
     # appends a tanh after that. Thor compiles the expression with the reshape moved below the add and the tanh (so the

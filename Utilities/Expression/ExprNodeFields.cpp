@@ -503,8 +503,18 @@ bool exprNodeFieldOwnerTakesOp(ExprNodeFieldOwner owner, ExprOp op) {
             return op == ExprOp::TAKE_ALONG_AXIS_BACKWARD;
         case ExprNodeFieldOwner::CudaKernel:
             return op == ExprOp::CUDA_KERNEL_OUTPUT;
+        case ExprNodeFieldOwner::Einsum:
+            return isAnyEinsumOp(op);
+        case ExprNodeFieldOwner::OperandList:
+            return op == ExprOp::CUDA_KERNEL_OUTPUT || isAnyEinsumOp(op);
         case ExprNodeFieldOwner::Transpose:
             return isTransposeOp(op);
+        case ExprNodeFieldOwner::BlockScaledMatmul:
+            return op == ExprOp::MATMUL;
+        case ExprNodeFieldOwner::Fp8BlockQuantize:
+            return isFp8QuantizeBlocksOp(op) || isFp8BlockRouteOp(op);
+        case ExprNodeFieldOwner::Fp8StoredBlocks:
+            return isFp8QuantizeBlocksOp(op);
     }
     return false;
 }
@@ -535,7 +545,12 @@ const char* exprNodeFieldOwnerName(ExprNodeFieldOwner owner) {
         case ExprNodeFieldOwner::BroadcastTo: return "broadcast_to";
         case ExprNodeFieldOwner::TakeAlongAxisBackward: return "take_along_axis backward";
         case ExprNodeFieldOwner::CudaKernel: return "custom CUDA kernel";
+        case ExprNodeFieldOwner::Einsum: return "einsum";
+        case ExprNodeFieldOwner::OperandList: return "operand list";
         case ExprNodeFieldOwner::Transpose: return "transpose";
+        case ExprNodeFieldOwner::BlockScaledMatmul: return "block-scaled matmul";
+        case ExprNodeFieldOwner::Fp8BlockQuantize: return "FP8 block quantization";
+        case ExprNodeFieldOwner::Fp8StoredBlocks: return "FP8 block quantization's stored copies";
     }
     return "unknown";
 }

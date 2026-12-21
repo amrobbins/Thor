@@ -447,7 +447,10 @@ void CustomOptimizer::compile(const Tensor& weights, Stream& gradientUpdateStrea
         return;
     }
 
-    this->weightsGradient = weights.clone();
+    // In the weights' dtype, or the dtype the layer's weight-gradient kernel writes (setDenseGradientDataType).
+    this->weightsGradient = denseGradientDataType.has_value() && denseGradientDataType.value() != weights.getDataType()
+                                ? Tensor(weights.getPlacement(), TensorDescriptor(denseGradientDataType.value(), weights.getDimensions()))
+                                : weights.clone();
 
     Expression gradientInput = Expression::input("gradient", DataType::FP32, DataType::FP32);
     CustomOptimizerUpdateContext context(weights, gradientInput, "", CustomOptimizerUpdateContext::Mode::Dense, stateDataTypes());

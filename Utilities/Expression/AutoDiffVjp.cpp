@@ -436,15 +436,23 @@ void elementwiseVjp(VjpContext& ctx,
         }
 
         case ExprOp::DIV: {
-            if (node_reaches_requested_inputs.at(node.lhs)) {
-                const uint32_t rhs = builder.forwardValue(node.rhs);
-                addContributionToChild(node.lhs, builder.div(grad, rhs), node_dims);
+            // d(a / b) / da = 1 / b and d(a / b) / db = -a / b^2 = -(1 / b) (a / b): the upstream gradient over b serves
+            // both, and b's term multiplies it by the quotient itself. One division instead of two (and no b^2, which
+            // overflows and underflows long before b does); a loss with many quotients (BoxIoU's CIoU has eight)
+            // spends most of its arithmetic in divisions.
+            const bool to_lhs = node_reaches_requested_inputs.at(node.lhs);
+            const bool to_rhs = node_reaches_requested_inputs.at(node.rhs);
+            if (!to_lhs && !to_rhs) {
+                break;
             }
-            if (node_reaches_requested_inputs.at(node.rhs)) {
-                const uint32_t lhs = builder.forwardValue(node.lhs);
-                const uint32_t rhs = builder.forwardValue(node.rhs);
-                const uint32_t rhs_sq = builder.mul(rhs, rhs);
-                addContributionToChild(node.rhs, builder.neg(builder.div(builder.mul(grad, lhs), rhs_sq)), node_dims);
+            const uint32_t rhs = builder.forwardValue(node.rhs);
+            const uint32_t grad_over_rhs = builder.div(grad, rhs);
+            if (to_lhs) {
+                addContributionToChild(node.lhs, grad_over_rhs, node_dims);
+            }
+            if (to_rhs) {
+                const uint32_t quotient = builder.forwardValue(static_cast<uint32_t>(node_idx));
+                addContributionToChild(node.rhs, builder.neg(builder.mul(grad_over_rhs, quotient)), node_dims);
             }
             break;
         }
@@ -479,6 +487,16 @@ void elementwiseVjp(VjpContext& ctx,
                 const uint32_t seed = builder.forwardValue(node.rhs);
                 const uint32_t sequence = builder.forwardValue(node.aux);
                 addContributionToChild(node.lhs, builder.dropout(grad, seed, sequence, node.scalar_fp), node_dims);
+            }
+            break;
+        }
+
+        case ExprOp::SCALE_GRADIENT: {
+            // The forward is the value itself; its gradient is the incoming gradient times the scale. The scale is a
+            // Control operand: it gets no gradient.
+            if (node_reaches_requested_inputs.at(node.lhs)) {
+                const uint32_t scale = builder.forwardValue(node.rhs);
+                addContributionToChild(node.lhs, builder.mul(grad, scale), node_dims);
             }
             break;
         }
@@ -520,12 +538,14 @@ void elementwiseVjp(VjpContext& ctx,
         case ExprOp::STOCHASTIC_ROUND_BF16:
         case ExprOp::STOCHASTIC_ROUND_FP16:
         case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
-        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2: {
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
+        case ExprOp::FP8_QUANTIZE_BLOCKS: {
             if (node_reaches_requested_inputs.at(node.lhs)) {
                 // Type conversion is straight through: the incoming gradient is converted back
                 // into the source tensor dtype.  The TypeConverter layer is this CAST, so
                 // graph-level type conversion uses the normal Expression/autodiff engine.
-                // A stochastic round is a conversion too (its seed, rhs, is not differentiable).
+                // A stochastic round is a conversion too (its seed, rhs, is not differentiable), and so is a block
+                // quantization (the straight-through estimator every FP8 training recipe uses).
                 const ExprNode& lhs_node = forward_expr.nodes.at(node.lhs);
                 const std::optional<DataType> source_dtype = preferredGradValueDType(lhs_node);
                 if (!source_dtype.has_value()) {
@@ -1556,7 +1576,17 @@ void matmulConvolutionVjp(VjpContext& ctx,
         // FP32 during stamping, so the low-precision matrix-operand boundary is always established here. The helper
         // elides the conversion only when the producer is known to be materially in that dtype; this one result is
         // shared by dL/dlhs and dL/drhs.
-        const std::optional<DataType> low_precision_operand_dtype = matmulLowPrecisionOperandDType(forward_expr, node);
+        // A block-quantized operand (quantizeFp8Blocks) is read by the backward GEMMs as the matrix it quantized: the
+        // forward's FP8 copies are the forward GEMM's, and a backward GEMM that is to run FP8 quantizes its own operands
+        // (the layer's per-GEMM setting). The gradient still reaches the quantization, which passes it straight through.
+        const auto unquantized = [&](uint32_t operand) {
+            const ExprNode& source = forward_expr.nodes.at(operand);
+            return isFp8QuantizeBlocksOp(source.op) ? source.lhs : operand;
+        };
+        ExprNode read = node;
+        read.lhs = unquantized(node.lhs);
+        read.rhs = unquantized(node.rhs);
+        const std::optional<DataType> low_precision_operand_dtype = matmulLowPrecisionOperandDType(forward_expr, read);
         const uint32_t matrix_grad_like_output =
             low_precision_operand_dtype.has_value()
                 ? builder.materializeMatmulOperandCast(grad_like_output, low_precision_operand_dtype.value())
@@ -1569,8 +1599,8 @@ void matmulConvolutionVjp(VjpContext& ctx,
         };
         const std::vector<uint64_t> lhs_dims = has_forward_dims ? forward_node_dims.at(node.lhs) : std::vector<uint64_t>{};
         const std::vector<uint64_t> rhs_dims = has_forward_dims ? forward_node_dims.at(node.rhs) : std::vector<uint64_t>{};
-        const auto lhs_grad_dtype = preferredGradValueDType(forward_expr.nodes.at(node.lhs));
-        const auto rhs_grad_dtype = preferredGradValueDType(forward_expr.nodes.at(node.rhs));
+        const auto lhs_grad_dtype = preferredGradValueDType(forward_expr.nodes.at(read.lhs));
+        const auto rhs_grad_dtype = preferredGradValueDType(forward_expr.nodes.at(read.rhs));
 
         // A packed-row MATMUL's A behind its ragged extent marker: dA's rows and the A that dB reads keep the marker.
         const bool packed_rows = node.matmul_packed_row_binding == MatmulPackedRowBinding::RowsA && node.matmul_packed_row_capacity != 0;
@@ -1618,23 +1648,41 @@ void matmulConvolutionVjp(VjpContext& ctx,
             return elements;
         };
 
+        // A gradient GEMM the matmul's FP8 recipe names (Expression::fp8BlockMatmul) reads both its operands quantized:
+        // the planner stores each by the blocks its K runs along, as for the forward, and the GEMM computes in FP32.
+        if ((node.matmul_fp8_lhs_gradient || node.matmul_fp8_rhs_gradient) && packed_rows) {
+            throw std::runtime_error("A packed-row matmul's gradient GEMMs do not run block-scaled FP8.");
+        }
+        // An operand the forward read quantized with stored copies (StoredFp8Blocks) is quantized as the forward's: a
+        // gradient GEMM reading it along a stored axis reads the stored copy.
+        const auto fp8 = [&](bool quantized, uint32_t value, uint32_t forward_operand = UINT32_MAX) {
+            if (!quantized) {
+                return value;
+            }
+            if (forward_operand != UINT32_MAX && isFp8QuantizeBlocksOp(forward_expr.nodes.at(forward_operand).op)) {
+                return builder.quantizeFp8BlocksLike(value, forward_expr.nodes.at(forward_operand));
+            }
+            return builder.quantizeFp8Blocks(value);
+        };
+
         if (need_lhs) {
-            const uint32_t rhs = asMatrixOperand(builder.forwardValue(node.rhs));
-            uint32_t row_grad_operand = matrix_grad_like_output;
+            const uint32_t rhs = fp8(node.matmul_fp8_lhs_gradient, asMatrixOperand(builder.forwardValue(read.rhs)), node.rhs);
+            uint32_t row_grad_operand = fp8(node.matmul_fp8_lhs_gradient, matrix_grad_like_output);
             if (packed_rows && lhs_ragged_marker != nullptr) {
                 row_grad_operand =
                     wrap_with_marker(row_grad_operand, *lhs_ragged_marker, trailing_elements_per_packed_row(node_dims, *lhs_ragged_marker));
             }
             // dA = g op(B)^T in A's layout (transposed back when A is used transposed).
+            const std::optional<DataType> compute = node.matmul_fp8_lhs_gradient ? std::optional<DataType>(DataType::FP32) : node.compute_dtype;
             uint32_t lhs_grad = UINT32_MAX;
             if (!node.transpose_lhs && !node.transpose_rhs) {
-                lhs_grad = builder.matmul(row_grad_operand, rhs, false, true, lhs_grad_dtype, node.compute_dtype);
+                lhs_grad = builder.matmul(row_grad_operand, rhs, false, true, lhs_grad_dtype, compute);
             } else if (!node.transpose_lhs && node.transpose_rhs) {
-                lhs_grad = builder.matmul(row_grad_operand, rhs, false, false, lhs_grad_dtype, node.compute_dtype);
+                lhs_grad = builder.matmul(row_grad_operand, rhs, false, false, lhs_grad_dtype, compute);
             } else if (node.transpose_lhs && !node.transpose_rhs) {
-                lhs_grad = builder.matmul(rhs, row_grad_operand, false, true, lhs_grad_dtype, node.compute_dtype);
+                lhs_grad = builder.matmul(rhs, row_grad_operand, false, true, lhs_grad_dtype, compute);
             } else {
-                lhs_grad = builder.matmul(rhs, row_grad_operand, true, true, lhs_grad_dtype, node.compute_dtype);
+                lhs_grad = builder.matmul(rhs, row_grad_operand, true, true, lhs_grad_dtype, compute);
             }
             if (packed_rows) {
                 builder.setPackedRowMatmul(lhs_grad, MatmulPackedRowBinding::RowsA, node.matmul_packed_row_capacity, node.matmul_column_groups);
@@ -1652,17 +1700,20 @@ void matmulConvolutionVjp(VjpContext& ctx,
                     ? wrap_with_marker(asMatrixOperand(builder.forwardValue(lhs_ragged_marker->lhs)),
                                        *lhs_ragged_marker,
                                        lhs_ragged_marker->ragged_runtime_elements_per_value)
-                    : asMatrixOperand(builder.forwardValue(node.lhs));
+                    : asMatrixOperand(builder.forwardValue(read.lhs));
+            const uint32_t lhs_operand = fp8(node.matmul_fp8_rhs_gradient, lhs, lhs_ragged_marker != nullptr ? UINT32_MAX : node.lhs);
+            const uint32_t grad_operand = fp8(node.matmul_fp8_rhs_gradient, matrix_grad_like_output);
+            const std::optional<DataType> compute = node.matmul_fp8_rhs_gradient ? std::optional<DataType>(DataType::FP32) : node.compute_dtype;
             // dB = op(A)^T g in B's layout.
             uint32_t rhs_grad = UINT32_MAX;
             if (!node.transpose_lhs && !node.transpose_rhs) {
-                rhs_grad = builder.matmul(lhs, matrix_grad_like_output, true, false, rhs_grad_dtype, node.compute_dtype);
+                rhs_grad = builder.matmul(lhs_operand, grad_operand, true, false, rhs_grad_dtype, compute);
             } else if (!node.transpose_lhs && node.transpose_rhs) {
-                rhs_grad = builder.matmul(matrix_grad_like_output, lhs, true, false, rhs_grad_dtype, node.compute_dtype);
+                rhs_grad = builder.matmul(grad_operand, lhs_operand, true, false, rhs_grad_dtype, compute);
             } else if (node.transpose_lhs && !node.transpose_rhs) {
-                rhs_grad = builder.matmul(lhs, matrix_grad_like_output, false, false, rhs_grad_dtype, node.compute_dtype);
+                rhs_grad = builder.matmul(lhs_operand, grad_operand, false, false, rhs_grad_dtype, compute);
             } else {
-                rhs_grad = builder.matmul(matrix_grad_like_output, lhs, true, true, rhs_grad_dtype, node.compute_dtype);
+                rhs_grad = builder.matmul(grad_operand, lhs_operand, true, true, rhs_grad_dtype, compute);
             }
             if (packed_rows) {
                 builder.setPackedRowMatmul(
@@ -2446,6 +2497,45 @@ void segmentedVjp(VjpContext& ctx,
     }
 }
 
+void einsumVjp(VjpContext& ctx,
+               int64_t node_idx,
+               const ExprNode& node,
+               uint32_t grad,
+               const std::vector<uint64_t>& node_dims) {
+    (void)node_dims;
+    switch (node.op) {
+        case ExprOp::EINSUM: {
+            if (!ctx.node_reaches_requested_inputs.at(static_cast<size_t>(node_idx))) {
+                break;
+            }
+            // The backward reads every forward operand (the others to contract, its own for its dims), never the
+            // forward's result.
+            std::vector<uint32_t> operands;
+            operands.reserve(node.operand_list_nodes.size());
+            for (const uint32_t operand : node.operand_list_nodes) {
+                operands.push_back(ctx.builder.forwardValue(operand));
+            }
+            for (uint32_t i = 0; i < node.operand_list_nodes.size(); ++i) {
+                const uint32_t child = node.operand_list_nodes[i];
+                if (!ctx.node_reaches_requested_inputs.at(child)) {
+                    continue;
+                }
+                const ExprNode& child_node = ctx.forward_expr.nodes.at(child);
+                const uint32_t operand_grad =
+                    ctx.builder.einsumBackward(node, i, grad, operands, preferredGradValueDType(child_node));
+                const std::vector<uint64_t> child_dims =
+                    ctx.has_forward_dims ? ctx.forward_node_dims.at(child) : std::vector<uint64_t>{};
+                ctx.addContributionToChild(child, operand_grad, child_dims);
+            }
+            break;
+        }
+        case ExprOp::EINSUM_BACKWARD:
+            throw std::runtime_error("The gradient of an einsum's gradient (a second-order einsum gradient) is not supported.");
+        default:
+            throw std::logic_error("einsumVjp received an op outside the einsum family.");
+    }
+}
+
 void cudaKernelVjp(VjpContext& ctx,
                    int64_t node_idx,
                    const ExprNode& node,
@@ -2468,7 +2558,7 @@ void cudaKernelVjp(VjpContext& ctx,
             }
             const CudaKernelExpression& forward_kernel = *forward_expr.cuda_kernel_expressions[node.cuda_kernel_spec_index];
             if (node.cuda_kernel_output_index >= forward_kernel.outputs().size() ||
-                node.cuda_kernel_input_nodes.size() != forward_kernel.inputs().size()) {
+                node.operand_list_nodes.size() != forward_kernel.inputs().size()) {
                 throw std::runtime_error("CudaKernelExpression autodiff node has invalid ABI metadata.");
             }
             const std::string& forward_output_name = forward_kernel.outputs()[node.cuda_kernel_output_index].name;
@@ -2518,7 +2608,7 @@ void cudaKernelVjp(VjpContext& ctx,
                     if (forward_input_it == forward_input_index_by_name.end()) {
                         continue;
                     }
-                    const uint32_t forward_input_node = node.cuda_kernel_input_nodes[forward_input_it->second];
+                    const uint32_t forward_input_node = node.operand_list_nodes[forward_input_it->second];
                     if (forward_input_node >= forward_expr.nodes.size()) {
                         throw std::runtime_error(
                             "CudaKernelExpression ragged backward offsets candidate is out of range.");
@@ -2559,7 +2649,7 @@ void cudaKernelVjp(VjpContext& ctx,
                     throw std::runtime_error("CudaKernelExpression backward kernel contains an input that does not bind to a forward "
                                              "kernel input: " + backward_input.name);
                 }
-                const uint32_t forward_input_node = node.cuda_kernel_input_nodes[forward_input_it->second];
+                const uint32_t forward_input_node = node.operand_list_nodes[forward_input_it->second];
                 backward_input_nodes.emplace(backward_input.name, builder.forwardValue(forward_input_node));
                 if (has_forward_dims) {
                     backward_input_shapes.emplace(backward_input.name, forward_node_dims.at(forward_input_node));
@@ -2582,7 +2672,7 @@ void cudaKernelVjp(VjpContext& ctx,
                     throw std::runtime_error("CudaKernelExpression backward gradient mapping references unknown forward input: " +
                                              forward_input_name);
                 }
-                const uint32_t forward_input_node = node.cuda_kernel_input_nodes[forward_input_it->second];
+                const uint32_t forward_input_node = node.operand_list_nodes[forward_input_it->second];
                 if (!node_reaches_requested_inputs.at(forward_input_node)) {
                     continue;
                 }

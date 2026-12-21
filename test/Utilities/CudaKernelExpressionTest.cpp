@@ -986,11 +986,11 @@ void validation_scale_kernel(const float* x, float* y, int64_t n) {
     EXPECT_THROW((void)ExpressionDefinition::deserialize(badOutputIndex), std::runtime_error);
 
     nlohmann::json badInputCount = payload;
-    badInputCount["nodes"][cudaNodeIndex]["cuda_kernel_input_nodes"] = nlohmann::json::array();
+    badInputCount["nodes"][cudaNodeIndex]["operand_list_nodes"] = nlohmann::json::array();
     EXPECT_THROW((void)ExpressionDefinition::deserialize(badInputCount), std::runtime_error);
 
     nlohmann::json badInputKind = payload;
-    const uint32_t kernelInputNode = payload["nodes"][cudaNodeIndex]["cuda_kernel_input_nodes"].at(0).get<uint32_t>();
+    const uint32_t kernelInputNode = payload["nodes"][cudaNodeIndex]["operand_list_nodes"].at(0).get<uint32_t>();
     badInputKind["nodes"][kernelInputNode]["op"] = "runtime_scalar";
     EXPECT_THROW((void)ExpressionDefinition::deserialize(badInputKind), std::runtime_error);
 

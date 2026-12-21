@@ -12,7 +12,7 @@ namespace Thor {
 namespace {
 
 void validateBoxDType(const char* tensorName, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!BoxIouLoss::isSupportedBoxDataType(dtype)) {
         throw runtime_error(string("Unsupported BoxIouLoss ") + tensorName + " dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }

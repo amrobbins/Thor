@@ -1552,6 +1552,10 @@ TEST(Convolution1dApi, TheStampedPlansAreTheOnesTheLayerRuns) {
                                   .groups(channels)
                                   .causalPadding()
                                   .hasBias(true)
+                                  // Biases away from zero: the tiny learning rate below leaves a parameter as it is
+                                  // only where the step is under half its ulp, and a zero bias has no such ulp (a
+                                  // zero default bias moved to about 1e-21, and the replay differed by that).
+                                  .biasInitializer(Api::Glorot::Builder().build())
                                   .build();
     ASSERT_TRUE(conv.usesDirectKernel());
     Api::GradientRivet outputRivet = Api::GradientRivet::Builder().network(network).tensor(conv.getFeatureOutput().value()).build();
@@ -1561,7 +1565,8 @@ TEST(Convolution1dApi, TheStampedPlansAreTheOnesTheLayerRuns) {
                                     .inputTensor(outputRivet.getFeatureOutput().value())
                                     .dataType(DataType::FP32)
                                     .build();
-    // A learning rate that leaves the weights as they are, so the backward can be replayed after the layer's.
+    // A learning rate that leaves the weights and biases as they are (none of them is zero), so the backward can be
+    // replayed after the layer's.
     (void)Api::Sgd::Builder().network(network).initialLearningRate(1e-20f).decay(0.0f).momentum(0.0f).build();
 
     std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, false);
@@ -2475,5 +2480,12 @@ TEST(Convolution1dApi, EveryEngineInitializesItsFilterWithAConvolutionsFans) {
         EXPECT_LE(largest, limit * (1.0f + 1e-5f)) << "fan_in " << fanIn << " fan_out " << fanOut;
         // At least 192 values, uniform up to the limit: the largest is within 10% of it (but for a chance under 1e-8).
         EXPECT_GE(largest, 0.9f * limit) << "fan_in " << fanIn << " fan_out " << fanOut;
+
+        // The biases, given no initializer, start at zero.
+        ASSERT_TRUE(trainable->getParameter("biases")->getStorage().has_value());
+        const vector<float> biases = readCpuFp32(copyToCpu(trainable->getParameter("biases")->getStorage().value(), stream));
+        ASSERT_EQ(biases.size(), c.outputs);
+        for (float b : biases)
+            EXPECT_EQ(b, 0.0f);
     }
 }

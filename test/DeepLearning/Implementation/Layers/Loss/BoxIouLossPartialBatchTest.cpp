@@ -1,7 +1,8 @@
 #include "test/DeepLearning/Implementation/Layers/LayerTestHelper.h"
 #include "test/DeepLearning/Implementation/Layers/NoOpLayer.h"
 
-#include "DeepLearning/Implementation/Layers/Loss/BoxIouLoss.h"
+#include "DeepLearning/Implementation/Layers/Loss/BoxIouLossExpression.h"
+#include "DeepLearning/Implementation/Layers/Loss/CustomLoss.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkOutput.h"
 
@@ -31,8 +32,8 @@ vector<float> download(const Tensor& gpu) {
 
 }  // namespace
 
-// The kernel writes a partial batch's inactive boxes as zero loss and zero gradient itself (no separate zeroing
-// launch); the valid boxes come out exactly as in a full batch of the same data and pass type.
+// A partial batch's inactive boxes come out as zero loss and zero gradient (the CustomLoss the IoU losses stamp, and the
+// Loss tail zeroing); the valid boxes come out exactly as in a full batch of the same data and pass type.
 TEST(BoxIouLossPartialBatch, InactiveBoxesAreZeroAndValidBoxesMatchAFullBatch) {
     const TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
     const TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
@@ -58,11 +59,13 @@ TEST(BoxIouLossPartialBatch, InactiveBoxesAreZeroAndValidBoxesMatchAFullBatch) {
         }
     }
 
-    for (BoxIouLoss::Kind kind : {BoxIouLoss::Kind::IOU, BoxIouLoss::Kind::GIOU, BoxIouLoss::Kind::DIOU, BoxIouLoss::Kind::CIOU}) {
+    for (BoxIouExpressionKind kind :
+         {BoxIouExpressionKind::IOU, BoxIouExpressionKind::GIOU, BoxIouExpressionKind::DIOU, BoxIouExpressionKind::CIOU}) {
         auto predictionsInput = make_shared<NetworkInput>(predictionsCpu.clone(gpuPlacement));
         auto noOpLayer = make_shared<NoOpLayer>();
         auto labelsInput = make_shared<NetworkInput>(labelsCpu.clone(gpuPlacement));
-        auto loss = make_shared<BoxIouLoss>(kind, DataType::FP32);
+        // What the API IoU losses stamp.
+        auto loss = make_shared<CustomLoss>(boxIouLossExpression(kind, 1.0e-7f), std::nullopt);
         auto lossOutput = make_shared<NetworkOutput>(gpuPlacement);
         vector<shared_ptr<Layer>> layers = {predictionsInput, noOpLayer, labelsInput, loss, lossOutput};
         LayerTestHelper::connectTwoLayers(predictionsInput, noOpLayer);
@@ -84,7 +87,7 @@ TEST(BoxIouLossPartialBatch, InactiveBoxesAreZeroAndValidBoxesMatchAFullBatch) {
             Stream::deviceSynchronize(0);
         };
 
-        // Full-batch references, one per pass type: without a gradient the kernel evaluates the loss on its scalar path,
+        // Full-batch references, one per pass type: without a gradient the loss runs as a plan of its own,
         // which can differ from the training path's loss in the last bit.
         runBatch(/*validationPass=*/false, batch);
         const vector<float> fullTrainingLoss = download(rawLoss);

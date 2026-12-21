@@ -1,5 +1,7 @@
 #include "Utilities/Expression/ExprShapeRules.h"
 
+#include "Utilities/Common/Rounding.h"
+
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -15,6 +17,7 @@
 #include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Expression/SqueezeAxes.h"
 #include "Utilities/Expression/StampedEquation.h"
+#include "Utilities/TensorOperations/Einsum/EinsumShape.h"
 
 namespace ThorImplementation {
 
@@ -645,6 +648,50 @@ std::vector<uint64_t> inferNodeOutputDims(const PhysicalExpression& expr,
         case ExprOp::DROPOUT:
             // The seed and the sequence are scalars: the value's dimensions.
             return node_dims[node.lhs];
+        case ExprOp::FP8_QUANTIZE_BLOCKS:
+        case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+        case ExprOp::FP8_BLOCKS_ALONG_COLUMNS: {
+            // The matrix itself, stored as FP8: its dimensions.
+            const std::vector<uint64_t>& matrix = node_dims[node.lhs];
+            if (matrix.size() != 2) {
+                throw std::runtime_error("quantizeFp8Blocks takes a matrix ([rows, columns]); this value has rank " +
+                                         std::to_string(matrix.size()) + ".");
+            }
+            // A quantization's stored copies (StoredFp8Blocks) are of this matrix: its dimensions, and the scales one byte
+            // a block in cuBLASLt's tiles.
+            const auto require_stored = [&](uint32_t values, uint32_t scales, bool along_rows) {
+                if (values == UINT32_MAX) return;
+                const std::vector<uint64_t> expected_scales{
+                    static_cast<uint64_t>(thor::rounding::ue8m0ScaleBytes(along_rows ? matrix[0] : matrix[1], along_rows ? matrix[1] : matrix[0]))};
+                if (node_dims[values] != matrix || numelFromDims(node_dims[scales]) != expected_scales[0]) {
+                    throw std::runtime_error(std::string("A stored FP8 copy ") + (along_rows ? "along rows" : "down columns") +
+                                             " is not of its quantization's matrix: the copy has the matrix's dimensions and " +
+                                             std::to_string(expected_scales[0]) + " scale bytes.");
+                }
+            };
+            if (node.op == ExprOp::FP8_QUANTIZE_BLOCKS) {
+                require_stored(node.fp8_stored_rows_node, node.fp8_stored_rows_scales_node, true);
+                require_stored(node.fp8_stored_columns_node, node.fp8_stored_columns_scales_node, false);
+            }
+            return matrix;
+        }
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS: {
+            // One byte a block, in cuBLASLt's tiles (padding included): along rows a row is an outer index and the
+            // columns are K; down the columns the reverse.
+            const std::vector<uint64_t>& matrix = node_dims[node.lhs];
+            if (matrix.size() != 2) {
+                throw std::runtime_error("FP8 block scales are of a matrix ([rows, columns]).");
+            }
+            const bool along_rows = node.op == ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS;
+            return {static_cast<uint64_t>(thor::rounding::ue8m0ScaleBytes(along_rows ? matrix[0] : matrix[1], along_rows ? matrix[1] : matrix[0]))};
+        }
+        case ExprOp::SCALE_GRADIENT:
+            // The scale is a scalar: the value's dimensions.
+            if (!node_dims[node.rhs].empty() && numelFromDims(node_dims[node.rhs]) != 1) {
+                throw std::runtime_error("scaleGradient's scale must be a scalar.");
+            }
+            return node_dims[node.lhs];
         case ExprOp::WHERE: {
             std::vector<std::vector<uint64_t>> non_scalar_inputs;
             if (!node_dims[node.lhs].empty()) {
@@ -859,14 +906,14 @@ std::vector<uint64_t> inferNodeOutputDims(const PhysicalExpression& expr,
                 throw std::runtime_error("CUDA kernel shape inference found a null kernel definition.");
             }
             const auto& input_specs = kernel->inputs();
-            if (input_specs.size() != node.cuda_kernel_input_nodes.size()) {
+            if (input_specs.size() != node.operand_list_nodes.size()) {
                 throw std::runtime_error("CUDA kernel shape inference found an input binding count mismatch.");
             }
 
             std::unordered_map<std::string, std::vector<uint64_t>> input_shapes;
             input_shapes.reserve(input_specs.size());
             for (size_t input_idx = 0; input_idx < input_specs.size(); ++input_idx) {
-                const uint32_t input_node_idx = node.cuda_kernel_input_nodes[input_idx];
+                const uint32_t input_node_idx = node.operand_list_nodes[input_idx];
                 if (input_node_idx >= node_dims.size() || input_node_idx >= node_idx) {
                     throw std::runtime_error(
                         "CUDA kernel shape inference found an invalid or forward input node reference.");
@@ -879,6 +926,28 @@ std::vector<uint64_t> inferNodeOutputDims(const PhysicalExpression& expr,
                 throw std::runtime_error("CUDA kernel shape inference found an invalid output index.");
             }
             return output_shapes[node.cuda_kernel_output_index];
+        }
+        case ExprOp::EINSUM: {
+            std::vector<std::vector<uint64_t>> operand_dims;
+            operand_dims.reserve(node.operand_list_nodes.size());
+            for (uint32_t operand : node.operand_list_nodes) {
+                if (operand >= node_dims.size() || operand >= node_idx) {
+                    throw std::runtime_error("Einsum shape inference found an invalid or forward operand reference.");
+                }
+                operand_dims.push_back(node_dims[operand]);
+            }
+            return einsumOutputDimensions(node.einsum_equation, operand_dims);
+        }
+        case ExprOp::EINSUM_BACKWARD: {
+            // An operand's gradient has the operand's dims: operand_list_nodes is dOutput, then the forward operands.
+            if (node.operand_list_nodes.size() < 2 || node.einsum_operand_index >= node.operand_list_nodes.size() - 1) {
+                throw std::runtime_error("Einsum backward shape inference found a malformed node.");
+            }
+            const uint32_t operand = node.operand_list_nodes[node.einsum_operand_index + 1];
+            if (operand >= node_dims.size() || operand >= node_idx) {
+                throw std::runtime_error("Einsum backward shape inference found an invalid or forward operand reference.");
+            }
+            return node_dims[operand];
         }
         case ExprOp::INPUT:
         case ExprOp::RUNTIME_SCALAR:

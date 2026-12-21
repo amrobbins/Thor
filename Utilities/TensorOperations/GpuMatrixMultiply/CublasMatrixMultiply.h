@@ -61,6 +61,8 @@ class CublasMatrixMultiply {
         DataType C;
         DataType D;
         DataType compute;
+        // How FP8 A and B are scaled (CublasFp8Scaling): part of what selects a kernel, as the dtypes are.
+        CublasFp8Scaling fp8Scaling = CublasFp8Scaling::Tensorwide;
 
         MatmulDataTypes(DataType A, DataType B, DataType C, DataType D)
             : A(A), B(B), C(C), D(D), compute(defaultComputeDataType(A, B, C, D)) {}
@@ -76,6 +78,14 @@ class CublasMatrixMultiply {
 
         static MatmulDataTypes same(DataType dataType) {
             return MatmulDataTypes{dataType, dataType, dataType, dataType, defaultComputeDataType(dataType, dataType, dataType, dataType)};
+        }
+
+        // FP8 A and B under 32-element UE8M0 block scales into C and D of one 16- or 32-bit type: the launch passes
+        // Fp8MatmulScales::blocks with A's and B's scales.
+        static MatmulDataTypes fp8BlockScaled(DataType A, DataType B, DataType CD) {
+            MatmulDataTypes dataTypes{A, B, CD, CD, DataType::FP32};
+            dataTypes.fp8Scaling = CublasFp8Scaling::Blocks32Ue8m0;
+            return dataTypes;
         }
 
         // bool operator==(const MatmulDataTypes &other) const = default;

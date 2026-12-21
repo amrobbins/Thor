@@ -1,4 +1,7 @@
 #include "Utilities/TensorOperations/Einsum/Einsum.h"
+#include "Utilities/TensorOperations/Einsum/EinsumLowering.h"
+#include "Utilities/TensorOperations/Einsum/EinsumParser.h"
+#include "Utilities/TensorOperations/Einsum/EinsumShape.h"
 
 #include "Utilities/Expression/BatchedMatmulPlan.h"
 #include "Utilities/Expression/Expression.h"
@@ -183,12 +186,13 @@ struct LogicalEinsumOperand {
 };
 
 [[nodiscard]] LogicalEinsumOperand logicalInputOperand(size_t operand_index,
+                                                       const Expression& operand,
                                                        const std::vector<uint64_t>& input_dimensions,
                                                        const EinsumPlan& plan) {
     const EinsumOperandPlan& operand_plan = plan.operands.at(operand_index);
     const ResolvedEinsumOperand& resolved_operand = plan.equation.inputs.at(operand_index);
 
-    LogicalEinsumOperand result{Expression::input("einsum_input_" + std::to_string(operand_index)),
+    LogicalEinsumOperand result{operand,
                                 operand_plan.diagonalized_labels,
                                 operand_plan.diagonalized_dimensions,
                                 diagonalizedStrides(resolved_operand, input_dimensions, operand_plan),
@@ -408,15 +412,16 @@ void markLogicalSingletonLabelsElided(LogicalEinsumOperand& operand,
 }
 
 [[nodiscard]] Expression alignedOperandExpression(size_t operand_index,
-                                                  const Tensor& input,
+                                                  const Expression& operand,
+                                                  const std::vector<uint64_t>& input_dimensions,
                                                   const EinsumPlan& plan) {
-    Expression expression = Expression::input("einsum_input_" + std::to_string(operand_index));
+    Expression expression = operand;
     const EinsumOperandPlan& operand_plan = plan.operands.at(operand_index);
     const ResolvedEinsumOperand& resolved_operand = plan.equation.inputs.at(operand_index);
 
     if (operand_plan.requiresDiagonalExtraction() || operand_plan.requiresPermutation()) {
         const std::vector<uint64_t> logical_strides =
-            diagonalizedStrides(resolved_operand, input.getDimensions(), operand_plan);
+            diagonalizedStrides(resolved_operand, input_dimensions, operand_plan);
         std::vector<uint64_t> view_dimensions;
         std::vector<uint64_t> view_strides;
         view_dimensions.reserve(operand_plan.permutation.size());
@@ -1464,6 +1469,7 @@ struct LoweredContractionTree {
 
 [[nodiscard]] std::optional<LoweredContractionTree> lowerContractionTree(
     const EinsumPlan& plan,
+    const std::vector<Expression>& operands,
     const std::vector<std::vector<uint64_t>>& input_dimensions,
     const std::vector<EinsumExactContractionStep>& steps,
     const EinsumLogicalOperandPlan& expected_result,
@@ -1485,7 +1491,7 @@ struct LoweredContractionTree {
     values.reserve(operand_count * 2);
     for (size_t operand_index = 0; operand_index < operand_count; ++operand_index) {
         values.emplace(uint64_t{1} << operand_index,
-                       logicalInputOperand(operand_index, input_dimensions[operand_index], plan));
+                       logicalInputOperand(operand_index, operands[operand_index], input_dimensions[operand_index], plan));
     }
 
     bool uses_strided_batched_gemm = false;
@@ -1538,12 +1544,13 @@ struct LoweredContractionTree {
 }
 
 [[nodiscard]] Expression genericExpression(const EinsumPlan& plan,
-                                            const std::vector<Tensor>& inputs,
+                                            const std::vector<Expression>& operands,
+                                            const std::vector<std::vector<uint64_t>>& input_dimensions,
                                             DataType output_dtype) {
     std::vector<Expression> aligned_operands;
-    aligned_operands.reserve(inputs.size());
-    for (size_t i = 0; i < inputs.size(); ++i) {
-        aligned_operands.push_back(alignedOperandExpression(i, inputs[i], plan));
+    aligned_operands.reserve(operands.size());
+    for (size_t i = 0; i < operands.size(); ++i) {
+        aligned_operands.push_back(alignedOperandExpression(i, operands[i], input_dimensions[i], plan));
     }
 
     Expression combined = aligned_operands.front();
@@ -1596,65 +1603,14 @@ struct LoweredContractionTree {
         requireOutput(preallocated_output.value(), inputs, output_dimensions, output_dtype);
     }
 
-    EinsumExecutionPath execution_path = EinsumExecutionPath::GENERIC;
-    EinsumGenericExecutionReason generic_execution_reason = EinsumGenericExecutionReason::NONE;
-    bool uses_strided_batched_gemm = false;
-    Expression result = [&]() -> Expression {
-        if (force_generic_reference) {
-            generic_execution_reason = EinsumGenericExecutionReason::EXPLICIT_REFERENCE;
-            return genericExpression(plan, inputs, output_dtype);
-        }
-
-        bool selected_multi_operand_tree = false;
-        if (plan.exact_contraction.has_value()) {
-            selected_multi_operand_tree = true;
-            const EinsumExactContractionPlan& exact = *plan.exact_contraction;
-            std::optional<LoweredContractionTree> lowered = lowerContractionTree(
-                plan, input_dimensions, exact.steps, exact.result, output_dtype);
-            if (lowered.has_value()) {
-                execution_path = EinsumExecutionPath::EXACT_CONTRACTION;
-                uses_strided_batched_gemm = lowered->uses_strided_batched_gemm;
-                return std::move(lowered->expression);
-            }
-        }
-        if (plan.beam_contraction.has_value()) {
-            selected_multi_operand_tree = true;
-            const EinsumBeamContractionPlan& beam = *plan.beam_contraction;
-            std::optional<LoweredContractionTree> lowered = lowerContractionTree(
-                plan, input_dimensions, beam.steps, beam.result, output_dtype);
-            if (lowered.has_value()) {
-                execution_path = EinsumExecutionPath::BEAM_CONTRACTION;
-                uses_strided_batched_gemm = lowered->uses_strided_batched_gemm;
-                return std::move(lowered->expression);
-            }
-        }
-
-        if (inputs.size() == 2) {
-            if (plan.matrix_multiply.has_value() || plan.pair_product.has_value()) {
-                LogicalEinsumOperand lhs = logicalInputOperand(0, input_dimensions[0], plan);
-                LogicalEinsumOperand rhs = logicalInputOperand(1, input_dimensions[1], plan);
-                std::optional<LoweredPairContraction> lowered =
-                    lowerPairContraction(plan, std::move(lhs), std::move(rhs), output_dtype);
-                if (lowered.has_value()) {
-                    execution_path = lowered->execution_path;
-                    uses_strided_batched_gemm = lowered->uses_strided_batched_gemm;
-                    return std::move(lowered->expression);
-                }
-                generic_execution_reason =
-                    EinsumGenericExecutionReason::BINARY_OPTIMIZED_LOWERING_UNAVAILABLE;
-            } else {
-                generic_execution_reason = EinsumGenericExecutionReason::BINARY_GENERAL_PLAN;
-            }
-        } else if (inputs.size() == 1) {
-            generic_execution_reason = EinsumGenericExecutionReason::UNARY_DIRECT;
-        } else if (selected_multi_operand_tree) {
-            generic_execution_reason =
-                EinsumGenericExecutionReason::MULTI_OPERAND_TREE_LOWERING_UNAVAILABLE;
-        } else {
-            generic_execution_reason = EinsumGenericExecutionReason::MULTI_OPERAND_PLAN_UNAVAILABLE;
-        }
-        return genericExpression(plan, inputs, output_dtype);
-    }();
+    std::vector<Expression> operands;
+    operands.reserve(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        operands.push_back(Expression::input("einsum_input_" + std::to_string(i)));
+    }
+    EinsumLowering lowering = lowerEinsumPlan(plan, operands, input_dimensions, output_dtype, force_generic_reference);
+    const EinsumExecutionPath execution_path = lowering.execution_path;
+    const Expression result = std::move(lowering.expression);
 
     FusedEquation expression_equation = FusedEquation::compile(
         Expression::outputs({{kOutputName, result}}).physicalOutputs(), inputs.front().getPlacement().getDeviceNum());
@@ -1680,8 +1636,8 @@ struct LoweredContractionTree {
                                            output,
                                            stream,
                                            execution_path,
-                                           generic_execution_reason,
-                                           uses_strided_batched_gemm,
+                                           lowering.generic_execution_reason,
+                                           lowering.uses_strided_batched_gemm,
                                            std::make_shared<StampedExecutionPlan>(std::move(stamped)));
 }
 
@@ -1722,6 +1678,96 @@ struct LoweredContractionTree {
 }
 
 }  // namespace
+
+EinsumLowering lowerEinsumPlan(const EinsumPlan& plan,
+                               const std::vector<Expression>& operands,
+                               const std::vector<std::vector<uint64_t>>& input_dimensions,
+                               DataType output_dtype,
+                               bool forceGenericReference) {
+    if (operands.empty() || operands.size() != plan.equation.inputs.size() || operands.size() != plan.operands.size() ||
+        input_dimensions.size() != operands.size()) {
+        throw std::invalid_argument("Einsum lowering needs one operand Expression and its dimensions for each planned input.");
+    }
+
+    EinsumExecutionPath execution_path = EinsumExecutionPath::GENERIC;
+    EinsumGenericExecutionReason generic_execution_reason = EinsumGenericExecutionReason::NONE;
+    bool uses_strided_batched_gemm = false;
+    const auto finish = [&](Expression expression) {
+        return EinsumLowering{std::move(expression), execution_path, generic_execution_reason, uses_strided_batched_gemm};
+    };
+
+    if (forceGenericReference) {
+        generic_execution_reason = EinsumGenericExecutionReason::EXPLICIT_REFERENCE;
+        return finish(genericExpression(plan, operands, input_dimensions, output_dtype));
+    }
+
+    bool selected_multi_operand_tree = false;
+    if (plan.exact_contraction.has_value()) {
+        selected_multi_operand_tree = true;
+        const EinsumExactContractionPlan& exact = *plan.exact_contraction;
+        std::optional<LoweredContractionTree> lowered = lowerContractionTree(
+            plan, operands, input_dimensions, exact.steps, exact.result, output_dtype);
+        if (lowered.has_value()) {
+            execution_path = EinsumExecutionPath::EXACT_CONTRACTION;
+            uses_strided_batched_gemm = lowered->uses_strided_batched_gemm;
+            return finish(std::move(lowered->expression));
+        }
+    }
+    if (plan.beam_contraction.has_value()) {
+        selected_multi_operand_tree = true;
+        const EinsumBeamContractionPlan& beam = *plan.beam_contraction;
+        std::optional<LoweredContractionTree> lowered = lowerContractionTree(
+            plan, operands, input_dimensions, beam.steps, beam.result, output_dtype);
+        if (lowered.has_value()) {
+            execution_path = EinsumExecutionPath::BEAM_CONTRACTION;
+            uses_strided_batched_gemm = lowered->uses_strided_batched_gemm;
+            return finish(std::move(lowered->expression));
+        }
+    }
+
+    if (operands.size() == 2) {
+        if (plan.matrix_multiply.has_value() || plan.pair_product.has_value()) {
+            LogicalEinsumOperand lhs = logicalInputOperand(0, operands[0], input_dimensions[0], plan);
+            LogicalEinsumOperand rhs = logicalInputOperand(1, operands[1], input_dimensions[1], plan);
+            std::optional<LoweredPairContraction> lowered =
+                lowerPairContraction(plan, std::move(lhs), std::move(rhs), output_dtype);
+            if (lowered.has_value()) {
+                execution_path = lowered->execution_path;
+                uses_strided_batched_gemm = lowered->uses_strided_batched_gemm;
+                return finish(std::move(lowered->expression));
+            }
+            generic_execution_reason =
+                EinsumGenericExecutionReason::BINARY_OPTIMIZED_LOWERING_UNAVAILABLE;
+        } else {
+            generic_execution_reason = EinsumGenericExecutionReason::BINARY_GENERAL_PLAN;
+        }
+    } else if (operands.size() == 1) {
+        generic_execution_reason = EinsumGenericExecutionReason::UNARY_DIRECT;
+    } else if (selected_multi_operand_tree) {
+        generic_execution_reason =
+            EinsumGenericExecutionReason::MULTI_OPERAND_TREE_LOWERING_UNAVAILABLE;
+    } else {
+        generic_execution_reason = EinsumGenericExecutionReason::MULTI_OPERAND_PLAN_UNAVAILABLE;
+    }
+    return finish(genericExpression(plan, operands, input_dimensions, output_dtype));
+}
+
+std::vector<uint64_t> einsumOutputDimensions(const std::string& equation,
+                                             const std::vector<std::vector<uint64_t>>& operandDimensions) {
+    const ResolvedEinsumEquation resolved = EinsumParser::parseAndResolve(equation, operandDimensions);
+    if (resolved.output_dimensions.empty()) {
+        return {1};
+    }
+    return resolved.output_dimensions;
+}
+
+void validateEinsumEquation(const std::string& equation, size_t operandCount) {
+    const EinsumEquation parsed = EinsumParser::parse(equation);
+    if (parsed.inputs.size() != operandCount) {
+        throw std::invalid_argument("Einsum equation '" + equation + "' names " + std::to_string(parsed.inputs.size()) +
+                                    " operands; " + std::to_string(operandCount) + " were given.");
+    }
+}
 
 Einsum::Einsum(std::string equation) : equation(std::move(equation)) {
     if (this->equation.empty()) {
@@ -1780,6 +1826,8 @@ StampedEinsum::StampedEinsum(EinsumPlan plan,
 }
 
 void StampedEinsum::run() { runOn(stream); }
+
+void StampedEinsum::privatizeScratchForGraphCapture() const { execution->privatizeScratchForGraphCapture(); }
 
 void StampedEinsum::runOn(Stream& run_stream) const {
     if (!run_stream.isInitialized()) {

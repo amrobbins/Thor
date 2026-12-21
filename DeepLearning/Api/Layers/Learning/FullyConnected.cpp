@@ -2,6 +2,7 @@
 #include "DeepLearning/Api/Layers/Learning/FullyConnected.h"
 
 #include "DeepLearning/Api/Initializers/Glorot.h"
+#include "DeepLearning/Api/Initializers/UniformRandom.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitivePlacement.h"
 #include "DeepLearning/Api/Layers/Activations/Gelu.h"
@@ -196,7 +197,9 @@ ThorImplementation::DynamicExpression buildFullyConnectedExpression(uint64_t api
                                                                     std::vector<std::string> epilogueAuxInputNames,
                                                                     float outputDropoutProbability,
                                                                     int64_t outputDropoutSeed,
-                                                                    bool useResidual) {
+                                                                    bool useResidual,
+                                                                    std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8BlockScaling =
+                                                                        std::nullopt) {
     using ThorImplementation::DynamicExpression;
     using ThorImplementation::DynamicExpressionBuild;
     using ThorImplementation::DynamicExpressionVariant;
@@ -258,7 +261,8 @@ ThorImplementation::DynamicExpression buildFullyConnectedExpression(uint64_t api
          outputDropoutSeed,
          dropoutApplicationIndices,
          dropoutApplicationIndicesMutex,
-         useResidual](
+         useResidual,
+         fp8BlockScaling](
             const DynamicExpression::TensorMap& inputs,
             const DynamicExpression::TensorMap& outputs,
             Stream& stream) -> DynamicExpressionBuild {
@@ -472,10 +476,14 @@ ThorImplementation::DynamicExpression buildFullyConnectedExpression(uint64_t api
                                                   logicalFeatureInputDimensions[1],
                                                   raggedRuntimeExtentSource);
             }
+            // 16-bit weights' gradient GEMM writes dW in FP32 (CustomLayer's parameterGradientDataTypesOf), FP8 or not.
             auto w = Expression::input("weights", weightsDataType, weightsDataType);
 
             // [batch, in_features] @ [in_features, out_features]
-            Expression fout = Expression::matmul(fin, w, false, false, computeDataType, outputDataType, applicationPackedRowCapacity);
+            // Block-scaled FP8 (Builder::fp8BlockScaling): the recipe's GEMMs quantize both operands and compute in FP32.
+            Expression fout = fp8BlockScaling.has_value()
+                                  ? Expression::fp8BlockMatmul(fin, w, false, false, fp8BlockScaling.value(), outputDataType)
+                                  : Expression::matmul(fin, w, false, false, computeDataType, outputDataType, applicationPackedRowCapacity);
 
             if (hasBias) {
                 const Tensor& bTensor = inputs.at("biases");
@@ -1097,7 +1105,7 @@ FullyConnected FullyConnected::Builder::build() {
     if (_weightsInitializer == nullptr)
         _weightsInitializer = Glorot::Builder().build();
     if (_biasInitializer == nullptr)
-        _biasInitializer = Glorot::Builder().build();
+        _biasInitializer = defaultBiasInitializer();
     if (!_activation && !_activationExplicitlyRemoved) {
         _activation = Gelu::Builder().build();
     } else if (_activation != nullptr) {
@@ -1138,6 +1146,7 @@ FullyConnected FullyConnected::Builder::build() {
     if (_activation != nullptr)
         fullyConnected.activation = _activation;
     fullyConnected.weightsDataType = _weightsDataType.value();
+    fullyConnected.fp8BlockScaling = _fp8BlockScaling;
     fullyConnected.computeDataType = _computeDataType.value();
     fullyConnected.outputDataType = _outputDataType.value();
 
@@ -1220,6 +1229,24 @@ FullyConnected FullyConnected::Builder::build() {
 void FullyConnected::Builder::verifyConfig() const {
     if (!_network.has_value()) {
         throw std::invalid_argument("FullyConnected::Builder requires network().");
+    }
+    if (_fp8BlockScaling.has_value()) {
+        if (!_raggedFeatureInputs.empty()) {
+            throw std::invalid_argument("FullyConnected fp8BlockScaling does not yet take ragged inputs.");
+        }
+        const auto quantizable = [](DataType dataType) {
+            return dataType == DataType::FP32 || dataType == DataType::BF16 || dataType == DataType::FP16;
+        };
+        for (const Tensor& input : _featureInputs) {
+            if (!quantizable(input.getDataType())) {
+                throw std::invalid_argument("FullyConnected fp8BlockScaling quantizes an FP32, BF16 or FP16 input, not " +
+                                            fullyConnectedDataTypeName(input.getDataType()) + ".");
+            }
+        }
+        if (_weightsDataType.has_value() && !quantizable(_weightsDataType.value())) {
+            throw std::invalid_argument("FullyConnected fp8BlockScaling quantizes FP32, BF16 or FP16 weights, not " +
+                                        fullyConnectedDataTypeName(_weightsDataType.value()) + ".");
+        }
     }
     if (_featureInputs.empty()) {
         throw std::invalid_argument("FullyConnected::Builder requires at least one featureInput().");
@@ -1534,7 +1561,8 @@ std::shared_ptr<ThorImplementation::Layer> FullyConnected::stamp(ThorImplementat
             epilogueAuxInputNames(),
             outputDropoutProbability,
             resolvedOutputDropoutSeed(),
-            residualInput.has_value()),
+            residualInput.has_value(),
+            fp8BlockScaling),
         [&]() {
             std::vector<std::string> inputNames = {"feature_input"};
             if (residualInput.has_value()) inputNames.push_back(FC_RESIDUAL_INPUT_NAME);
@@ -1578,6 +1606,11 @@ json FullyConnected::architectureJson() const {
     else
         j["output_dropout_seed"] = nullptr;
     j["use_residual"] = residualInput.has_value();
+    // Absent: no FP8 GEMMs (and files written before it load as they were).
+    if (fp8BlockScaling.has_value())
+        j["fp8_block_scaling"] = {{"forward", fp8BlockScaling->forward},
+                                  {"input_gradient", fp8BlockScaling->lhs_gradient},
+                                  {"weights_gradient", fp8BlockScaling->rhs_gradient}};
     if (residualInput.has_value()) {
         // One residual per application, in application order.
         json residualValues = json::array();
@@ -1757,6 +1790,13 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
     fullyConnected.weightsDataType = j.at("weights_data_type").get<DataType>();
     fullyConnected.computeDataType = j.at("compute_data_type").get<DataType>();
     fullyConnected.outputDataType = j.at("output_data_type").get<DataType>();
+    if (j.contains("fp8_block_scaling") && !j.at("fp8_block_scaling").is_null()) {
+        const json& recipe = j.at("fp8_block_scaling");
+        fullyConnected.fp8BlockScaling = ThorImplementation::Expression::Fp8MatmulRecipe{
+            .forward = recipe.at("forward").get<bool>(),
+            .lhs_gradient = recipe.at("input_gradient").get<bool>(),
+            .rhs_gradient = recipe.at("weights_gradient").get<bool>()};
+    }
     if (outputDropoutProbability > 0.0f &&
         fullyConnected.outputDataType != DataType::FP16 && fullyConnected.outputDataType != DataType::BF16 &&
         fullyConnected.outputDataType != DataType::FP32) {

@@ -85,9 +85,18 @@ inline ExprOperandRole exprOperandRole(ExprOp op, LogicalDependencyKind kind) {
         case LogicalDependencyKind::AttentionAmaxS:
         case LogicalDependencyKind::AttentionAmaxO:
             return onFamily(isAnyAttentionOp(op), ExprOperandRole::Fp8Scaling);
+        case LogicalDependencyKind::MatmulBlockScalesLhs:
+        case LogicalDependencyKind::MatmulBlockScalesRhs:
+            return onFamily(op == ExprOp::MATMUL, ExprOperandRole::Fp8Scaling);
+        case LogicalDependencyKind::Fp8StoredRows:
+        case LogicalDependencyKind::Fp8StoredRowsScales:
+        case LogicalDependencyKind::Fp8StoredColumns:
+        case LogicalDependencyKind::Fp8StoredColumnsScales:
+            return onFamily(op == ExprOp::FP8_QUANTIZE_BLOCKS, ExprOperandRole::Fp8Scaling);
         case LogicalDependencyKind::Count:
-            // A custom kernel's inputs.
-            return onFamily(op == ExprOp::CUDA_KERNEL_OUTPUT, ExprOperandRole::Value);
+            // An operand list: a custom kernel's inputs, an einsum's operands (an einsum backward's dOutput and the
+            // forward's operands).
+            return onFamily(op == ExprOp::CUDA_KERNEL_OUTPUT || isAnyEinsumOp(op), ExprOperandRole::Value);
     }
     return ExprOperandRole::None;
 }

@@ -21,6 +21,7 @@
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/ExpressionTestHooks.h"
+#include "Utilities/Expression/Fp8BlockLowering.h"
 #include "Utilities/Expression/FusedEquationParts.h"
 #include "Utilities/Expression/RaggedExpression.h"
 
@@ -51,7 +52,8 @@ std::string nameOf(ExprOp op) { return kExprOpInfo.at(static_cast<size_t>(op) - 
 
 // How the catalog reaches an op: in the forward graph it builds, or in that graph's backward (an op only a VJP rule
 // makes).
-enum class MadeBy { Forward, Vjp };
+// Lowering: the op is made by the execution planner's lowering of the forward graph (Fp8BlockLowering.h).
+enum class MadeBy { Forward, Vjp, Lowering };
 
 struct CatalogCase {
     MadeBy made_by = MadeBy::Forward;
@@ -98,6 +100,7 @@ class CatalogBuilder {
 
     CatalogCase forward(const Expression& y) { return made(MadeBy::Forward, Expression::outputs({{"y", y}})); }
     CatalogCase vjp(const Expression& y) { return made(MadeBy::Vjp, Expression::outputs({{"y", y}})); }
+    CatalogCase lowering(const Expression& y) { return made(MadeBy::Lowering, Expression::outputs({{"y", y}})); }
     CatalogCase made(MadeBy made_by, const Outputs& outputs) {
         CatalogCase c;
         c.made_by = made_by;
@@ -217,6 +220,21 @@ CatalogCase catalogCase(ExprOp op, bool computed_operands) {
         case ExprOp::STOCHASTIC_ROUND_FP8_E5M2: {
             const Expression x = b.x();
             return b.forward(x.stochasticRound(Expression::stochasticRoundTarget(op), b.runtimeScalar("seed")));
+        }
+        case ExprOp::SCALE_GRADIENT:
+            return b.forward(b.x().scaleGradient(b.runtimeScalar("scale")));
+        // A block-scaled FP8 matmul: x W^T reads both copies along their rows, x^T W both down their columns.
+        case ExprOp::FP8_QUANTIZE_BLOCKS:
+        case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+        case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS: {
+            const bool along_columns = op == ExprOp::FP8_BLOCKS_ALONG_COLUMNS || op == ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS;
+            const Expression x = b.x().quantizeFp8Blocks();
+            const Expression w = b.w().quantizeFp8Blocks();
+            const Expression y = Expression::matmul(x, w, along_columns, !along_columns, std::nullopt, DataType::BF16);
+            // The quantization's gradient is straight through; its routes are the planner's and never differentiated.
+            return op == ExprOp::FP8_QUANTIZE_BLOCKS ? b.forward(y) : backwardRefused(b.lowering(y));
         }
 
         // Pointwise unary.
@@ -485,6 +503,12 @@ CatalogCase catalogCase(ExprOp op, bool computed_operands) {
             const Expression x = b.x();
             return b.made(MadeBy::Forward, scaledCopyKernel().apply({{"x", x}}));
         }
+        case ExprOp::EINSUM:
+        case ExprOp::EINSUM_BACKWARD: {
+            const Expression a = b.in("a", {4, 3});
+            const Expression y = Expression::einsum("ij,jk->ik", {a, b.in("b", {3, 5})});
+            return op == ExprOp::EINSUM ? b.forward(y) : b.vjp(y);
+        }
     }
     // Reached by an op with no case above (the switch also warns under -Wswitch).
     throw std::logic_error(std::string(isExprOp(op) ? nameOf(op) : "an op outside the enum") + " has no case in catalogCase.");
@@ -552,6 +576,11 @@ TEST(ExprOpCatalog, EveryOpIsInItsCatalogGraph) {
             const CatalogCase c = catalogCase(op, false);
             if (c.made_by == MadeBy::Forward) {
                 EXPECT_TRUE(holdsOp(c.forward, op));
+            } else if (c.made_by == MadeBy::Lowering) {
+                PhysicalOutputs lowered = c.forward;
+                lowered.expr = std::make_shared<PhysicalExpression>(*c.forward.expr);
+                lowerFp8BlockQuantization(*lowered.expr, lowered.outputs);
+                EXPECT_TRUE(holdsOp(lowered, op)) << "the planner's lowering of its catalog graph does not make it";
             } else {
                 EXPECT_TRUE(holdsOp(buildBackward(c, {}).outputs, op)) << "the VJP of its catalog graph does not make it";
             }

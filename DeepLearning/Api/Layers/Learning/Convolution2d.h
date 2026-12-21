@@ -3,6 +3,7 @@
 
 #include "DeepLearning/Api/Initializers/Glorot.h"
 #include "DeepLearning/Api/Initializers/Initializer.h"
+#include "DeepLearning/Api/Initializers/UniformRandom.h"
 #include "DeepLearning/Api/Layers/Activations/Activation.h"
 #include "DeepLearning/Api/Layers/Activations/Swish.h"
 #include "DeepLearning/Api/Layers/Activations/Tanh.h"
@@ -262,7 +263,7 @@ class Convolution2d::Builder {
         if (_weightsInitializer == nullptr)
             _weightsInitializer = Glorot::Builder().build();
         if (_biasesInitializer == nullptr)
-            _biasesInitializer = Glorot::Builder().build();
+            _biasesInitializer = defaultBiasInitializer();
         // Swish by default (the owner, 18 Dec): smooth, and no unit goes dead, where a ReLU unit that is negative for
         // every input stops learning. Its derivative is not its result's, so a training layer keeps its pre-activation
         // or sums it again, as GELU's does (plans/Thor_Convolution_Performance_Log100). The same default as

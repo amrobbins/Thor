@@ -36,8 +36,8 @@ void validateBoxTensor(const string& lossName, const string& tensorName, Tensor 
                               tensor.getDescriptorString();
         throw nb::value_error(errorMessage.c_str());
     }
-    if (tensor.getDataType() != DataType::FP16 && tensor.getDataType() != DataType::FP32) {
-        string errorMessage = lossName + ": " + tensorName + " must use fp16 or fp32 dtype";
+    if (!BoxIouLoss::isSupportedBoxDataType(tensor.getDataType())) {
+        string errorMessage = lossName + ": " + tensorName + " must use fp32, fp16, bf16, fp8_e4m3 or fp8_e5m2 dtype";
         throw nb::value_error(errorMessage.c_str());
     }
 }
@@ -68,7 +68,7 @@ void validateBoxIouLossArguments(const string& lossName,
         string errorMessage = lossName + ": eps must be greater than zero";
         throw nb::value_error(errorMessage.c_str());
     }
-    DataType effectiveLossDataType = lossDataType.value_or(predictions.getDataType());
+    DataType effectiveLossDataType = lossDataType.value_or(BoxIouLoss::defaultLossDataType(predictions.getDataType()));
     if (effectiveLossDataType != DataType::FP16 && effectiveLossDataType != DataType::FP32) {
         string errorMessage = lossName + ": loss_data_type must be fp16 or fp32";
         throw nb::value_error(errorMessage.c_str());
@@ -111,7 +111,7 @@ void bindBoxIouLoss(nb::module_& losses, const char* className, const char* docL
             const string lossName = string(className) + " instance";
             validateBoxIouLossArguments(lossName, predictions, labels, boxFormat, eps, lossDataType, reportedLossShape);
 
-            DataType effectiveLossDataType = lossDataType.value_or(predictions.getDataType());
+            DataType effectiveLossDataType = lossDataType.value_or(BoxIouLoss::defaultLossDataType(predictions.getDataType()));
             typename LossT::Builder builder;
             builder.network(network).predictions(predictions).labels(labels).eps(eps).lossDataType(effectiveLossDataType)
                 .lossWeight(loss_weight.value_or(1.0f));

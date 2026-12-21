@@ -340,7 +340,7 @@ Convolution1d Convolution1d::Builder::build() {
     convolution1d.hasBias = _hasBias.value_or(false);
     convolution1d.computeDataType = _computeDataType.value_or(DataType::FP32);
     convolution1d.weightsInitializer = _weightsInitializer != nullptr ? _weightsInitializer->clone() : Glorot::Builder().build();
-    convolution1d.biasInitializer = _biasesInitializer != nullptr ? _biasesInitializer->clone() : Glorot::Builder().build();
+    convolution1d.biasInitializer = _biasesInitializer != nullptr ? _biasesInitializer->clone() : defaultBiasInitializer();
     if (_activation != nullptr)
         convolution1d.activation = _activation;
     else if (!_activationExplicitlyRemoved)

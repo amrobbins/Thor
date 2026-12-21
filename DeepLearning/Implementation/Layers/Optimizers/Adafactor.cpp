@@ -246,6 +246,7 @@ void Adafactor::compile(const Tensor& weights, Stream& gradientUpdateStream, boo
     this->weights = weights;
     this->gradientUpdateStream = gradientUpdateStream;
     selectOptimizerForDenseWeights(weights);
+    if (denseGradientDataType.has_value()) selectedOptimizer_->setDenseGradientDataType(denseGradientDataType.value());
     selectedOptimizer_->compile(weights, gradientUpdateStream, materializeDenseGradient);
     mirrorSelectedOptimizerState();
     compiled = true;

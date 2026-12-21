@@ -58,17 +58,20 @@ struct Fp8StoreText {
     [[nodiscard]] std::string publish() const { return "thor::rounding::publishAmax(" + amaxPointer() + ", " + amaxRunning() + ");"; }
 };
 
-// The kernel text of a block-scaled FP8 store (Rounding.h, "Block scales"), for any JIT emitter with a thread that
-// holds a whole block of a tensor: the block's elements as FP32 values, an expression each. A block is 32 elements
-// along the K of the GEMM that reads the tensor; its scale is a UE8M0 byte among the tensor's scales, which lie in the
-// GEMM's tiles. One tensor's: `tensor` names it in the kernel, so a kernel that stores a tensor scaled along both of its
-// axes (a training step reads it as the K of two GEMMs) has two of these. The kernel includes thor/Rounding.h with FP8.
+// The kernel text of a block-scaled FP8 store (Rounding.h, "Block scales"), for any JIT emitter that stores a tensor by
+// the block: a block is 32 elements along the K of the GEMM that reads the tensor; its scale is a UE8M0 byte among the
+// tensor's scales, which lie in the GEMM's tiles. One tensor's: `tensor` names it in the kernel, so a kernel that stores
+// a tensor scaled along both of its axes (a training step reads it as the K of two GEMMs) has two of these. The kernel
+// includes thor/Rounding.h with FP8.
 //   <arguments()>                        __nv_fp8_e4m3* y, unsigned char* y_scales          in the kernel's signature
-//   <scale(name, values)>                the block's scale from its values: declares the byte `name` and what the
-//                                        values are multiplied by. Values a partial block lacks are left out or 0.
+//   <amax(name, values)>                 declares the float `name`: the largest magnitude of FP32 values (a block's,
+//                                        or the part of one a thread holds, to be put together with the other parts')
+//   <scaleOf(name, amax)>                a block's scale from its amax: declares the byte `name` and
+//                                        <reciprocal(name)>, what the block's values are multiplied by
 //   <storeScale(name, outer, block, paddedBlocks)>   the byte to its place: the scale of (outer index, block of K)
-//   <encoded(v, name)>                   an FP32 value v of the block as storage under the block's scale
-//   <encodedQuad(v0, v1, v2, v3, name)>  four at once, as the 32 bits of four elements (v0 at the lowest address)
+//   <encoded(scaled)>                    an FP32 value already multiplied by its block's reciprocal, as storage
+//   <encodedQuad(s0, s1, s2, s3)>        four such at once, as the 32 bits of four elements (s0 at the lowest address)
+// Values a partial block lacks are left out of its amax, or are 0.
 // Every scale of the tiles must be written, the GEMM's K padding included (cuBLASLt reads it; it is the scale of a
 // block of no values, which is 0): the kernel that stores the tensor covers the padded blocks too.
 // A quantization is not an accumulation: round to nearest, whatever the stochastic rounding setting.
@@ -81,14 +84,15 @@ struct Fp8BlockStoreText {
     [[nodiscard]] std::string arguments() const { return storage() + "* " + tensor + ", unsigned char* " + scales(); }
     [[nodiscard]] std::string reciprocal(const std::string& name) const { return name + "_reciprocal"; }
 
-    [[nodiscard]] std::string scale(const std::string& name, const std::vector<std::string>& values, const std::string& indent) const {
-        std::string text = indent + "float " + name + "_amax = 0.0f;\n";
-        for (const std::string& value : values)
-            text += indent + name + "_amax = thor::rounding::amaxWith(" + name + "_amax, " + value + ");\n";
-        text += indent + "const unsigned char " + name + " = thor::rounding::ue8m0ScaleOf(" + name + "_amax, " +
-                (e5m2 ? "thor::rounding::kE5m2Largest" : "thor::rounding::kE4m3Largest") + ");\n";
-        text += indent + "const float " + reciprocal(name) + " = thor::rounding::ue8m0Reciprocal(" + name + ");\n";
+    [[nodiscard]] static std::string amax(const std::string& name, const std::vector<std::string>& values, const std::string& indent) {
+        std::string text = indent + "float " + name + " = 0.0f;\n";
+        for (const std::string& value : values) text += indent + name + " = thor::rounding::amaxWith(" + name + ", " + value + ");\n";
         return text;
+    }
+    [[nodiscard]] std::string scaleOf(const std::string& name, const std::string& amax_value, const std::string& indent) const {
+        return indent + "const unsigned char " + name + " = thor::rounding::ue8m0ScaleOf(" + amax_value + ", " +
+               (e5m2 ? "thor::rounding::kE5m2Largest" : "thor::rounding::kE4m3Largest") + ");\n" + indent + "const float " + reciprocal(name) +
+               " = thor::rounding::ue8m0Reciprocal(" + name + ");\n";
     }
     [[nodiscard]] std::string storeScale(const std::string& name,
                                          const std::string& outer,
@@ -96,17 +100,11 @@ struct Fp8BlockStoreText {
                                          const std::string& paddedBlocks) const {
         return scales() + "[thor::rounding::ue8m0ScaleOffset(" + outer + ", " + block + ", " + paddedBlocks + ")] = " + name + ";";
     }
-    [[nodiscard]] std::string encoded(const std::string& value, const std::string& name) const {
-        return std::string("thor::rounding::") + (e5m2 ? "toE5m2(" : "toE4m3(") + value + " * " + reciprocal(name) + ")";
+    [[nodiscard]] std::string encoded(const std::string& scaled) const {
+        return std::string("thor::rounding::") + (e5m2 ? "toE5m2(" : "toE4m3(") + scaled + ")";
     }
-    [[nodiscard]] std::string encodedQuad(const std::string& v0,
-                                          const std::string& v1,
-                                          const std::string& v2,
-                                          const std::string& v3,
-                                          const std::string& name) const {
-        const std::string r = " * " + reciprocal(name);
-        return std::string("thor::rounding::") + (e5m2 ? "toE5m2x4(" : "toE4m3x4(") + v0 + r + ", " + v1 + r + ", " + v2 + r + ", " + v3 + r +
-               ").__x";
+    [[nodiscard]] std::string encodedQuad(const std::string& s0, const std::string& s1, const std::string& s2, const std::string& s3) const {
+        return std::string("thor::rounding::") + (e5m2 ? "toE5m2x4(" : "toE4m3x4(") + s0 + ", " + s1 + ", " + s2 + ", " + s3 + ").__x";
     }
 };
 

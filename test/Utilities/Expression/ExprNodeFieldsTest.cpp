@@ -319,7 +319,7 @@ TEST(ExprNodeFields, OperandSlotWalkMatchesTheOperandWalk) {
     gemm.beta_node = 5;
     ExprNode kernel;
     kernel.op = ExprOp::CUDA_KERNEL_OUTPUT;
-    kernel.cuda_kernel_input_nodes = {4, 2};
+    kernel.operand_list_nodes = {4, 2};
 
     for (const ExprNode& node : {rope, where, gemm, kernel}) {
         std::vector<std::pair<uint32_t, LogicalDependencyKind>> read;
@@ -340,7 +340,7 @@ TEST(ExprNodeFields, OperandSlotWalkMatchesTheOperandWalk) {
                 }
             }
         }
-        for (uint32_t& input : expected.cuda_kernel_input_nodes) {
+        for (uint32_t& input : expected.operand_list_nodes) {
             input += 100;
         }
         EXPECT_TRUE(exprNodeFieldsEqual(renumbered, expected)) << opName(node.op);

@@ -111,6 +111,23 @@ Weights weightsOf(const std::shared_ptr<Api::PlacedNetwork>& placed, const TwoLa
 
 }  // namespace
 
+// A FullyConnected's biases start at zero when no initializer is given, and by the initializer when one is.
+TEST(NetworkSeed, ADefaultBiasStartsAtZero) {
+    TwoLayerNetwork n = buildNetwork("network_seed_default_bias", 1234);
+    const Weights weights = weightsOf(place(n), n);
+    const auto allZero = [](const std::vector<uint8_t>& bytes) {
+        for (uint8_t byte : bytes) {
+            if (byte != 0)
+                return false;
+        }
+        return true;
+    };
+    EXPECT_EQ(weights.firstBiases.size(), 64 * sizeof(float));
+    EXPECT_TRUE(allZero(weights.firstBiases));
+    EXPECT_TRUE(!allZero(weights.firstWeights));
+    EXPECT_TRUE(!allZero(weights.secondBiases));  // UniformRandom(-0.5, 0.5)
+}
+
 TEST(NetworkSeed, SeededNetworksStartFromTheSameWeightsBitwise) {
     TwoLayerNetwork a = buildNetwork("network_seed_a", 1234);
     TwoLayerNetwork b = buildNetwork("network_seed_b", 1234);

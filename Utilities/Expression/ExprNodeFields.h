@@ -68,7 +68,17 @@ enum class ExprNodeFieldOwner : uint8_t {
     BroadcastTo,
     TakeAlongAxisBackward,
     CudaKernel,
+    // EINSUM and EINSUM_BACKWARD.
+    Einsum,
+    // The ops that take a list of operands: CUDA_KERNEL_OUTPUT, EINSUM, EINSUM_BACKWARD.
+    OperandList,
     Transpose,
+    // A plain MATMUL, not a GEMM: the block-scaled FP8 operand scales (Fp8BlockLowering.h).
+    BlockScaledMatmul,
+    // FP8_QUANTIZE_BLOCKS and its routes (FP8_BLOCKS_ALONG_*, FP8_BLOCK_SCALES_ALONG_*).
+    Fp8BlockQuantize,
+    // FP8_QUANTIZE_BLOCKS alone: its stored copies (Expression::StoredFp8Blocks).
+    Fp8StoredBlocks,
 };
 
 struct ExprNodeFieldInfo {

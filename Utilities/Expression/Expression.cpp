@@ -1,4 +1,5 @@
 #include "Utilities/Expression/Expression.h"
+#include "Utilities/TensorOperations/Einsum/EinsumShape.h"
 #include "Utilities/Expression/DirectConv1dEpilogue.h"
 #include <optional>
 #include "Utilities/Expression/CudaKernelExpression.h"
@@ -976,11 +977,11 @@ void ExpressionDefinition::validate() const {
             if (node.output_dtype.value() != output_spec.dtype) {
                 throw std::runtime_error("ExpressionDefinition CudaKernelExpression output node dtype does not match the kernel output spec.");
             }
-            if (node.cuda_kernel_input_nodes.size() != kernel->inputs().size()) {
+            if (node.operand_list_nodes.size() != kernel->inputs().size()) {
                 throw std::runtime_error("ExpressionDefinition CudaKernelExpression input node count does not match the kernel input spec.");
             }
-            for (size_t input_idx = 0; input_idx < node.cuda_kernel_input_nodes.size(); ++input_idx) {
-                const uint32_t input_node = node.cuda_kernel_input_nodes[input_idx];
+            for (size_t input_idx = 0; input_idx < node.operand_list_nodes.size(); ++input_idx) {
+                const uint32_t input_node = node.operand_list_nodes[input_idx];
                 validateNodeIndex(input_node, "cuda kernel input");
                 if (input_node >= node_index_u32) {
                     throw std::runtime_error("ExpressionDefinition CudaKernelExpression input nodes must reference earlier nodes.");
@@ -1011,6 +1012,27 @@ void ExpressionDefinition::validate() const {
                 if (input_expr_node.output_dtype.has_value() && input_expr_node.output_dtype.value() != input_spec.dtype) {
                     throw std::runtime_error("ExpressionDefinition CudaKernelExpression input node dtype does not match the kernel input spec.");
                 }
+            }
+        }
+
+        if (isAnyEinsumOp(node.op)) {
+            const size_t minimum = node.op == ExprOp::EINSUM_BACKWARD ? 2 : 1;
+            if (node.operand_list_nodes.size() < minimum) {
+                throw std::runtime_error("ExpressionDefinition einsum node has too few operands.");
+            }
+            for (const uint32_t operand : node.operand_list_nodes) {
+                validateNodeIndex(operand, "einsum operand");
+                if (operand >= node_index_u32) {
+                    throw std::runtime_error("ExpressionDefinition einsum operands must reference earlier nodes.");
+                }
+            }
+            const size_t forward_operands = node.operand_list_nodes.size() - (node.op == ExprOp::EINSUM_BACKWARD ? 1 : 0);
+            validateEinsumEquation(node.einsum_equation, forward_operands);
+            if (node.op == ExprOp::EINSUM_BACKWARD && node.einsum_operand_index >= forward_operands) {
+                throw std::runtime_error("ExpressionDefinition einsum backward names an operand the einsum does not have.");
+            }
+            if (node.op == ExprOp::EINSUM && node.einsum_operand_index != UINT32_MAX) {
+                throw std::runtime_error("ExpressionDefinition einsum_operand_index belongs to an einsum backward node.");
             }
         }
 
@@ -1476,9 +1498,16 @@ class LogicalInputSubstituter {
 
 }  // namespace
 
-Expression Expression::input(const std::string& name, std::optional<DataType> compute_dtype, std::optional<DataType> output_dtype) {
+Expression Expression::input(const std::string& name,
+                             std::optional<DataType> compute_dtype,
+                             std::optional<DataType> output_dtype,
+                             std::optional<DataType> gradient_dtype) {
     validateUserInputName(name);
-    return Expression(makeLogicalInput(name, NamedInput::Kind::Tensor, std::nullopt, compute_dtype, output_dtype));
+    if (gradient_dtype.has_value() && gradient_dtype != DataType::FP32 && gradient_dtype != DataType::BF16 && gradient_dtype != DataType::FP16) {
+        throw std::invalid_argument("Expression::input: a gradient is FP32, BF16 or FP16, not " +
+                                    TensorDescriptor::getElementTypeName(gradient_dtype.value()) + ".");
+    }
+    return Expression(makeLogicalInput(name, NamedInput::Kind::Tensor, std::nullopt, compute_dtype, output_dtype, gradient_dtype));
 }
 
 Expression Expression::runtimeScalar(const std::string& name, std::optional<DataType> compute_dtype, std::optional<DataType> output_dtype) {
@@ -1718,6 +1747,8 @@ static bool isTransposePushThroughUnaryOp(ExprOp op) {
         case ExprOp::ATTENTION_BACKWARD_BIAS:
         case ExprOp::EMBEDDING_LOOKUP:
         case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::EINSUM:
+        case ExprOp::EINSUM_BACKWARD:
         case ExprOp::SEGMENTED_SCAN:
         case ExprOp::SEGMENTED_REDUCE_SUM:
         case ExprOp::SEGMENTED_REDUCE_MIN:
@@ -1742,11 +1773,17 @@ static bool isTransposePushThroughUnaryOp(ExprOp op) {
         case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
         case ExprOp::DROPOUT:
+        case ExprOp::SCALE_GRADIENT:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
         case ExprOp::DIRECT_CONVND:
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
+        case ExprOp::FP8_QUANTIZE_BLOCKS:
+        case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+        case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
             return false;
     }
     throwExprOpOutsideEnum(op, "isTransposePushThroughUnaryOp");
@@ -1864,6 +1901,8 @@ static bool isTransposePushThroughBinaryOp(ExprOp op) {
         case ExprOp::ATTENTION_BACKWARD_BIAS:
         case ExprOp::EMBEDDING_LOOKUP:
         case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::EINSUM:
+        case ExprOp::EINSUM_BACKWARD:
         case ExprOp::SEGMENTED_SCAN:
         case ExprOp::SEGMENTED_REDUCE_SUM:
         case ExprOp::SEGMENTED_REDUCE_MIN:
@@ -1888,11 +1927,17 @@ static bool isTransposePushThroughBinaryOp(ExprOp op) {
         case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
         case ExprOp::DROPOUT:
+        case ExprOp::SCALE_GRADIENT:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
         case ExprOp::DIRECT_CONVND:
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
+        case ExprOp::FP8_QUANTIZE_BLOCKS:
+        case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+        case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+        case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
             return false;
     }
     throwExprOpOutsideEnum(op, "isTransposePushThroughBinaryOp");
@@ -2053,6 +2098,73 @@ Expression Expression::dropout(const Expression& seed, const Expression& sequenc
     // Computed in FP32 whatever the value's dtype: dtype resolution keeps it there (toSupportedComputeDType).
     semantics.scalar_fp = probability;
     return ternaryOp(*this, seed, sequence, std::move(semantics));
+}
+Expression Expression::scaleGradient(const Expression& scale) const {
+    ExprNode semantics{};
+    semantics.op = ExprOp::SCALE_GRADIENT;
+    return binaryOp(*this, scale, std::move(semantics));
+}
+Expression Expression::scaleGradient(double scale) const {
+    if (!std::isfinite(scale)) {
+        throw std::invalid_argument("Expression::scaleGradient requires a finite scale.");
+    }
+    if (scale == 1.0) {
+        return *this;
+    }
+    return scaleGradient(Expression::constantScalar(scale));
+}
+Expression Expression::quantizeFp8Blocks(DataType element_dtype) const {
+    if (element_dtype != DataType::FP8_E4M3 && element_dtype != DataType::FP8_E5M2) {
+        throw std::invalid_argument("Expression::quantizeFp8Blocks stores FP8_E4M3 or FP8_E5M2, not " +
+                                    TensorDescriptor::getElementTypeName(element_dtype) + ".");
+    }
+    ExprNode semantics{};
+    semantics.op = ExprOp::FP8_QUANTIZE_BLOCKS;
+    semantics.output_dtype = element_dtype;
+    semantics.compute_dtype = DataType::FP32;
+    return unaryOp(*this, std::move(semantics));
+}
+Expression Expression::quantizeFp8Blocks(DataType element_dtype, const StoredFp8Blocks& stored) const {
+    const Expression quantized = quantizeFp8Blocks(element_dtype);
+    if (stored.along_rows.has_value() != stored.along_rows_scales.has_value() ||
+        stored.along_columns.has_value() != stored.along_columns_scales.has_value()) {
+        throw std::invalid_argument("Expression::quantizeFp8Blocks: a stored FP8 copy comes with its scales.");
+    }
+    if (!stored.along_rows.has_value() && !stored.along_columns.has_value()) {
+        return quantized;
+    }
+    ExprNode semantics = quantized.node->semantics();
+    std::vector<LogicalDependency> dependencies;
+    dependencies.push_back({LogicalDependencyKind::Lhs, 0, node});
+    const auto add = [&](LogicalDependencyKind kind, const std::optional<Expression>& dependency) {
+        if (dependency.has_value()) {
+            if (!dependency->node) throw std::invalid_argument("Expression::quantizeFp8Blocks: a stored FP8 copy is an empty expression.");
+            dependencies.push_back({kind, 0, dependency->node});
+        }
+    };
+    add(LogicalDependencyKind::Fp8StoredRows, stored.along_rows);
+    add(LogicalDependencyKind::Fp8StoredRowsScales, stored.along_rows_scales);
+    add(LogicalDependencyKind::Fp8StoredColumns, stored.along_columns);
+    add(LogicalDependencyKind::Fp8StoredColumnsScales, stored.along_columns_scales);
+    return Expression(LogicalExpressionNode::create(std::move(semantics), std::move(dependencies)));
+}
+Expression Expression::fp8BlockCopy(bool along_rows, DataType element_dtype) const {
+    if (element_dtype != DataType::FP8_E4M3 && element_dtype != DataType::FP8_E5M2) {
+        throw std::invalid_argument("Expression::fp8BlockCopy stores FP8_E4M3 or FP8_E5M2, not " +
+                                    TensorDescriptor::getElementTypeName(element_dtype) + ".");
+    }
+    ExprNode semantics{};
+    semantics.op = along_rows ? ExprOp::FP8_BLOCKS_ALONG_ROWS : ExprOp::FP8_BLOCKS_ALONG_COLUMNS;
+    semantics.output_dtype = element_dtype;
+    semantics.compute_dtype = DataType::FP32;
+    return unaryOp(*this, std::move(semantics));
+}
+Expression Expression::fp8BlockScales(bool along_rows) const {
+    ExprNode semantics{};
+    semantics.op = along_rows ? ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS : ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS;
+    semantics.output_dtype = DataType::UINT8;
+    semantics.compute_dtype = DataType::UINT8;
+    return unaryOp(*this, std::move(semantics));
 }
 Expression Expression::abs() const { return unaryOp(*this, ExprOp::ABS); }
 Expression Expression::ceil() const { return unaryOp(*this, ExprOp::CEIL); }
@@ -2587,6 +2699,35 @@ Expression Expression::matmul(const Expression& lhs,
         semantics.matmul_column_groups = column_groups;
     }
     return binaryOp(lhs, rhs, std::move(semantics));
+}
+
+Expression Expression::fp8BlockMatmul(const Expression& lhs,
+                                      const Expression& rhs,
+                                      bool transpose_lhs,
+                                      bool transpose_rhs,
+                                      Fp8MatmulRecipe recipe,
+                                      std::optional<DataType> output_dtype) {
+    if (!lhs.node || !rhs.node) {
+        throw std::runtime_error("Cannot combine empty expressions");
+    }
+    ExprNode semantics{};
+    semantics.op = ExprOp::MATMUL;
+    semantics.transpose_lhs = transpose_lhs;
+    semantics.transpose_rhs = transpose_rhs;
+    semantics.compute_dtype = DataType::FP32;
+    if (output_dtype.has_value()) {
+        semantics.output_dtype = output_dtype.value();
+    }
+    semantics.matmul_fp8_lhs_gradient = recipe.lhs_gradient;
+    semantics.matmul_fp8_rhs_gradient = recipe.rhs_gradient;
+    // An operand already quantized (with stored copies, say) is read as it is.
+    const auto quantized = [](const Expression& operand) {
+        return operand.node->op() == ExprOp::FP8_QUANTIZE_BLOCKS ? operand : operand.quantizeFp8Blocks();
+    };
+    if (!recipe.forward && (lhs.node->op() == ExprOp::FP8_QUANTIZE_BLOCKS || rhs.node->op() == ExprOp::FP8_QUANTIZE_BLOCKS)) {
+        throw std::invalid_argument("Expression::fp8BlockMatmul: a quantized operand is read by an FP8 forward.");
+    }
+    return recipe.forward ? binaryOp(quantized(lhs), quantized(rhs), std::move(semantics)) : binaryOp(lhs, rhs, std::move(semantics));
 }
 
 Expression Expression::rmsNorm(const Expression& input,
@@ -3160,6 +3301,39 @@ Expression Expression::attentionWithOptionalMetadata(const Expression& q,
     return Expression(LogicalExpressionNode::create(std::move(semantics), std::move(dependencies)));
 }
 
+
+Expression Expression::einsum(const std::string& equation,
+                              const std::vector<Expression>& operands,
+                              std::optional<DataType> compute_dtype,
+                              std::optional<DataType> output_dtype) {
+    if (operands.empty()) {
+        throw std::invalid_argument("Expression::einsum requires at least one operand.");
+    }
+    validateEinsumEquation(equation, operands.size());
+    if (compute_dtype.has_value() && compute_dtype.value() != DataType::FP32) {
+        throw std::invalid_argument("Expression::einsum computes in FP32 (its GEMMs and sums); compute dtype " +
+                                    TensorDescriptor::getElementTypeName(compute_dtype.value()) + " is not supported.");
+    }
+    if (output_dtype.has_value() && output_dtype.value() != DataType::FP32 && output_dtype.value() != DataType::FP16 &&
+        output_dtype.value() != DataType::BF16) {
+        throw std::invalid_argument("Expression::einsum's output is FP32, FP16 or BF16, not " +
+                                    TensorDescriptor::getElementTypeName(output_dtype.value()) + ".");
+    }
+    ExprNode semantics{};
+    semantics.op = ExprOp::EINSUM;
+    semantics.einsum_equation = equation;
+    semantics.compute_dtype = compute_dtype;
+    semantics.output_dtype = output_dtype;
+    std::vector<LogicalDependency> dependencies;
+    dependencies.reserve(operands.size());
+    for (size_t i = 0; i < operands.size(); ++i) {
+        if (!operands[i].node) {
+            throw std::invalid_argument("Expression::einsum operand " + std::to_string(i) + " is empty.");
+        }
+        dependencies.push_back({LogicalDependencyKind::Count, static_cast<uint32_t>(i), operands[i].node});
+    }
+    return Expression(LogicalExpressionNode::create(std::move(semantics), std::move(dependencies)));
+}
 
 Expression Expression::embeddingLookup(const Expression& indices,
                                        const Expression& weights,
