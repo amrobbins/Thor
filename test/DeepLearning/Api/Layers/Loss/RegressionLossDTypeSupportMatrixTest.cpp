@@ -55,7 +55,6 @@ Api::Tensor tensor(Api::DataType dtype, uint64_t width = 4) { return Api::Tensor
 Api::Tensor buildLoss(RegressionLossKind kind,
                       Api::DataType predictionsDType,
                       Api::DataType labelsDType,
-                      std::optional<Api::DataType> lossDType = std::nullopt,
                       std::optional<Api::DataType> exampleWeightsDType = std::nullopt) {
     Api::Network network("regression_loss_dtype_" + lossName(kind));
     Api::Tensor predictions = tensor(predictionsDType);
@@ -68,8 +67,6 @@ Api::Tensor buildLoss(RegressionLossKind kind,
         case RegressionLossKind::MSE: {
             Api::MSE::Builder builder;
             builder.network(network).predictions(predictions).labels(labels).reportsRawLoss();
-            if (lossDType.has_value())
-                builder.lossDataType(lossDType.value());
             if (exampleWeights.has_value())
                 builder.exampleWeights(exampleWeights.value());
             return builder.build().getLoss();
@@ -77,8 +74,6 @@ Api::Tensor buildLoss(RegressionLossKind kind,
         case RegressionLossKind::MAE: {
             Api::MAE::Builder builder;
             builder.network(network).predictions(predictions).labels(labels).reportsRawLoss();
-            if (lossDType.has_value())
-                builder.lossDataType(lossDType.value());
             if (exampleWeights.has_value())
                 builder.exampleWeights(exampleWeights.value());
             return builder.build().getLoss();
@@ -86,8 +81,6 @@ Api::Tensor buildLoss(RegressionLossKind kind,
         case RegressionLossKind::MeanPower: {
             Api::MeanPowerError::Builder builder;
             builder.network(network).predictions(predictions).labels(labels).exponent(1.5f).reportsRawLoss();
-            if (lossDType.has_value())
-                builder.lossDataType(lossDType.value());
             if (exampleWeights.has_value())
                 builder.exampleWeights(exampleWeights.value());
             return builder.build().getLoss();
@@ -95,8 +88,6 @@ Api::Tensor buildLoss(RegressionLossKind kind,
         case RegressionLossKind::Quantile: {
             Api::QuantileLoss::Builder builder;
             builder.network(network).predictions(predictions).labels(labels).quantile(0.1f).reportsRawLoss();
-            if (lossDType.has_value())
-                builder.lossDataType(lossDType.value());
             if (exampleWeights.has_value())
                 builder.exampleWeights(exampleWeights.value());
             return builder.build().getLoss();
@@ -104,8 +95,6 @@ Api::Tensor buildLoss(RegressionLossKind kind,
         case RegressionLossKind::Expectile: {
             Api::ExpectileLoss::Builder builder;
             builder.network(network).predictions(predictions).labels(labels).expectile(0.9f).reportsRawLoss();
-            if (lossDType.has_value())
-                builder.lossDataType(lossDType.value());
             if (exampleWeights.has_value())
                 builder.exampleWeights(exampleWeights.value());
             return builder.build().getLoss();
@@ -113,8 +102,6 @@ Api::Tensor buildLoss(RegressionLossKind kind,
         case RegressionLossKind::AsymmetricPower: {
             Api::AsymmetricPowerLoss::Builder builder;
             builder.network(network).predictions(predictions).labels(labels).level(0.9f).exponent(1.5f).reportsRawLoss();
-            if (lossDType.has_value())
-                builder.lossDataType(lossDType.value());
             if (exampleWeights.has_value())
                 builder.exampleWeights(exampleWeights.value());
             return builder.build().getLoss();
@@ -125,19 +112,19 @@ Api::Tensor buildLoss(RegressionLossKind kind,
 
 }  // namespace
 
-TEST(RegressionLossDTypeSupportMatrix, AcceptsAllDifferentiableThorFloatingPredictionDTypes) {
+TEST(LossDTypeSupportMatrix, AcceptsAllDifferentiableThorFloatingPredictionDTypes) {
     const std::vector<Api::DataType> predictionDTypes = {
         Api::DataType::FP8_E4M3, Api::DataType::FP8_E5M2, Api::DataType::FP16, Api::DataType::BF16, Api::DataType::FP32};
 
     for (RegressionLossKind kind : kLossKinds) {
         for (Api::DataType predictionDType : predictionDTypes) {
             SCOPED_TRACE(lossName(kind) + " predictions=" + dtypeName(predictionDType));
-            EXPECT_NO_THROW(buildLoss(kind, predictionDType, Api::DataType::FP32, Api::DataType::FP32));
+            EXPECT_NO_THROW(buildLoss(kind, predictionDType, Api::DataType::FP32));
         }
     }
 }
 
-TEST(RegressionLossDTypeSupportMatrix, AcceptsAllExpressionConvertibleLabelDTypes) {
+TEST(LossDTypeSupportMatrix, AcceptsAllExpressionConvertibleLabelDTypes) {
     const std::vector<Api::DataType> labelDTypes = {
         Api::DataType::BOOLEAN, Api::DataType::INT8,      Api::DataType::INT16, Api::DataType::INT32,
         Api::DataType::INT64,   Api::DataType::UINT8,     Api::DataType::UINT16, Api::DataType::UINT32,
@@ -148,44 +135,44 @@ TEST(RegressionLossDTypeSupportMatrix, AcceptsAllExpressionConvertibleLabelDType
     for (RegressionLossKind kind : kLossKinds) {
         for (Api::DataType labelDType : labelDTypes) {
             SCOPED_TRACE(lossName(kind) + " labels=" + dtypeName(labelDType));
-            EXPECT_NO_THROW(buildLoss(kind, Api::DataType::BF16, labelDType, Api::DataType::FP32));
+            EXPECT_NO_THROW(buildLoss(kind, Api::DataType::BF16, labelDType));
         }
     }
 }
 
-TEST(RegressionLossDTypeSupportMatrix, AcceptsAllDifferentiableThorFloatingExampleWeightDTypes) {
+TEST(LossDTypeSupportMatrix, AcceptsAllDifferentiableThorFloatingExampleWeightDTypes) {
     const std::vector<Api::DataType> weightDTypes = {
         Api::DataType::FP8_E4M3, Api::DataType::FP8_E5M2, Api::DataType::FP16, Api::DataType::BF16, Api::DataType::FP32};
 
     for (RegressionLossKind kind : kLossKinds) {
         for (Api::DataType weightDType : weightDTypes) {
             SCOPED_TRACE(lossName(kind) + " example_weights=" + dtypeName(weightDType));
-            EXPECT_NO_THROW(buildLoss(kind, Api::DataType::BF16, Api::DataType::FP32, Api::DataType::FP32, weightDType));
+            EXPECT_NO_THROW(buildLoss(kind, Api::DataType::BF16, Api::DataType::FP32, weightDType));
         }
     }
 }
 
-TEST(RegressionLossDTypeSupportMatrix, DefaultsLowPrecisionLossStorageToFp32) {
+TEST(LossDTypeSupportMatrix, StoresTheLossInFp32) {
     for (RegressionLossKind kind : kLossKinds) {
-        for (Api::DataType predictionDType :
-             {Api::DataType::FP8_E4M3, Api::DataType::FP8_E5M2, Api::DataType::BF16}) {
+        for (Api::DataType predictionDType : {Api::DataType::FP8_E4M3,
+                                              Api::DataType::FP8_E5M2,
+                                              Api::DataType::FP16,
+                                              Api::DataType::BF16,
+                                              Api::DataType::FP32}) {
             SCOPED_TRACE(lossName(kind) + " predictions=" + dtypeName(predictionDType));
             EXPECT_EQ(buildLoss(kind, predictionDType, Api::DataType::FP32).getDataType(), Api::DataType::FP32);
         }
-        EXPECT_EQ(buildLoss(kind, Api::DataType::FP16, Api::DataType::FP32).getDataType(), Api::DataType::FP16);
-        EXPECT_EQ(buildLoss(kind, Api::DataType::FP32, Api::DataType::FP32).getDataType(), Api::DataType::FP32);
     }
 }
 
-TEST(RegressionLossDTypeSupportMatrix, RejectsNonDifferentiablePredictionsFp64LabelsAndUnsupportedLossStorage) {
+TEST(LossDTypeSupportMatrix, RejectsNonDifferentiablePredictionsAndFp64Labels) {
     for (RegressionLossKind kind : kLossKinds) {
         SCOPED_TRACE(lossName(kind));
-        EXPECT_THROW(buildLoss(kind, Api::DataType::INT32, Api::DataType::FP32, Api::DataType::FP32), std::exception);
-        EXPECT_THROW(buildLoss(kind, Api::DataType::FP64, Api::DataType::FP32, Api::DataType::FP32), std::exception);
-        EXPECT_THROW(buildLoss(kind, Api::DataType::FP32, Api::DataType::FP64, Api::DataType::FP32), std::exception);
-        EXPECT_THROW(buildLoss(kind, Api::DataType::FP32, Api::DataType::FP32, Api::DataType::BF16), std::exception);
+        EXPECT_THROW(buildLoss(kind, Api::DataType::INT32, Api::DataType::FP32), std::exception);
+        EXPECT_THROW(buildLoss(kind, Api::DataType::FP64, Api::DataType::FP32), std::exception);
+        EXPECT_THROW(buildLoss(kind, Api::DataType::FP32, Api::DataType::FP64), std::exception);
         EXPECT_THROW(
-            buildLoss(kind, Api::DataType::FP32, Api::DataType::FP32, Api::DataType::FP32, Api::DataType::INT32),
+            buildLoss(kind, Api::DataType::FP32, Api::DataType::FP32, Api::DataType::INT32),
             std::exception);
     }
 }

@@ -1,3 +1,4 @@
+#include "Utilities/TensorOperations/DeepLearning/LayerNormForward.h"
 #include "test/Utilities/TensorOperations/CopyConvertingAcrossPlacements.h"
 #include "test/Utilities/Expression/PlanningTestSupport.h"
 #include "Utilities/Expression/RaggedExpression.h"
@@ -4158,7 +4159,7 @@ TEST(RaggedExpression, PackedRmsNormLowersRowPartitionAsStructuralStageInput) {
 
 
 
-TEST(RaggedExpression, PackedRmsNormC6OwnsFiniteExecutableFamiliesAndNeverPreparesAtRuntime) {
+TEST(RaggedExpression, PackedRmsNormC6RunsThorKernelsAndNeverPreparesAtRuntime) {
     REQUIRE_CUDA_DEVICE();
 
     constexpr uint64_t capacity = 16;
@@ -4181,9 +4182,7 @@ TEST(RaggedExpression, PackedRmsNormC6OwnsFiniteExecutableFamiliesAndNeverPrepar
     x_b.fill(0.5, stream_b);
     scale_a.fill(1.0, stream_a);
     scale_b.fill(1.0, stream_b);
-    // The stamped stages read the rows between the active ones and the selected bucket's, which a plan zeroes first
-    // (SANITIZE_PACKED_TAIL); built directly here, nothing does. This test checks plan ownership and reuse, not values,
-    // so every row of x and dY holds a finite fill instead.
+    // The stamped stages read the active rows only. This test checks ownership and reuse, not values.
 
     auto compiled = std::make_shared<CompiledRmsNorm>();
     compiled->normalized_feature_count = hidden;
@@ -4196,19 +4195,9 @@ TEST(RaggedExpression, PackedRmsNormC6OwnsFiniteExecutableFamiliesAndNeverPrepar
     compiled->compute_dtype = DataType::FP32;
     compiled->debug_name = "packed_rmsnorm_forward";
 
-    CudnnRmsNorm& rms_norm = CudnnRmsNorm::instance();
-    rms_norm.clearSelectionCache();
+    // RMSNorm runs Thor's kernel on the active rows: nothing is prepared at stamping or at run time.
     auto stamp_a = std::make_shared<StampedRmsNorm>(compiled, x_a, scale_a, y_a, stream_a, offsets_a);
     auto stamp_b = std::make_shared<StampedRmsNorm>(compiled, x_b, scale_b, y_b, stream_b, offsets_b);
-
-    ASSERT_EQ(stamp_a->executablePlanCount(), buckets.size());
-    ASSERT_EQ(stamp_b->executablePlanCount(), buckets.size());
-    EXPECT_EQ(stamp_a->planSelections(), stamp_b->planSelections());
-    const std::vector<uintptr_t> ids_a = stamp_a->executablePlanIds();
-    const std::vector<uintptr_t> ids_b = stamp_b->executablePlanIds();
-    ASSERT_EQ(ids_a.size(), ids_b.size());
-    for (size_t i = 0; i < ids_a.size(); ++i) EXPECT_NE(ids_a[i], ids_b[i]);
-    EXPECT_EQ(rms_norm.cachedSelectionCount(), buckets.size());
 
     Tensor dy(gpuPlacement, TensorDescriptor(DataType::FP32, {capacity, hidden}));
     Tensor dx(gpuPlacement, TensorDescriptor(DataType::FP32, {capacity, hidden}));
@@ -4229,7 +4218,6 @@ TEST(RaggedExpression, PackedRmsNormC6OwnsFiniteExecutableFamiliesAndNeverPrepar
 
     StampedRmsNormBackward linked_backward(
         compiled_backward, x_a, scale_a, dy, dx, dscale, stream_a, offsets_a);
-    EXPECT_EQ(linked_backward.backwardExecutablePlanCount(), buckets.size());
 #ifdef THOR_DEBUG
     resetExpressionTestExecutionCounters();
 #endif
@@ -4242,10 +4230,7 @@ TEST(RaggedExpression, PackedRmsNormC6OwnsFiniteExecutableFamiliesAndNeverPrepar
     ASSERT_TRUE(linked_backward.tryLinkForwardStateFrom(stamp_a))
         << "RMSNorm backward must consume the exact invVariance retained by its matching real forward.";
 
-    // Everything below is execution only. Selection state can disappear and
-    // every bucket transition must choose among already-owned local plans.
-    rms_norm.clearSelectionCache();
-    ASSERT_EQ(rms_norm.cachedSelectionCount(), 0U);
+    // Everything below is execution only: no active extent prepares a plan.
     const uint64_t preparations_after_stamping = cudnnFrontendExecutablePreparationCountForTests();
 #ifdef THOR_DEBUG
     resetExpressionTestExecutionCounters();
@@ -4261,7 +4246,6 @@ TEST(RaggedExpression, PackedRmsNormC6OwnsFiniteExecutableFamiliesAndNeverPrepar
         linked_backward.runOn(stream_a);
         stream_a.synchronize();
         stream_b.synchronize();
-        EXPECT_EQ(rms_norm.cachedSelectionCount(), 0U);
         EXPECT_EQ(cudnnFrontendExecutablePreparationCountForTests(), preparations_after_stamping)
             << "RMSNorm bucket transitions must not build/replay/deserialize plans at runtime.";
     }
@@ -4272,15 +4256,15 @@ TEST(RaggedExpression, PackedRmsNormC6OwnsFiniteExecutableFamiliesAndNeverPrepar
 #endif
 }
 
-TEST(RaggedExpression, PackedLayerNormUsesFiniteRmsNormCapacityFamilyWithoutTailSanitation) {
+// The packed forward runs Thor's kernel on the active rows only, at any width (6 FP32 features: 24 bytes, not whole 16-byte
+// packets), with no cuDNN plan prepared at stamp or at run; rows past the active ones stay untouched.
+TEST(RaggedExpression, PackedLayerNormRunsTheActiveRowsWithoutCudnnPlans) {
     REQUIRE_CUDA_DEVICE();
 
     constexpr uint64_t capacity = 16;
-    constexpr uint64_t hidden = 4;
+    constexpr uint64_t hidden = 6;
     constexpr uint64_t batch_size = 2;
     constexpr float inactive_sentinel = 32123.0F;
-    const std::vector<uint64_t> buckets = makeRaggedRmsNormCapacityBuckets(capacity);
-    ASSERT_EQ(buckets, (std::vector<uint64_t>{8, 16}));
 
     Stream stream_a(0);
     Stream stream_b(0);
@@ -4298,10 +4282,8 @@ TEST(RaggedExpression, PackedLayerNormUsesFiniteRmsNormCapacityFamilyWithoutTail
     x_b.fill(0.75, stream_b);
     scale_a.fill(1.0, stream_a);
     scale_b.fill(1.0, stream_b);
-    bias_a.fill(0.0, stream_a);
-    bias_b.fill(0.0, stream_b);
-    y_a.fill(inactive_sentinel, stream_a);
-    y_b.fill(inactive_sentinel, stream_b);
+    bias_a.fill(0.125, stream_a);
+    bias_b.fill(0.125, stream_b);
 
     auto compiled = std::make_shared<CompiledLayerNorm>();
     compiled->normalized_feature_count = hidden;
@@ -4313,62 +4295,41 @@ TEST(RaggedExpression, PackedLayerNormUsesFiniteRmsNormCapacityFamilyWithoutTail
     compiled->bias_dtype = DataType::FP32;
     compiled->output_dtype = DataType::FP32;
     compiled->compute_dtype = DataType::FP32;
-    compiled->debug_name = "packed_layernorm_finite_capacity_family";
+    compiled->debug_name = "packed_layernorm_active_rows";
 
-    CudnnLayerNorm& layer_norm = CudnnLayerNorm::instance();
-    layer_norm.clearSelectionCache();
+    const uint64_t preparations_before_stamping = cudnnFrontendExecutablePreparationCountForTests();
     auto stamp_a = std::make_shared<StampedLayerNorm>(compiled, x_a, scale_a, bias_a, y_a, stream_a, offsets_a);
     auto stamp_b = std::make_shared<StampedLayerNorm>(compiled, x_b, scale_b, bias_b, y_b, stream_b, offsets_b);
+    EXPECT_EQ(stamp_a->kernelForm(), LayerNormForwardKernelForm::WarpElements);
 
-    ASSERT_EQ(stamp_a->executablePlanCount(), buckets.size());
-    ASSERT_EQ(stamp_b->executablePlanCount(), buckets.size());
-    EXPECT_EQ(stamp_a->planSelections(), stamp_b->planSelections());
-    const std::vector<uintptr_t> ids_a = stamp_a->executablePlanIds();
-    const std::vector<uintptr_t> ids_b = stamp_b->executablePlanIds();
-    ASSERT_EQ(ids_a.size(), ids_b.size());
-    for (size_t i = 0; i < ids_a.size(); ++i) EXPECT_NE(ids_a[i], ids_b[i]);
-    EXPECT_EQ(layer_norm.cachedSelectionCount(), buckets.size());
+    for (const uint64_t active_rows : std::vector<uint64_t>{7, 9, 0, capacity}) {
+        SCOPED_TRACE("activeRows=" + std::to_string(active_rows));
+        y_a.fill(inactive_sentinel, stream_a);
+        y_b.fill(inactive_sentinel, stream_b);
+        RowPartitionRuntime(offsets_a, RowPartitionDescriptor(batch_size, capacity, DataType::UINT32))
+            .setHostOffsets({0, active_rows / 2, active_rows});
+        RowPartitionRuntime(offsets_b, RowPartitionDescriptor(batch_size, capacity, DataType::UINT32))
+            .setHostOffsets({0, active_rows / 2, active_rows});
+        stamp_a->runOn(stream_a);
+        stamp_b->runOn(stream_b);
+        stream_a.synchronize();
+        stream_b.synchronize();
 
-    layer_norm.clearSelectionCache();
-    ASSERT_EQ(layer_norm.cachedSelectionCount(), 0U);
-    const uint64_t preparations_after_stamping = cudnnFrontendExecutablePreparationCountForTests();
-
-    RowPartitionRuntime(offsets_a, RowPartitionDescriptor(batch_size, capacity, DataType::UINT32))
-        .setHostOffsets({0, 7, 7});
-    RowPartitionRuntime(offsets_b, RowPartitionDescriptor(batch_size, capacity, DataType::UINT32))
-        .setHostOffsets({0, 7, 7});
-    stamp_a->runOn(stream_a);
-    stamp_b->runOn(stream_b);
-    stream_a.synchronize();
-    stream_b.synchronize();
-
-    EXPECT_EQ(layer_norm.cachedSelectionCount(), 0U);
-    EXPECT_EQ(cudnnFrontendExecutablePreparationCountForTests(), preparations_after_stamping)
-        << "LayerNorm bucket selection must use only stamp-local prebuilt executables at runtime.";
-
-    // Seven active rows select the 8-row bucket. LayerNorm is row-local, so it
-    // deliberately does not sanitize the inactive row inside that bucket; rows
-    // outside the selected bucket must not be touched at all.
-    const std::vector<float> actual = copyToCpuValues(y_a, stream_a);
-    for (uint64_t row = 8; row < capacity; ++row) {
-        for (uint64_t channel = 0; channel < hidden; ++channel) {
-            EXPECT_EQ(actual[row * hidden + channel], inactive_sentinel)
-                << "row outside selected LayerNorm bucket was unexpectedly written";
+        // A constant row normalizes to zero, so an active row is the bias; every other row keeps the sentinel.
+        for (const Tensor* y : {&y_a, &y_b}) {
+            const std::vector<float> actual = copyToCpuValues(*y, stream_a);
+            for (uint64_t row = 0; row < capacity; ++row) {
+                for (uint64_t channel = 0; channel < hidden; ++channel) {
+                    if (row < active_rows)
+                        ASSERT_NEAR(actual[row * hidden + channel], 0.125f, 1.0e-6f) << "active row " << row;
+                    else
+                        ASSERT_EQ(actual[row * hidden + channel], inactive_sentinel) << "inactive row " << row << " was written";
+                }
+            }
         }
     }
-
-    // Crossing into the 16-row bucket must select another executable that was
-    // already prepared when the stamp was built.
-    RowPartitionRuntime(offsets_a, RowPartitionDescriptor(batch_size, capacity, DataType::UINT32))
-        .setHostOffsets({0, 9, 9});
-    RowPartitionRuntime(offsets_b, RowPartitionDescriptor(batch_size, capacity, DataType::UINT32))
-        .setHostOffsets({0, 9, 9});
-    stamp_a->runOn(stream_a);
-    stamp_b->runOn(stream_b);
-    stream_a.synchronize();
-    stream_b.synchronize();
-    EXPECT_EQ(cudnnFrontendExecutablePreparationCountForTests(), preparations_after_stamping)
-        << "LayerNorm bucket transitions must not prepare executables at runtime.";
+    EXPECT_EQ(cudnnFrontendExecutablePreparationCountForTests(), preparations_before_stamping)
+        << "the packed LayerNorm forward prepares no cuDNN executable, at stamp or at run";
 }
 
 TEST(RaggedExpression, PackedRmsNormAutodiffUsesBucketedCudnnBackwardWithStructuralOffsets) {

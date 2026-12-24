@@ -104,17 +104,15 @@ def test_instance_norm_rejects_bad_shape():
         thor.layers.InstanceNorm(n, rank_one)
 
 
-def test_instance_norm_rejects_reduced_precision_channel_count_that_cudnn_primary_engines_do_not_support():
+def test_instance_norm_accepts_any_reduced_precision_channel_count():
+    # Thor's kernels take any channel count (cuDNN's primary engines wanted 16-bit channels in multiples of 8).
     n = _net()
-    fp16_bad_channels = _input_tensor(n, [32, 4], thor.DataType.fp16)
+    fp16_four_channels = _input_tensor(n, [32, 4], thor.DataType.fp16)
+    assert thor.layers.InstanceNorm(n, fp16_four_channels).get_feature_output() is not None
 
-    with pytest.raises((RuntimeError, ValueError), match="multiple of 8"):
-        thor.layers.InstanceNorm(n, fp16_bad_channels)
-
-    n2 = thor.Network("test_net_instance_norm_bf16_bad_channels")
-    bf16_bad_channels = _input_tensor(n2, [32, 4], thor.DataType.bf16)
-    with pytest.raises((RuntimeError, ValueError), match="multiple of 8"):
-        thor.layers.InstanceNorm(n2, bf16_bad_channels)
+    n2 = thor.Network("test_net_instance_norm_bf16_three_channels")
+    bf16_three_channels = _input_tensor(n2, [32, 3], thor.DataType.bf16)
+    assert thor.layers.InstanceNorm(n2, bf16_three_channels).get_feature_output() is not None
 
 
 def test_instance_norm_rejects_bad_epsilon():

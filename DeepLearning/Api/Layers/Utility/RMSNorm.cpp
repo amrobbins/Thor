@@ -10,7 +10,6 @@
 #include "Utilities/Expression/FusedEquation.h"
 #include "Utilities/Expression/ExpressionInternal.h"
 #include "Utilities/Expression/ReshapeSinking.h"
-#include "Utilities/TensorOperations/DeepLearning/CudnnRmsNorm.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -88,27 +87,6 @@ bool isSwishEpilogueExpression(const ThorImplementation::Expression& epilogue) {
     return LayerEpilogue::hasSameCanonicalForm(epilogue, reference, RMSNorm::epilogueInputName(), {}, RMSNorm::epilogueOutputName(), "RMSNorm");
 }
 
-bool isUnavailableCudnnRmsNormFusion(const std::runtime_error& error) {
-    const std::string_view message(error.what());
-
-    // This probe is intentionally asking whether the optional fused RMSNorm+Swish
-    // backend exists for one concrete descriptor. Placement goes through Frontend selection and replay rather than
-    // Graph::build(), so the same ordinary "fusion unavailable" outcome can surface at several Frontend selection
-    // stages.  Treat only those backend-availability failures as a reason to use
-    // the already-existing algebraic RMSNorm + Swish fallback; malformed descriptors
-    // and unrelated runtime errors must still propagate.
-    for (const std::string_view unavailable : {
-             std::string_view("Failed to build cuDNN Frontend RMSNorm graph with primary heuristics only"),
-             std::string_view("Failed to enumerate cuDNN Frontend RMSNorm forward primary-heuristic execution plans"),
-             std::string_view("Failed to check support for cuDNN Frontend RMSNorm forward primary-heuristic execution plans"),
-             std::string_view("cuDNN Frontend RMSNorm forward produced no exactly replayable primary-heuristic execution plan")}) {
-        if (message.find(unavailable) != std::string_view::npos) {
-            return true;
-        }
-    }
-    return false;
-}
-
 ThorImplementation::DynamicExpression buildRmsNormExpression(ThorImplementation::TensorPlacement placement,
                                                              std::vector<uint64_t> normalizedShape,
                                                              uint64_t hidden,
@@ -126,8 +104,6 @@ ThorImplementation::DynamicExpression buildRmsNormExpression(ThorImplementation:
     using ThorImplementation::FusedEquation;
     using ThorImplementation::Tensor;
 
-    const bool epilogueIsSwish =
-        epilogue.has_value() && epilogueAuxInputNames.empty() && isSwishEpilogueExpression(epilogue.value());
 
     std::vector<std::string> expectedInputNames = {"feature_input"};
     expectedInputNames.insert(expectedInputNames.end(), epilogueAuxInputNames.begin(), epilogueAuxInputNames.end());
@@ -146,7 +122,6 @@ ThorImplementation::DynamicExpression buildRmsNormExpression(ThorImplementation:
          parameterDataType,
          epilogue = std::move(epilogue),
          epilogueAuxInputNames = std::move(epilogueAuxInputNames),
-         epilogueIsSwish,
          inferenceOnly,
          packedRowCapacity,
          rowPartitionInputName = std::move(rowPartitionInputName),
@@ -256,42 +231,12 @@ ThorImplementation::DynamicExpression buildRmsNormExpression(ThorImplementation:
                                                   raggedRuntimeExtentSource);
             }
             Expression weights = Expression::input("weights", parameterDataType, parameterDataType);
-            const bool cudnnSwishFusionCandidate = epilogueIsSwish && parameterDataType == DataType::BF16 &&
-                                                   inputDataType == DataType::BF16;
-            bool useCudnnSwishFusion = cudnnSwishFusionCandidate;
-            if (cudnnSwishFusionCandidate) {
-                if (!inferenceOnly) {
-                    throw std::runtime_error(
-                        "RMSNorm Swish epilogue can use cuDNN Frontend RMSNorm + SiLU only for inference; "
-                        "training should use fp32 RMSNorm weights so the Swish epilogue can run as a separate expression.");
-                }
-
-                // RMSNorm + SiLU is an optional cuDNN fusion. Some otherwise-supported
-                // GPUs/cuDNN versions reject the pointwise epilogue graph pattern. Probe
-                // the exact concrete descriptor while stamping; if the fused plan is not
-                // available for a dense CustomLayer, preserve API semantics by lowering
-                // RMSNorm algebraically in fp32 and applying the Swish epilogue separately.
-                ThorImplementation::CudnnRmsNormDescriptor fusedDescriptor;
-                fusedDescriptor.outerSize = outer;
-                fusedDescriptor.normalizedFeatureCount = hidden;
-                fusedDescriptor.inputDataType = inputDataType;
-                fusedDescriptor.outputDataType = inputDataType;
-                fusedDescriptor.parameterDataType = parameterDataType;
-                fusedDescriptor.computeDataType = DataType::FP32;
-                fusedDescriptor.epsilon = static_cast<float>(epsilon);
-                fusedDescriptor.training = false;
-                fusedDescriptor.fusedActivation = ThorImplementation::CudnnRmsNormFusedActivation::SWISH;
-                fusedDescriptor.debugName = "thor_api_rms_norm_swish_probe";
-                try {
-                    (void)ThorImplementation::CudnnRmsNorm::instance().forwardWorkspaceSizeInBytes(
-                        fusedDescriptor, stream.getGpuNum());
-                } catch (const std::runtime_error& error) {
-                    if (rowPartitionTensor.has_value() || !isUnavailableCudnnRmsNormFusion(error)) {
-                        throw;
-                    }
-                    useCudnnSwishFusion = false;
-                }
+            // Thor's RMSNorm takes an FP32 scale. BF16 weights (the builder allows them for an inference RMSNorm with a
+            // Swish epilogue) are widened for it; an inference forward keeps no weight gradient to hold in BF16.
+            if (parameterDataType == DataType::BF16 && !inferenceOnly) {
+                throw std::runtime_error("RMSNorm bf16 weights are inference-only; training needs fp32 RMSNorm weights.");
             }
+            const Expression scale = parameterDataType == DataType::FP32 ? weights : weights.cast(DataType::FP32);
 
             // On a dense input the epilogue runs on the input's shape (LayerEpilogue's note); a ragged input's packed
             // values have none, so there it runs on them and must be pointwise (refused when the layer is built).
@@ -299,35 +244,8 @@ ThorImplementation::DynamicExpression buildRmsNormExpression(ThorImplementation:
             // Whether fout comes back in the input's shape rather than the [rows, hidden] view.
             bool foutInInputShape = false;
             Expression fout = [&]() -> Expression {
-                if (useCudnnSwishFusion) {
-                    Expression fused = Expression::rmsNorm(fin,
-                                                           weights,
-                                                           hidden,
-                                                           epsilon,
-                                                           DataType::FP32,
-                                                           inputDataType,
-                                                           packedRowCapacity);
-                    return ThorImplementation::ExpressionInternalAccess::withRmsNormFusedActivation(
-                        fused, ThorImplementation::CudnnRmsNormFusedActivation::SWISH);
-                }
-
-                if (cudnnSwishFusionCandidate) {
-                    // BF16 scale parameters are retained in model storage, but the generic
-                    // fallback computes the normalization and scale application in fp32.
-                    // This path is inference-only, so there is no parameter-gradient contract
-                    // to preserve. It exists specifically so an optional backend fusion cannot
-                    // make a valid RMSNorm+Swish API graph unplaceable.
-                    Expression finFp32 = fin.cast(DataType::FP32);
-                    Expression weightsFp32 = weights.cast(DataType::FP32);
-                    Expression meanSquare =
-                        fin.reduce_sum_squares({1}, {}, DataType::FP32) / Expression(static_cast<double>(hidden));
-                    Expression invRms = Expression(1.0) / (meanSquare + Expression(epsilon)).sqrt();
-                    Expression fallback = (finFp32 * invRms * weightsFp32).cast(inputDataType);
-                    return RMSNorm::applyEpilogue(fallback, epilogue.value());
-                }
-
                 Expression rmsNorm = Expression::rmsNorm(fin,
-                                                          weights,
+                                                          scale,
                                                           hidden,
                                                           epsilon,
                                                           DataType::FP32,
@@ -364,7 +282,7 @@ ThorImplementation::DynamicExpression buildRmsNormExpression(ThorImplementation:
                     Expression offsets = Expression::input(RAGGED_ROW_PARTITION_EXPRESSION_INPUT,
                                                            partition.getOffsetsDataType(),
                                                            partition.getOffsetsDataType());
-                    // RMSNorm consumes its input's runtime extent at the cuDNN stage boundary.
+                    // RMSNorm consumes its input's runtime extent at the RMSNorm stage boundary.
                     // Re-wrap the normalized result before the custom epilogue so both the
                     // primary branch and every same-partition auxiliary remain active-prefix-aware.
                     rmsNorm = rmsNorm.withRaggedRuntimeExtent(offsets,
@@ -767,15 +685,15 @@ void RMSNorm::Builder::verifyConfig() const {
     if (_parameterDataType.value() == DataType::BF16) {
         if (!swishEpilogue) {
             throw invalid_argument(
-                "RMSNorm bf16 weights are only supported for the cuDNN Frontend RMSNorm + Swish epilogue inference fusion; "
+                "RMSNorm bf16 weights are only supported with a Swish epilogue at inference; "
                 "use fp32 weights for standard RMSNorm or non-Swish epilogues.");
         }
         if (inputDataType != DataType::BF16) {
             throw invalid_argument(
-                "RMSNorm Swish epilogue fusion with bf16 weights requires bf16 feature inputs; use fp32 weights for generic epilogue execution.");
+                "RMSNorm bf16 weights require bf16 feature inputs; use fp32 weights otherwise.");
         }
     } else if (_parameterDataType.value() != DataType::FP32) {
-        throw invalid_argument("RMSNorm currently requires fp32 weights, except bf16 weights for the Swish epilogue inference fusion.");
+        throw invalid_argument("RMSNorm requires fp32 weights, except bf16 weights with a Swish epilogue at inference.");
     }
     if (!RMSNorm::isRMSNormInputDataType(inputDataType)) {
         throw invalid_argument("RMSNorm feature input dtype must be fp16, bf16, or fp32.");

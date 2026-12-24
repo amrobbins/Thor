@@ -15,9 +15,8 @@ class Mish : public Activation {
     ~Mish() override {}
 
     std::shared_ptr<Layer> clone() const override {
-        std::shared_ptr<Mish> myClone = std::make_shared<Mish>(*this);
-        myClone->id = getUnusedId();
-        return myClone;
+        // The clone keeps the id, as every layer's clone does, so the network's copy is named by the layer build() returned.
+        return std::make_shared<Mish>(*this);
     }
 
     ThorImplementation::Expression toExpression(const ThorImplementation::Expression& input) const override {

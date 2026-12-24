@@ -80,9 +80,37 @@ void Fp8BlockStoreKernel::run(const Tensor& z,
         store(*outputs.along_columns);
         store(*outputs.along_columns_scales);
     }
-    unsigned long long rows_argument = rows;
-    arguments[count++] = &rows_argument;
+    launchOn(arguments, count, rows, stream);
+}
 
+void Fp8BlockStoreKernel::launch(const Addresses& addresses, uint64_t rows, Stream& stream) const {
+    if (rows == 0) return;
+    if (!spec_.epilogue.channel_operands.empty() || !spec_.epilogue.value_operands.empty())
+        throw std::invalid_argument("FP8 block store: a launch on addresses is of a kernel with no epilogue operands.");
+    const void* z = addresses.z;
+    void* stores[5];
+    void* arguments[7] = {&z};
+    size_t count = 1;
+    const auto store = [&](void* address) {
+        stores[count - 1] = address;
+        arguments[count] = &stores[count - 1];
+        ++count;
+    };
+    if (spec_.values.has_value()) store(addresses.values);
+    if (spec_.along_rows.has_value()) {
+        store(addresses.along_rows);
+        store(addresses.along_rows_scales);
+    }
+    if (spec_.along_columns.has_value()) {
+        store(addresses.along_columns);
+        store(addresses.along_columns_scales);
+    }
+    launchOn(arguments, count, rows, stream);
+}
+
+void Fp8BlockStoreKernel::launchOn(void** arguments, size_t count, uint64_t rows, Stream& stream) const {
+    unsigned long long rows_argument = rows;
+    arguments[count] = &rows_argument;
     const uint64_t grid = Fp8BlockStore::gridBlocks(spec_, rows);
     if (grid > std::numeric_limits<int32_t>::max()) throw std::invalid_argument("FP8 block store: too many blocks for one launch.");
     ScopedGpu scoped(device_num_);

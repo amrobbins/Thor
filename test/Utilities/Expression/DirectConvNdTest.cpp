@@ -7,8 +7,6 @@
 #include "Utilities/Expression/DirectConvNdSource.h"
 
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
-#include "Utilities/Common/Rounding.h"
-#include "Utilities/Common/RoundingSource.h"
 #include "Utilities/Common/Stream.h"
 
 #include <cuda_bf16.h>
@@ -445,6 +443,12 @@ TEST(DirectConvNd, RejectsWhatItDoesNotCover) {
     {
         ForwardSpec spec = good;
         spec.input_dtype = DataType::UINT32;
+        EXPECT_THROW(DirectConvNd::validate(spec), std::invalid_argument);
+    }
+    // FP8 is stored by blocks, by the block store: the convolution kernels store none.
+    for (const DataType fp8 : {DataType::FP8_E4M3, DataType::FP8_E5M2}) {
+        ForwardSpec spec = good;
+        spec.output_dtype = fp8;
         EXPECT_THROW(DirectConvNd::validate(spec), std::invalid_argument);
     }
     {
@@ -5006,222 +5010,6 @@ TEST(DirectConvNd, ADenseForwardsKeptSumsAreItsSumsBesideTheSameY) {
             Tensor wrong_dtype = Tensor(gpuPlacement, TensorDescriptor(dtype == DataType::FP32 ? DataType::BF16 : DataType::FP32, {c.batch, out_positions, C}));
             EXPECT_THROW(with.run(gpu_x, gpu_filter, {gpu_bias}, gpu_y, c.active, stream, partial_or_null, &wrong_dtype), std::invalid_argument);
             stream.synchronize();
-        }
-    }
-}
-
-// An FP8 output without a device: the kernel that stores y takes y's scale and amax after y (and after a part's partial
-// sums and the kept sums), takes each value into the thread's amax before it scales and stores it, and publishes the
-// amax once, after its last store: thor::rounding::Fp8StoreText's text, the one piece every emitter that stores FP8
-// writes. The kernels before it of a filter in parts have none of it. The forward's filter is cut as an FP32
-// output's is. No gradient reads FP8, no input is FP8, and a lattice stores none.
-TEST(DirectConvNd, AnFp8OutputIsStoredUnderItsScaleWithItsAmax) {
-    const thor::rounding::Fp8StoreText text{"y"};
-    EXPECT_EQ(text.arguments(), "const float* y_scale, float* y_amax");
-    EXPECT_EQ(text.begin(), "const float y_scale_value = *y_scale; float y_amax_running = 0.0f;");
-    EXPECT_EQ(text.observe("u_0"), "y_amax_running = thor::rounding::amaxWith(y_amax_running, u_0);");
-    EXPECT_EQ(text.scaled("u_0"), "(u_0 * y_scale_value)");
-    EXPECT_EQ(text.publish(), "thor::rounding::publishAmax(y_amax, y_amax_running);");
-    const auto count = [](const std::string& text_in, const std::string& what) {
-        size_t n = 0;
-        for (size_t at = text_in.find(what); at != std::string::npos; at = text_in.find(what, at + what.size())) ++n;
-        return n;
-    };
-    for (const DataType dtype : {DataType::BF16, DataType::FP32}) {
-        for (const DataType fp8 : {DataType::FP8_E4M3, DataType::FP8_E5M2}) {
-            for (const KeptSumsShape& shape : keptSumsShapes(dtype)) {
-                SCOPED_TRACE(std::string(shape.name) + " " + TensorDescriptor::getElementTypeName(dtype) + " to " + TensorDescriptor::getElementTypeName(fp8));
-                ForwardSpec spec = specOf(shape.shape);
-                spec.output_dtype = fp8;
-                EXPECT_NO_THROW(DirectConvNd::validate(spec));
-                ForwardSpec fp32_out = spec;
-                fp32_out.output_dtype = DataType::FP32;
-                const std::vector<ForwardSpec> parts = DirectConvNd::forwardParts(spec), fp32_parts = DirectConvNd::forwardParts(fp32_out);
-                ASSERT_EQ(parts.size(), fp32_parts.size());
-                EXPECT_EQ(parts.size() > 1, shape.in_parts);
-                const std::string convert = fp8 == DataType::FP8_E4M3 ? "thor::rounding::toE4m3(" : "thor::rounding::toE5m2(";
-                for (size_t i = 0; i < parts.size(); ++i) {
-                    const bool last = i + 1 == parts.size();
-                    EXPECT_EQ(parts[i].part_taps, fp32_parts[i].part_taps);
-                    EXPECT_EQ(parts[i].first_part_tap, fp32_parts[i].first_part_tap);
-                    EXPECT_EQ(parts[i].part_axis, fp32_parts[i].part_axis);
-                    const DirectConvNd::ForwardSource source = DirectConvNd::emitForward(parts[i]);
-                    EXPECT_EQ(source.stores_fp8, last);
-                    EXPECT_EQ(count(source.source, text.arguments() + ","), last ? 1U : 0U);
-                    EXPECT_EQ(count(source.source, text.begin()), last ? 1U : 0U);
-                    EXPECT_EQ(count(source.source, text.publish()), last ? 1U : 0U);
-                    // Every value it converts went into the amax first, and was scaled.
-                    EXPECT_EQ(count(source.source, convert) > 0, last);
-                    EXPECT_EQ(count(source.source, "y_amax_running = thor::rounding::amaxWith(y_amax_running, "), count(source.source, convert));
-                    EXPECT_EQ(count(source.source, " * y_scale_value)"), count(source.source, convert));
-                    if (last) {
-                        EXPECT_NE(source.source.find("#define THOR_ROUNDING_WITH_FP8\n"), std::string::npos);
-                        // The publish is the thread's last statement, after every store.
-                        EXPECT_GT(source.source.rfind(text.publish()), source.source.rfind(convert));
-                        EXPECT_EQ(source.output_packet_bytes, source.layout.packet_elements);
-                    } else {
-                        EXPECT_EQ(source.source.find("y_amax"), std::string::npos);
-                    }
-                }
-                // With the kept sums as well: their tensor first, then the scale and the amax.
-                ForwardSpec both = spec;
-                both.kept_sums = dtype;
-                const DirectConvNd::ForwardSource with_sums = DirectConvNd::emitForward(DirectConvNd::forwardParts(both).back());
-                EXPECT_TRUE(with_sums.keeps_sums);
-                EXPECT_TRUE(with_sums.stores_fp8);
-                EXPECT_NE(with_sums.source.find("* kept_sums, const float* y_scale, float* y_amax,"), std::string::npos);
-
-                DirectConvNd::GradientSpec gradient;
-                gradient.forward = spec;
-                gradient.filter_gradient = true;
-                gradient.filter_gradient_dtype = dtype;
-                EXPECT_THROW(DirectConvNd::validate(gradient), std::invalid_argument);
-                EXPECT_THROW((void)DirectConvNd::inputGradientSpecs(spec), std::invalid_argument);
-                ForwardSpec fp8_in = specOf(shape.shape);
-                fp8_in.input_dtype = fp8;
-                EXPECT_THROW(DirectConvNd::validate(fp8_in), std::invalid_argument);
-                ForwardSpec fp8_filter = specOf(shape.shape);
-                fp8_filter.filter_dtype = fp8;
-                EXPECT_THROW(DirectConvNd::validate(fp8_filter), std::invalid_argument);
-            }
-        }
-    }
-    // The other outputs' kernels have none of it.
-    const DirectConvNd::ForwardSource plain = DirectConvNd::emitForward(DirectConvNd::forwardParts(specOf(keptSumsShapes(DataType::BF16)[1].shape)).back());
-    EXPECT_FALSE(plain.stores_fp8);
-    EXPECT_EQ(plain.source.find("amax"), std::string::npos);
-    EXPECT_EQ(plain.source.find("THOR_ROUNDING_WITH_FP8"), std::string::npos);
-
-    // The amax pieces as host code runs them: the largest magnitude, a NaN not counted, and a publish that only raises.
-    float running = 0.0F;
-    for (const float value : {0.5F, -3.0F, 2.0F, std::numeric_limits<float>::quiet_NaN(), -0.0F}) running = thor::rounding::amaxWith(running, value);
-    EXPECT_EQ(running, 3.0F);
-    float amax = 0.0F;
-    thor::rounding::publishAmax(&amax, 3.0F);
-    thor::rounding::publishAmax(&amax, 1.0F);
-    EXPECT_EQ(amax, 3.0F);
-    thor::rounding::publishAmax(&amax, 448.5F);
-    EXPECT_EQ(amax, 448.5F);
-}
-
-namespace {
-
-// An FP8 tensor's bytes.
-std::vector<uint8_t> bytesFromGpu(const Tensor& gpu, Stream& stream) {
-    Tensor cpu = gpu.clone(cpuPlacement);
-    cpu.copyFromAsync(gpu, stream);
-    stream.synchronize();
-    // (A typed pointer is checked against the dtype: the bytes are read as they are.)
-    const uint8_t* const in = static_cast<const uint8_t*>(cpu.getMemPtr<void>());
-    return std::vector<uint8_t>(in, in + cpu.getTotalNumElements());
-}
-
-}  // namespace
-
-// The same on a device: y's bytes are Thor's FP8 conversion of the FP32 forward's values times the scale, bit for bit,
-// and the amax is the largest magnitude of those values, bit for bit, whatever the scale and whatever the tensor held;
-// of an inactive batch item nothing is written and nothing counted; a launch of no items leaves an amax of zero; and
-// the scale and the amax are given exactly where the output is FP8.
-TEST(DirectConvNd, AnFp8OutputsBytesAreItsScaledValuesAndItsAmaxTheirLargest) {
-    REQUIRE_CUDA_DEVICE();
-    Stream stream(0);
-    std::mt19937 rng(23210);
-    std::uniform_real_distribution<float> uniform(-1.0F, 1.0F);
-    constexpr uint8_t kUntouchedByte = 0x7F;
-    for (const DataType dtype : {DataType::BF16, DataType::FP32}) {
-        for (const DataType fp8 : {DataType::FP8_E4M3, DataType::FP8_E5M2}) {
-            for (const KeptSumsShape& shape : keptSumsShapes(dtype)) {
-                SCOPED_TRACE(std::string(shape.name) + " " + TensorDescriptor::getElementTypeName(dtype) + " to " + TensorDescriptor::getElementTypeName(fp8));
-                const Case& c = shape.shape;
-                ForwardSpec spec = specOf(c), fp32_out = specOf(c);
-                spec.output_dtype = fp8;
-                fp32_out.output_dtype = DataType::FP32;
-                const uint64_t C = c.channels, C_in = DirectConvNd::inputChannels(spec);
-                const uint64_t in_positions = product(c.input_size), out_positions = product(outputSize(c));
-                uint64_t taps = 1;
-                for (uint32_t k : c.kernel) taps *= k;
-                std::vector<float> x(c.batch * in_positions * C_in), filter(C * taps * c.channels_per_group), bias(C);
-                for (float& value : x) value = stored(dtype, uniform(rng));
-                for (float& value : filter) value = stored(dtype, uniform(rng));
-                for (float& value : bias) value = stored(dtype, uniform(rng));
-                const Tensor gpu_x = toGpu(dtype, {c.batch, in_positions, C_in}, x, stream);
-                const Tensor gpu_filter = toGpu(dtype, {C, taps, c.channels_per_group}, filter, stream);
-                const Tensor gpu_bias = toGpu(dtype, {C}, bias, stream);
-                const uint64_t elements = c.batch * out_positions * C, active_elements = c.active * out_positions * C;
-
-                const DirectConvNdForward to_fp32(fp32_out, 0), to_fp8(spec, 0);
-                std::printf("fp8 store, %s %s to %s: registers %u for %u to FP32, blocks an SM %u for %u\n", shape.name,
-                            TensorDescriptor::getElementTypeName(dtype).c_str(), TensorDescriptor::getElementTypeName(fp8).c_str(),
-                            to_fp8.registersPerThread(), to_fp32.registersPerThread(), to_fp8.blocksPerSm(), to_fp32.blocksPerSm());
-                const auto partialOf = [&](const DirectConvNdForward& forward) {
-                    Tensor partial;
-                    if (forward.partialElements(c.active) != 0)
-                        partial = Tensor(gpuPlacement, TensorDescriptor(DataType::FP32, {forward.partialElements(c.active)}));
-                    return partial;
-                };
-                // The values: the FP32 forward's.
-                Tensor gpu_values = toGpu(DataType::FP32, {c.batch, out_positions, C}, std::vector<float>(elements, kUntouched), stream);
-                Tensor values_partial = partialOf(to_fp32);
-                to_fp32.run(gpu_x, gpu_filter, {gpu_bias}, gpu_values, c.active, stream, values_partial.isInitialized() ? &values_partial : nullptr);
-                stream.synchronize();
-                const std::vector<float> values = fromGpu(gpu_values, stream);
-                float largest = 0.0F;
-                for (uint64_t i = 0; i < active_elements; ++i) largest = std::max(largest, std::fabs(values[i]));
-                ASSERT_GT(largest, 0.0F);
-
-                DirectConvFp8Store store{Tensor(gpuPlacement, TensorDescriptor(DataType::FP32, {1})), Tensor(gpuPlacement, TensorDescriptor(DataType::FP32, {1}))};
-                Tensor fp8_partial = partialOf(to_fp8);
-                Tensor* const partial = fp8_partial.isInitialized() ? &fp8_partial : nullptr;
-                const float format_largest = fp8 == DataType::FP8_E4M3 ? 448.0F : 57344.0F;
-                for (const float scale : {1.0F, 0.25F, format_largest / largest, 3.0F * format_largest / largest}) {
-                    SCOPED_TRACE("scale " + std::to_string(scale));
-                    Tensor gpu_y(gpuPlacement, TensorDescriptor(fp8, {c.batch, out_positions, C}));
-                    gpu_y.memsetAsync(stream, static_cast<int8_t>(kUntouchedByte));
-                    store.scale.fill(scale, stream);
-                    // What the amax held is not counted: the launch's amax is of what the launch stored.
-                    store.amax.fill(1.0e30, stream);
-                    to_fp8.run(gpu_x, gpu_filter, {gpu_bias}, gpu_y, c.active, stream, partial, nullptr, &store);
-                    stream.synchronize();
-                    const std::vector<uint8_t> y = bytesFromGpu(gpu_y, stream);
-                    ASSERT_EQ(y.size(), elements);
-                    uint64_t different = 0, written_past_active = 0;
-                    for (uint64_t i = 0; i < elements; ++i) {
-                        if (i >= active_elements) {
-                            written_past_active += y[i] != kUntouchedByte;
-                            continue;
-                        }
-                        const float scaled = values[i] * scale;
-                        const uint8_t want = fp8 == DataType::FP8_E4M3 ? thor::rounding::toE4m3(scaled).__x : thor::rounding::toE5m2(scaled).__x;
-                        if (y[i] != want && different++ < 4) {
-                            ADD_FAILURE() << "element " << i << ": " << static_cast<unsigned>(y[i]) << ", want " << static_cast<unsigned>(want) << " of " << scaled;
-                        }
-                    }
-                    EXPECT_EQ(different, 0U);
-                    EXPECT_EQ(written_past_active, 0U) << "the kernel wrote past the active batch items";
-                    const std::vector<float> amax = fromGpu(store.amax, stream);
-                    ASSERT_EQ(amax.size(), 1U);
-                    EXPECT_EQ(std::memcmp(&amax[0], &largest, sizeof(float)), 0) << amax[0] << ", the values' largest " << largest;
-                }
-
-                // No items: nothing stored, and the amax of nothing.
-                Tensor gpu_y(gpuPlacement, TensorDescriptor(fp8, {c.batch, out_positions, C}));
-                gpu_y.memsetAsync(stream, static_cast<int8_t>(kUntouchedByte));
-                store.amax.fill(5.0, stream);
-                to_fp8.run(gpu_x, gpu_filter, {gpu_bias}, gpu_y, 0, stream, partial, nullptr, &store);
-                stream.synchronize();
-                EXPECT_EQ(fromGpu(store.amax, stream), std::vector<float>{0.0F});
-                const std::vector<uint8_t> none = bytesFromGpu(gpu_y, stream);
-                EXPECT_EQ(std::count(none.begin(), none.end(), kUntouchedByte), static_cast<std::ptrdiff_t>(elements));
-
-                // Given exactly where the output is FP8, each one FP32 element.
-                EXPECT_THROW(to_fp8.run(gpu_x, gpu_filter, {gpu_bias}, gpu_y, c.active, stream, partial, nullptr, nullptr), std::invalid_argument);
-                EXPECT_THROW(to_fp32.run(gpu_x, gpu_filter, {gpu_bias}, gpu_values, c.active, stream, values_partial.isInitialized() ? &values_partial : nullptr,
-                                         nullptr, &store),
-                             std::invalid_argument);
-                DirectConvFp8Store wrong{store.scale, Tensor(gpuPlacement, TensorDescriptor(DataType::BF16, {1}))};
-                EXPECT_THROW(to_fp8.run(gpu_x, gpu_filter, {gpu_bias}, gpu_y, c.active, stream, partial, nullptr, &wrong), std::invalid_argument);
-                stream.synchronize();
-            }
         }
     }
 }

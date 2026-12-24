@@ -168,7 +168,6 @@ BoxLossRunResult runRawBoxLossNetwork(const vector<float>& predictions,
                      .predictions(predictionsRivet.getFeatureOutput().value())
                      .labels(labelsInput.getFeatureOutput().value())
                      .eps(eps)
-                     .lossDataType(Api::DataType::FP32)
                      .reportsRawLoss()
                      .build();
 

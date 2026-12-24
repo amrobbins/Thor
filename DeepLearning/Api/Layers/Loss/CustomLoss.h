@@ -33,7 +33,6 @@ class CustomLoss : public Loss {
                std::string labelsName = "labels",
                std::string lossName = "loss",
                std::optional<Tensor> lossTensor = std::nullopt,
-               std::optional<DataType> lossDataType = std::nullopt,
                std::optional<float> lossWeight = std::nullopt,
                bool usesBatchValidity = false,
                bool requiresFullBatch = false);
@@ -160,7 +159,6 @@ class CustomLoss::Builder {
                               std::move(labelsName),
                               std::move(lossName),
                               _lossTensor,
-                              _lossDataType,
                               ThorImplementation::normalizeLossWeight(_lossWeight),
                               _usesBatchValidity,
                               _requiresFullBatch);
@@ -245,13 +243,6 @@ class CustomLoss::Builder {
         return *this;
     }
 
-    virtual CustomLoss::Builder& lossDataType(DataType lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(lossDataType == DataType::FP32 || lossDataType == DataType::FP16);
-        this->_lossDataType = lossDataType;
-        return *this;
-    }
-
     virtual CustomLoss::Builder& reportsBatchLoss() {
         THOR_THROW_IF_FALSE(!this->_lossShape.has_value());
         _lossShape = LossShape::BATCH;
@@ -311,7 +302,6 @@ class CustomLoss::Builder {
     std::optional<std::string> _labelsName;
     std::optional<std::string> _lossName;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
     bool _usesBatchValidity = false;
     bool _requiresFullBatch = false;

@@ -585,8 +585,9 @@ void elementwiseVjp(VjpContext& ctx,
 
         // A tie splits the gradient between the operands (MIN/MAX_GRAD_*: 1/2 each), which keeps compositions whose kinks
         // cancel exact (softplus's max(x, 0) + log1p(exp(-|x|)) has the derivative 1/2 at 0). A node marked
-        // tie_passes_no_gradient (ReLU's) gives neither operand anything at the tie: floor takes the mask's 1/2 to 0
-        // and keeps 1 and 0, in the ops every emitter form has.
+        // tie_passes_no_gradient (ReLU's, ReLU6's, hard tanh's) gives neither operand anything at the tie: floor takes the
+        // mask's 1/2 to 0 and keeps 1 and 0, in the ops every emitter form has. Where the caller has such a node's result at
+        // hand, gradientAtResultVjp takes the masks there instead.
         case ExprOp::MIN:
         case ExprOp::MAX: {
             const bool is_max = node.op == ExprOp::MAX;
@@ -610,6 +611,31 @@ void elementwiseVjp(VjpContext& ctx,
         default:
             throw std::logic_error("elementwiseVjp received an op outside its family: " + opName(node.op) + ".");
     }
+}
+
+void gradientAtResultVjp(VjpContext& ctx, int64_t node_idx, const GradientAtResult& at_result, uint32_t grad, const std::vector<uint64_t>& node_dims) {
+    BackwardGraphBuilder& builder = ctx.builder;
+    const uint32_t y = builder.forwardValue(static_cast<uint32_t>(node_idx));
+    if (const auto* bounded = std::get_if<GradientAtResult::Bounded>(&at_result.derivative)) {
+        // The rules of MIN and MAX with tie_passes_no_gradient (elementwiseVjp), at y.
+        const auto within = [&](ExprOp mask, double bound) {
+            grad = builder.mul(grad, builder.unary(ExprOp::FLOOR, builder.binary(mask, y, builder.scalar(bound))));
+        };
+        if (bounded->upper.has_value()) within(ExprOp::MIN_GRAD_LEFT, *bounded->upper);
+        if (bounded->lower.has_value()) within(ExprOp::MAX_GRAD_LEFT, *bounded->lower);
+    } else {
+        const auto& exponential = std::get<GradientAtResult::Exponential>(at_result.derivative);
+        // slope where y > 0, else y + alpha, without a comparison: a BOOLEAN value would keep the emitter from its forms for
+        // stages of one dtype.
+        const uint32_t zero = builder.scalar(0.0);
+        uint32_t derivative = builder.add(builder.binary(ExprOp::MIN, y, zero), builder.scalar(exponential.alpha));
+        if (exponential.slope != exponential.alpha) {
+            const uint32_t positive = builder.unary(ExprOp::FLOOR, builder.binary(ExprOp::MAX_GRAD_LEFT, y, zero));
+            derivative = builder.add(derivative, builder.mul(positive, builder.scalar(exponential.slope - exponential.alpha)));
+        }
+        grad = builder.mul(grad, derivative);
+    }
+    ctx.addContributionToChild(at_result.operand, grad, node_dims);
 }
 
 void unaryMathVjp(VjpContext& ctx,
@@ -1438,17 +1464,13 @@ void normalizationVjp(VjpContext& ctx,
         case ExprOp::RAGGED_SOFTMAX_BACKWARD:
             throw std::runtime_error("Second-order autodiff through ragged Softmax backward is not supported.");
 
-        // RMSNorm and LayerNorm: x [outer, hidden], scale (and LayerNorm's bias) [hidden]. Each requested operand gets
-        // one route of the norm's backward stage, built from the retained x and scale and dY in the norm's output dtype,
-        // written in the operand's storage dtype (a packed norm's x behind its ragged extent marker).
+        // RMSNorm and LayerNorm: x [outer, hidden], scale [hidden], LayerNorm's scale and bias [hidden] or [samples, hidden].
+        // Each requested operand gets one route of the norm's backward stage, built from the retained x and scale and dY in
+        // the norm's output dtype, written in the operand's storage dtype (a packed norm's x behind its ragged extent marker).
         case ExprOp::RMSNORM:
         case ExprOp::LAYERNORM: {
             const bool rms = node.op == ExprOp::RMSNORM;
             const char* norm = rms ? "RMSNorm" : "LayerNorm";
-            if (rms && node.rms_norm_fused_activation != CudnnRmsNormFusedActivation::NONE) {
-                throw std::runtime_error(
-                    "Training autodiff cannot use a fused RMSNorm activation; keep the activation as a separate expression.");
-            }
             if (!has_forward_dims) {
                 if (allow_shape_deferred_placeholders) {
                     // The backward needs the dims to build its operators: the template keeps the requested routes and
@@ -1466,10 +1488,10 @@ void normalizationVjp(VjpContext& ctx,
             const uint64_t packed_row_capacity = rms ? node.rms_norm_packed_row_capacity : node.layer_norm_packed_row_capacity;
             const std::vector<uint64_t>& x_dims = forward_node_dims.at(node.lhs);
             const std::vector<uint64_t>& scale_dims = forward_node_dims.at(node.rhs);
-            if (x_dims.size() != 2 || x_dims[1] != hidden || scale_dims != std::vector<uint64_t>{hidden} ||
-                (!rms && forward_node_dims.at(node.aux) != scale_dims)) {
+            const bool scale_fits = rms ? scale_dims == std::vector<uint64_t>{hidden} : !scale_dims.empty() && scale_dims.back() == hidden;
+            if (x_dims.size() != 2 || x_dims[1] != hidden || !scale_fits || (!rms && forward_node_dims.at(node.aux) != scale_dims)) {
                 throw std::runtime_error(std::string("Autodiff ") + norm + " expects x [outer, hidden] and " +
-                                         (rms ? "scale [hidden]." : "gamma/beta [hidden]."));
+                                         (rms ? "scale [hidden]." : "gamma/beta [hidden] or [samples, hidden]."));
             }
             if (packed_row_capacity != 0) {
                 // A plain ragged LayerNorm binds HOST_EXTENT and must not require device offsets; an adaptive one carries
@@ -1812,7 +1834,8 @@ void matmulConvolutionVjp(VjpContext& ctx,
                                                           node.conv_groups,
                                                           lhs_dims,
                                                           lhs_grad_dtype,
-                                                          node.compute_dtype);
+                                                          node.compute_dtype,
+                                                          node.conv_fp8_input_gradient);
                 }
                 addContributionToChild(node.lhs, lhs_grad, lhs_dims);
             }
@@ -1835,7 +1858,8 @@ void matmulConvolutionVjp(VjpContext& ctx,
                                                             node.conv_groups,
                                                             rhs_dims,
                                                             rhs_grad_dtype,
-                                                            node.compute_dtype);
+                                                            node.compute_dtype,
+                                                            node.conv_fp8_filter_gradient);
                 }
                 addContributionToChild(node.rhs, rhs_grad, rhs_dims);
             }
@@ -2098,13 +2122,6 @@ void attentionVjp(VjpContext& ctx,
                  node_reaches_requested_inputs.at(node.aux))) {
                 throw std::runtime_error(
                     "Attention-backward with paged KV cache is not enabled; the paged KV path is inference-only until training semantics are defined.");
-            }
-            if (node.attention->use_fp8_forward_scaling &&
-                (node_reaches_requested_inputs.at(node.lhs) || node_reaches_requested_inputs.at(node.rhs) ||
-                 node_reaches_requested_inputs.at(node.aux) ||
-                 (node.attention->use_bias && node_reaches_requested_inputs.at(node.alpha_node)))) {
-                throw std::runtime_error(
-                    "FP8 cuDNN attention is forward-only in Thor; cuDNN FP8 SDPA backward is not supported on the validated support surface.");
             }
             const std::vector<uint64_t> q_dims = has_forward_dims ? forward_node_dims.at(node.lhs) : std::vector<uint64_t>{};
             const std::vector<uint64_t> k_dims = has_forward_dims ? forward_node_dims.at(node.rhs) : std::vector<uint64_t>{};

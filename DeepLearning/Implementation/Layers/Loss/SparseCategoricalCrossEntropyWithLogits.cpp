@@ -31,13 +31,11 @@ bool isSupportedMaskType(DataType dataType) {
 
 }  // namespace
 
-SparseCategoricalCrossEntropyWithLogits::SparseCategoricalCrossEntropyWithLogits(DataType lossDataType,
-                                                                                 optional<float> lossWeight,
+SparseCategoricalCrossEntropyWithLogits::SparseCategoricalCrossEntropyWithLogits(optional<float> lossWeight,
                                                                                  optional<uint32_t> ignoreIndex,
                                                                                  optional<uint32_t> raggedBatchSize,
                                                                                  float labelSmoothing)
-    : Loss(lossDataType),
-      ignoreIndex(ignoreIndex),
+    : ignoreIndex(ignoreIndex),
       lossWeight(normalizeLossWeight(lossWeight)),
       raggedBatchSize(raggedBatchSize),
       labelSmoothing(labelSmoothing) {
@@ -83,7 +81,7 @@ bool SparseCategoricalCrossEntropyWithLogits::sparseLabelOrMaskDimensionsMatchFe
 optional<Tensor> SparseCategoricalCrossEntropyWithLogits::createFeatureOutputTensor() {
     THOR_THROW_IF_FALSE(featureInput.has_value());
     return Tensor(featureInput.value().getPlacement(),
-                  TensorDescriptor(lossDataType, rawLossDimensionsForFeatureInput(featureInput.value().getDescriptor().getDimensions())));
+                  TensorDescriptor(LOSS_DATA_TYPE, rawLossDimensionsForFeatureInput(featureInput.value().getDescriptor().getDimensions())));
 }
 
 optional<Tensor> SparseCategoricalCrossEntropyWithLogits::createErrorOutputTensor(bool backPropagateError) {
@@ -175,8 +173,7 @@ void SparseCategoricalCrossEntropyWithLogits::compileImpl() {
     THOR_THROW_IF_FALSE(featureInput.value().getDescriptor().getDataType() == DataType::FP16 ||
                         featureInput.value().getDescriptor().getDataType() == DataType::BF16 ||
                         featureInput.value().getDescriptor().getDataType() == DataType::FP32);
-    THOR_THROW_IF_FALSE(featureOutput.value().getDescriptor().getDataType() == DataType::FP16 ||
-                        featureOutput.value().getDescriptor().getDataType() == DataType::FP32);
+    THOR_THROW_IF_FALSE(featureOutput.value().getDescriptor().getDataType() == LOSS_DATA_TYPE);
 
     const DataType labelsDataType = labelsInput.value().getDescriptor().getDataType();
     THOR_THROW_IF_FALSE(labelsDataType == DataType::UINT8 || labelsDataType == DataType::UINT16 || labelsDataType == DataType::UINT32);
@@ -479,8 +476,7 @@ void SparseCategoricalCrossEntropyWithLogits::launchForCurrentTypes() {
     args.probabilities = probabilitiesOutput.has_value() ? probabilitiesOutput.value().getMemPtr() : nullptr;
     args.labels = labelsInput.value().getMemPtr();
     args.labelsDataType = labelsInput.value().getDescriptor().getDataType();
-    args.loss = featureOutput.value().getMemPtr();
-    args.lossDataType = featureOutput.value().getDescriptor().getDataType();
+    args.loss = featureOutput.value().getMemPtr<float>();
     if (maskInput.has_value()) {
         args.mask = maskInput.value().getMemPtr();
         args.maskDataType = maskInput.value().getDescriptor().getDataType();

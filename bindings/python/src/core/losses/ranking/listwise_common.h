@@ -1,6 +1,7 @@
 #pragma once
 
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 
 #include <optional>
 #include <string>
@@ -15,7 +16,7 @@ namespace nb = nanobind;
 using DataType = ThorImplementation::DataType;
 using LossShape = Thor::Loss::LossShape;
 
-inline bool isListwiseValueDType(DataType dtype) { return dtype == DataType::FP16 || dtype == DataType::FP32; }
+inline bool isListwiseValueDType(DataType dtype) { return ThorImplementation::LossDType::isFloatingDType(dtype); }
 
 inline bool isListwiseMaskDType(DataType dtype) {
     return dtype == DataType::BOOLEAN || dtype == DataType::UINT8 || dtype == DataType::FP16 || dtype == DataType::FP32;
@@ -49,7 +50,6 @@ inline void setReportedLossShape(Builder& builder, LossShape reportedLossShape) 
 inline void validateFixedSizeListwiseTensorArguments(const std::string& lossName,
                                                     Thor::Tensor predictions,
                                                     Thor::Tensor labels,
-                                                    std::optional<DataType> lossDataType,
                                                     LossShape reportedLossShape,
                                                     std::optional<Thor::Tensor> mask) {
     if (predictions.getDimensions().size() != 1 || predictions.getDimensions()[0] <= 1) {
@@ -69,11 +69,11 @@ inline void validateFixedSizeListwiseTensorArguments(const std::string& lossName
         throw nb::value_error(errorMessage.c_str());
     }
     if (!isListwiseValueDType(predictions.getDataType())) {
-        std::string errorMessage = lossName + ": predictions must use fp16 or fp32 dtype";
+        std::string errorMessage = lossName + ": predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(errorMessage.c_str());
     }
     if (!isListwiseValueDType(labels.getDataType())) {
-        std::string errorMessage = lossName + ": labels must use fp16 or fp32 dtype";
+        std::string errorMessage = lossName + ": labels must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(errorMessage.c_str());
     }
     if (mask.has_value() && !isListwiseMaskDType(mask.value().getDataType())) {
@@ -81,11 +81,6 @@ inline void validateFixedSizeListwiseTensorArguments(const std::string& lossName
         throw nb::value_error(errorMessage.c_str());
     }
 
-    DataType effectiveLossDataType = lossDataType.value_or(predictions.getDataType());
-    if (!isListwiseValueDType(effectiveLossDataType)) {
-        std::string errorMessage = lossName + ": loss_data_type must be fp16 or fp32";
-        throw nb::value_error(errorMessage.c_str());
-    }
     validateReportedLossShape(reportedLossShape, lossName);
 }
 

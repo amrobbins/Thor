@@ -55,8 +55,7 @@ struct SparseCategoricalCrossEntropyWithLogitsArgs {
     void* probabilities = nullptr;  // [rows, classes] of the logits' type; null: not written
     const void* labels = nullptr;  // [rows]
     DataType labelsDataType = DataType::UINT32;  // UINT8, UINT16, UINT32
-    void* loss = nullptr;  // [rows]
-    DataType lossDataType = DataType::FP32;  // FP16, FP32
+    float* loss = nullptr;  // [rows], FP32
     const void* mask = nullptr;  // [rows], optional
     DataType maskDataType = DataType::UINT8;  // BOOLEAN, UINT8, FP16, FP32
     const void* activeRowCount = nullptr;  // device [1], optional

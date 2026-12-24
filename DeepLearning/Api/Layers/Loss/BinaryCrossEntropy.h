@@ -1,5 +1,6 @@
 #pragma once
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 
 #include "DeepLearning/Api/Layers/Loss/CustomLoss.h"
 #include "DeepLearning/Api/Layers/Loss/Loss.h"
@@ -100,7 +101,7 @@ class BinaryCrossEntropy::Builder {
             const RaggedTensor& labels = _raggedLabels.value();
             THOR_THROW_IF_FALSE(predictions.isInitialized() && labels.isInitialized());
             THOR_THROW_IF_FALSE(predictions.getValues() != labels.getValues());
-            THOR_THROW_IF_FALSE(predictions.getValuesDataType() == DataType::FP16 || predictions.getValuesDataType() == DataType::FP32);
+            THOR_THROW_IF_FALSE(ThorImplementation::LossDType::isFloatingDType(predictions.getValuesDataType()));
             if (!predictions.sharesPartitionWith(labels))
                 throw std::invalid_argument("BinaryCrossEntropy ragged predictions and labels must use the exact same row partition.");
             if (predictions.getValuesDimensions() != labels.getValuesDimensions())
@@ -113,9 +114,6 @@ class BinaryCrossEntropy::Builder {
             binaryCrossEntropy.raggedLabelsTensor = labels;
         }
 
-        if (!_lossDataType.has_value()) _lossDataType = DataType::FP32;
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
-        binaryCrossEntropy.lossDataType = _lossDataType.value();
         binaryCrossEntropy.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         THOR_THROW_IF_FALSE(_lossShape.value() == LossShape::NONE || _lossShape.value() == LossShape::BATCH ||
                             _lossShape.value() == LossShape::PER_EXAMPLE || _lossShape.value() == LossShape::PER_OUTPUT ||
@@ -218,13 +216,6 @@ class BinaryCrossEntropy::Builder {
         return *this;
     }
 
-    virtual BinaryCrossEntropy::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP32 || _lossDataType == DataType::FP16);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _predictions;
@@ -232,7 +223,6 @@ class BinaryCrossEntropy::Builder {
     std::optional<RaggedTensor> _raggedPredictions;
     std::optional<RaggedTensor> _raggedLabels;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
 
     friend class BinaryCrossEntropy;

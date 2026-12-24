@@ -28,7 +28,6 @@ void bind_listwise_softmax_cross_entropy_loss(nb::module_ &ranking) {
            Tensor predictions,
            Tensor labels,
            float temperature,
-           std::optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            std::optional<Tensor> mask,
            std::optional<float> loss_weight) {
@@ -36,14 +35,12 @@ void bind_listwise_softmax_cross_entropy_loss(nb::module_ &ranking) {
             ThorPython::Ranking::ListwiseCommon::validateFixedSizeListwiseTensorArguments(loss_name,
                                                                                          predictions,
                                                                                          labels,
-                                                                                         loss_data_type,
                                                                                          reported_loss_shape,
                                                                                          mask);
             ThorPython::Ranking::ListwiseCommon::validatePositiveTemperature(loss_name, "temperature", temperature);
 
-            DataType effectiveLossDataType = loss_data_type.value_or(predictions.getDataType());
             ListwiseSoftmaxCrossEntropyLoss::Builder builder;
-            builder.network(network).predictions(predictions).labels(labels).temperature(temperature).lossDataType(effectiveLossDataType)
+            builder.network(network).predictions(predictions).labels(labels).temperature(temperature)
                 .lossWeight(loss_weight.value_or(1.0f));
             if (mask.has_value())
                 builder.mask(mask.value());
@@ -56,7 +53,6 @@ void bind_listwise_softmax_cross_entropy_loss(nb::module_ &ranking) {
         "predictions"_a,
         "labels"_a,
         "temperature"_a = 1.0f,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         "mask"_a.none() = nb::none(),
         nb::kw_only(),

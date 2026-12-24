@@ -70,7 +70,6 @@ ListwiseRankingLossNetworkParts addListwiseRankingLosses(Network& network) {
                                   .scoreTemperature(0.75f)
                                   .labelTemperature(0.5f)
                                   .reportsPerExampleLoss()
-                                  .lossDataType(DataType::FP32)
                                   .build();
     consumeLoss(network, "list_net_loss", listNetLoss.getLoss());
 
@@ -82,7 +81,6 @@ ListwiseRankingLossNetworkParts addListwiseRankingLosses(Network& network) {
                                                                          .labels(listwiseSoftmaxLabels.getFeatureOutput().value())
                                                                          .temperature(0.625f)
                                                                          .reportsRawLoss()
-                                                                         .lossDataType(DataType::FP32)
                                                                          .build();
     consumeLoss(network, "listwise_softmax_cross_entropy_loss", listwiseSoftmaxCrossEntropyLoss.getLoss());
 
@@ -97,7 +95,6 @@ ListwiseRankingLossNetworkParts addListwiseRankingLosses(Network& network) {
                                         .scoreTemperature(0.9f)
                                         .labelTemperature(0.7f)
                                         .reportsRawLoss()
-                                        .lossDataType(DataType::FP32)
                                         .build();
     consumeLoss(network, "masked_list_net_loss", maskedListNetLoss.getLoss());
 
@@ -112,7 +109,6 @@ ListwiseRankingLossNetworkParts addListwiseRankingLosses(Network& network) {
             .mask(maskedSoftmaxMask.getFeatureOutput().value())
             .temperature(0.8f)
             .reportsRawLoss()
-            .lossDataType(DataType::FP32)
             .build();
     consumeLoss(network, "masked_listwise_softmax_cross_entropy_loss", maskedListwiseSoftmaxCrossEntropyLoss.getLoss());
 
@@ -132,7 +128,7 @@ TEST(ListwiseRankingLossSerialization, PublicArchitectureJsonIncludesRoundTripFi
     EXPECT_EQ(listNetJson.at("factory").get<string>(), Layer::Factory::Loss.value());
     EXPECT_EQ(listNetJson.at("layer_type").get<string>(), "list_net_loss");
     EXPECT_EQ(listNetJson.at("loss_shape").get<Loss::LossShape>(), Loss::LossShape::PER_EXAMPLE);
-    EXPECT_EQ(listNetJson.at("loss_data_type").get<DataType>(), DataType::FP32);
+    EXPECT_FALSE(listNetJson.contains("loss_data_type"));
     EXPECT_FLOAT_EQ(listNetJson.at("score_temperature").get<float>(), 0.75f);
     EXPECT_FLOAT_EQ(listNetJson.at("label_temperature").get<float>(), 0.5f);
     expectTensorJsonMatches(listNetJson.at("predictions_tensor"), losses.listNetLoss.getPredictions());
@@ -152,7 +148,7 @@ TEST(ListwiseRankingLossSerialization, PublicArchitectureJsonIncludesRoundTripFi
     EXPECT_EQ(listwiseSoftmaxJson.at("factory").get<string>(), Layer::Factory::Loss.value());
     EXPECT_EQ(listwiseSoftmaxJson.at("layer_type").get<string>(), "listwise_softmax_cross_entropy_loss");
     EXPECT_EQ(listwiseSoftmaxJson.at("loss_shape").get<Loss::LossShape>(), Loss::LossShape::RAW);
-    EXPECT_EQ(listwiseSoftmaxJson.at("loss_data_type").get<DataType>(), DataType::FP32);
+    EXPECT_FALSE(listwiseSoftmaxJson.contains("loss_data_type"));
     EXPECT_FLOAT_EQ(listwiseSoftmaxJson.at("temperature").get<float>(), 0.625f);
     expectTensorJsonMatches(listwiseSoftmaxJson.at("predictions_tensor"), losses.listwiseSoftmaxCrossEntropyLoss.getPredictions());
     expectTensorJsonMatches(listwiseSoftmaxJson.at("labels_tensor"), losses.listwiseSoftmaxCrossEntropyLoss.getLabels());

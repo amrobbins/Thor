@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/SmoothL1Loss.h"
 
@@ -25,7 +26,10 @@ void validateLabelsDType(DataType dtype) {
         case DataType::UINT8:
         case DataType::UINT16:
         case DataType::UINT32:
+        case DataType::FP8_E4M3:
+        case DataType::FP8_E5M2:
         case DataType::FP16:
+        case DataType::BF16:
         case DataType::FP32:
             return;
         default:
@@ -34,12 +38,12 @@ void validateLabelsDType(DataType dtype) {
 }
 
 void validatePredictionsDType(DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error("Unsupported SmoothL1Loss predictions dtype: " + ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
 }
 
-ThorImplementation::DynamicExpression makeSmoothL1LossExpression(DataType lossDataType, float beta) {
+ThorImplementation::DynamicExpression makeSmoothL1LossExpression(float beta) {
     ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression betaExpr(beta);
@@ -48,7 +52,7 @@ ThorImplementation::DynamicExpression makeSmoothL1LossExpression(DataType lossDa
     ThorImplementation::Expression absDiff = diff.abs();
     ThorImplementation::Expression quadratic = half * diff * diff / betaExpr;
     ThorImplementation::Expression linear = absDiff - (half * betaExpr);
-    ThorImplementation::Expression loss = ThorImplementation::Expression::where(absDiff < betaExpr, quadratic, linear).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = ThorImplementation::Expression::where(absDiff < betaExpr, quadratic, linear).withOutputDType(DataType::FP32);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
@@ -59,7 +63,6 @@ ThorImplementation::DynamicExpression makeSmoothL1LossExpression(DataType lossDa
 void SmoothL1Loss::buildSupportLayersAndAddToNetwork() {
     validatePredictionsDType(predictionsTensor.getDataType());
     validateLabelsDType(labelsTensor.getDataType());
-    THOR_THROW_IF_FALSE(lossDataType == DataType::FP16 || lossDataType == DataType::FP32);
     THOR_THROW_IF_FALSE(beta > 0.0f);
 
     if (isRagged()) {
@@ -68,13 +71,12 @@ void SmoothL1Loss::buildSupportLayersAndAddToNetwork() {
 
         RaggedCustomLoss rawSmoothL1Loss = RaggedCustomLoss::Builder()
                                             .network(*network)
-                                            .lossExpression(makeSmoothL1LossExpression(lossDataType, beta))
+                                            .lossExpression(makeSmoothL1LossExpression(beta))
                                             .predictions(raggedPredictionsTensor.value())
                                             .labels(raggedLabelsTensor.value())
                                             .predictionsName(kPredictionsName)
                                             .labelsName(kLabelsName)
                                             .lossName(kLossName)
-                                            .lossDataType(lossDataType)
                                             .lossWeight(lossWeight.value_or(1.0f))
                                             .build();
         raggedRawLossTensor = rawSmoothL1Loss.getRaggedRawLoss();
@@ -107,13 +109,12 @@ void SmoothL1Loss::buildSupportLayersAndAddToNetwork() {
 
     CustomLoss rawSmoothL1Loss = CustomLoss::Builder()
                                   .network(*network)
-                                  .lossExpression(makeSmoothL1LossExpression(lossDataType, beta))
+                                  .lossExpression(makeSmoothL1LossExpression(beta))
                                   .predictions(predictionsTensor)
                                   .labels(labelsTensor)
                                   .predictionsName(kPredictionsName)
                                   .labelsName(kLabelsName)
                                   .lossName(kLossName)
-                                  .lossDataType(lossDataType)
                                   .lossWeight(lossWeight.value_or(1.0f))
                                   .reportsRawLoss()
                                   .build();
@@ -144,7 +145,6 @@ void SmoothL1Loss::deserialize(const json& j, Network* network) {
         RaggedTensor labels = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("labels_tensor"), *partition, network, "SmoothL1Loss");
         SmoothL1Loss::Builder builder;
         builder.network(*network).predictions(predictions).labels(labels).beta(j.at("beta").get<float>());
-        builder.lossDataType(j.at("loss_data_type").get<DataType>());
         builder.lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         switch (j.at("loss_shape").get<LossShape>()) {
             case LossShape::NONE: builder.reportsNoLoss(); break;
@@ -165,7 +165,6 @@ void SmoothL1Loss::deserialize(const json& j, Network* network) {
 
     SmoothL1Loss smoothL1Loss;
     smoothL1Loss.lossShape = j.at("loss_shape").get<LossShape>();
-    smoothL1Loss.lossDataType = j.at("loss_data_type").get<DataType>();
     smoothL1Loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     smoothL1Loss.beta = j.at("beta").get<float>();
     smoothL1Loss.predictionsTensor = predictions;

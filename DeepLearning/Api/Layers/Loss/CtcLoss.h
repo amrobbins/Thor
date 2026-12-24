@@ -1,5 +1,7 @@
 #pragma once
 
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
+
 #include "DeepLearning/Implementation/ThorError.h"
 
 #include "DeepLearning/Api/Layers/Loss/Loss.h"
@@ -127,7 +129,8 @@ class CtcLoss::Builder {
 
     CtcLoss::Builder& predictions(Tensor predictions) {
         THOR_THROW_IF_FALSE(!this->_predictions.has_value());
-        THOR_THROW_IF_FALSE(predictions.getDataType() == DataType::FP32);
+        // Any floating dtype (LossDType); cuDNN's CTC reads FP32, so the public loss widens others first.
+        ThorImplementation::LossDType::validatePredictionsDType("CtcLoss", predictions.getDataType());
         const std::vector<uint64_t>& dims = predictions.getDimensions();
         THOR_THROW_IF_FALSE(dims.size() == 2);
         THOR_THROW_IF_FALSE(dims[0] > 0);
@@ -190,13 +193,6 @@ class CtcLoss::Builder {
         return *this;
     }
 
-    CtcLoss::Builder& lossDataType(DataType lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(lossDataType == DataType::FP32);
-        this->_lossDataType = lossDataType;
-        return *this;
-    }
-
     CtcLoss::Builder& zeroOutOfBoundsGradients() {
         THOR_THROW_IF_FALSE(!_oobGradientMode.has_value());
         _oobGradientMode = ThorImplementation::CtcLossOobGradientMode::ZERO;
@@ -240,18 +236,14 @@ class CtcLoss::Builder {
         THOR_THROW_IF_FALSE(_lossShape.value() == LossShape::NONE || _lossShape.value() == LossShape::BATCH ||
                             _lossShape.value() == LossShape::PER_EXAMPLE || _lossShape.value() == LossShape::RAW);
 
-        if (!_lossDataType.has_value())
-            _lossDataType = DataType::FP32;
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP32);
-
         ctcLoss.rawLossAddedToNetwork = _rawLossAddedToNetwork.value_or(false);
+        THOR_THROW_IF_FALSE(!ctcLoss.rawLossAddedToNetwork || _predictions.value().getDataType() == DataType::FP32);
         ctcLoss.predictionsTensor = _predictions.value();
         ctcLoss.labelsRaggedTensor = _labels.value();
         // Loss's base graph bookkeeping is Tensor-valued, so use the packed
         // values edge there. The CTC API itself exposes labels as RaggedTensor.
         ctcLoss.labelsTensor = labelValues;
         ctcLoss.inputLengthsTensor = _inputLengths.value();
-        ctcLoss.lossDataType = _lossDataType.value();
         ctcLoss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         ctcLoss.lossShape = _lossShape.value();
         ctcLoss.oobGradientMode = _oobGradientMode.value_or(ThorImplementation::CtcLossOobGradientMode::ZERO);
@@ -274,7 +266,6 @@ class CtcLoss::Builder {
     std::optional<RaggedTensor> _labels;
     std::optional<Tensor> _inputLengths;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
     std::optional<ThorImplementation::CtcLossOobGradientMode> _oobGradientMode;
     std::optional<bool> _rawLossAddedToNetwork;

@@ -37,7 +37,7 @@ void validateBoxTensor(const string& lossName, const string& tensorName, Tensor 
         throw nb::value_error(errorMessage.c_str());
     }
     if (!BoxIouLoss::isSupportedBoxDataType(tensor.getDataType())) {
-        string errorMessage = lossName + ": " + tensorName + " must use fp32, fp16, bf16, fp8_e4m3 or fp8_e5m2 dtype";
+        string errorMessage = lossName + ": " + tensorName + " must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(errorMessage.c_str());
     }
 }
@@ -47,7 +47,6 @@ void validateBoxIouLossArguments(const string& lossName,
                                  Tensor labels,
                                  const string& boxFormat,
                                  float eps,
-                                 optional<DataType> lossDataType,
                                  LossShape reportedLossShape) {
     validateBoxTensor(lossName, "predictions", predictions);
     validateBoxTensor(lossName, "labels", labels);
@@ -66,11 +65,6 @@ void validateBoxIouLossArguments(const string& lossName,
     }
     if (eps <= 0.0f) {
         string errorMessage = lossName + ": eps must be greater than zero";
-        throw nb::value_error(errorMessage.c_str());
-    }
-    DataType effectiveLossDataType = lossDataType.value_or(BoxIouLoss::defaultLossDataType(predictions.getDataType()));
-    if (effectiveLossDataType != DataType::FP16 && effectiveLossDataType != DataType::FP32) {
-        string errorMessage = lossName + ": loss_data_type must be fp16 or fp32";
         throw nb::value_error(errorMessage.c_str());
     }
     validateReportedLossShape(reportedLossShape, lossName);
@@ -105,15 +99,13 @@ void bindBoxIouLoss(nb::module_& losses, const char* className, const char* docL
                     Tensor labels,
                     const string& boxFormat,
                     float eps,
-                    optional<DataType> lossDataType,
                     LossShape reportedLossShape,
                     std::optional<float> loss_weight) {
             const string lossName = string(className) + " instance";
-            validateBoxIouLossArguments(lossName, predictions, labels, boxFormat, eps, lossDataType, reportedLossShape);
+            validateBoxIouLossArguments(lossName, predictions, labels, boxFormat, eps, reportedLossShape);
 
-            DataType effectiveLossDataType = lossDataType.value_or(BoxIouLoss::defaultLossDataType(predictions.getDataType()));
             typename LossT::Builder builder;
-            builder.network(network).predictions(predictions).labels(labels).eps(eps).lossDataType(effectiveLossDataType)
+            builder.network(network).predictions(predictions).labels(labels).eps(eps)
                 .lossWeight(loss_weight.value_or(1.0f));
             setReportedLossShape(builder, reportedLossShape);
             LossT built = builder.build();
@@ -125,7 +117,6 @@ void bindBoxIouLoss(nb::module_& losses, const char* className, const char* docL
         "labels"_a,
         "box_format"_a = "xyxy",
         "eps"_a = 1.0e-7f,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),

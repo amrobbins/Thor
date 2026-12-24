@@ -1,6 +1,6 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
-#include "DeepLearning/Implementation/Layers/Loss/RegressionLossDType.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Api/Layers/Loss/MeanPowerError.h"
 
 #include "DeepLearning/Api/Layers/Loss/MultiInputCustomLoss.h"
@@ -35,11 +35,11 @@ void validateExponent(float exponent) {
 }
 
 void validateLabelsDType(DataType dtype) {
-    ThorImplementation::RegressionLossDType::validateLabelsDType("MeanPowerError", dtype);
+    ThorImplementation::LossDType::validateLabelsDType("MeanPowerError", dtype);
 }
 
 void validatePredictionsDType(DataType dtype) {
-    ThorImplementation::RegressionLossDType::validatePredictionsDType("MeanPowerError", dtype);
+    ThorImplementation::LossDType::validatePredictionsDType("MeanPowerError", dtype);
 }
 
 void validateExampleWeights(Tensor predictions, Tensor labels, std::optional<Tensor> exampleWeights) {
@@ -48,7 +48,7 @@ void validateExampleWeights(Tensor predictions, Tensor labels, std::optional<Ten
     if (exampleWeights.value() == predictions || exampleWeights.value() == labels)
         throw runtime_error("MeanPowerError example_weights tensor must be distinct from predictions and labels.");
     const DataType dtype = exampleWeights.value().getDataType();
-    ThorImplementation::RegressionLossDType::validateExampleWeightDType("MeanPowerError", dtype);
+    ThorImplementation::LossDType::validateExampleWeightDType("MeanPowerError", dtype);
     const vector<uint64_t>& dims = exampleWeights.value().getDimensions();
     if (dims != vector<uint64_t>{1} && dims != predictions.getDimensions()) {
         throw runtime_error("MeanPowerError example_weights dimensions must be [1] for per-example weights or match predictions dimensions.");
@@ -77,16 +77,16 @@ vector<uint64_t> raggedPackedScalarWeightBroadcastDimensions(const vector<uint64
     return dimensions;
 }
 
-ThorImplementation::DynamicExpression makeMeanPowerLossExpression(float exponent, DataType lossDataType) {
+ThorImplementation::DynamicExpression makeMeanPowerLossExpression(float exponent) {
     validateExponent(exponent);
-    ThorImplementation::Expression loss = meanPowerLossExpression(exponent).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = meanPowerLossExpression(exponent).withOutputDType(DataType::FP32);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
 ThorImplementation::DynamicExpression makeWeightedMeanPowerLossExpression(
-    float exponent, DataType lossDataType, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
+    float exponent, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
     validateExponent(exponent);
     ThorImplementation::Expression exampleWeights =
         ThorImplementation::Expression::input(kExampleWeightsName, DataType::FP32, DataType::FP32);
@@ -94,7 +94,7 @@ ThorImplementation::DynamicExpression makeWeightedMeanPowerLossExpression(
         exampleWeights = exampleWeights.reshape(
             raggedPackedScalarWeightBroadcastDimensions(raggedPredictionValueDimensions.value()));
     }
-    ThorImplementation::Expression loss = (meanPowerLossExpression(exponent) * exampleWeights).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = (meanPowerLossExpression(exponent) * exampleWeights).withOutputDType(DataType::FP32);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
@@ -103,7 +103,6 @@ ThorImplementation::DynamicExpression makeWeightedMeanPowerLossExpression(
 }  // namespace
 
 void MeanPowerError::buildSupportLayersAndAddToNetwork() {
-    ThorImplementation::RegressionLossDType::validateLossDType("MeanPowerError", lossDataType);
     validateExponent(exponent);
     validatePredictionsDType(predictionsTensor.getDataType());
     validateLabelsDType(labelsTensor.getDataType());
@@ -119,7 +118,6 @@ void MeanPowerError::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
 
         if (exampleWeightsTensor.has_value()) {
@@ -137,11 +135,11 @@ void MeanPowerError::buildSupportLayersAndAddToNetwork() {
                                                      .partitionInput(raggedPredictionsTensor.value())
                                                      .build();
             const vector<uint64_t> predictionValueDimensions = raggedPredictionsTensor->getValuesDimensions();
-            rawBuilder.lossExpression(makeWeightedMeanPowerLossExpression(exponent, lossDataType, predictionValueDimensions))
+            rawBuilder.lossExpression(makeWeightedMeanPowerLossExpression(exponent, predictionValueDimensions))
                 .exampleWeights(weightBroadcast.getRaggedFeatureOutput())
                 .exampleWeightsName(kExampleWeightsName);
         } else {
-            rawBuilder.lossExpression(makeMeanPowerLossExpression(exponent, lossDataType))
+            rawBuilder.lossExpression(makeMeanPowerLossExpression(exponent))
                 ;
         }
 
@@ -179,12 +177,11 @@ void MeanPowerError::buildSupportLayersAndAddToNetwork() {
         MultiInputCustomLoss rawMeanPowerError =
             MultiInputCustomLoss::Builder()
                 .network(*network)
-                .lossExpression(makeWeightedMeanPowerLossExpression(exponent, lossDataType))
+                .lossExpression(makeWeightedMeanPowerLossExpression(exponent))
                 .input(kPredictionsName, predictionsTensor)
                 .auxiliaryInput(kLabelsName, labelsTensor)
                 .auxiliaryInput(kExampleWeightsName, exampleWeightsTensor.value())
                 .lossName(kLossName)
-                .lossDataType(lossDataType)
                 .lossWeight(lossWeight.value_or(1.0f))
                 .reportsRawLoss()
                 .build();
@@ -192,13 +189,12 @@ void MeanPowerError::buildSupportLayersAndAddToNetwork() {
     } else {
         CustomLoss rawMeanPowerError = CustomLoss::Builder()
                                            .network(*network)
-                                           .lossExpression(makeMeanPowerLossExpression(exponent, lossDataType))
+                                           .lossExpression(makeMeanPowerLossExpression(exponent))
                                            .predictions(predictionsTensor)
                                            .labels(labelsTensor)
                                            .predictionsName(kPredictionsName)
                                            .labelsName(kLabelsName)
                                            .lossName(kLossName)
-                                           .lossDataType(lossDataType)
                                            .lossWeight(lossWeight.value_or(1.0f))
                                            .reportsRawLoss()
                                            .build();
@@ -239,7 +235,6 @@ void MeanPowerError::deserialize(const json& j, Network* network) {
             const uint64_t weightsId = j.at("example_weights_tensor").at("id").get<uint64_t>();
             builder.exampleWeights(network->getApiTensorByOriginalId(weightsId));
         }
-        builder.lossDataType(j.at("loss_data_type").get<DataType>());
         builder.lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         switch (j.at("loss_shape").get<LossShape>()) {
             case LossShape::NONE: builder.reportsNoLoss(); break;
@@ -260,7 +255,6 @@ void MeanPowerError::deserialize(const json& j, Network* network) {
 
     MeanPowerError meanPowerError;
     meanPowerError.lossShape = j.at("loss_shape").get<LossShape>();
-    meanPowerError.lossDataType = j.at("loss_data_type").get<DataType>();
 
     meanPowerError.lossWeight = ThorImplementation::lossWeightFromJson(j);
     meanPowerError.exponent = j.at("exponent").get<float>();

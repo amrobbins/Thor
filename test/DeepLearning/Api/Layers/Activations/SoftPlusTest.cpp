@@ -62,7 +62,7 @@ TEST(Activations, SoftPlusBuilds) {
     ASSERT_EQ(cloneOutput.value().getDataType(), dataType);
     ASSERT_EQ(cloneOutput.value().getDimensions(), dimensions);
 
-    ASSERT_NE(softPlus->getId(), clone->getId());
+    ASSERT_EQ(softPlus->getId(), clone->getId());
     ASSERT_GT(softPlus->getId(), 1u);
 }
 

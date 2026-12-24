@@ -351,7 +351,6 @@ def _numpy_ragged_conv_training_fixture(*, max_values_per_row: int):
         network,
         pooled,
         labels_input.get_feature_output(),
-        thor.DataType.fp32,
         thor.losses.LossShape.batch,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)

@@ -1,4 +1,5 @@
 #include "DeepLearning/Api/Layers/Loss/ListwiseLossCommon.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Api/Layers/Utility/Stub.h"
 
 #include "DeepLearning/Api/Layers/Loss/CustomLoss.h"
@@ -22,18 +23,13 @@ string dtypeName(DataType dtype) { return ThorImplementation::TensorDescriptor::
 }  // namespace
 
 void validatePredictionsDType(const string& lossName, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32)
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype))
         throw runtime_error("Unsupported " + lossName + " predictions dtype: " + dtypeName(dtype));
 }
 
 void validateLabelsDType(const string& lossName, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32)
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype))
         throw runtime_error("Unsupported " + lossName + " label dtype: " + dtypeName(dtype));
-}
-
-void validateLossDataType(const string& lossName, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32)
-        throw runtime_error("Unsupported " + lossName + " loss dtype: " + dtypeName(dtype));
 }
 
 void validateMaskDType(const string& lossName, DataType dtype) {
@@ -99,9 +95,7 @@ Tensor buildRawListwiseLoss(Network& network,
                             Tensor labels,
                             const optional<Tensor>& mask,
                             ThorImplementation::DynamicExpression lossExpression,
-                            DataType lossDataType,
                             std::optional<float> lossWeight) {
-    validateLossDataType("listwise loss", lossDataType);
     lossWeight = ThorImplementation::normalizeLossWeight(lossWeight);
     if (mask.has_value()) {
         MultiInputCustomLoss rawLoss = MultiInputCustomLoss::Builder()
@@ -111,7 +105,6 @@ Tensor buildRawListwiseLoss(Network& network,
                                            .auxiliaryInput(kLabelsName, labels)
                                            .auxiliaryInput(kMaskName, mask.value())
                                            .lossName(kLossName)
-                                           .lossDataType(lossDataType)
                                            .lossWeight(lossWeight.value_or(1.0f))
                                            .reportsRawLoss()
                                            .build();
@@ -126,7 +119,6 @@ Tensor buildRawListwiseLoss(Network& network,
                              .predictionsName(kPredictionsName)
                              .labelsName(kLabelsName)
                              .lossName(kLossName)
-                             .lossDataType(lossDataType)
                              .lossWeight(lossWeight.value_or(1.0f))
                              .reportsRawLoss()
                              .build();

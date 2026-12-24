@@ -184,7 +184,6 @@ class StudentTNLLLoss::Builder {
             THOR_THROW_IF_FALSE(_location.value().getDimensions() == _labels.value().getDimensions());
             if (_logDegreesOfFreedom.has_value())
                 THOR_THROW_IF_FALSE(_location.value().getDimensions() == _logDegreesOfFreedom.value().getDimensions());
-            if (!_lossDataType.has_value()) _lossDataType = _location.value().getDataType();
             loss.predictionsTensor = _location.value();
             loss.logScaleTensor = _logScale.value();
             loss.labelsTensor = _labels.value();
@@ -218,7 +217,6 @@ class StudentTNLLLoss::Builder {
                 throw std::invalid_argument("StudentTNLLLoss ragged example_weights must have dimensions [1] for one scalar weight per logical row.");
             if (_lossShape.value() == LossShape::PER_OUTPUT)
                 throw std::invalid_argument("StudentTNLLLoss LossShape::PER_OUTPUT is undefined for ragged sequences.");
-            if (!_lossDataType.has_value()) _lossDataType = location.getValuesDataType();
             loss.predictionsTensor = location.getValues();
             loss.logScaleTensor = logScale.getValues();
             loss.labelsTensor = target.getValues();
@@ -232,12 +230,10 @@ class StudentTNLLLoss::Builder {
             loss.exampleWeightsTensor = _exampleWeights;
         }
 
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
         if (!loss.logDegreesOfFreedomTensor.has_value())
             THOR_THROW_IF_FALSE(degreesOfFreedom > _minimumDegreesOfFreedom);
         loss.degreesOfFreedom = degreesOfFreedom;
         loss.minimumDegreesOfFreedom = _minimumDegreesOfFreedom;
-        loss.lossDataType = _lossDataType.value();
         loss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         loss.lossShape = _lossShape.value();
         loss.network = _network.value();
@@ -374,13 +370,6 @@ class StudentTNLLLoss::Builder {
         return *this;
     }
 
-    virtual StudentTNLLLoss::Builder& lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP16 || _lossDataType == DataType::FP32);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network*> _network;
     std::optional<Tensor> _location;
@@ -395,7 +384,6 @@ class StudentTNLLLoss::Builder {
     float _minimumDegreesOfFreedom = 0.0f;
     std::optional<Tensor> _exampleWeights;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
 };
 

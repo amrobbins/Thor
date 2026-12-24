@@ -330,7 +330,7 @@ TEST(RaggedQuantileExpectileAsymmetricPower, DenseDTypeParityAndIntegerLabels) {
     const vector<pair<DataType, DataType>> cases{
         {DataType::FP8_E4M3, DataType::FP32},
         {DataType::FP8_E5M2, DataType::FP32},
-        {DataType::FP16, DataType::FP16},
+        {DataType::FP16, DataType::FP32},
         {DataType::BF16, DataType::FP32},
         {DataType::FP32, DataType::FP32},
     };

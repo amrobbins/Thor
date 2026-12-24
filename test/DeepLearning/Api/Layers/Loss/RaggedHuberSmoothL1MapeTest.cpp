@@ -105,7 +105,6 @@ Tensor buildBatchLoss(Network& network, const Inputs& inputs, LossKind kind, flo
             .network(network)
             .predictions(inputs.predictions)
             .labels(inputs.labels)
-            .lossDataType(DataType::FP32)
             .reportsBatchLoss()
             .build()
             .getLoss();
@@ -116,7 +115,6 @@ Tensor buildBatchLoss(Network& network, const Inputs& inputs, LossKind kind, flo
             .predictions(inputs.predictions)
             .labels(inputs.labels)
             .delta(parameter)
-            .lossDataType(DataType::FP32)
             .reportsBatchLoss()
             .build()
             .getLoss();
@@ -126,7 +124,6 @@ Tensor buildBatchLoss(Network& network, const Inputs& inputs, LossKind kind, flo
         .predictions(inputs.predictions)
         .labels(inputs.labels)
         .beta(parameter)
-        .lossDataType(DataType::FP32)
         .reportsBatchLoss()
         .build()
         .getLoss();
@@ -273,7 +270,7 @@ TEST(RaggedHuberSmoothL1Mape, ReportingShapesPreservePartitionAndRejectPerOutput
                 MAPE loss = MAPE::Builder().network(rawNetwork).predictions(rawInputs.predictions).labels(rawInputs.labels).reportsRawLoss().build();
                 EXPECT_TRUE(loss.isRagged());
                 EXPECT_EQ(loss.getRaggedRawLoss().getRowPartitionToken(), rawInputs.predictions.getRowPartitionToken());
-                EXPECT_EQ(loss.getRaggedRawLoss().getValuesDataType(), DataType::FP16);
+                EXPECT_EQ(loss.getRaggedRawLoss().getValuesDataType(), DataType::FP32);
             } else if (kind == LossKind::HUBER) {
                 HuberLoss loss = HuberLoss::Builder().network(rawNetwork).predictions(rawInputs.predictions).labels(rawInputs.labels).reportsRawLoss().build();
                 EXPECT_TRUE(loss.isRagged());
@@ -349,9 +346,10 @@ TEST(RaggedHuberSmoothL1Mape, RequiresExactSharedPartition) {
 }
 
 TEST(RaggedHuberSmoothL1Mape, MatchesDenseDTypeContracts) {
-    const vector<DataType> labelTypes{DataType::BOOLEAN, DataType::UINT8, DataType::UINT16, DataType::UINT32, DataType::FP16, DataType::FP32};
+    const vector<DataType> labelTypes{DataType::BOOLEAN,  DataType::UINT8,    DataType::UINT16, DataType::UINT32, DataType::FP8_E4M3,
+                                      DataType::FP8_E5M2, DataType::FP16,     DataType::BF16,   DataType::FP32};
     for (LossKind kind : {LossKind::MAPE, LossKind::HUBER, LossKind::SMOOTH_L1}) {
-        for (DataType predictionType : {DataType::FP16, DataType::FP32}) {
+        for (DataType predictionType : {DataType::FP8_E4M3, DataType::FP8_E5M2, DataType::FP16, DataType::BF16, DataType::FP32}) {
             for (DataType labelType : labelTypes) {
                 Network network("huber_mape_dtype");
                 Inputs inputs = makeInputs(network, predictionType, labelType);
@@ -369,7 +367,7 @@ TEST(RaggedHuberSmoothL1Mape, MatchesDenseDTypeContracts) {
 TEST(RaggedHuberSmoothL1Mape, RejectsTheSameUnsupportedValueDTypesAsDenseCounterparts) {
     for (LossKind kind : {LossKind::MAPE, LossKind::HUBER, LossKind::SMOOTH_L1}) {
         Network predictionNetwork("huber_mape_reject_prediction_dtype");
-        Inputs predictionInputs = makeInputs(predictionNetwork, DataType::BF16, DataType::FP32);
+        Inputs predictionInputs = makeInputs(predictionNetwork, DataType::INT32, DataType::FP32);
         if (kind == LossKind::MAPE)
             EXPECT_THROW((void)MAPE::Builder().network(predictionNetwork).predictions(predictionInputs.predictions).labels(predictionInputs.labels).build(), exception);
         else if (kind == LossKind::HUBER)

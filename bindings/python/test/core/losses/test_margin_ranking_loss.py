@@ -61,7 +61,6 @@ def _run_margin_ranking_loss_network(
         input2_layer.get_feature_output(),
         target_layer.get_feature_output(),
         margin,
-        dtype,
         reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -106,7 +105,6 @@ def test_margin_ranking_loss_constructs_with_margin_loss_dtype_and_shape():
         input2,
         target,
         0.25,
-        thor.DataType.fp32,
         thor.losses.LossShape.per_example,
     )
     assert isinstance(loss, thor.losses.ranking.MarginRankingLoss)
@@ -120,7 +118,7 @@ def test_margin_ranking_loss_reported_loss_shape_variants_construct(shape):
     input2 = _tensor_1d(3)
     target = _tensor_1d(3)
 
-    loss = thor.losses.ranking.MarginRankingLoss(n, input1, input2, target, 0.0, None, getattr(thor.losses.LossShape, shape))
+    loss = thor.losses.ranking.MarginRankingLoss(n, input1, input2, target, 0.0, getattr(thor.losses.LossShape, shape))
     assert isinstance(loss, thor.losses.ranking.MarginRankingLoss)
 
 
@@ -153,13 +151,11 @@ def test_margin_ranking_loss_rejects_invalid_dtypes_and_duplicate_tensors():
     input2 = _tensor_1d(4)
     target = _tensor_1d(4)
 
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.ranking.MarginRankingLoss(n, input1, input2, target, 0.0, thor.DataType.int32)
-    with pytest.raises(ValueError, match=r"input1 must use fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"input1 must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.ranking.MarginRankingLoss(n, _tensor_1d(4, thor.DataType.uint8), input2, target)
-    with pytest.raises(ValueError, match=r"same fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"same fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.ranking.MarginRankingLoss(n, input1, _tensor_1d(4, thor.DataType.fp16), target)
-    with pytest.raises(ValueError, match=r"target must use int8, int16, int32, int64, fp16, or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"target must use int8, int16, int32, int64, fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.ranking.MarginRankingLoss(n, input1, input2, _tensor_1d(4, thor.DataType.uint8))
     with pytest.raises(ValueError, match=r"must be distinct tensors"):
         thor.losses.ranking.MarginRankingLoss(n, input1, input1, target)

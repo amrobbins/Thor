@@ -41,7 +41,7 @@ def _build(name: str, fp8_block_scaling):
     predictions = thor.layers.FullyConnected(
         network, hidden.get_feature_output(), OUT_FEATURES, True, activation=None, fp8_block_scaling=fp8_block_scaling
     )
-    loss = thor.losses.MSE(network, predictions.get_feature_output(), labels, thor.DataType.fp32)
+    loss = thor.losses.MSE(network, predictions.get_feature_output(), labels)
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
     return network
 

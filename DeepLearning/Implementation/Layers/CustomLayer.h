@@ -145,7 +145,7 @@ class CustomLayer : public TrainableLayer {
     // one application: two inputs whose gradients are one value (equalGradientInputPairs in every execution variant; two
     // error tensors of one descriptor, each the layer's own, from two different upstream layers) take one tensor: the
     // second input's upstream layer reads the first's. The backward then writes the value once instead of copying it.
-    // Returns how many inputs now share.
+    // A fused loss gradient (identity sharing's refusal) does not stop it. Returns how many inputs now share.
     uint32_t shareEqualGradientsBeforeCompile();
     // FP8 block copies (2349, 2353). After every edge is connected, before compile and before identity-gradient
     // sharing, over the network's expression layers:
@@ -176,6 +176,29 @@ class CustomLayer : public TrainableLayer {
     static uint32_t quantizeFp8WeightsOnceBeforeCompile(const std::vector<CustomLayer*>& layers);
     // How many times this layer has quantized its weights (quantizeFp8WeightsOnceBeforeCompile), for tests and diagnostics.
     [[nodiscard]] uint64_t fp8WeightQuantizationsForDiagnostics() const { return fp8WeightQuantizations; }
+    // Inputs of the layer's expression bound to tensors derived from parameters, this layer's and other layers': in
+    // place of a parameter's storage (the parameter's name) or beside the parameters (a name of their own). The
+    // parameters stay what the layer holds, initializes, loads, saves and returns; its forward reads what is derived
+    // from them, written again before a forward whenever a value it derives from has changed. For inference-only
+    // layers of one application: a convolution's filter and bias with the batch normalization after it folded in
+    // (BatchNormFold.h).
+    class DerivedInputs {
+       public:
+        virtual ~DerivedInputs() = default;
+        // The tensors, by the expression's input name: the same ones at every call. First called while the layer
+        // connects (its outputs are inferred from its inputs), after its own parameters' storage is compiled.
+        virtual PreparedDynamicExpression::TensorMap tensors() = 0;
+        // At the end of each compile of the layer: the stream its forward runs on, which is to write them too.
+        virtual void compile(Stream stream) = 0;
+        // Before a forward: writes them if a value they derive from has changed since they were last written (the first
+        // call always writes). Returns whether it wrote.
+        virtual bool refresh() = 0;
+    };
+    // Before the layer connects. Throws for a layer that trains.
+    void setDerivedInputs(std::shared_ptr<DerivedInputs> derived);
+    [[nodiscard]] const std::shared_ptr<DerivedInputs>& getDerivedInputs() const { return derivedInputs; }
+    // How many times a forward has written them, for tests and diagnostics.
+    [[nodiscard]] uint64_t derivedInputRefreshesForDiagnostics() const { return derivedInputRefreshes; }
     bool passesErrorTensorThrough(const Tensor& errorTensor) const override;
     void errorInputIsReadByOtherLayers(const Tensor& errorInput) override;
 
@@ -254,6 +277,38 @@ class CustomLayer : public TrainableLayer {
         std::unordered_map<std::string, float> backward_runtime_scalars;
     };
     [[nodiscard]] StampedPlansForDiagnostics stampedPlansForDiagnostics(bool evaluation = false) const;
+
+    // Fusing kernels across layers (NetworkKernelFusion, which calls all of these). A layer runs in three passes, each
+    // fused by itself: the forward in training, which may be another variant's in validation and inference, and the
+    // backward.
+    enum class Pass { Training, Evaluation, Backward };
+    // The plan application 0 runs in that pass. Null for a layer that has not one application, or no such plan, and for
+    // the backward of one that runs kernels of its own beside it (an embedding table's).
+    [[nodiscard]] std::shared_ptr<StampedExecutionPlan> planIn(Pass pass) const;
+    // The layers that one of the layer's feature outputs goes to (past fanouts).
+    [[nodiscard]] std::vector<Layer*> layersReadingFeatureOutput(const Tensor& tensor) const;
+    // Whether any backward of the layer reads the tensor, or may.
+    [[nodiscard]] bool backwardMayRead(const Tensor& tensor) const;
+    // The layers that one of the backward's gradients of an input goes to: the layer before, and those that one hands it on
+    // to unchanged (passesErrorTensorThrough). A fanout that only hands it on is none of them.
+    [[nodiscard]] std::vector<Layer*> layersReadingErrorOutput(const Tensor& tensor) const;
+    // The same of a gradient that goes to the layer `previous`.
+    [[nodiscard]] static std::vector<Layer*> layersReadingGradient(Layer* previous, const Tensor& gradient);
+    // Whether each backward ends by filling the gradients it read with NaN (THOR_BACKWARD_POOL_POISON).
+    [[nodiscard]] static bool poisonsErrorInputs();
+    // From now on the layer runs `plan`, which must be planIn(pass), as `fusion` says (null: as stamped). The layer
+    // forgets it when it compiles again.
+    void setFusion(Pass pass, const std::shared_ptr<StampedExecutionPlan>& plan, std::shared_ptr<const PlanFusion> fusion);
+    // Compiles again now where the next forward() would have to.
+    void compileAgainIfPending();
+    // Counts what may change planIn(): compiles, and changes of the training variant.
+    [[nodiscard]] uint64_t plansGeneration() const { return plansChanged; }
+    // Before compile, for the backward tensor pool: whether the forward is one of Thor's direct convolutions, whose
+    // gradient of x can be one kernel with the backward of the layer before it, and whether it is pointwise, as that
+    // layer's must be. Keeps the forward's prepare for compile.
+    [[nodiscard]] bool isDirectConvolutionBeforeCompile();
+    [[nodiscard]] bool isPointwiseBeforeCompile();
+    [[nodiscard]] std::string diagnosticLabel();
 
    protected:
 
@@ -548,6 +603,16 @@ class CustomLayer : public TrainableLayer {
         DynamicExpressionVariantId variantId,
         const std::vector<std::string>& wrtNames,
         const GradientAccumulationTargets& accumulateWrtNames);
+    BackwardBuildResult buildBackwardOutputsForApplicationImpl(
+        uint32_t applicationIndex,
+        DynamicExpressionVariantId variantId,
+        const std::vector<std::string>& wrtNames,
+        const GradientAccumulationTargets& accumulateWrtNames);
+    // Input gradients of one value that one tensor holds (identity or equal-gradient sharing) are one output in that
+    // tensor, not outputs that need storage of their own: their distinct-storage contract is cleared, so the stamp
+    // writes the value once. Gradients of one value in different tensors keep it: the planner then has their launch
+    // store the value into each (ExecutionPlanner, addStoreToPendingTerminalGroup).
+    void releaseDistinctStorageOfSharedInputGradients(PhysicalOutputs& outputs, uint32_t applicationIndex) const;
     std::shared_ptr<StampedExecutionPlan> stampBackwardForApplication(
         uint32_t applicationIndex,
         DynamicExpressionVariantId variantId,
@@ -578,8 +643,8 @@ class CustomLayer : public TrainableLayer {
                                           const PreparedDynamicExpression::TensorMap& forwardInputs);
     void validateStampedOutputNames(const StampedExecutionPlan& stamped, const std::vector<std::string>& expectedNames, const char* phase);
     void synchronizeComputeStreamForForwardInputs(uint32_t applicationIndex);
-    void computeFeatureOutForPass(uint32_t connectionNumber, bool validationPass);
-    std::string diagnosticLabel();
+    // inNetwork: called by forward(), where the layers' fused kernels run (setFusion).
+    void computeFeatureOutForPass(uint32_t connectionNumber, bool validationPass, bool inNetwork);
 
     std::string errorInputNameForOutput(uint32_t outputPortIndex) const;
     std::string errorOutputNameForInput(uint32_t inputPortIndex) const;
@@ -606,6 +671,18 @@ class CustomLayer : public TrainableLayer {
     // The compiled plans no longer match the layer (an error input was replaced or a loss gradient registered after
     // compile): the next forward compiles again first. compileImpl() clears it.
     bool recompileBeforeNextForward = false;
+
+    struct Fusion {
+        std::shared_ptr<StampedExecutionPlan> plan;
+        std::shared_ptr<const PlanFusion> fusion;
+    };
+    std::map<Pass, Fusion> fusions;
+    uint64_t plansChanged = 0;
+    // Runs a plan as the pass's fusion says where that is the plan's, else as stamped.
+    void runInPass(Pass pass, const std::shared_ptr<StampedExecutionPlan>& plan, const std::unordered_map<std::string, float>& runtimeScalars = {});
+    // The expression of each variant of the forward, prepared as compile will. Empty where one is conditional, or the
+    // layer cannot be looked at before compile.
+    std::vector<std::shared_ptr<const PhysicalExpression>> forwardExpressionsBeforeCompile();
 
     bool clearGradientFirstThisBackwardPass = false;
 
@@ -678,8 +755,24 @@ class CustomLayer : public TrainableLayer {
     uint32_t quantizeFp8WeightsOnceBeforeCompile(const Fp8BlockCopyNote& note);
     // Stamps the plan that writes the weights' copies (end of compileImpl).
     void stampFp8WeightQuantization();
+    // An inference-only layer's FP8 convolutions (Fp8ConvolutionStage.h) that read a parameter as their filter: each one
+    // quantizes it once, and again after the parameter's values change, as the weights' copies above are. End of
+    // compileImpl; THOR_FP8_WEIGHT_COPIES=0 turns both off. A filter that is a derived input (derivedInputs) is kept the
+    // same way, and quantized again after it is written: `parameter` is then nullptr and the generation is
+    // derivedInputRefreshes.
+    struct KeptFp8Filter {
+        std::shared_ptr<PhysicalParameter> parameter;
+        std::shared_ptr<StampedExecutionPlan> plan;  // holds the stage
+        const StampedFp8Convolution* convolution = nullptr;
+        std::optional<uint64_t> quantizedGeneration;
+    };
+    std::vector<KeptFp8Filter> keptFp8Filters;
+    void keepFp8ConvolutionFilters();
     // Runs that plan, on the forward's stream, when a quantized parameter's values changed since it last ran.
     void quantizeFp8WeightsIfChanged();
+    // setDerivedInputs, and how many times a forward has written them.
+    std::shared_ptr<DerivedInputs> derivedInputs;
+    uint64_t derivedInputRefreshes = 0;
     // The copies this layer's expression reads of each input port, by port (application 0, one application only). Keeps
     // its forward prepare for compile (preparedBeforeCompile). `refusal` says why there are none, where it matters.
     std::map<uint32_t, std::set<Fp8BlockCopyKey>> fp8BlockCopyRequestsBeforeCompile(std::string& refusal);

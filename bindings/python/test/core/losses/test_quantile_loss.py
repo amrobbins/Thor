@@ -65,7 +65,6 @@ def _run_quantile_loss_network(
         predictions_input.get_feature_output(),
         labels_input.get_feature_output(),
         quantile,
-        dtype,
         reported_loss_shape,
         example_weights=example_weights_tensor,
     )
@@ -105,7 +104,6 @@ def test_quantile_loss_constructs_vector_width_100_for_forecast_horizon():
         preds,
         labels,
         0.9,
-        thor.DataType.fp32,
         thor.losses.LossShape.raw,
         loss_weight=2.6667,
     )
@@ -124,7 +122,7 @@ def test_quantile_loss_reported_loss_shape_variants_construct(shape):
     preds = _tensor_1d(3)
     labels = _tensor_1d(3)
 
-    loss = thor.losses.QuantileLoss(n, preds, labels, 0.8, None, getattr(thor.losses.LossShape, shape))
+    loss = thor.losses.QuantileLoss(n, preds, labels, 0.8, getattr(thor.losses.LossShape, shape))
     assert isinstance(loss, thor.losses.QuantileLoss)
 
 
@@ -154,15 +152,6 @@ def test_quantile_loss_constructs_multidimensional_outputs():
 
     loss = thor.losses.QuantileLoss(n, preds, labels, reported_loss_shape=thor.losses.LossShape.raw)
     assert loss.get_loss().get_dimensions() == [2, 3, 4]
-
-
-def test_quantile_loss_rejects_invalid_loss_data_type():
-    n = _net()
-    preds = _tensor_1d(1)
-    labels = _tensor_1d(1)
-
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.QuantileLoss(n, preds, labels, 0.5, thor.DataType.int32)
 
 
 @pytest.mark.cuda
@@ -266,7 +255,6 @@ def test_quantile_loss_with_example_weights_numerical_forward_matches_reference(
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
 
 
-
 def _ragged_pair(network, prediction_dtype=thor.DataType.fp32, label_dtype=None):
     if label_dtype is None:
         label_dtype = prediction_dtype
@@ -337,7 +325,7 @@ def test_quantileloss_accepts_dense_per_row_example_weights():
     [
         (thor.DataType.fp8_e4m3, thor.DataType.fp32),
         (thor.DataType.fp8_e5m2, thor.DataType.fp32),
-        (thor.DataType.fp16, thor.DataType.fp16),
+        (thor.DataType.fp16, thor.DataType.fp32),
         (thor.DataType.bf16, thor.DataType.fp32),
         (thor.DataType.fp32, thor.DataType.fp32),
     ],

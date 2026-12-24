@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 #include <optional>
 
@@ -42,15 +43,8 @@ void setReportedLossShape(SoftTargetCrossEntropy::Builder &builder, LossShape re
 }
 
 void validateDType(const string& loss_name, const char* what, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
-        string error_message = loss_name + ": " + what + " must use fp16 or fp32 dtype";
-        throw nb::value_error(error_message.c_str());
-    }
-}
-
-void validateLossDataType(const string& loss_name, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
-        string error_message = loss_name + ": loss_data_type must be fp16 or fp32";
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
+        string error_message = loss_name + ": " + what + " must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
 }
@@ -58,7 +52,6 @@ void validateLossDataType(const string& loss_name, DataType dtype) {
 void validateDenseArguments(const string &loss_name,
                             Tensor predictions,
                             Tensor labels,
-                            optional<DataType> loss_data_type,
                             LossShape reported_loss_shape) {
     if (predictions.getDimensions().size() != 1) {
         string error_message = loss_name + ": predictions must be a 1 dimensional logits tensor but predictions is " +
@@ -72,14 +65,12 @@ void validateDenseArguments(const string &loss_name,
     }
     validateDType(loss_name, "predictions", predictions.getDataType());
     validateDType(loss_name, "labels", labels.getDataType());
-    validateLossDataType(loss_name, loss_data_type.value_or(predictions.getDataType()));
     validateReportedLossShape(reported_loss_shape, loss_name);
 }
 
 void validateRaggedArguments(const string& loss_name,
                              const RaggedTensor& predictions,
                              const RaggedTensor& labels,
-                             optional<DataType> loss_data_type,
                              LossShape reported_loss_shape) {
     if (predictions.getTrailingDimensions().size() != 1 || predictions.getTrailingDimensions().back() <= 1)
         throw nb::value_error("SoftTargetCrossEntropy instance: ragged predictions must have exactly one trailing class dimension greater than one.");
@@ -91,7 +82,6 @@ void validateRaggedArguments(const string& loss_name,
         throw nb::value_error("SoftTargetCrossEntropy instance: per_output reporting is undefined for ragged predictions.");
     validateDType(loss_name, "predictions", predictions.getValuesDataType());
     validateDType(loss_name, "labels", labels.getValuesDataType());
-    validateLossDataType(loss_name, loss_data_type.value_or(predictions.getValuesDataType()));
     validateReportedLossShape(reported_loss_shape, loss_name);
 }
 }  // namespace
@@ -106,31 +96,27 @@ void bind_soft_target_cross_entropy(nb::module_ &losses) {
            Network &network,
            nb::object predictionsObject,
            nb::object labelsObject,
-           std::optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            std::optional<float> loss_weight) {
             const string loss_name = "SoftTargetCrossEntropy instance";
             SoftTargetCrossEntropy::Builder builder;
             builder.network(network);
-            DataType effectiveLossDataType;
 
             if (nb::isinstance<Tensor>(predictionsObject) && nb::isinstance<Tensor>(labelsObject)) {
                 Tensor predictions = nb::cast<Tensor>(predictionsObject);
                 Tensor labels = nb::cast<Tensor>(labelsObject);
-                validateDenseArguments(loss_name, predictions, labels, loss_data_type, reported_loss_shape);
-                effectiveLossDataType = loss_data_type.value_or(predictions.getDataType());
+                validateDenseArguments(loss_name, predictions, labels, reported_loss_shape);
                 builder.predictions(predictions).labels(labels);
             } else if (nb::isinstance<RaggedTensor>(predictionsObject) && nb::isinstance<RaggedTensor>(labelsObject)) {
                 RaggedTensor predictions = nb::cast<RaggedTensor>(predictionsObject);
                 RaggedTensor labels = nb::cast<RaggedTensor>(labelsObject);
-                validateRaggedArguments(loss_name, predictions, labels, loss_data_type, reported_loss_shape);
-                effectiveLossDataType = loss_data_type.value_or(predictions.getValuesDataType());
+                validateRaggedArguments(loss_name, predictions, labels, reported_loss_shape);
                 builder.predictions(predictions).labels(labels);
             } else {
                 throw nb::type_error("SoftTargetCrossEntropy predictions and labels must both be thor.Tensor or both be thor.RaggedTensor.");
             }
 
-            builder.lossDataType(effectiveLossDataType).lossWeight(loss_weight.value_or(1.0f));
+            builder.lossWeight(loss_weight.value_or(1.0f));
             setReportedLossShape(builder, reported_loss_shape);
             SoftTargetCrossEntropy built = builder.build();
             new (self) SoftTargetCrossEntropy(std::move(built));
@@ -138,7 +124,6 @@ void bind_soft_target_cross_entropy(nb::module_ &losses) {
         "network"_a,
         "predictions"_a,
         "labels"_a,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),

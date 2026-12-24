@@ -72,7 +72,6 @@ struct DenseSpec {
     uint32_t classes = 2;
     bool gradient = true;
     bool probabilities = false;  // the launch also stores softmax(logits)
-    DataType lossType = DataType::FP32;
     float gradientScale = 1.0f;
     float lossScale = 1.0f;
     uint32_t baseOffsetElements = 0;  // logits, labels and gradient all start this many elements into their tensors
@@ -111,7 +110,7 @@ const char* denseNameOf(DataType t) {
 std::string describe(const DenseSpec& s, const DenseShape& shape) {
     std::ostringstream text;
     text << denseNameOf(s.type) << " labels " << denseNameOf(s.labelsType.value_or(s.type)) << " rows " << s.rows << " classes " << s.classes << " gradient " << s.gradient << " probabilities " << s.probabilities
-         << " loss " << denseNameOf(s.lossType)
+        
          << " offset " << s.baseOffsetElements << " | " << (shape.singlePass ? "single-pass" : "two-pass") << " vecs " << shape.vecs << " threads/row "
          << shape.threadsPerRow << " rows/block " << shape.rowsPerBlock << " block " << shape.blockThreads << " grid " << shape.gridBlocks << " seed "
          << s.seed;
@@ -130,7 +129,7 @@ DenseOutcome runAndCheck(const DenseSpec& s) {
     const DataType labelsType = s.labelsType.value_or(s.type);
     const uint32_t labelBytes = denseBytesOf(labelsType);
     const size_t labelOffsetBytes = static_cast<size_t>(s.baseOffsetElements) * labelBytes;  // the same element offset
-    const uint32_t lossBytes = denseBytesOf(s.lossType);
+    const uint32_t lossBytes = sizeof(float);  // the loss is FP32
     const size_t offsetBytes = static_cast<size_t>(s.baseOffsetElements) * bytes;
 
     // Host data, kept as the floats the stored bits decode to.
@@ -221,8 +220,7 @@ DenseOutcome runAndCheck(const DenseSpec& s) {
     args.labelsDataType = labelsType;
     args.gradient = s.gradient ? static_cast<uint8_t*>(gradientD.getMemPtr()) + offsetBytes : nullptr;
     args.probabilities = s.probabilities ? static_cast<uint8_t*>(probabilitiesD.getMemPtr()) + offsetBytes : nullptr;
-    args.loss = lossD.getMemPtr();
-    args.lossDataType = s.lossType;
+    args.loss = static_cast<float*>(lossD.getMemPtr());
     args.rows = rows;
     args.classes = C;
     args.gradientScale = s.gradientScale;
@@ -322,7 +320,7 @@ DenseOutcome runAndCheck(const DenseSpec& s) {
             continue;
         }
         if (!s.gradient && !untouched(g, static_cast<size_t>(C) * bytes)) fail("gradient written by a loss-only launch", r, 0, 0, 0);
-        const float gotLoss = denseLoad(s.lossType, outcome.lossBytes.data(), r);
+        const float gotLoss = denseLoad(DataType::FP32, outcome.lossBytes.data(), r);
         const float* const z = logits.data() + r * C;
         const float* const y = labels.data() + r * C;
         // Reference. A NaN or +inf logit, or no finite logit, makes the row's loss and whole gradient row NaN.
@@ -378,12 +376,8 @@ DenseOutcome runAndCheck(const DenseSpec& s) {
             if (!(gotLoss == static_cast<float>(wantLoss))) fail("non-finite loss", r, 0, gotLoss, wantLoss);
         } else {
             const double terms = (std::abs(Y * std::log(S)) + absD) * std::abs(static_cast<double>(s.lossScale));
-            const double half = s.lossType == DataType::FP16 ? 1.0 : 0.0;
-            const double tolerance = terms * (arithmetic + half * 0x1p-11) + std::abs(wantLoss) * half * 0x1p-10 + arithmetic + half * 0x1p-24;
-            // A loss at FP16's largest value or beyond is stored as inf (65520 is where rounding leaves the finite values).
-            const bool overflows = s.lossType == DataType::FP16 && std::abs(wantLoss) + tolerance >= 65520.0;
-            const bool stored = overflows && std::isinf(gotLoss) && (gotLoss > 0) == (wantLoss > 0);
-            if (!stored && !(std::abs(static_cast<double>(gotLoss) - wantLoss) <= tolerance)) fail("loss", r, 0, gotLoss, wantLoss);
+            const double tolerance = terms * arithmetic + arithmetic;
+            if (!(std::abs(static_cast<double>(gotLoss) - wantLoss) <= tolerance)) fail("loss", r, 0, gotLoss, wantLoss);
         }
         if (!s.gradient) continue;
         for (uint32_t c = 0; c < C; ++c) {
@@ -422,7 +416,7 @@ TEST(CategoricalCrossEntropyWithLogitsLoss, SmallHandComputedCase) {
     args.logits = logits.getMemPtr();
     args.labels = labels.getMemPtr();
     args.gradient = gradient.getMemPtr();
-    args.loss = loss.getMemPtr();
+    args.loss = static_cast<float*>(loss.getMemPtr());
     args.rows = 3;
     args.classes = 3;
     args.gradientScale = 3.0f * 0.25f;  // lossScalingFactor 3, lossWeight 0.25
@@ -452,7 +446,6 @@ TEST(CategoricalCrossEntropyWithLogitsLoss, MatchesReferenceAcrossTypesAndShapes
                 s.classes = classes;
                 s.rows = rows;
                 s.seed = ++i;
-                s.lossType = i % 2 == 0 ? DataType::FP16 : DataType::FP32;
                 s.gradient = i % 4 != 0;
                 s.probabilities = i % 7 < 3;  // with and without a gradient
                 if (i % 5 == 0) {
@@ -640,7 +633,7 @@ TEST(CategoricalCrossEntropyWithLogitsLoss, NonFiniteLogitsMakeTheirRowNaNAndNoO
             args.logits = logits.getMemPtr();
             args.labels = labels.getMemPtr();
             args.gradient = gradient.getMemPtr();
-            args.loss = loss.getMemPtr();
+            args.loss = static_cast<float*>(loss.getMemPtr());
             args.rows = rows;
             args.classes = classes;
             DenseTuning tuning;
@@ -707,7 +700,7 @@ TEST(CategoricalCrossEntropyWithLogitsLoss, LargeLogitsKeepASmallLoss) {
             DenseArgs args;
             args.logits = logits.getMemPtr();
             args.labels = labels.getMemPtr();
-            args.loss = loss.getMemPtr();
+            args.loss = static_cast<float*>(loss.getMemPtr());
             args.rows = 2;
             args.classes = classes;
             DenseTuning tuning;
@@ -753,7 +746,7 @@ TEST(CategoricalCrossEntropyWithLogitsLoss, OneHotRowsMatchTheSparseLabelKernel)
         dense.logits = logits.getMemPtr();
         dense.labels = labels.getMemPtr();
         dense.gradient = denseGradient.getMemPtr();
-        dense.loss = denseLoss.getMemPtr();
+        dense.loss = static_cast<float*>(denseLoss.getMemPtr());
         dense.rows = rows;
         dense.classes = classes;
         dense.gradientScale = 2.0f;
@@ -762,7 +755,7 @@ TEST(CategoricalCrossEntropyWithLogitsLoss, OneHotRowsMatchTheSparseLabelKernel)
         sparse.logits = logits.getMemPtr();
         sparse.labels = index.getMemPtr();
         sparse.gradient = sparseGradient.getMemPtr();
-        sparse.loss = sparseLoss.getMemPtr();
+        sparse.loss = static_cast<float*>(sparseLoss.getMemPtr());
         sparse.rows = rows;
         sparse.classes = classes;
         sparse.gradientScale = 2.0f;
@@ -929,7 +922,6 @@ TEST(CategoricalCrossEntropyWithLogitsLoss, ShortRowsFormMatchesReference) {
                 if (i % 4 == 2) s.tuning.gridBlocks = 2;  // blocks looping over several rounds
                 s.gradient = i % 4 != 0;
                 s.probabilities = i % 3 != 1;
-                s.lossType = i % 2 == 0 ? DataType::FP16 : DataType::FP32;
                 s.labelsType = i % 2 == 0 ? type : DataType::FP32;
                 if (i % 5 == 0) {
                     s.gradientScale = 16.0f;
@@ -1066,7 +1058,7 @@ TEST(CategoricalCrossEntropyWithLogitsLoss, RejectsBadArguments) {
     good.logits = logits.getMemPtr();
     good.labels = labels.getMemPtr();
     good.gradient = gradient.getMemPtr();
-    good.loss = loss.getMemPtr();
+    good.loss = static_cast<float*>(loss.getMemPtr());
     good.rows = 4;
     good.classes = 60;
     EXPECT_NO_THROW(launchCategoricalCrossEntropyWithLogits(good, stream));
@@ -1096,9 +1088,6 @@ TEST(CategoricalCrossEntropyWithLogitsLoss, RejectsBadArguments) {
     EXPECT_NO_THROW(launchCategoricalCrossEntropyWithLogits(a, stream)) << "FP32 labels a vector in";
     a.labels = static_cast<const uint8_t*>(labels.getMemPtr()) + 16;  // half a vector in
     expectThrow("FP32 labels off the logits' element offset", a);
-    a = good;
-    a.lossDataType = DataType::BF16;
-    expectThrow("BF16 loss", a);
     a = good;
     a.logits = nullptr;
     expectThrow("no logits", a);

@@ -177,6 +177,20 @@ class Network:
 
     def is_reduction_tuning_depth_set(self) -> bool: ...
 
+    def set_kernel_fusion_enabled(self, enabled: bool) -> None:
+        """
+        Set whether placing this network fuses kernels across its layers (on by default): neighbouring kernels that fit run as
+        one, and what only they read is not written to memory. Where a fused kernel would hold a convolution, placement times it
+        against the kernels apart and keeps the fastest.
+
+        Between fused kernels a value keeps its FP32 precision instead of the tensor's data type, so results differ in their last
+        bits from the same network placed without fusing. A network composed from several networks is placed without where any of
+        them is. The setting applies to future placements, including those made by trainers and training runs, and is not
+        serialized. The environment variable THOR_KERNEL_FUSION=0 turns fusing off for every network of the process.
+        """
+
+    def is_kernel_fusion_enabled(self) -> bool: ...
+
     def get_num_training_dropout_controllable_layers(self) -> int: ...
 
     def get_trainable_parameter_references(self, training_enabled_only: bool = True) -> list[parameters.ParameterReference]: ...

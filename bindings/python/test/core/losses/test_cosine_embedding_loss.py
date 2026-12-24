@@ -69,7 +69,6 @@ def _run_cosine_embedding_loss_network(
         target_layer.get_feature_output(),
         margin,
         eps,
-        dtype,
         reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -116,7 +115,6 @@ def test_cosine_embedding_loss_constructs_with_margin_eps_loss_dtype_and_shape()
         target,
         0.25,
         1.0e-6,
-        thor.DataType.fp32,
         thor.losses.LossShape.per_example,
     )
     assert isinstance(loss, thor.losses.metric_learning.CosineEmbeddingLoss)
@@ -131,7 +129,7 @@ def test_cosine_embedding_loss_reported_loss_shape_variants_construct(shape):
     input2 = _tensor_1d(3)
     target = _tensor_1d(1)
 
-    loss = thor.losses.metric_learning.CosineEmbeddingLoss(n, input1, input2, target, 0.0, 1.0e-8, None, getattr(thor.losses.LossShape, shape))
+    loss = thor.losses.metric_learning.CosineEmbeddingLoss(n, input1, input2, target, 0.0, 1.0e-8, getattr(thor.losses.LossShape, shape))
     assert isinstance(loss, thor.losses.metric_learning.CosineEmbeddingLoss)
 
 
@@ -171,13 +169,11 @@ def test_cosine_embedding_loss_rejects_invalid_dtypes_and_duplicate_tensors():
     input2 = _tensor_1d(4)
     target = _tensor_1d(1)
 
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.metric_learning.CosineEmbeddingLoss(n, input1, input2, target, 0.0, 1.0e-8, thor.DataType.int32)
-    with pytest.raises(ValueError, match=r"input1 must use fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"input1 must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.metric_learning.CosineEmbeddingLoss(n, _tensor_1d(4, thor.DataType.uint8), input2, target)
-    with pytest.raises(ValueError, match=r"same fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"same fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.metric_learning.CosineEmbeddingLoss(n, input1, _tensor_1d(4, thor.DataType.fp16), target)
-    with pytest.raises(ValueError, match=r"target must use int8, int16, int32, int64, fp16, or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"target must use int8, int16, int32, int64, fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.metric_learning.CosineEmbeddingLoss(n, input1, input2, _tensor_1d(1, thor.DataType.uint8))
     with pytest.raises(ValueError, match=r"must be distinct tensors"):
         thor.losses.metric_learning.CosineEmbeddingLoss(n, input1, input1, target)

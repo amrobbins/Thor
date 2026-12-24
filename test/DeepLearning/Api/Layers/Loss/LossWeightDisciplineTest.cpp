@@ -131,7 +131,6 @@ TEST(LossWeightDiscipline, PublicAndSupportLayerSerializationOmitDefaultLossWeig
     Api::LSGANGeneratorLoss loss = Api::LSGANGeneratorLoss::Builder()
                                        .network(network)
                                        .fakeScores(fakeScores.getFeatureOutput().value())
-                                       .lossDataType(Api::DataType::FP32)
                                        .reportsRawLoss()
                                        .build();
 
@@ -151,7 +150,6 @@ TEST(LossWeightDiscipline, PublicAndSupportLayerSerializationOmitExplicitOneLoss
     Api::LSGANGeneratorLoss loss = Api::LSGANGeneratorLoss::Builder()
                                        .network(network)
                                        .fakeScores(fakeScores.getFeatureOutput().value())
-                                       .lossDataType(Api::DataType::FP32)
                                        .reportsRawLoss()
                                        .lossWeight(1.0f)
                                        .build();
@@ -173,7 +171,6 @@ TEST(LossWeightDiscipline, PublicAndSupportLayerSerializationPreserveNonNoopLoss
     Api::LSGANGeneratorLoss loss = Api::LSGANGeneratorLoss::Builder()
                                        .network(network)
                                        .fakeScores(fakeScores.getFeatureOutput().value())
-                                       .lossDataType(Api::DataType::FP32)
                                        .reportsRawLoss()
                                        .lossWeight(lossWeight)
                                        .build();

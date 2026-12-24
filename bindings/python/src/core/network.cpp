@@ -251,6 +251,20 @@ Return the depth this network's next placement tunes its reductions at (regular 
 )nbdoc");
     network.def("is_reduction_tuning_depth_set",
                 [](const Network& self) { return self.getReductionTuningDepthSetting().has_value(); });
+    network.def("set_kernel_fusion_enabled",
+                &Network::setKernelFusionEnabled,
+                "enabled"_a,
+                R"nbdoc(
+Set whether placing this network fuses kernels across its layers (on by default): neighbouring kernels that fit run as
+one, and what only they read is not written to memory. Where a fused kernel would hold a convolution, placement times it
+against the kernels apart and keeps the fastest.
+
+Between fused kernels a value keeps its FP32 precision instead of the tensor's data type, so results differ in their last
+bits from the same network placed without fusing. A network composed from several networks is placed without where any of
+them is. The setting applies to future placements, including those made by trainers and training runs, and is not
+serialized. The environment variable THOR_KERNEL_FUSION=0 turns fusing off for every network of the process.
+)nbdoc");
+    network.def("is_kernel_fusion_enabled", &Network::isKernelFusionEnabled);
     network.def("get_num_training_dropout_controllable_layers",
                 &Network::getNumTrainingDropoutControllableLayers);
     network.def("get_trainable_parameter_references", &Network::getTrainableParameterReferences, "training_enabled_only"_a = true);

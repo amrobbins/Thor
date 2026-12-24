@@ -22,7 +22,7 @@ namespace {
 
 class LossEventReuseProbe : public Loss {
    public:
-    LossEventReuseProbe() : Loss(DataType::FP32) {}
+    LossEventReuseProbe() : Loss() {}
 
     void bindStreams(Stream compute, Stream labels) {
         stream = std::move(compute);

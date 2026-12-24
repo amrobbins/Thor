@@ -130,6 +130,24 @@ void copyOptimizerState(ThorImplementation::Optimizer& destination, ThorImplemen
     destination.restoreHyperParameters(source.getAllHyperParameters());
 }
 
+// The layer whose parameter a reference names.
+std::shared_ptr<TrainableLayer> layerOfParameter(Network& network, const ParameterReference& reference) {
+    for (uint32_t i = 0; i < network.getNumTrainableLayers(); ++i) {
+        const std::shared_ptr<TrainableLayer> layer = network.getTrainableLayer(i);
+        if (layer != nullptr && layer->getParameterizableId() == reference.getParameterizableId()) return layer;
+    }
+    throw std::runtime_error("Parameter '" + reference.getParameterName() + "' refers to api layer id " +
+                             std::to_string(reference.getParameterizableId()) + ", which is not a layer of the placed network.");
+}
+
+// The placed layer of a parameter's layer. getPhysicalParameter has found it by then.
+std::shared_ptr<ThorImplementation::Layer> placedLayerOfParameter(ThorImplementation::StampedNetwork& stampedNetwork,
+                                                                  const ParameterReference& reference) {
+    std::shared_ptr<ThorImplementation::Layer> placedLayer = stampedNetwork.getPhysicalLayerFromApiLayer(reference.getParameterizableId());
+    THOR_THROW_IF_FALSE(placedLayer != nullptr);
+    return placedLayer;
+}
+
 std::optional<std::string> stateMatchKeyForParameter(Network& network, const ParameterReference& reference) {
     const std::optional<std::string> cloneKey = network.getCloneSourceKeyForLayerId(reference.getParameterizableId());
     if (!cloneKey.has_value() || cloneKey->empty()) {
@@ -224,6 +242,7 @@ json readModelJsonFromArchive(thor_file::TarReader& archiveReader, const std::st
 }
 
 struct ArchiveParameterState {
+    size_t layerIndex = 0;  // of its layer in the artifact's "layers"
     std::string storageFile;
     json optimizerJson;
     std::string description;
@@ -288,6 +307,7 @@ std::unordered_map<std::string, ArchiveParameterState> archiveParameterStateByKe
             }
 
             ArchiveParameterState state;
+            state.layerIndex = layerIndex;
             state.storageFile = parameterJson.at("storage_file").get<std::string>();
             if (parameterJson.contains("optimizer_override")) {
                 state.optimizerJson = parameterJson.at("optimizer_override");
@@ -333,6 +353,7 @@ std::unordered_map<std::string, ArchiveParameterState> archiveParameterStateBySa
             const std::string key = sameNetworkStateKeyForSerializedParameter(layerIndex, parameterName);
 
             ArchiveParameterState state;
+            state.layerIndex = layerIndex;
             state.storageFile = parameterJson.at("storage_file").get<std::string>();
             if (parameterJson.contains("optimizer_override")) {
                 state.optimizerJson = parameterJson.at("optimizer_override");
@@ -930,7 +951,8 @@ void PlacedNetwork::copyTrainingStateFrom(PlacedNetwork& source) {
         throw std::runtime_error("Cannot copy placed-network training state between networks with different stamp counts.");
     }
 
-    const std::vector<ParameterReference> parameterReferences = getTrainableParameterReferences(/*trainingEnabledOnly=*/false);
+    // Every parameter, not only those an optimizer trains: a normalization's running statistics are the placement's state too.
+    const std::vector<ParameterReference> parameterReferences = network.getStateParameterReferences();
     if (parameterReferences.empty()) {
         return;
     }
@@ -939,12 +961,18 @@ void PlacedNetwork::copyTrainingStateFrom(PlacedNetwork& source) {
     for (uint64_t stampIndex = 0; stampIndex < stampedNetworks.size(); ++stampIndex) {
         ThorImplementation::StampedNetwork& destinationStamp = stampedNetworks[stampIndex];
         ThorImplementation::StampedNetwork& sourceStamp = source.getStampedNetwork(stampIndex);
+        std::set<uint64_t> layersWithPlacedStateCopied;
 
         for (const ParameterReference& parameterReference : parameterReferences) {
             std::shared_ptr<ThorImplementation::PhysicalParameter> destinationParameter =
                 getPhysicalParameter(destinationStamp, parameterReference);
             std::shared_ptr<ThorImplementation::PhysicalParameter> sourceParameter =
                 getPhysicalParameter(sourceStamp, parameterReference);
+            // With a layer's first parameter, what else the placed layer keeps (Layer::copyPlacedState).
+            if (layersWithPlacedStateCopied.insert(parameterReference.getParameterizableId()).second)
+                layerOfParameter(network, parameterReference)
+                    ->copyPlacedState(*placedLayerOfParameter(destinationStamp, parameterReference),
+                                      *placedLayerOfParameter(sourceStamp, parameterReference));
 
             if (destinationParameter == nullptr || sourceParameter == nullptr) {
                 throw std::runtime_error("Cannot copy placed-network training state for parameter '" +
@@ -983,14 +1011,13 @@ void PlacedNetwork::copyMatchingTrainingStateFrom(PlacedNetwork& source) {
         throw std::runtime_error("Cannot copy matching placed-network training state between networks with different stamp counts.");
     }
 
-    const std::vector<ParameterReference> destinationParameterReferences =
-        getTrainableParameterReferences(/*trainingEnabledOnly=*/false);
+    const std::vector<ParameterReference> destinationParameterReferences = network.getStateParameterReferences();
     if (destinationParameterReferences.empty()) {
         return;
     }
 
     std::unordered_map<std::string, ParameterReference> sourceParameterByStateKey;
-    for (const ParameterReference& sourceReference : source.getTrainableParameterReferences(/*trainingEnabledOnly=*/false)) {
+    for (const ParameterReference& sourceReference : source.network.getStateParameterReferences()) {
         const std::optional<std::string> sourceKey = stateMatchKeyForParameter(source.network, sourceReference);
         if (!sourceKey.has_value()) {
             continue;
@@ -1011,6 +1038,7 @@ void PlacedNetwork::copyMatchingTrainingStateFrom(PlacedNetwork& source) {
     for (uint64_t stampIndex = 0; stampIndex < stampedNetworks.size(); ++stampIndex) {
         ThorImplementation::StampedNetwork& destinationStamp = stampedNetworks[stampIndex];
         ThorImplementation::StampedNetwork& sourceStamp = source.getStampedNetwork(stampIndex);
+        std::set<uint64_t> layersWithPlacedStateCopied;
 
         for (const ParameterReference& destinationReference : destinationParameterReferences) {
             const std::optional<std::string> destinationKey = stateMatchKeyForParameter(network, destinationReference);
@@ -1028,6 +1056,11 @@ void PlacedNetwork::copyMatchingTrainingStateFrom(PlacedNetwork& source) {
                 getPhysicalParameter(destinationStamp, destinationReference);
             std::shared_ptr<ThorImplementation::PhysicalParameter> sourceParameter =
                 getPhysicalParameter(sourceStamp, sourceIt->second);
+            // With a layer's first matched parameter, what else the placed layer keeps (Layer::copyPlacedState).
+            if (layersWithPlacedStateCopied.insert(destinationReference.getParameterizableId()).second)
+                layerOfParameter(network, destinationReference)
+                    ->copyPlacedState(*placedLayerOfParameter(destinationStamp, destinationReference),
+                                      *placedLayerOfParameter(sourceStamp, sourceIt->second));
 
             if (destinationParameter == nullptr || sourceParameter == nullptr) {
                 throw std::runtime_error("Cannot copy matching placed-network training state for parameter '" +
@@ -1069,8 +1102,7 @@ void PlacedNetwork::copyMatchingTrainingStateFrom(PlacedNetwork& source) {
 
 void PlacedNetwork::loadTrainingStateFromSameNetworkArtifact(const std::string& artifactDirectory,
                                                                      const std::string& artifactNetworkName) {
-    const std::vector<ParameterReference> destinationParameterReferences =
-        getTrainableParameterReferences(/*trainingEnabledOnly=*/false);
+    const std::vector<ParameterReference> destinationParameterReferences = network.getStateParameterReferences();
     if (destinationParameterReferences.empty()) {
         return;
     }
@@ -1090,6 +1122,7 @@ void PlacedNetwork::loadTrainingStateFromSameNetworkArtifact(const std::string& 
     std::vector<StagedOptimizerStateRead> stagedOptimizerStateReads;
     for (uint64_t stampIndex = 0; stampIndex < stampedNetworks.size(); ++stampIndex) {
         ThorImplementation::StampedNetwork& destinationStamp = stampedNetworks[stampIndex];
+        std::set<uint64_t> layersWithPlacedStateLoaded;
 
         for (const ParameterReference& destinationReference : destinationParameterReferences) {
             const size_t destinationLayerIndex = sameNetworkLayerIndexForParameter(network, destinationReference);
@@ -1151,6 +1184,11 @@ void PlacedNetwork::loadTrainingStateFromSameNetworkArtifact(const std::string& 
                 throw std::runtime_error("Cannot load same-network placed-network training state for parameter '" +
                                          destinationReference.getParameterName() + "': destination parameter storage is not initialized.");
             }
+            // With a layer's first parameter, what else the placed layer keeps, as the artifact's layer holds it
+            // (Layer::loadPlacedState). The layer's type and version were compared above.
+            if (layersWithPlacedStateLoaded.insert(destinationReference.getParameterizableId()).second)
+                destinationLayer->loadPlacedState(*placedLayerOfParameter(destinationStamp, destinationReference),
+                                                  modelJson.at("layers").at(sourceIt->second.layerIndex));
 
             const std::string description = "stable layer-position state key '" + destinationKey + "' parameter '" +
                                             destinationReference.getParameterName() + "'";
@@ -1184,8 +1222,7 @@ void PlacedNetwork::loadTrainingStateFromSameNetworkArtifact(const std::string& 
 
 void PlacedNetwork::loadMatchingTrainingStateFromArtifact(const std::string& artifactDirectory,
                                                           const std::string& artifactNetworkName) {
-    const std::vector<ParameterReference> destinationParameterReferences =
-        getTrainableParameterReferences(/*trainingEnabledOnly=*/false);
+    const std::vector<ParameterReference> destinationParameterReferences = network.getStateParameterReferences();
     if (destinationParameterReferences.empty()) {
         return;
     }
@@ -1205,6 +1242,7 @@ void PlacedNetwork::loadMatchingTrainingStateFromArtifact(const std::string& art
     std::vector<StagedOptimizerStateRead> stagedOptimizerStateReads;
     for (uint64_t stampIndex = 0; stampIndex < stampedNetworks.size(); ++stampIndex) {
         ThorImplementation::StampedNetwork& destinationStamp = stampedNetworks[stampIndex];
+        std::set<uint64_t> layersWithPlacedStateLoaded;
 
         for (const ParameterReference& destinationReference : destinationParameterReferences) {
             const std::optional<std::string> destinationKey = stateMatchKeyForParameter(network, destinationReference);
@@ -1228,6 +1266,12 @@ void PlacedNetwork::loadMatchingTrainingStateFromArtifact(const std::string& art
                 throw std::runtime_error("Cannot load matching placed-network training state for parameter '" +
                                          destinationReference.getParameterName() + "': destination parameter storage is not initialized.");
             }
+            // With a layer's first matched parameter, what else the placed layer keeps, as the artifact's layer holds it
+            // (Layer::loadPlacedState).
+            if (layersWithPlacedStateLoaded.insert(destinationReference.getParameterizableId()).second)
+                layerOfParameter(network, destinationReference)
+                    ->loadPlacedState(*placedLayerOfParameter(destinationStamp, destinationReference),
+                                      modelJson.at("layers").at(sourceIt->second.layerIndex));
 
             const std::string description = "state key '" + matchedKey + "' parameter '" +
                                             destinationReference.getParameterName() + "'";

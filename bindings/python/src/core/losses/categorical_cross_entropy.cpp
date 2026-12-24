@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/vector.h>
 
@@ -82,14 +83,10 @@ std::string dimsToString(const std::vector<uint64_t>& dims) {
     return result;
 }
 
-void validateCategoricalCommon(const string &loss_name, Tensor predictions, DataType loss_data_type, LossShape reported_loss_shape) {
+void validateCategoricalCommon(const string &loss_name, Tensor predictions, LossShape reported_loss_shape) {
     if (predictions.getDimensions().empty() || predictions.getDimensions().back() <= 1) {
         string error_message = loss_name + ": predictions must have at least one dimension and a final class dimension greater than one but predictions is " +
                                predictions.getDescriptorString();
-        throw nb::value_error(error_message.c_str());
-    }
-    if (loss_data_type != DataType::FP16 && loss_data_type != DataType::FP32) {
-        string error_message = loss_name + ": loss_data_type must be fp16 or fp32";
         throw nb::value_error(error_message.c_str());
     }
     validateReportedLossShape(reported_loss_shape, loss_name);
@@ -98,7 +95,6 @@ void validateCategoricalCommon(const string &loss_name, Tensor predictions, Data
 void validateRaggedCategorical(const string& loss_name,
                                const RaggedTensor& predictions,
                                const RaggedTensor& labels,
-                               DataType loss_data_type,
                                LossShape reported_loss_shape) {
     if (predictions.getTrailingDimensions().size() != 1 || predictions.getTrailingDimensions().back() <= 1)
         throw nb::value_error("CategoricalCrossEntropy instance: ragged predictions must have exactly one trailing class dimension greater than one.");
@@ -106,12 +102,10 @@ void validateRaggedCategorical(const string& loss_name,
         throw nb::value_error("CategoricalCrossEntropy instance: ragged predictions and labels must use the exact same row partition.");
     if (predictions.getValuesDimensions() != labels.getValuesDimensions())
         throw nb::value_error("CategoricalCrossEntropy instance: ragged predictions and labels must have identical value geometry.");
-    if (predictions.getValuesDataType() != DataType::FP16 && predictions.getValuesDataType() != DataType::FP32)
-        throw nb::value_error("CategoricalCrossEntropy instance: ragged predictions must use fp16 or fp32 dtype.");
-    if (labels.getValuesDataType() != DataType::FP16 && labels.getValuesDataType() != DataType::FP32)
-        throw nb::value_error("CategoricalCrossEntropy instance: ragged labels must use fp16 or fp32 dtype.");
-    if (loss_data_type != DataType::FP16 && loss_data_type != DataType::FP32)
-        throw nb::value_error("CategoricalCrossEntropy instance: loss_data_type must be fp16 or fp32.");
+    if (!ThorImplementation::LossDType::isFloatingDType(predictions.getValuesDataType()))
+        throw nb::value_error("CategoricalCrossEntropy instance: ragged predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
+    if (!ThorImplementation::LossDType::isFloatingDType(labels.getValuesDataType()))
+        throw nb::value_error("CategoricalCrossEntropy instance: ragged labels must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (reported_loss_shape == LossShape::PER_OUTPUT)
         throw nb::value_error("CategoricalCrossEntropy instance: per_output reporting is undefined for ragged predictions.");
     validateReportedLossShape(reported_loss_shape, loss_name);
@@ -143,14 +137,13 @@ void validateRaggedSparseCategorical(const string& loss_name,
                                      const RaggedTensor& predictions,
                                      const RaggedTensor& labels,
                                      int32_t num_classes,
-                                     DataType loss_data_type,
                                      LossShape reported_loss_shape) {
     const std::vector<uint64_t> predictionTrailing = predictions.getTrailingDimensions();
     if (predictionTrailing.size() != 1 || predictionTrailing.back() <= 1)
         throw nb::value_error(
             "SparseCategoricalCrossEntropy instance: ragged predictions must have exactly one trailing class dimension greater than one.");
-    if (predictions.getValuesDataType() != DataType::FP16 && predictions.getValuesDataType() != DataType::FP32)
-        throw nb::value_error("SparseCategoricalCrossEntropy instance: ragged predictions must use fp16 or fp32 dtype.");
+    if (!ThorImplementation::LossDType::isFloatingDType(predictions.getValuesDataType()))
+        throw nb::value_error("SparseCategoricalCrossEntropy instance: ragged predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (!raggedSparseValueIsScalar(labels))
         throw nb::value_error(
             "SparseCategoricalCrossEntropy instance: ragged labels must be scalar per active token (trailing shape [] or [1]).");
@@ -175,8 +168,6 @@ void validateRaggedSparseCategorical(const string& loss_name,
                                ". Either set num_classes to match or fix your predictions tensor.";
         throw nb::value_error(error_message.c_str());
     }
-    if (loss_data_type != DataType::FP16 && loss_data_type != DataType::FP32)
-        throw nb::value_error("SparseCategoricalCrossEntropy instance: loss_data_type must be fp16 or fp32");
     if (reported_loss_shape == LossShape::PER_OUTPUT)
         throw nb::value_error(
             "SparseCategoricalCrossEntropy instance: per_output reporting is undefined for ragged predictions.");
@@ -211,17 +202,16 @@ void bind_categorical_cross_entropy(nb::module_ &losses) {
            Network &network,
            nb::object predictionsObject,
            nb::object labelsObject,
-           DataType loss_data_type,
            LossShape reported_loss_shape,
            std::optional<float> loss_weight) {
             const string loss_name = "CategoricalCrossEntropy instance";
             CategoricalCrossEntropy::Builder builder;
-            builder.network(network).lossDataType(loss_data_type).lossWeight(loss_weight.value_or(1.0f));
+            builder.network(network).lossWeight(loss_weight.value_or(1.0f));
 
             if (nb::isinstance<Tensor>(predictionsObject) && nb::isinstance<Tensor>(labelsObject)) {
                 Tensor predictions = nb::cast<Tensor>(predictionsObject);
                 Tensor labels = nb::cast<Tensor>(labelsObject);
-                validateCategoricalCommon(loss_name, predictions, loss_data_type, reported_loss_shape);
+                validateCategoricalCommon(loss_name, predictions, reported_loss_shape);
                 if (predictions.getDimensions() != labels.getDimensions()) {
                     string error_message = loss_name + ": dense labels dimensions " + dimsToString(labels.getDimensions()) +
                                            " must match predictions dimensions " + dimsToString(predictions.getDimensions());
@@ -231,7 +221,7 @@ void bind_categorical_cross_entropy(nb::module_ &losses) {
             } else if (nb::isinstance<RaggedTensor>(predictionsObject) && nb::isinstance<RaggedTensor>(labelsObject)) {
                 RaggedTensor predictions = nb::cast<RaggedTensor>(predictionsObject);
                 RaggedTensor labels = nb::cast<RaggedTensor>(labelsObject);
-                validateRaggedCategorical(loss_name, predictions, labels, loss_data_type, reported_loss_shape);
+                validateRaggedCategorical(loss_name, predictions, labels, reported_loss_shape);
                 builder.predictions(predictions).labels(labels);
             } else {
                 throw nb::type_error("CategoricalCrossEntropy predictions and labels must both be thor.Tensor or both be thor.RaggedTensor.");
@@ -244,7 +234,6 @@ void bind_categorical_cross_entropy(nb::module_ &losses) {
         "network"_a,
         "predictions"_a,
         "labels"_a,
-        "loss_data_type"_a = DataType::FP32,
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),
@@ -287,7 +276,6 @@ predictions : thor.Tensor or thor.RaggedTensor
     Logits whose final/trailing dimension is the class dimension. Ragged inputs must have exactly one trailing class dimension.
 labels : thor.Tensor or thor.RaggedTensor
     Dense class targets matching predictions. Ragged labels must share the exact same row partition.
-loss_data_type : thor.DataType, default thor.DataType.FP32
 reported_loss_shape : thor.losses.LossShape, default batch
     This setting does not affect training; it only controls the reported loss tensor shape.
 
@@ -321,7 +309,6 @@ Use SparseCategoricalCrossEntropy when labels are integer class ids; dense and r
            nb::object predictionsObject,
            nb::object labelsObject,
            int32_t num_classes,
-           DataType loss_data_type,
            LossShape reported_loss_shape,
            std::optional<float> loss_weight,
            std::optional<int64_t> ignore_index,
@@ -343,7 +330,7 @@ Use SparseCategoricalCrossEntropy when labels are integer class ids; dense and r
             if (nb::isinstance<Tensor>(predictionsObject) && nb::isinstance<Tensor>(labelsObject)) {
                 Tensor predictions = nb::cast<Tensor>(predictionsObject);
                 Tensor labels = nb::cast<Tensor>(labelsObject);
-                validateCategoricalCommon(loss_name, predictions, loss_data_type, reported_loss_shape);
+                validateCategoricalCommon(loss_name, predictions, reported_loss_shape);
                 if (num_classes <= 1) {
                     string error_message = loss_name + ": num_classes must be greater than one. You passed num_classes == " +
                                            to_string(num_classes);
@@ -380,7 +367,7 @@ Use SparseCategoricalCrossEntropy when labels are integer class ids; dense and r
                 RaggedTensor predictions = nb::cast<RaggedTensor>(predictionsObject);
                 RaggedTensor labels = nb::cast<RaggedTensor>(labelsObject);
                 validateRaggedSparseCategorical(
-                    loss_name, predictions, labels, num_classes, loss_data_type, reported_loss_shape);
+                    loss_name, predictions, labels, num_classes, reported_loss_shape);
                 builder.predictions(predictions).labels(labels);
                 if (!maskObject.is_none()) {
                     if (!nb::isinstance<RaggedTensor>(maskObject))
@@ -394,7 +381,7 @@ Use SparseCategoricalCrossEntropy when labels are integer class ids; dense and r
                     "SparseCategoricalCrossEntropy predictions and labels must both be thor.Tensor or both be thor.RaggedTensor.");
             }
 
-            builder.numClasses(uint32_t(num_classes)).lossDataType(loss_data_type).lossWeight(loss_weight.value_or(1.0f));
+            builder.numClasses(uint32_t(num_classes)).lossWeight(loss_weight.value_or(1.0f));
             if (ignore_index.has_value())
                 builder.ignoreIndex(uint32_t(ignore_index.value()));
             builder.labelSmoothing(label_smoothing);
@@ -407,7 +394,6 @@ Use SparseCategoricalCrossEntropy when labels are integer class ids; dense and r
         "predictions"_a,
         "labels"_a,
         "num_classes"_a,
-        "loss_data_type"_a = DataType::FP32,
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),
@@ -429,7 +415,6 @@ labels : thor.Tensor or thor.RaggedTensor
     Ragged labels must share the exact prediction row partition and have scalar trailing shape ``[]`` or ``[1]``.
 num_classes : int
     Number of classes in predictions.
-loss_data_type : thor.DataType, default thor.DataType.FP32
 reported_loss_shape : thor.losses.LossShape, default batch
     This setting does not affect training; it only controls the reported loss tensor shape.
 ignore_index : int, optional keyword-only

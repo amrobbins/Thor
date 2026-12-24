@@ -236,7 +236,6 @@ PoissonNLLRunResult runRawPoissonNLLLossNetwork(const vector<float>& predictions
                                    .logInput(logInput)
                                    .full(full)
                                    .eps(eps)
-                                   .lossDataType(Api::DataType::FP32)
                                    .reportsRawLoss()
                                    .build();
     shared_ptr<Api::CustomLoss> rawCustomLoss = findRawCustomLoss(network);
@@ -334,7 +333,6 @@ PoissonNLLRunResult runRawWeightedPoissonNLLLossNetwork(const vector<float>& pre
                                    .logInput(logInput)
                                    .full(full)
                                    .eps(eps)
-                                   .lossDataType(Api::DataType::FP32)
                                    .reportsRawLoss()
                                    .build();
     shared_ptr<Api::MultiInputCustomLoss> rawCustomLoss = findRawMultiInputCustomLoss(network);
@@ -442,7 +440,6 @@ GaussianNLLRunResult runRawGaussianNLLLossNetwork(const vector<float>& mean,
                                     .variance(varianceRivet.getFeatureOutput().value())
                                     .full(full)
                                     .eps(eps)
-                                    .lossDataType(Api::DataType::FP32)
                                     .reportsRawLoss()
                                     .build();
     shared_ptr<Api::MultiInputCustomLoss> rawCustomLoss = findRawMultiInputCustomLoss(network);

@@ -25,7 +25,6 @@ inline constexpr float kMaskedLogitValue = -1.0e20f;
 
 void validatePredictionsDType(const std::string& lossName, DataType dtype);
 void validateLabelsDType(const std::string& lossName, DataType dtype);
-void validateLossDataType(const std::string& lossName, DataType dtype);
 void validateMaskDType(const std::string& lossName, DataType dtype);
 void validatePositiveTemperature(const std::string& lossName, const std::string& parameterName, float temperature);
 void validateFixedSizeListwiseTensors(const std::string& lossName,
@@ -46,7 +45,6 @@ Tensor buildRawListwiseLoss(Network& network,
                             Tensor labels,
                             const std::optional<Tensor>& mask,
                             ThorImplementation::DynamicExpression lossExpression,
-                            DataType lossDataType,
                             std::optional<float> lossWeight);
 Tensor shapeRawListwiseLoss(Network& network, Tensor rawLoss, Loss::LossShape lossShape);
 

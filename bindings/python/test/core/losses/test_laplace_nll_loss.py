@@ -84,7 +84,7 @@ def test_laplace_nll_loss_rejects_shape_and_dtype_mismatches():
 
     scale = _tensor_1d(3)
     bad_labels = _tensor_1d(3, thor.DataType.uint16)
-    with pytest.raises(ValueError, match=r"labels must use fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"labels must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.distribution.LaplaceNLLLoss(n, location, scale, bad_labels)
 
 
@@ -115,7 +115,6 @@ def test_laplace_nll_loss_forward_matches_reference(log_scale, reported_loss_sha
         scale_input.get_feature_output(),
         labels_input.get_feature_output(),
         log_scale=log_scale,
-        loss_data_type=dtype,
         reported_loss_shape=reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -184,7 +183,6 @@ def test_laplace_nll_loss_save_load_round_trip_serializes_support_layers(tmp_pat
         labels_input.get_feature_output(),
         log_scale=True,
         eps=1.0e-5,
-        loss_data_type=dtype,
         reported_loss_shape=thor.losses.LossShape.per_example,
         loss_weight=2.0,
         example_weights=weights_input.get_feature_output(),

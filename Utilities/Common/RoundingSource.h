@@ -29,35 +29,6 @@ inline std::string jitInclude(bool fp16, bool bf16, bool fp8) {
     return lines;
 }
 
-// The kernel text of a scaled FP8 store with its amax (Rounding.h, "The scaled store and its amax"), for any JIT
-// emitter that stores a tensor in FP8: the kernel's two arguments, the thread's two locals, what it does at a value it
-// stores, and its publish. One tensor's: `tensor` names it in the kernel (y), and the names here are made of it, so a
-// kernel that stores two FP8 tensors has two of these. The kernel includes thor/Rounding.h with FP8 (jitInclude).
-//   <arguments()>                       const float* y_scale, float* y_amax         in the kernel's signature
-//   <begin()>                           once, before the thread's first store and after any early return
-//   <observe(v)> ... <scaled(v)>        at each FP32 value v it stores: v into the amax, then toE4m3(scaled(v))
-//   <publish()>                         once, after its last store
-// The launcher gives the scale's device pointer (one FP32 element, read once a thread) and the amax's (one FP32
-// element, which it zeroes on the launch's stream before the launch).
-struct Fp8StoreText {
-    std::string tensor;
-
-    [[nodiscard]] std::string scalePointer() const { return tensor + "_scale"; }
-    [[nodiscard]] std::string amaxPointer() const { return tensor + "_amax"; }
-    [[nodiscard]] std::string scaleValue() const { return tensor + "_scale_value"; }
-    [[nodiscard]] std::string amaxRunning() const { return tensor + "_amax_running"; }
-
-    [[nodiscard]] std::string arguments() const { return "const float* " + scalePointer() + ", float* " + amaxPointer(); }
-    [[nodiscard]] std::string begin() const {
-        return "const float " + scaleValue() + " = *" + scalePointer() + "; float " + amaxRunning() + " = 0.0f;";
-    }
-    [[nodiscard]] std::string observe(const std::string& value) const {
-        return amaxRunning() + " = thor::rounding::amaxWith(" + amaxRunning() + ", " + value + ");";
-    }
-    [[nodiscard]] std::string scaled(const std::string& value) const { return "(" + value + " * " + scaleValue() + ")"; }
-    [[nodiscard]] std::string publish() const { return "thor::rounding::publishAmax(" + amaxPointer() + ", " + amaxRunning() + ");"; }
-};
-
 // The kernel text of a block-scaled FP8 store (Rounding.h, "Block scales"), for any JIT emitter that stores a tensor by
 // the block: a block is 32 elements along the K of the GEMM that reads the tensor; its scale is a UE8M0 byte among the
 // tensor's scales, which lie in the GEMM's tiles. One tensor's: `tensor` names it in the kernel, so a kernel that stores
@@ -68,12 +39,12 @@ struct Fp8StoreText {
 //                                        or the part of one a thread holds, to be put together with the other parts')
 //   <scaleOf(name, amax)>                a block's scale from its amax: declares the byte `name` and
 //                                        <reciprocal(name)>, what the block's values are multiplied by
-//   <storeScale(name, outer, block, paddedBlocks)>   the byte to its place: the scale of (outer index, block of K)
 //   <encoded(scaled)>                    an FP32 value already multiplied by its block's reciprocal, as storage
 //   <encodedQuad(s0, s1, s2, s3)>        four such at once, as the 32 bits of four elements (s0 at the lowest address)
 // Values a partial block lacks are left out of its amax, or are 0.
 // Every scale of the tiles must be written, the GEMM's K padding included (cuBLASLt reads it; it is the scale of a
-// block of no values, which is 0): the kernel that stores the tensor covers the padded blocks too.
+// block of no values, which is 0): the kernel that stores the tensor covers the padded blocks too. A scale's place is
+// ue8m0ScaleOffset's; store many at once, not a byte a lane (Fp8BlockStoreSource.h has why, and how).
 // A quantization is not an accumulation: round to nearest, whatever the stochastic rounding setting.
 struct Fp8BlockStoreText {
     std::string tensor;
@@ -93,12 +64,6 @@ struct Fp8BlockStoreText {
         return indent + "const unsigned char " + name + " = thor::rounding::ue8m0ScaleOf(" + amax_value + ", " +
                (e5m2 ? "thor::rounding::kE5m2Largest" : "thor::rounding::kE4m3Largest") + ");\n" + indent + "const float " + reciprocal(name) +
                " = thor::rounding::ue8m0Reciprocal(" + name + ");\n";
-    }
-    [[nodiscard]] std::string storeScale(const std::string& name,
-                                         const std::string& outer,
-                                         const std::string& block,
-                                         const std::string& paddedBlocks) const {
-        return scales() + "[thor::rounding::ue8m0ScaleOffset(" + outer + ", " + block + ", " + paddedBlocks + ")] = " + name + ";";
     }
     [[nodiscard]] std::string encoded(const std::string& scaled) const {
         return std::string("thor::rounding::") + (e5m2 ? "toE5m2(" : "toE4m3(") + scaled + ")";

@@ -126,7 +126,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                    .focusingParameter(1.375f)
                                    .alpha(0.625f)
                                    .reportsRawLoss()
-                                   .lossDataType(DataType::FP32)
                                    .lossWeight(1.125f)
                                    .build();
         rememberLoss(fixture, network, loss);
@@ -141,7 +140,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                         .focusingParameter(1.25f)
                                         .alpha(0.875f)
                                         .reportsPerOutputLoss()
-                                        .lossDataType(DataType::FP32)
                                         .lossWeight(1.25f)
                                         .build();
         rememberLoss(fixture, network, loss);
@@ -155,7 +153,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                             .labels(labels.getFeatureOutput().value())
                             .smooth(0.375f)
                             .reportsPerExampleLoss()
-                            .lossDataType(DataType::FP32)
                             .lossWeight(1.375f)
                             .build();
         rememberLoss(fixture, network, loss);
@@ -171,7 +168,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                .beta(0.8f)
                                .smooth(0.25f)
                                .reportsRawLoss()
-                               .lossDataType(DataType::FP32)
                                .lossWeight(1.5f)
                                .build();
         rememberLoss(fixture, network, loss);
@@ -188,7 +184,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                     .gamma(1.35f)
                                     .smooth(0.5f)
                                     .reportsBatchLoss()
-                                    .lossDataType(DataType::FP32)
                                     .lossWeight(1.625f)
                                     .build();
         rememberLoss(fixture, network, loss);
@@ -202,7 +197,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                            .labels(labels.getFeatureOutput().value())
                            .eps(1.0e-5f)
                            .reportsRawLoss()
-                           .lossDataType(DataType::FP32)
                            .lossWeight(1.75f)
                            .build();
         rememberLoss(fixture, network, loss);
@@ -216,7 +210,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                             .labels(labels.getFeatureOutput().value())
                             .eps(2.0e-5f)
                             .reportsBatchLoss()
-                            .lossDataType(DataType::FP32)
                             .lossWeight(1.875f)
                             .build();
         rememberLoss(fixture, network, loss);
@@ -230,7 +223,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                             .labels(labels.getFeatureOutput().value())
                             .eps(3.0e-5f)
                             .reportsPerExampleLoss()
-                            .lossDataType(DataType::FP32)
                             .lossWeight(2.0f)
                             .build();
         rememberLoss(fixture, network, loss);
@@ -244,7 +236,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                             .labels(labels.getFeatureOutput().value())
                             .eps(4.0e-5f)
                             .reportsPerOutputLoss()
-                            .lossDataType(DataType::FP32)
                             .lossWeight(2.125f)
                             .build();
         rememberLoss(fixture, network, loss);
@@ -264,7 +255,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                 .logDispersion(true)
                                 .eps(1.0e-4f)
                                 .reportsRawLoss()
-                                .lossDataType(DataType::FP32)
                                 .lossWeight(2.25f)
                                 .build();
         json publicJson = loss.architectureJson();
@@ -284,7 +274,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                .power(1.7f)
                                .eps(2.0e-4f)
                                .reportsPerExampleLoss()
-                               .lossDataType(DataType::FP32)
                                .lossWeight(2.375f)
                                .build();
         rememberLoss(fixture, network, loss);
@@ -302,7 +291,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                   .full(true)
                                   .eps(3.0e-4f)
                                   .reportsBatchLoss()
-                                  .lossDataType(DataType::FP32)
                                   .lossWeight(2.5f)
                                   .build();
         rememberLoss(fixture, network, loss);
@@ -322,7 +310,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                    .full(true)
                                    .eps(4.0e-4f)
                                    .reportsRawLoss()
-                                   .lossDataType(DataType::FP32)
                                    .lossWeight(2.625f)
                                    .build();
         json publicJson = loss.architectureJson();
@@ -344,7 +331,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                   .logScale(true)
                                   .eps(5.0e-5f)
                                   .reportsPerExampleLoss()
-                                  .lossDataType(DataType::FP32)
                                   .lossWeight(2.65625f)
                                   .build();
         json publicJson = loss.architectureJson();
@@ -368,7 +354,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                    .minimumDegreesOfFreedom(2.0f)
                                    .exampleWeights(exampleWeights.getFeatureOutput().value())
                                    .reportsPerExampleLoss()
-                                   .lossDataType(DataType::FP32)
                                    .lossWeight(2.671875f)
                                    .build();
         json publicJson = loss.architectureJson();
@@ -394,7 +379,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                            .logDispersion(true)
                                            .eps(5.0e-5f)
                                            .reportsPerExampleLoss()
-                                           .lossDataType(DataType::FP32)
                                            .lossWeight(2.6875f)
                                            .build();
         json publicJson = loss.architectureJson();
@@ -412,7 +396,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                              .realScores(realScores.getFeatureOutput().value())
                                              .fakeScores(fakeScores.getFeatureOutput().value())
                                              .reportsRawLoss()
-                                             .lossDataType(DataType::FP32)
                                              .lossWeight(2.75f)
                                              .build();
         rememberLoss(fixture, network, loss);
@@ -423,7 +406,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                          .network(network)
                                          .fakeScores(fakeScores.getFeatureOutput().value())
                                          .reportsBatchLoss()
-                                         .lossDataType(DataType::FP32)
                                          .lossWeight(2.875f)
                                          .build();
         rememberLoss(fixture, network, loss);
@@ -438,7 +420,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                           .realTarget(0.9f)
                                           .fakeTarget(0.1f)
                                           .reportsPerExampleLoss()
-                                          .lossDataType(DataType::FP32)
                                           .lossWeight(3.0f)
                                           .build();
         rememberLoss(fixture, network, loss);
@@ -450,7 +431,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                       .fakeScores(fakeScores.getFeatureOutput().value())
                                       .target(0.85f)
                                       .reportsPerOutputLoss()
-                                      .lossDataType(DataType::FP32)
                                       .lossWeight(3.125f)
                                       .build();
         rememberLoss(fixture, network, loss);
@@ -463,7 +443,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                             .realScores(realScores.getFeatureOutput().value())
                                             .fakeScores(fakeScores.getFeatureOutput().value())
                                             .reportsRawLoss()
-                                            .lossDataType(DataType::FP32)
                                             .lossWeight(3.25f)
                                             .build();
         rememberLoss(fixture, network, loss);
@@ -474,7 +453,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                                .network(network)
                                                .fakeScores(fakeScores.getFeatureOutput().value())
                                                .reportsPerExampleLoss()
-                                               .lossDataType(DataType::FP32)
                                                .lossWeight(3.375f)
                                                .build();
         rememberLoss(fixture, network, loss);
@@ -492,7 +470,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                                            .targetGradientNorm(1.25f)
                                                            .eps(1.0e-6f)
                                                            .reportsBatchLoss()
-                                                           .lossDataType(DataType::FP32)
                                                            .lossWeight(3.5f)
                                                            .build();
         rememberLoss(fixture, network, loss);
@@ -506,7 +483,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                    .labels(labels.getFeatureOutput().value())
                                    .margin(1.625f)
                                    .reportsRawLoss()
-                                   .lossDataType(DataType::FP32)
                                    .lossWeight(3.625f)
                                    .build();
         rememberLoss(fixture, network, loss);
@@ -520,7 +496,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                .labels(labels.getFeatureOutput().value())
                                .temperature(0.375f)
                                .reportsPerOutputLoss()
-                               .lossDataType(DataType::FP32)
                                .lossWeight(3.75f)
                                .build();
         rememberLoss(fixture, network, loss);
@@ -537,7 +512,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                .margin(0.875f)
                                .eps(3.0e-5f)
                                .reportsBatchLoss()
-                               .lossDataType(DataType::FP32)
                                .lossWeight(3.875f)
                                .build();
         rememberLoss(fixture, network, loss);
@@ -554,7 +528,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                        .margin(0.125f)
                                        .eps(4.0e-5f)
                                        .reportsPerExampleLoss()
-                                       .lossDataType(DataType::FP32)
                                        .lossWeight(4.0f)
                                        .build();
         rememberLoss(fixture, network, loss);
@@ -570,7 +543,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                      .target(target.getFeatureOutput().value())
                                      .margin(0.625f)
                                      .reportsRawLoss()
-                                     .lossDataType(DataType::FP32)
                                      .lossWeight(4.125f)
                                      .build();
         rememberLoss(fixture, network, loss);
@@ -587,7 +559,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                .scoreTemperature(0.625f)
                                .labelTemperature(0.4375f)
                                .reportsRawLoss()
-                               .lossDataType(DataType::FP32)
                                .lossWeight(4.25f)
                                .build();
         json publicJson = loss.architectureJson();
@@ -609,7 +580,6 @@ DomainLossFixture addAllNewDomainLosses(Network& network) {
                                                    .mask(mask.getFeatureOutput().value())
                                                    .temperature(0.5625f)
                                                    .reportsPerExampleLoss()
-                                                   .lossDataType(DataType::FP32)
                                                    .lossWeight(4.375f)
                                                    .build();
         json publicJson = loss.architectureJson();

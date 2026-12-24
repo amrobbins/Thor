@@ -1,5 +1,8 @@
 #include <optional>
 
+#include "DeepLearning/Api/Layers/Activations/Relu6.h"
+#include "DeepLearning/Api/Layers/Activations/Softmax.h"
+#include "DeepLearning/Api/Layers/Activations/Swish.h"
 #include "DeepLearning/Api/Layers/Utility/BatchNormalization.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
@@ -236,5 +239,79 @@ TEST(BatchNormalizationApi, PlacedSaveLoadRoundTripRestoresParametersAndRunningS
         throw;
     }
 
+    std::filesystem::remove_all(archiveDir);
+}
+
+// An activation in the normalization's kernels: the builder takes a pointwise one and refuses another, the layer's JSON
+// carries it (null without one), and the physical layer is stamped with its expression.
+TEST(BatchNormalizationApi, TakesAPointwiseActivationAndRefusesOthers) {
+    Api::Network network("batch_norm_activation");
+    Api::NetworkInput input =
+        Api::NetworkInput::Builder().network(network).name("input").dimensions({2, 2, 8}).dataType(DataType::BF16).build();
+    Api::BatchNormalization plain = Api::BatchNormalization::Builder().network(network).featureInput(input.getFeatureOutput().value()).build();
+    EXPECT_EQ(plain.getActivation(), nullptr);
+    EXPECT_TRUE(plain.architectureJson().at("activation").is_null());
+
+    Api::BatchNormalization withRelu6 = Api::BatchNormalization::Builder()
+                                            .network(network)
+                                            .featureInput(plain.getFeatureOutput().value())
+                                            .activation(Api::Relu6::Builder().build())
+                                            .build();
+    ASSERT_NE(std::dynamic_pointer_cast<Api::Relu6>(withRelu6.getActivation()), nullptr);
+    EXPECT_EQ(withRelu6.architectureJson().at("activation").at("layer_type").get<string>(), "relu6");
+    EXPECT_EQ(withRelu6.getFeatureOutput().value().getDimensions(), (vector<uint64_t>{2, 2, 8}));
+
+    EXPECT_TRUE(Api::BatchNormalization::takesActivation(nullptr));
+    EXPECT_TRUE(Api::BatchNormalization::takesActivation(Api::Swish::Builder().build()));
+    EXPECT_FALSE(Api::BatchNormalization::takesActivation(Api::Softmax::Builder().build()));
+    EXPECT_THROW(Api::BatchNormalization::Builder()
+                     .network(network)
+                     .featureInput(withRelu6.getFeatureOutput().value())
+                     .activation(Api::Softmax::Builder().build())
+                     .build(),
+                 std::invalid_argument);
+
+    Api::NetworkOutput::Builder().network(network).name("output").inputTensor(withRelu6.getFeatureOutput().value()).dataType(DataType::BF16).build();
+    PlacedBatchNormFixture fixture = placeBatchNorm(network, withRelu6, 2);
+    ASSERT_NE(fixture.physicalBatchNorm, nullptr);
+    EXPECT_TRUE(fixture.physicalBatchNorm->getActivation().has_value());
+    EXPECT_NE(fixture.physicalBatchNorm->getEpilogueKernels(), nullptr);
+    const shared_ptr<Impl::BatchNormalization> physicalPlain = std::dynamic_pointer_cast<Impl::BatchNormalization>(
+        fixture.placedNetwork->getStampedNetwork(0).getPhysicalLayerFromApiLayer(plain.getId()));
+    ASSERT_NE(physicalPlain, nullptr);
+    EXPECT_FALSE(physicalPlain->getActivation().has_value());
+    EXPECT_EQ(physicalPlain->getEpilogueKernels(), nullptr);
+}
+
+TEST(BatchNormalizationApi, ActivationSurvivesSaveAndLoad) {
+    const string networkName = "batch_norm_activation_round_trip";
+    std::filesystem::path archiveDir = makeUniqueBatchNormArchiveDir(networkName);
+    try {
+        Api::Network network(networkName);
+        Api::NetworkInput input =
+            Api::NetworkInput::Builder().network(network).name("input").dimensions({2, 2, 8}).dataType(DataType::FP32).build();
+        Api::BatchNormalization batchNorm = Api::BatchNormalization::Builder()
+                                                .network(network)
+                                                .featureInput(input.getFeatureOutput().value())
+                                                .activation(Api::Swish::Builder().build())
+                                                .build();
+        Api::NetworkOutput::Builder().network(network).name("output").inputTensor(batchNorm.getFeatureOutput().value()).dataType(DataType::FP32).build();
+        PlacedBatchNormFixture fixture = placeBatchNorm(network, batchNorm, 2);
+        ASSERT_NE(fixture.physicalBatchNorm, nullptr);
+        fixture.placedNetwork->save(archiveDir.string(), true, false);
+
+        Api::Network loadedNetwork(networkName);
+        loadedNetwork.load(archiveDir.string());
+        shared_ptr<Api::BatchNormalization> loaded = findOnlyBatchNormTestLayerOfType<Api::BatchNormalization>(loadedNetwork);
+        ASSERT_NE(loaded, nullptr);
+        ASSERT_NE(std::dynamic_pointer_cast<Api::Swish>(loaded->getActivation()), nullptr);
+        EXPECT_EQ(loaded->architectureJson().at("activation"), batchNorm.architectureJson().at("activation"));
+        PlacedBatchNormFixture loadedFixture = placeBatchNorm(loadedNetwork, *loaded, 2);
+        ASSERT_NE(loadedFixture.physicalBatchNorm, nullptr);
+        EXPECT_NE(loadedFixture.physicalBatchNorm->getEpilogueKernels(), nullptr);
+    } catch (...) {
+        std::filesystem::remove_all(archiveDir);
+        throw;
+    }
     std::filesystem::remove_all(archiveDir);
 }

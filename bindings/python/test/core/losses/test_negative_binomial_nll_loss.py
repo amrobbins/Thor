@@ -97,7 +97,7 @@ def test_negative_binomial_nll_loss_rejects_shape_and_dtype_mismatches():
 
     dispersion = _tensor_1d(3)
     bad_labels = _tensor_1d(3, thor.DataType.int32)
-    with pytest.raises(ValueError, match=r"labels must use boolean, unsigned integer, fp16, or fp32"):
+    with pytest.raises(ValueError, match=r"labels must use boolean, unsigned integer, fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32"):
         thor.losses.distribution.NegativeBinomialNLLLoss(n, mean, dispersion, bad_labels)
 
 
@@ -129,7 +129,6 @@ def test_negative_binomial_nll_loss_forward_matches_reference(log_parameters, re
         labels_input.get_feature_output(),
         log_mean=log_parameters,
         log_dispersion=log_parameters,
-        loss_data_type=dtype,
         reported_loss_shape=reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)

@@ -15,7 +15,6 @@
 #include "DeepLearning/Api/Optimizers/Sgd.h"
 #include "DeepLearning/Implementation/Layers/CustomLayer.h"
 #include "DeepLearning/Implementation/Layers/MultiConnectionLayer.h"
-#include "DeepLearning/Implementation/Layers/NeuralNetwork/AdaptiveLayerNorm.h"
 #include "DeepLearning/Implementation/Parameter/Parameterizable.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Event.h"
@@ -169,8 +168,9 @@ std::shared_ptr<Impl::Parameterizable> parameterizable(const TopologyRun& run, u
 }
 
 // Builds and places `topology`, sets every FP32 parameter of its FullyConnected and norm layers from its build
-// position, trains two batches, and reads the parameters back.
-TopologyRun trainTopology(const std::string& name, const Topology& topology, bool reference) {
+// position, trains two batches, and reads the parameters back. The predictions are a linear FullyConnected over the
+// topology's output, or, with `topologyIsThePredictions`, the topology's output itself ([batch, kOutFeatures]).
+TopologyRun trainTopology(const std::string& name, const Topology& topology, bool reference, bool topologyIsThePredictions = false) {
     const Impl::DataType fp32 = Impl::DataType::FP32;
     TopologyRun run;
     Thor::Network network(name + (reference ? "_reference" : "_pooled"));
@@ -180,12 +180,11 @@ TopologyRun trainTopology(const std::string& name, const Topology& topology, boo
         Thor::NetworkInput::Builder().network(network).name("labels").dimensions({kOutFeatures}).dataType(fp32).build();
     TopologyBuilder builder{network, reference, {}};
     const Thor::Tensor hidden = topology(builder, features.getFeatureOutput().value());
-    const Thor::Tensor predictions = builder.fc(hidden, kOutFeatures, /*linear=*/true);
+    const Thor::Tensor predictions = topologyIsThePredictions ? hidden : builder.fc(hidden, kOutFeatures, /*linear=*/true);
     Thor::MSE loss = Thor::MSE::Builder()
                          .network(network)
                          .predictions(predictions)
                          .labels(labels.getFeatureOutput().value())
-                         .lossDataType(fp32)
                          .build();
     Thor::NetworkOutput::Builder().network(network).name("loss").inputTensor(loss.getLoss()).dataType(fp32).build();
     (void)Thor::Sgd::Builder().network(network).initialLearningRate(1.0e-2f).decay(0.0f).momentum(0.9f).build();
@@ -246,10 +245,7 @@ TopologyRun trainTopology(const std::string& name, const Topology& topology, boo
 // A physical layer's error outputs (dX of each application or input port).
 std::vector<Impl::Tensor> errorOutputsOf(const std::shared_ptr<Impl::Layer>& layer) {
     std::vector<Impl::Tensor> tensors;
-    if (auto adaptive = std::dynamic_pointer_cast<Impl::AdaptiveLayerNorm>(layer)) {
-        for (const auto& [tensor, previous] : adaptive->getPortErrorOutputs())
-            tensors.push_back(tensor);
-    } else if (auto multi = std::dynamic_pointer_cast<Impl::MultiConnectionLayer>(layer)) {
+    if (auto multi = std::dynamic_pointer_cast<Impl::MultiConnectionLayer>(layer)) {
         for (const std::optional<Impl::Tensor>& tensor : multi->getErrorOutputs())
             if (tensor.has_value() && tensor->isInitialized())
                 tensors.push_back(tensor.value());
@@ -376,7 +372,6 @@ TEST(BackwardTensorPool, ChainOfFullyConnectedLayersAlternatesBetweenTwoBuffers)
                          .network(network)
                          .predictions(predictions)
                          .labels(labels.getFeatureOutput().value())
-                         .lossDataType(fp32)
                          .build();
     Thor::NetworkOutput::Builder().network(network).name("loss").inputTensor(loss.getLoss()).dataType(fp32).build();
     (void)Thor::Sgd::Builder().network(network).initialLearningRate(1.0e-3f).decay(0.0f).momentum(0.9f).build();
@@ -492,8 +487,7 @@ TEST(BackwardTensorPool, AdaptiveLayerNormPoolsItsEdgesAndTrainsAsWithoutThePool
     const TopologyRun pooled = expectPoolingKeepsTraining(
         "backward_pool_adaptive_layer_norm",
         [](TopologyBuilder& b, Thor::Tensor features) {
-            // cuDNN's adaptive layer norm takes [B, S, H] data with [B, H] scale and bias. Its FP32 engines need a
-            // row wider than their vector load (H = 32 has no engine for backward), so H is 256 here.
+            // [B, S, H] data with [B, H] scale and bias.
             constexpr uint64_t kNormWidth = 256;
             Thor::Tensor data = b.reshape(b.fc(b.fc(b.fc(features)), 4 * kNormWidth), {4, kNormWidth});
             Thor::Tensor scale = b.fc(b.fc(features), kNormWidth);
@@ -549,6 +543,63 @@ TEST(BackwardTensorPool, AddSharesItsIncomingGradientWithBothOperandsAndTrainsAs
     for (uint64_t addId : copying.addIds) {
         EXPECT_EQ(sharesIncomingGradient(copying, addId), 0u) << "the copying build shares anyway";
     }
+
+    ASSERT_EQ(shared.weightsAfter.size(), copying.weightsAfter.size());
+    for (size_t p = 0; p < shared.weightsAfter.size(); ++p) {
+        ASSERT_EQ(shared.weightsAfter[p].size(), copying.weightsAfter[p].size()) << "parameter " << p;
+        size_t mismatches = 0;
+        for (size_t i = 0; i < shared.weightsAfter[p].size() && mismatches < 8; ++i) {
+            const float got = shared.weightsAfter[p][i];
+            const float want = copying.weightsAfter[p][i];
+            if (!std::isfinite(got) || std::fabs(got - want) > 1.0e-5f * (1.0f + std::fabs(want))) {
+                ++mismatches;
+                ADD_FAILURE() << "parameter " << p << " element " << i << ": shared " << got << ", copying " << want;
+            }
+        }
+    }
+}
+
+// An add whose output is the loss's predictions carries the loss's gradient (MSE's, fused into its backward), so its
+// operands cannot take the incoming gradient tensor (the loss never writes it). They still have one gradient: they share
+// one tensor, which the add's backward writes once, and training matches the copying build.
+TEST(BackwardTensorPool, AddFeedingTheLossWritesItsOperandsOneGradientOnce) {
+    if (!gpuAvailable())
+        GTEST_SKIP() << "Backward tensor pool test requires a GPU";
+    const Topology topology = [](TopologyBuilder& b, Thor::Tensor features) {
+        Thor::Tensor a = b.fc(features, kOutFeatures, /*linear=*/true);
+        Thor::Tensor block = b.fc(b.fc(a), kOutFeatures, /*linear=*/true);
+        return b.add(a, block);
+    };
+    const TopologyRun shared = trainTopology("loss_add_shared", topology, false, /*topologyIsThePredictions=*/true);
+    setenv("THOR_IDENTITY_GRADIENT_SHARING", "0", 1);
+    const TopologyRun copying = trainTopology("loss_add_copying", topology, false, /*topologyIsThePredictions=*/true);
+    unsetenv("THOR_IDENTITY_GRADIENT_SHARING");
+    if (::testing::Test::HasFailure())
+        return;
+
+    // The add's error outputs, and whether it carries the loss's gradient.
+    auto addErrorOutputs = [](const TopologyRun& run) {
+        EXPECT_EQ(run.addIds.size(), 1u);
+        std::vector<Impl::Tensor> tensors;
+        if (run.addIds.size() != 1)
+            return tensors;
+        auto add = std::dynamic_pointer_cast<Impl::CustomLayer>(run.placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(run.addIds[0]));
+        EXPECT_NE(add, nullptr);
+        if (add == nullptr)
+            return tensors;
+        EXPECT_EQ(add->getNumFusedCustomLossGradients(), 1u) << "the loss's gradient is not fused into the add";
+        for (const std::optional<Impl::Tensor>& tensor : add->getErrorOutputs())
+            if (tensor.has_value())
+                tensors.push_back(tensor.value());
+        EXPECT_EQ(tensors.size(), 2u);
+        return tensors;
+    };
+    const std::vector<Impl::Tensor> sharedOutputs = addErrorOutputs(shared);
+    const std::vector<Impl::Tensor> copyingOutputs = addErrorOutputs(copying);
+    ASSERT_EQ(sharedOutputs.size(), 2u);
+    ASSERT_EQ(copyingOutputs.size(), 2u);
+    EXPECT_EQ(sharedOutputs[0].getTensorId(), sharedOutputs[1].getTensorId()) << "the add writes its operands' gradient twice";
+    EXPECT_NE(copyingOutputs[0].getTensorId(), copyingOutputs[1].getTensorId()) << "the copying build shares anyway";
 
     ASSERT_EQ(shared.weightsAfter.size(), copying.weightsAfter.size());
     for (size_t p = 0; p < shared.weightsAfter.size(); ++p) {

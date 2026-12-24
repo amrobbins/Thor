@@ -62,7 +62,7 @@ TEST(Activations, SwishBuilds) {
     ASSERT_EQ(cloneOutput.value().getDataType(), dataType);
     ASSERT_EQ(cloneOutput.value().getDimensions(), dimensions);
 
-    ASSERT_NE(swish->getId(), clone->getId());
+    ASSERT_EQ(swish->getId(), clone->getId());
     ASSERT_GT(swish->getId(), 1u);
 }
 

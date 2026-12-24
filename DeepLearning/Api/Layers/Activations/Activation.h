@@ -167,6 +167,9 @@ class Activation : public Layer {
 
     uint64_t getExpressionBackedActivationMemRequirementInBytes(uint32_t batchSize) const;
     virtual Tensor standaloneOutputTensorForInput(const Tensor& inputTensor) const;
+
+    // Adds this activation, applied as a template, to the network as a layer with an id of its own.
+    void addTemplateApplicationToNetwork(Network* network);
     void initializeStandaloneActivation(Tensor inputTensor,
                                         std::optional<ThorImplementation::Expression> epilogue = std::nullopt,
                                         std::vector<std::pair<std::string, Tensor>> epilogueInputBindings = {});

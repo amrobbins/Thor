@@ -45,6 +45,12 @@ cublaslt,e5m2xe5m2->f16/e4m3 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuri
 cublaslt,e5m2xe5m2->bf16/e5m2 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
 cublaslt,e5m2xe5m2->f16/e5m2 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
 cublaslt,e5m2xe5m2->f32/bf16 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->f32/f32 32F TN no-scale-pointers,allowed,ok,0,
+cublaslt,e4m3xe5m2->f32/f32 32F TN no-scale-pointers,allowed,ok,0,
+cublaslt,e5m2xe4m3->f32/f32 32F TN no-scale-pointers,allowed,ok,0,
+cublaslt,e4m3xe4m3->f32/f32 32F NN no-scale-pointers,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN no-scale-pointers,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/e4m3 32F TN no-scale-pointers,allowed,ok,0,
 cublaslt,e4m3xe4m3->f32/f32 32F NN,allowed,ok,0,
 cublaslt,e4m3xe4m3->f32/f32 32F NT,allowed,ok,0,
 cublaslt,e4m3xe4m3->f32/f32 32F TT,allowed,ok,0,
@@ -152,6 +158,188 @@ cublaslt,e4m3xe4m3->bf16/e4m3 32F NN epilogue=drelu,guarded,ok,0,D 0; 8 algorith
 cublaslt,e4m3xe4m3->bf16/e4m3 32F NN epilogue=dgelu,guarded,ok,0,D 0; 8 algorithm(s)
 cublaslt,e4m3xe4m3->bf16/e4m3 32F NN epilogue=drelu_bgrad,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
 cublaslt,e4m3xe4m3->bf16/e4m3 32F NN epilogue=dgelu_bgrad,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k256 scales=vec128 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->f32/f32 32F TN m64 n48 k256 scales=vec128 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->f16/f16 32F TN m64 n48 k256 scales=vec128 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/e4m3 32F TN m64 n48 k256 scales=vec128 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_INVALID_VALUE
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k128 scales=vec128 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k320 scales=vec128 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN scales=vec128 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k256 scales=vec128 pow2 at[block][outer],guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k320 scales=vec128 pow2 at[block][outer],guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k256 scales=vec128 fp32 at[block][outer],guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k320 scales=vec128 fp32 at[block][outer],guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k256 scales=vec128 pow2 at[outer][block],guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k320 scales=vec128 pow2 at[outer][block],guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k256 scales=vec128 fp32 at[outer][block],guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k320 scales=vec128 fp32 at[outer][block],guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k256 scales=outer_vec unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k256 scales=outer_vec fp32,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,"e4m3xe4m3->bf16/bf16 32F TN m64 n128 k256 scales=vec128(A),blk128x128(B) unit",guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,"e4m3xe4m3->bf16/bf16 32F TN m128 n48 k256 scales=blk128x128(A),vec128(B) unit",guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k32 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k96 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k320 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k80 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k48 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m160 n144 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m68 n52 k256 scales=vec32_ue8m0 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->f32/f32 32F TN m64 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F TN m64 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/e4m3 32F TN m64 n48 k256 scales=vec32_ue8m0 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_INVALID_VALUE
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k256 scales=vec32_ue8m0 heuristic without-scale-pointers,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_INVALID_VALUE
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k256 scales=vec32_ue8m0 heuristic thor-preferences,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k256 scales=vec32_ue8m0 heuristic without-scale-pointers thor-preferences,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_INVALID_VALUE
+cublaslt,e4m3xe4m3->f32/f32 32F TN m64 n48 k256 scales=vec32_ue8m0 heuristic without-scale-pointers,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_INVALID_VALUE
+cublaslt,e4m3xe4m3->f32/f32 32F TN m64 n48 k256 scales=vec32_ue8m0 heuristic thor-preferences,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f32/f32 32F TN m64 n48 k256 scales=vec32_ue8m0 heuristic without-scale-pointers thor-preferences,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_INVALID_VALUE
+cublaslt,e5m2xe5m2->bf16/bf16 32F TN m64 n48 k256 scales=vec32_ue8m0 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe5m2->bf16/bf16 32F TN m64 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN scales=vec32_ue8m0 pow2 tiled,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m160 n144 k256 scales=vec32_ue8m0 pow2 tiled,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m160 n144 k320 scales=vec32_ue8m0 pow2 tiled,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN scales=vec32_ue8m0 pow2 at[outer][block],guarded,wrong,1,D 1; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m160 n144 k256 scales=vec32_ue8m0 pow2 at[outer][block],guarded,wrong,1.24561,D 1.24561; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m160 n144 k320 scales=vec32_ue8m0 pow2 at[outer][block],guarded,wrong,1.08756,D 1.08756; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN scales=vec32_ue8m0 pow2 at[block][outer],guarded,wrong,1,D 1; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m160 n144 k256 scales=vec32_ue8m0 pow2 at[block][outer],guarded,wrong,1.0943,D 1.0943; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m160 n144 k320 scales=vec32_ue8m0 pow2 at[block][outer],guarded,wrong,1.1106,D 1.1106; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m68 n48 k256 scales=vec32_ue8m0 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m72 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m80 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m96 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n52 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n56 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n40 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n80 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e5m2xe4m3->bf16/bf16 32F TN m64 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN scales=vec32_ue8m0 pow2 tiled garbage-outside,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m160 n144 k320 scales=vec32_ue8m0 pow2 tiled garbage-outside,guarded,wrong,1e+30,D 1e+30; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m160 n144 k80 scales=vec32_ue8m0 pow2 tiled garbage-outside,guarded,wrong,1e+30,D 1e+30; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN scales=vec32_ue8m0 thor-quantized,guarded,ok,0,D 0; quantization 0.046247; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f32/f32 32F TN scales=vec32_ue8m0 thor-quantized,guarded,wrong,1e+30,D 1e+30; quantization 0.046247; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m160 n144 k256 scales=vec32_ue8m0 thor-quantized,guarded,ok,0,D 0; quantization 0.0353441; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f32/f32 32F TN m160 n144 k256 scales=vec32_ue8m0 thor-quantized,guarded,ok,6.75819e-08,D 6.75819e-08; quantization 0.0353441; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m160 n144 k320 scales=vec32_ue8m0 thor-quantized,guarded,wrong,1e+30,D 1e+30; quantization 0.0276952; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f32/f32 32F TN m160 n144 k320 scales=vec32_ue8m0 thor-quantized,guarded,wrong,1e+30,D 1e+30; quantization 0.0276952; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m160 n144 k80 scales=vec32_ue8m0 thor-quantized,guarded,wrong,1e+30,D 1e+30; quantization 0.0296576; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f32/f32 32F TN m160 n144 k80 scales=vec32_ue8m0 thor-quantized,guarded,wrong,1e+30,D 1e+30; quantization 0.0296576; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m160 n144 k320 scales=vec32_ue8m0 thor-quantized garbage=k-padding,guarded,wrong,1e+30,D 1e+30; quantization 0.0276952; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m160 n144 k80 scales=vec32_ue8m0 thor-quantized garbage=k-padding,guarded,wrong,1e+30,D 1e+30; quantization 0.0296576; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m160 n144 k256 scales=vec32_ue8m0 thor-quantized garbage=k-padding,guarded,ok,0,D 0; quantization 0.0353441; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m160 n144 k320 scales=vec32_ue8m0 thor-quantized garbage=outer-padding,guarded,ok,0,D 0; quantization 0.0276952; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m160 n144 k80 scales=vec32_ue8m0 thor-quantized garbage=outer-padding,guarded,ok,0,D 0; quantization 0.0296576; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m160 n144 k256 scales=vec32_ue8m0 thor-quantized garbage=outer-padding,guarded,ok,0,D 0; quantization 0.0353441; 8 algorithm(s)
+cublaslt,"e4m3xe4m3->f32/f32 32F TN m68 n48 k256 scales=vec32_ue8m0 unit predict=tn-ok,nn-refused",guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,"e4m3xe4m3->bf16/bf16 32F TN m68 n48 k256 ldd+4 scales=vec32_ue8m0 unit predict=tn-ok,nn-refused",guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m72 n48 k256 ldd+8 scales=vec32_ue8m0 unit predict=ok,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k40 scales=vec32_ue8m0 unit predict=refused,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k40 lda+8 ldb+8 scales=vec32_ue8m0 unit predict=ok,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n50 k256 scales=vec32_ue8m0 unit predict=ok,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n49 k256 scales=vec32_ue8m0 unit predict=ok,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n1 k256 scales=vec32_ue8m0 unit predict=ok,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n2 k256 scales=vec32_ue8m0 unit predict=ok,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k256 scales=vec128 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->f32/f32 32F NN m64 n48 k256 scales=vec128 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->f16/f16 32F NN m64 n48 k256 scales=vec128 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/e4m3 32F NN m64 n48 k256 scales=vec128 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_INVALID_VALUE
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k128 scales=vec128 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k320 scales=vec128 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN scales=vec128 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k256 scales=vec128 pow2 at[block][outer],guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k320 scales=vec128 pow2 at[block][outer],guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k256 scales=vec128 fp32 at[block][outer],guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k320 scales=vec128 fp32 at[block][outer],guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k256 scales=vec128 pow2 at[outer][block],guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k320 scales=vec128 pow2 at[outer][block],guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k256 scales=vec128 fp32 at[outer][block],guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k320 scales=vec128 fp32 at[outer][block],guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k256 scales=outer_vec unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k256 scales=outer_vec fp32,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,"e4m3xe4m3->bf16/bf16 32F NN m64 n128 k256 scales=vec128(A),blk128x128(B) unit",guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,"e4m3xe4m3->bf16/bf16 32F NN m128 n48 k256 scales=blk128x128(A),vec128(B) unit",guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k32 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k96 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k320 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k80 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k48 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m160 n144 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m68 n52 k256 scales=vec32_ue8m0 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->f32/f32 32F NN m64 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F NN m64 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/e4m3 32F NN m64 n48 k256 scales=vec32_ue8m0 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_INVALID_VALUE
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k256 scales=vec32_ue8m0 heuristic without-scale-pointers,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_INVALID_VALUE
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k256 scales=vec32_ue8m0 heuristic thor-preferences,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k256 scales=vec32_ue8m0 heuristic without-scale-pointers thor-preferences,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_INVALID_VALUE
+cublaslt,e4m3xe4m3->f32/f32 32F NN m64 n48 k256 scales=vec32_ue8m0 heuristic without-scale-pointers,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_INVALID_VALUE
+cublaslt,e4m3xe4m3->f32/f32 32F NN m64 n48 k256 scales=vec32_ue8m0 heuristic thor-preferences,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f32/f32 32F NN m64 n48 k256 scales=vec32_ue8m0 heuristic without-scale-pointers thor-preferences,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_INVALID_VALUE
+cublaslt,e5m2xe5m2->bf16/bf16 32F NN m64 n48 k256 scales=vec32_ue8m0 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe5m2->bf16/bf16 32F NN m64 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN scales=vec32_ue8m0 pow2 tiled,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m160 n144 k256 scales=vec32_ue8m0 pow2 tiled,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m160 n144 k320 scales=vec32_ue8m0 pow2 tiled,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN scales=vec32_ue8m0 pow2 at[outer][block],guarded,wrong,1,D 1; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m160 n144 k256 scales=vec32_ue8m0 pow2 at[outer][block],guarded,wrong,1.01977,D 1.01977; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m160 n144 k320 scales=vec32_ue8m0 pow2 at[outer][block],guarded,wrong,0.985646,D 0.985646; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN scales=vec32_ue8m0 pow2 at[block][outer],guarded,wrong,1,D 1; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m160 n144 k256 scales=vec32_ue8m0 pow2 at[block][outer],guarded,wrong,1.20339,D 1.20339; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m160 n144 k320 scales=vec32_ue8m0 pow2 at[block][outer],guarded,wrong,0.918062,D 0.918062; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m68 n48 k256 scales=vec32_ue8m0 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m72 n48 k256 scales=vec32_ue8m0 unit,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m80 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m96 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n52 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n56 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n40 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n80 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e5m2xe4m3->bf16/bf16 32F NN m64 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN scales=vec32_ue8m0 pow2 tiled garbage-outside,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m160 n144 k320 scales=vec32_ue8m0 pow2 tiled garbage-outside,guarded,wrong,1e+30,D 1e+30; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m160 n144 k80 scales=vec32_ue8m0 pow2 tiled garbage-outside,guarded,wrong,1e+30,D 1e+30; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN scales=vec32_ue8m0 thor-quantized,guarded,ok,0,D 0; quantization 0.0339456; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f32/f32 32F NN scales=vec32_ue8m0 thor-quantized,guarded,wrong,1e+30,D 1e+30; quantization 0.0339456; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m160 n144 k256 scales=vec32_ue8m0 thor-quantized,guarded,ok,0,D 0; quantization 0.032041; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f32/f32 32F NN m160 n144 k256 scales=vec32_ue8m0 thor-quantized,guarded,ok,1.36459e-07,D 1.36459e-07; quantization 0.032041; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m160 n144 k320 scales=vec32_ue8m0 thor-quantized,guarded,wrong,1e+30,D 1e+30; quantization 0.0339764; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f32/f32 32F NN m160 n144 k320 scales=vec32_ue8m0 thor-quantized,guarded,wrong,1e+30,D 1e+30; quantization 0.0339764; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m160 n144 k80 scales=vec32_ue8m0 thor-quantized,guarded,wrong,1e+30,D 1e+30; quantization 0.0324713; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f32/f32 32F NN m160 n144 k80 scales=vec32_ue8m0 thor-quantized,guarded,wrong,1e+30,D 1e+30; quantization 0.0324713; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m160 n144 k320 scales=vec32_ue8m0 thor-quantized garbage=k-padding,guarded,wrong,1e+30,D 1e+30; quantization 0.0339764; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m160 n144 k80 scales=vec32_ue8m0 thor-quantized garbage=k-padding,guarded,wrong,1e+30,D 1e+30; quantization 0.0324713; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m160 n144 k256 scales=vec32_ue8m0 thor-quantized garbage=k-padding,guarded,ok,0,D 0; quantization 0.032041; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m160 n144 k320 scales=vec32_ue8m0 thor-quantized garbage=outer-padding,guarded,ok,0,D 0; quantization 0.0339764; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m160 n144 k80 scales=vec32_ue8m0 thor-quantized garbage=outer-padding,guarded,ok,0,D 0; quantization 0.0324713; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m160 n144 k256 scales=vec32_ue8m0 thor-quantized garbage=outer-padding,guarded,ok,0,D 0; quantization 0.032041; 8 algorithm(s)
+cublaslt,"e4m3xe4m3->f32/f32 32F NN m68 n48 k256 scales=vec32_ue8m0 unit predict=tn-ok,nn-refused",guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,"e4m3xe4m3->bf16/bf16 32F NN m68 n48 k256 ldd+4 scales=vec32_ue8m0 unit predict=tn-ok,nn-refused",guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m72 n48 k256 lda+8 ldd+8 scales=vec32_ue8m0 unit predict=ok,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k40 scales=vec32_ue8m0 unit predict=refused,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k40 ldb+8 scales=vec32_ue8m0 unit predict=ok,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n50 k256 scales=vec32_ue8m0 unit predict=ok,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n49 k256 scales=vec32_ue8m0 unit predict=ok,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n1 k256 scales=vec32_ue8m0 unit predict=ok,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n2 k256 scales=vec32_ue8m0 unit predict=ok,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NT m64 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 7 algorithm(s)
+cublaslt,e4m3xe4m3->f32/f32 32F NT m64 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 6 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NT scales=vec32_ue8m0 thor-quantized,guarded,ok,0,D 0; quantization 0.0303638; 6 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NT m160 n144 k256 scales=vec32_ue8m0 thor-quantized,guarded,ok,0,D 0; quantization 0.0334698; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NT m160 n144 k320 scales=vec32_ue8m0 thor-quantized,guarded,ok,0,D 0; quantization 0.0389052; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NT m64 n52 k256 scales=vec32_ue8m0 unit predict=refused,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NT m64 n64 k256 scales=vec32_ue8m0 unit predict=ok,guarded,ok,0,D 0; 7 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NT m64 n48 k40 scales=vec32_ue8m0 thor-quantized k-rule predict=ok,guarded,ok,0,D 0; quantization 0.0293334; 6 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NT m64 n48 k250 scales=vec32_ue8m0 thor-quantized k-rule predict=ok,guarded,ok,0,D 0; quantization 0.0304039; 7 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TT m64 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 7 algorithm(s)
+cublaslt,e4m3xe4m3->f32/f32 32F TT m64 n48 k256 scales=vec32_ue8m0 unit,guarded,ok,0,D 0; 6 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TT scales=vec32_ue8m0 thor-quantized,guarded,ok,0,D 0; quantization 0.0311792; 6 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TT m160 n144 k256 scales=vec32_ue8m0 thor-quantized,guarded,ok,0,D 0; quantization 0.0350219; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TT m160 n144 k320 scales=vec32_ue8m0 thor-quantized,guarded,ok,0,D 0; quantization 0.039585; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TT m64 n52 k256 scales=vec32_ue8m0 unit predict=refused,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TT m64 n64 k256 scales=vec32_ue8m0 unit predict=ok,guarded,ok,0,D 0; 7 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TT m64 n48 k40 scales=vec32_ue8m0 thor-quantized k-rule predict=refused,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TT m64 n48 k250 scales=vec32_ue8m0 thor-quantized k-rule predict=refused,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
 attention,f16 fwd+bwd,allowed,ok,0.0003106,
 attention,bf16 causal fwd+bwd,allowed,ok,0.00390625,
 attention,f16 gqa causal_br fwd+bwd,allowed,ok,0.000346959,

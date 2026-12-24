@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 #include <optional>
 #include <vector>
@@ -42,7 +43,7 @@ void setReportedLossShape(PoissonNLLLoss::Builder &builder, LossShape reported_l
     }
 }
 
-bool isFloatingDType(DataType dtype) { return dtype == DataType::FP16 || dtype == DataType::FP32; }
+bool isFloatingDType(DataType dtype) { return ThorImplementation::LossDType::isFloatingDType(dtype); }
 
 bool isPoissonTargetDType(DataType dtype) {
     return dtype == DataType::BOOLEAN || dtype == DataType::UINT8 || dtype == DataType::UINT16 || dtype == DataType::UINT32 ||
@@ -52,7 +53,6 @@ bool isPoissonTargetDType(DataType dtype) {
 void validatePoissonNLLLossArguments(const string &loss_name,
                                      Tensor predictions,
                                      Tensor labels,
-                                     std::optional<DataType> loss_data_type,
                                      LossShape reported_loss_shape,
                                      float eps) {
     if (predictions.getDimensions().empty()) {
@@ -65,16 +65,11 @@ void validatePoissonNLLLossArguments(const string &loss_name,
         throw nb::value_error(error_message.c_str());
     }
     if (!isFloatingDType(predictions.getDataType())) {
-        string error_message = loss_name + ": predictions must use fp16 or fp32 dtype";
+        string error_message = loss_name + ": predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
     if (!isPoissonTargetDType(labels.getDataType())) {
-        string error_message = loss_name + ": labels must use boolean, unsigned integer, fp16, or fp32 dtype";
-        throw nb::value_error(error_message.c_str());
-    }
-    DataType effectiveLossDataType = loss_data_type.value_or(predictions.getDataType());
-    if (!isFloatingDType(effectiveLossDataType)) {
-        string error_message = loss_name + ": loss_data_type must be fp16 or fp32";
+        string error_message = loss_name + ": labels must use boolean, unsigned integer, fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
     if (eps <= 0.0f) {
@@ -93,7 +88,7 @@ void maybeSetPoissonExampleWeights(PoissonNLLLoss::Builder &builder,
     if (example_weights.value() == predictions || example_weights.value() == labels)
         throw nb::value_error("PoissonNLLLoss instance: example_weights must be distinct from predictions and labels.");
     if (!isFloatingDType(example_weights.value().getDataType()))
-        throw nb::value_error("PoissonNLLLoss instance: example_weights must use fp16 or fp32 dtype.");
+        throw nb::value_error("PoissonNLLLoss instance: example_weights must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     const std::vector<uint64_t>& dims = example_weights.value().getDimensions();
     if (dims != std::vector<uint64_t>{1} && dims != predictions.getDimensions()) {
         string error_message =
@@ -113,7 +108,7 @@ void maybeSetRaggedPoissonExampleWeights(PoissonNLLLoss::Builder& builder,
     if (example_weights.value() == predictions.getValues() || example_weights.value() == labels.getValues())
         throw nb::value_error("PoissonNLLLoss instance: ragged example_weights must be distinct from predictions and labels values.");
     if (!isFloatingDType(example_weights->getDataType()))
-        throw nb::value_error("PoissonNLLLoss instance: example_weights must use fp16 or fp32 dtype.");
+        throw nb::value_error("PoissonNLLLoss instance: example_weights must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (example_weights->getDimensions() != vector<uint64_t>{1})
         throw nb::value_error("PoissonNLLLoss instance: ragged example_weights dimensions must be [1] for one scalar weight per logical row.");
     builder.exampleWeights(example_weights.value());
@@ -134,7 +129,6 @@ void bind_poisson_nll_loss(nb::module_ &losses) {
            bool log_input,
            bool full,
            float eps,
-           optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            optional<float> loss_weight,
            optional<Tensor> example_weights) {
@@ -146,21 +140,19 @@ void bind_poisson_nll_loss(nb::module_ &losses) {
             if (nb::isinstance<Tensor>(predictionsObject) && nb::isinstance<Tensor>(labelsObject)) {
                 Tensor predictions = nb::cast<Tensor>(predictionsObject);
                 Tensor labels = nb::cast<Tensor>(labelsObject);
-                validatePoissonNLLLossArguments(loss_name, predictions, labels, loss_data_type, reported_loss_shape, eps);
-                builder.predictions(predictions).labels(labels).lossDataType(loss_data_type.value_or(predictions.getDataType()));
+                validatePoissonNLLLossArguments(loss_name, predictions, labels, reported_loss_shape, eps);
+                builder.predictions(predictions).labels(labels);
                 maybeSetPoissonExampleWeights(builder, predictions, labels, example_weights);
             } else if (nb::isinstance<RaggedTensor>(predictionsObject) && nb::isinstance<RaggedTensor>(labelsObject)) {
                 RaggedTensor predictions = nb::cast<RaggedTensor>(predictionsObject);
                 RaggedTensor labels = nb::cast<RaggedTensor>(labelsObject);
-                if (!isFloatingDType(predictions.getValuesDataType())) throw nb::value_error("PoissonNLLLoss instance: predictions must use fp16 or fp32 dtype");
-                if (!isPoissonTargetDType(labels.getValuesDataType())) throw nb::value_error("PoissonNLLLoss instance: labels must use boolean, unsigned integer, fp16, or fp32 dtype");
+                if (!isFloatingDType(predictions.getValuesDataType())) throw nb::value_error("PoissonNLLLoss instance: predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype");
+                if (!isPoissonTargetDType(labels.getValuesDataType())) throw nb::value_error("PoissonNLLLoss instance: labels must use boolean, unsigned integer, fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype");
                 if (reported_loss_shape == LossShape::PER_OUTPUT) throw nb::value_error("PoissonNLLLoss instance: per_output reporting is undefined for ragged predictions.");
                 if (!predictions.sharesPartitionWith(labels)) throw nb::value_error("PoissonNLLLoss instance: ragged predictions and labels must use the exact same row partition.");
                 if (predictions.getValuesDimensions() != labels.getValuesDimensions())
                     throw nb::value_error("PoissonNLLLoss instance: ragged predictions and labels must have identical value geometry.");
-                DataType effective = loss_data_type.value_or(predictions.getValuesDataType());
-                if (!isFloatingDType(effective)) throw nb::value_error("PoissonNLLLoss instance: loss_data_type must be fp16 or fp32");
-                builder.predictions(predictions).labels(labels).lossDataType(effective);
+                builder.predictions(predictions).labels(labels);
                 maybeSetRaggedPoissonExampleWeights(builder, predictions, labels, example_weights);
             } else {
                 throw nb::type_error("PoissonNLLLoss predictions and labels must both be thor.Tensor or both be thor.RaggedTensor.");
@@ -170,7 +162,7 @@ void bind_poisson_nll_loss(nb::module_ &losses) {
             new (self) PoissonNLLLoss(std::move(built));
         },
         "network"_a, "predictions"_a, "labels"_a, "log_input"_a = true, "full"_a = false, "eps"_a = 1.0e-8f,
-        "loss_data_type"_a.none() = nb::none(), "reported_loss_shape"_a = LossShape::BATCH, nb::kw_only(),
+        "reported_loss_shape"_a = LossShape::BATCH, nb::kw_only(),
         "loss_weight"_a.none() = nb::none(), "example_weights"_a.none() = nb::none(),
         R"nbdoc(Construct a dense or rank-1 ragged Poisson negative log-likelihood loss.)nbdoc");
 

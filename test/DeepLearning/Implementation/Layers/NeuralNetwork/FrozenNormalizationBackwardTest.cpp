@@ -1,22 +1,20 @@
 #include "DeepLearning/Api/Layers/Utility/BatchNormalization.h"
+#include "DeepLearning/Api/Layers/Utility/GroupNorm.h"
 #include "DeepLearning/Api/Layers/Utility/InstanceNorm.h"
 #include "DeepLearning/Api/Layers/Utility/LayerNorm.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
+#include "DeepLearning/Api/Layers/Utility/RMSNorm.h"
 #include "DeepLearning/Api/Network/Network.h"
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
 #include "DeepLearning/Api/Optimizers/Sgd.h"
 #include "DeepLearning/Api/Parameter/ParameterSpecification.h"
 #include "DeepLearning/Implementation/Layers/NeuralNetwork/BatchNormalization.h"
-#include "DeepLearning/Implementation/Layers/NeuralNetwork/InstanceNorm.h"
-#include "DeepLearning/Implementation/Layers/NeuralNetwork/LayerNorm.h"
-#include "DeepLearning/Implementation/Layers/NeuralNetwork/RMSNorm.h"
-#include "DeepLearning/Implementation/Layers/Optimizers/Sgd.h"
+#include "DeepLearning/Implementation/Layers/NeuralNetwork/GroupNorm.h"
 #include "DeepLearning/Implementation/Layers/TrainableLayer.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkOutput.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
-#include "test/DeepLearning/Implementation/Layers/Helpers/GradientRivet.h"
 #include "test/DeepLearning/Implementation/Layers/LayerSynchronizationTestKernels.h"
 #include "Utilities/Common/ScopedGpu.h"
 
@@ -25,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -44,6 +43,8 @@ constexpr uint32_t spatialElementCount = 4;
 constexpr uint32_t featureCount = channelCount * spatialElementCount;
 constexpr uint32_t totalElementCount = batchSize * featureCount;
 constexpr float layerAndInstanceNormEpsilon = 1.0e-5f;
+// GroupNorm: the channels in two groups of four, each normalized over its channels and the spatial positions.
+constexpr uint32_t groupCount = 2;
 constexpr float batchNormEpsilon = 1.0e-4f;
 
 // InstanceNorm and BatchNormalization are channels-last: element (batch, spatial position, channel).
@@ -76,7 +77,7 @@ vector<float> makeIncomingErrorValues() {
 const vector<float> inputValues = makeInputValues();
 const vector<float> incomingErrorValues = makeIncomingErrorValues();
 
-enum class NormalizationKind { LAYER_NORM, INSTANCE_NORM, BATCH_NORMALIZATION };
+enum class NormalizationKind { LAYER_NORM, INSTANCE_NORM, GROUP_NORM, BATCH_NORMALIZATION };
 
 const Impl::TensorPlacement cpuPlacement(Impl::TensorPlacement::MemDevices::CPU);
 
@@ -86,6 +87,8 @@ string normalizationKindName(NormalizationKind kind) {
             return "LayerNorm";
         case NormalizationKind::INSTANCE_NORM:
             return "InstanceNorm";
+        case NormalizationKind::GROUP_NORM:
+            return "GroupNorm";
         case NormalizationKind::BATCH_NORMALIZATION:
             return "BatchNormalization";
     }
@@ -97,6 +100,7 @@ vector<uint64_t> inputDimensions(NormalizationKind kind) {
         case NormalizationKind::LAYER_NORM:
             return {featureCount};
         case NormalizationKind::INSTANCE_NORM:
+        case NormalizationKind::GROUP_NORM:
             return {spatialElementCount, channelCount};
         case NormalizationKind::BATCH_NORMALIZATION:
             return {spatialElementCount, 1, channelCount};
@@ -276,6 +280,28 @@ BackwardReference computeBackwardReference(NormalizationKind kind) {
                                           biasesGradient);
             }
         }
+    } else if (kind == NormalizationKind::GROUP_NORM) {
+        const uint64_t groupChannels = channelCount / groupCount;
+        for (uint64_t batch = 0; batch < batchSize; ++batch) {
+            for (uint64_t group = 0; group < groupCount; ++group) {
+                vector<uint64_t> elementIndices;
+                vector<uint64_t> parameterIndices;
+                for (uint64_t channel = group * groupChannels; channel < (group + 1) * groupChannels; ++channel) {
+                    for (uint64_t spatial = 0; spatial < spatialElementCount; ++spatial) {
+                        elementIndices.push_back(channelsLastIndex(batch, channel, spatial));
+                        parameterIndices.push_back(channel);
+                    }
+                }
+                accumulateNormalizedGroup(inputValues,
+                                          incomingErrorValues,
+                                          elementIndices,
+                                          parameterIndices,
+                                          layerAndInstanceNormEpsilon,
+                                          inputGradient,
+                                          weightsGradient,
+                                          biasesGradient);
+            }
+        }
     } else {
         for (uint64_t channel = 0; channel < channelCount; ++channel) {
             vector<uint64_t> elementIndices;
@@ -376,6 +402,18 @@ ApiNormalization addNormalization(NormalizationKind kind,
             result.biases = layer.getParameterSpecification("biases");
             break;
         }
+        case NormalizationKind::GROUP_NORM: {
+            Api::GroupNorm::Builder builder;
+            builder.network(network).featureInput(input).groups(groupCount);
+            if (optimizer != nullptr)
+                builder.weightsOptimizer(optimizer).biasesOptimizer(optimizer);
+            Api::GroupNorm layer = builder.build();
+            result.layerId = layer.getId();
+            result.output = layer.getFeatureOutput().value();
+            result.weights = layer.getParameterSpecification("weights");
+            result.biases = layer.getParameterSpecification("biases");
+            break;
+        }
         case NormalizationKind::BATCH_NORMALIZATION: {
             Api::BatchNormalization::Builder builder;
             builder.network(network).featureInput(input);
@@ -409,18 +447,18 @@ shared_ptr<Api::Optimizer> makeTestOptimizer() {
     return Api::Sgd::Builder().initialLearningRate(0.01f).decay(0.0f).momentum(0.0f).build();
 }
 
-NormalizationHarness buildHarness(NormalizationKind kind,
+// input -> (a rivet, which asks for the input's gradient) -> the norm that `add` adds -> a rivet -> output, placed.
+NormalizationHarness placeHarness(const string& name,
+                                  const vector<uint64_t>& dimensions,
                                   bool requestInputGradient,
-                                  bool attachOptimizer,
-                                  bool weightsTrainingEnabled,
-                                  bool biasesTrainingEnabled) {
+                                  const function<ApiNormalization(Api::Network&, const Api::Tensor&)>& add) {
     NormalizationHarness harness;
-    harness.network = make_shared<Api::Network>("frozen_normalization_backward_" + normalizationKindName(kind));
+    harness.network = make_shared<Api::Network>("frozen_normalization_backward_" + name);
 
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(*harness.network)
                                   .name("input")
-                                  .dimensions(inputDimensions(kind))
+                                  .dimensions(dimensions)
                                   .dataType(Api::DataType::FP32)
                                   .build();
 
@@ -431,10 +469,7 @@ NormalizationHarness buildHarness(NormalizationKind kind,
         normalizationInput = upstreamRivet.getFeatureOutput().value();
     }
 
-    shared_ptr<Api::Optimizer> optimizer = attachOptimizer ? makeTestOptimizer() : nullptr;
-    ApiNormalization normalization = addNormalization(kind, *harness.network, normalizationInput, optimizer);
-    normalization.weights->setTrainingInitiallyEnabled(weightsTrainingEnabled);
-    normalization.biases->setTrainingInitiallyEnabled(biasesTrainingEnabled);
+    const ApiNormalization normalization = add(*harness.network, normalizationInput);
 
     Api::GradientRivet downstreamRivet =
         Api::GradientRivet::Builder().network(*harness.network).tensor(normalization.output).build();
@@ -462,15 +497,47 @@ NormalizationHarness buildHarness(NormalizationKind kind,
     return harness;
 }
 
+NormalizationHarness buildHarness(NormalizationKind kind,
+                                  bool requestInputGradient,
+                                  bool attachOptimizer,
+                                  bool weightsTrainingEnabled,
+                                  bool biasesTrainingEnabled) {
+    return placeHarness(normalizationKindName(kind), inputDimensions(kind), requestInputGradient, [&](Api::Network& network, const Api::Tensor& input) {
+        const ApiNormalization normalization = addNormalization(kind, network, input, attachOptimizer ? makeTestOptimizer() : nullptr);
+        normalization.weights->setTrainingInitiallyEnabled(weightsTrainingEnabled);
+        normalization.biases->setTrainingInitiallyEnabled(biasesTrainingEnabled);
+        return normalization;
+    });
+}
+
+// RMSNorm has a scale and no bias.
+NormalizationHarness buildRMSNormHarness(bool requestInputGradient, bool attachOptimizer, bool weightsTrainingEnabled) {
+    return placeHarness("RMSNorm", {featureCount}, requestInputGradient, [&](Api::Network& network, const Api::Tensor& input) {
+        Api::RMSNorm::Builder builder;
+        builder.network(network).featureInput(input).epsilon(layerAndInstanceNormEpsilon);
+        if (attachOptimizer)
+            builder.weightsOptimizer(makeTestOptimizer());
+        Api::RMSNorm layer = builder.build();
+        ApiNormalization normalization;
+        normalization.layerId = layer.getId();
+        normalization.output = layer.getFeatureOutput().value();
+        normalization.weights = layer.getParameterSpecification("weights");
+        normalization.weights->setTrainingInitiallyEnabled(weightsTrainingEnabled);
+        return normalization;
+    });
+}
+
 void initializeParametersAndForward(NormalizationHarness& harness, const vector<float>& values) {
     ASSERT_NE(harness.physicalNormalization, nullptr);
     ASSERT_FALSE(harness.physicalNormalization->getStreams().empty());
     Stream dataStream = harness.physicalNormalization->getStreams()[0];
 
     shared_ptr<Impl::PhysicalParameter> weights = harness.physicalNormalization->getParameter("weights");
-    shared_ptr<Impl::PhysicalParameter> biases = harness.physicalNormalization->getParameter("biases");
+    shared_ptr<Impl::PhysicalParameter> biases =
+        harness.physicalNormalization->hasParameter("biases") ? harness.physicalNormalization->getParameter("biases") : nullptr;
     setParameter(weights, vector<float>(tensorNumel(weights->getStorage().value()), 1.0f), dataStream);
-    setParameter(biases, vector<float>(tensorNumel(biases->getStorage().value()), 0.0f), dataStream);
+    if (biases != nullptr)
+        setParameter(biases, vector<float>(tensorNumel(biases->getStorage().value()), 0.0f), dataStream);
     dataStream.synchronize();
 
     ASSERT_FALSE(harness.physicalNormalization->getFeatureInputs().empty());
@@ -492,90 +559,6 @@ Impl::Tensor seedIncomingError(NormalizationHarness& harness, const vector<float
     Impl::Tensor errorInput = harness.physicalNormalization->getErrorInputs()[0].value();
     setTensor(errorInput, errorValues, dataStream);
     return errorInput;
-}
-
-struct RMSNormHarness {
-    unique_ptr<Impl::NetworkInput> input;
-    unique_ptr<Impl::GradientRivet> upstreamRivet;
-    unique_ptr<Impl::RMSNorm> normalization;
-    unique_ptr<Impl::GradientRivet> downstreamRivet;
-    unique_ptr<Impl::NetworkOutput> output;
-};
-
-RMSNormHarness buildRMSNormHarness(bool requestInputGradient, bool attachOptimizer, bool weightsTrainingEnabled) {
-    RMSNormHarness harness;
-    const Impl::TensorPlacement gpuPlacement(Impl::TensorPlacement::MemDevices::GPU, 0);
-    const Impl::TensorDescriptor descriptor(Impl::DataType::FP32, {batchSize, featureCount});
-
-    harness.input = make_unique<Impl::NetworkInput>(gpuPlacement, Impl::DataType::FP32, descriptor.getDimensions());
-    if (requestInputGradient)
-        harness.upstreamRivet = make_unique<Impl::GradientRivet>();
-    harness.normalization = make_unique<Impl::RMSNorm>(gpuPlacement,
-                                                       /*inferenceOnly=*/false,
-                                                       vector<uint64_t>{featureCount},
-                                                       layerAndInstanceNormEpsilon,
-                                                       Impl::DataType::FP32);
-    harness.downstreamRivet = make_unique<Impl::GradientRivet>();
-    harness.output = make_unique<Impl::NetworkOutput>(cpuPlacement);
-
-    shared_ptr<Impl::PhysicalParameter> weights = harness.normalization->getParameter("weights");
-    THOR_THROW_IF_FALSE(weights != nullptr);
-    if (attachOptimizer) {
-        harness.normalization->setOptimizer(
-            "weights", make_shared<Impl::Sgd>(9100, 0.01f, 0.0f, 0.0f, false));
-    }
-    weights->setTrainingEnabled(weightsTrainingEnabled);
-
-    if (requestInputGradient) {
-        harness.input->connectToNextLayer(harness.upstreamRivet.get());
-        harness.upstreamRivet->connectToNextLayer(harness.normalization.get());
-    } else {
-        harness.input->connectToNextLayer(harness.normalization.get());
-    }
-    harness.normalization->connectToNextLayer(harness.downstreamRivet.get());
-    harness.downstreamRivet->connectToNextLayer(harness.output.get());
-
-    harness.input->compile();
-    if (harness.upstreamRivet != nullptr)
-        harness.upstreamRivet->compile();
-    harness.normalization->compile();
-    harness.downstreamRivet->compile();
-    harness.output->compile();
-
-    harness.input->initialize();
-    if (harness.upstreamRivet != nullptr)
-        harness.upstreamRivet->initialize();
-    harness.normalization->initialize();
-    harness.downstreamRivet->initialize();
-    harness.output->initialize();
-    return harness;
-}
-
-void initializeRMSNormAndForward(RMSNormHarness& harness) {
-    Stream dataStream = harness.normalization->getStreams()[0];
-    shared_ptr<Impl::PhysicalParameter> weights = harness.normalization->getParameter("weights");
-    setParameter(weights, vector<float>(tensorNumel(weights->getStorage().value()), 1.0f), dataStream);
-    dataStream.synchronize();
-
-    Impl::Tensor hostInput(cpuPlacement,
-                           Impl::TensorDescriptor(Impl::DataType::FP32, {batchSize, featureCount}));
-    writeCpuFp32Tensor(hostInput, inputValues);
-    harness.input->forward(hostInput, /*isValidation=*/false, batchSize);
-    harness.output->getOutputReadyEvent().synchronize();
-}
-
-Impl::Tensor seedRMSNormIncomingError(RMSNormHarness& harness) {
-    THOR_THROW_IF_FALSE(!harness.normalization->getErrorInputs().empty());
-    THOR_THROW_IF_FALSE(harness.normalization->getErrorInputs()[0].has_value());
-    Stream dataStream = harness.normalization->getStreams()[0];
-    Impl::Tensor errorInput = harness.normalization->getErrorInputs()[0].value();
-    setTensor(errorInput, incomingErrorValues, dataStream);
-    return errorInput;
-}
-
-void synchronizeRMSNormHarness(RMSNormHarness& harness) {
-    for (Event& event : harness.normalization->getSynchronizeEvents())
-        event.synchronize();
 }
 
 vector<float> readParameterStorage(const shared_ptr<Impl::PhysicalParameter>& parameter, const Stream& stream) {
@@ -819,25 +802,25 @@ TEST_P(FrozenNormalizationBackwardTest, FrozenBiasUsesScratchAndComputesScaleAnd
 
 
 TEST(FrozenRMSNormBackwardTest, FullyTrainableControlMatchesNumericalReference) {
-    RMSNormHarness harness = buildRMSNormHarness(/*requestInputGradient=*/true,
+    NormalizationHarness harness = buildRMSNormHarness(/*requestInputGradient=*/true,
                                                 /*attachOptimizer=*/true,
                                                 /*weightsTrainingEnabled=*/true);
     const RMSNormBackwardReference reference = computeRMSNormBackwardReference();
-    ASSERT_TRUE(harness.normalization->getGradientUpdateStream().has_value());
-    ASSERT_TRUE(harness.normalization->getErrorOutputs()[0].has_value());
+    ASSERT_TRUE(harness.physicalNormalization->getGradientUpdateStream().has_value());
+    ASSERT_TRUE(harness.physicalNormalization->getErrorOutputs()[0].has_value());
 
-    Stream gradientStream = harness.normalization->getGradientUpdateStream().value();
-    shared_ptr<Impl::PhysicalParameter> weights = harness.normalization->getParameter("weights");
+    Stream gradientStream = harness.physicalNormalization->getGradientUpdateStream().value();
+    shared_ptr<Impl::PhysicalParameter> weights = harness.physicalNormalization->getParameter("weights");
     zeroOptimizerGradient(weights, gradientStream);
     gradientStream.synchronize();
 
-    initializeRMSNormAndForward(harness);
-    Impl::Tensor errorInput = seedRMSNormIncomingError(harness);
-    ASSERT_NO_THROW(harness.normalization->backward(errorInput, batchSize));
-    synchronizeRMSNormHarness(harness);
+    initializeParametersAndForward(harness, inputValues);
+    Impl::Tensor errorInput = seedIncomingError(harness, incomingErrorValues);
+    ASSERT_NO_THROW(harness.physicalNormalization->backward(errorInput, batchSize));
+    harness.placedNetwork->synchronize();
 
-    Stream dataStream = harness.normalization->getStreams()[0];
-    expectAllClose(readCpuFp32Tensor(copyTensorToCpu(harness.normalization->getErrorOutputs()[0].value(), dataStream)),
+    Stream dataStream = harness.physicalNormalization->getStreams()[0];
+    expectAllClose(readCpuFp32Tensor(copyTensorToCpu(harness.physicalNormalization->getErrorOutputs()[0].value(), dataStream)),
                    reference.inputGradient,
                    1.0e-3f,
                    1.0e-3f,
@@ -850,21 +833,21 @@ TEST(FrozenRMSNormBackwardTest, FullyTrainableControlMatchesNumericalReference) 
 }
 
 TEST(FrozenRMSNormBackwardTest, FullyFrozenLayerComputesNumericallyCorrectInputGradient) {
-    RMSNormHarness harness = buildRMSNormHarness(/*requestInputGradient=*/true,
+    NormalizationHarness harness = buildRMSNormHarness(/*requestInputGradient=*/true,
                                                 /*attachOptimizer=*/false,
                                                 /*weightsTrainingEnabled=*/false);
     const RMSNormBackwardReference reference = computeRMSNormBackwardReference();
-    ASSERT_FALSE(harness.normalization->getGradientUpdateStream().has_value());
-    ASSERT_TRUE(harness.normalization->getErrorOutputs()[0].has_value());
-    expectFrozenParameterHasNoMaterializedGradient(harness.normalization->getParameter("weights"));
+    ASSERT_FALSE(harness.physicalNormalization->getGradientUpdateStream().has_value());
+    ASSERT_TRUE(harness.physicalNormalization->getErrorOutputs()[0].has_value());
+    expectFrozenParameterHasNoMaterializedGradient(harness.physicalNormalization->getParameter("weights"));
 
-    initializeRMSNormAndForward(harness);
-    Impl::Tensor errorInput = seedRMSNormIncomingError(harness);
-    ASSERT_NO_THROW(harness.normalization->backward(errorInput, batchSize));
-    synchronizeRMSNormHarness(harness);
+    initializeParametersAndForward(harness, inputValues);
+    Impl::Tensor errorInput = seedIncomingError(harness, incomingErrorValues);
+    ASSERT_NO_THROW(harness.physicalNormalization->backward(errorInput, batchSize));
+    harness.placedNetwork->synchronize();
 
-    Stream dataStream = harness.normalization->getStreams()[0];
-    expectAllClose(readCpuFp32Tensor(copyTensorToCpu(harness.normalization->getErrorOutputs()[0].value(), dataStream)),
+    Stream dataStream = harness.physicalNormalization->getStreams()[0];
+    expectAllClose(readCpuFp32Tensor(copyTensorToCpu(harness.physicalNormalization->getErrorOutputs()[0].value(), dataStream)),
                    reference.inputGradient,
                    1.0e-3f,
                    1.0e-3f,
@@ -872,22 +855,22 @@ TEST(FrozenRMSNormBackwardTest, FullyFrozenLayerComputesNumericallyCorrectInputG
 }
 
 TEST(FrozenRMSNormBackwardTest, ComputesNumericallyCorrectParameterGradientWhenInputGradientIsPruned) {
-    RMSNormHarness harness = buildRMSNormHarness(/*requestInputGradient=*/false,
+    NormalizationHarness harness = buildRMSNormHarness(/*requestInputGradient=*/false,
                                                 /*attachOptimizer=*/true,
                                                 /*weightsTrainingEnabled=*/true);
     const RMSNormBackwardReference reference = computeRMSNormBackwardReference();
-    ASSERT_TRUE(harness.normalization->getGradientUpdateStream().has_value());
-    ASSERT_FALSE(harness.normalization->getErrorOutputs()[0].has_value());
+    ASSERT_TRUE(harness.physicalNormalization->getGradientUpdateStream().has_value());
+    ASSERT_FALSE(harness.physicalNormalization->getErrorOutputs()[0].has_value());
 
-    Stream gradientStream = harness.normalization->getGradientUpdateStream().value();
-    shared_ptr<Impl::PhysicalParameter> weights = harness.normalization->getParameter("weights");
+    Stream gradientStream = harness.physicalNormalization->getGradientUpdateStream().value();
+    shared_ptr<Impl::PhysicalParameter> weights = harness.physicalNormalization->getParameter("weights");
     zeroOptimizerGradient(weights, gradientStream);
     gradientStream.synchronize();
 
-    initializeRMSNormAndForward(harness);
-    Impl::Tensor errorInput = seedRMSNormIncomingError(harness);
-    ASSERT_NO_THROW(harness.normalization->backward(errorInput, batchSize));
-    synchronizeRMSNormHarness(harness);
+    initializeParametersAndForward(harness, inputValues);
+    Impl::Tensor errorInput = seedIncomingError(harness, incomingErrorValues);
+    ASSERT_NO_THROW(harness.physicalNormalization->backward(errorInput, batchSize));
+    harness.placedNetwork->synchronize();
 
     expectAllClose(readOptimizerGradient(weights, gradientStream),
                    reference.weightsGradient,
@@ -974,8 +957,9 @@ class OrderingProbeTrainableLayer final : public Impl::TrainableLayer {
     }
 };
 
+// Of a layer that launches its kernels itself. An expression layer, as LayerNorm's, compiles its backward again instead.
 TEST(FrozenNormalizationBackwardStateTest, PlacedLegacyParameterTrainingToggleIsRejected) {
-    NormalizationHarness harness = buildHarness(NormalizationKind::LAYER_NORM,
+    NormalizationHarness harness = buildHarness(NormalizationKind::BATCH_NORMALIZATION,
                                                 /*requestInputGradient=*/true,
                                                 /*attachOptimizer=*/false,
                                                 /*weightsTrainingEnabled=*/false,
@@ -1070,7 +1054,10 @@ TEST(FrozenNormalizationBackwardOrderingTest, UpstreamDataStreamWaitsForFusedInp
 INSTANTIATE_TEST_SUITE_P(
     LegacyFusedNormalizationLayers,
     FrozenNormalizationBackwardTest,
-    testing::Values(NormalizationKind::LAYER_NORM, NormalizationKind::INSTANCE_NORM, NormalizationKind::BATCH_NORMALIZATION),
+    testing::Values(NormalizationKind::LAYER_NORM,
+                    NormalizationKind::INSTANCE_NORM,
+                    NormalizationKind::GROUP_NORM,
+                    NormalizationKind::BATCH_NORMALIZATION),
     [](const testing::TestParamInfo<NormalizationKind>& info) { return normalizationKindName(info.param); });
 
 }  // namespace

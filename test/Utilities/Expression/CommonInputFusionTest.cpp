@@ -751,7 +751,6 @@ TEST(EquationCompiler, RmsNormIsOwnBoundaryStageAndCompilesDescriptor) {
 
     const ExprNode& node = stages[0].expr.nodes.at(stages[0].outputs[0].local_node_idx);
     EXPECT_EQ(node.op, ExprOp::RMSNORM);
-    EXPECT_EQ(node.rms_norm_fused_activation, CudnnRmsNormFusedActivation::NONE);
 
     auto compiled = EquationCompiler::compileRmsNorm(stages[0].expr);
     ASSERT_NE(compiled, nullptr);
@@ -760,7 +759,6 @@ TEST(EquationCompiler, RmsNormIsOwnBoundaryStageAndCompilesDescriptor) {
     EXPECT_EQ(compiled->scale_dtype, DataType::FP32);
     EXPECT_EQ(compiled->output_dtype, DataType::FP16);
     EXPECT_EQ(compiled->compute_dtype, DataType::FP32);
-    EXPECT_EQ(compiled->fused_activation, CudnnRmsNormFusedActivation::NONE);
 }
 
 TEST(EquationCompiler, LayerNormIsOwnBoundaryStageAndCompilesDescriptor) {
@@ -864,7 +862,6 @@ TEST(EquationCompiler, SwishHelperDoesNotImplicitlyTurnRmsNormIntoCudnnFusion) {
     ASSERT_EQ(stages[1].kind, PhysicalExecutionStage::Kind::FusedKernel);
     const ExprNode& node = stages[0].expr.nodes.at(stages[0].outputs[0].local_node_idx);
     EXPECT_EQ(node.op, ExprOp::RMSNORM);
-    EXPECT_EQ(node.rms_norm_fused_activation, CudnnRmsNormFusedActivation::NONE);
 }
 
 TEST(EquationCompiler, RmsNormConsumesPrecedingPointwiseStageWithoutAbsorbingIt) {
@@ -883,7 +880,6 @@ TEST(EquationCompiler, RmsNormConsumesPrecedingPointwiseStageWithoutAbsorbingIt)
     EXPECT_EQ(stages[1].input_value_ids.size(), 2);
     auto compiled = EquationCompiler::compileRmsNorm(stages[1].expr);
     ASSERT_NE(compiled, nullptr);
-    EXPECT_EQ(compiled->fused_activation, CudnnRmsNormFusedActivation::NONE);
 }
 
 TEST(ExpressionDTypeResolution, DenseValueReductionHonorsRequestedStorageDtypeWhileComputingFp32) {

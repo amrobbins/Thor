@@ -98,9 +98,6 @@ class TripletLoss::Builder {
 
         if (!_lossShape.has_value())
             _lossShape = LossShape::BATCH;
-        if (!_lossDataType.has_value())
-            _lossDataType = _anchor.value().getDataType();
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
 
         float margin = _margin.value_or(1.0f);
         float eps = _eps.value_or(1.0e-6f);
@@ -111,7 +108,6 @@ class TripletLoss::Builder {
         tripletLoss.anchorTensor = _anchor.value();
         tripletLoss.positiveTensor = _positive.value();
         tripletLoss.negativeTensor = _negative.value();
-        tripletLoss.lossDataType = _lossDataType.value();
 
         tripletLoss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         tripletLoss.lossShape = _lossShape.value();
@@ -203,20 +199,12 @@ class TripletLoss::Builder {
         return *this;
     }
 
-    virtual TripletLoss::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP16 || _lossDataType == DataType::FP32);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _anchor;
     std::optional<Tensor> _positive;
     std::optional<Tensor> _negative;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
     std::optional<float> _margin;
     std::optional<float> _eps;

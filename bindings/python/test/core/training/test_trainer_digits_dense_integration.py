@@ -735,7 +735,6 @@ def _build_deep_dense_digits_classifier(
         network,
         logits.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
     thor.layers.NetworkOutput(network, "scores", logits.get_feature_output(), dtype)

@@ -64,7 +64,6 @@ vector<string> hotPathsUsingValueReturningPutEvent(const filesystem::path& root)
         root / "DeepLearning" / "Implementation" / "Layers" / "Utility" / "RaggedConcatenate.h",
         root / "DeepLearning" / "Implementation" / "Layers" / "Utility" / "EinsumLayer.h",
         root / "DeepLearning" / "Implementation" / "Layers" / "Utility" / "DeviceCrossing.h",
-        root / "DeepLearning" / "Implementation" / "Layers" / "NeuralNetwork" / "AdaptiveLayerNorm.cpp",
     };
 
     vector<string> matches;

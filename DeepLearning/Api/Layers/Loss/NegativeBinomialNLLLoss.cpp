@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/NegativeBinomialNLLLoss.h"
 #include "DeepLearning/Api/Layers/Loss/RaggedCustomLoss.h"
@@ -26,7 +27,7 @@ constexpr const char* kMeanGradientName = "mean_grad";
 constexpr const char* kDispersionGradientName = "dispersion_grad";
 
 void validateFloatingDType(const char* tensorName, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error(string("Unsupported NegativeBinomialNLLLoss ") + tensorName + " dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
@@ -38,7 +39,10 @@ void validateLabelsDType(DataType dtype) {
         case DataType::UINT8:
         case DataType::UINT16:
         case DataType::UINT32:
+        case DataType::FP8_E4M3:
+        case DataType::FP8_E5M2:
         case DataType::FP16:
+        case DataType::BF16:
         case DataType::FP32:
             return;
         default:
@@ -97,13 +101,11 @@ ThorImplementation::Expression negativeBinomialNLL(const ThorImplementation::Exp
            (concentration + labels) * logOnePlusDispersionMean - labels * logDispersionValue - labels * logMeanValue;
 }
 
-ThorImplementation::DynamicExpression makeNegativeBinomialNLLLossExpression(DataType lossDataType,
-                                                                            bool logMean,
+ThorImplementation::DynamicExpression makeNegativeBinomialNLLLossExpression(bool logMean,
                                                                             bool logDispersion,
                                                                             float eps,
                                                                             bool weighted,
                                                                             optional<vector<uint64_t>> raggedValueDimensions = nullopt) {
-    validateFloatingDType("loss", lossDataType);
     ThorImplementation::Expression mean = ThorImplementation::Expression::input(kMeanName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression dispersion =
         ThorImplementation::Expression::input(kDispersionName, DataType::FP32, DataType::FP32);
@@ -116,7 +118,7 @@ ThorImplementation::DynamicExpression makeNegativeBinomialNLLLossExpression(Data
             exampleWeights = exampleWeights.reshape(raggedPackedScalarWeightBroadcastDimensions(raggedValueDimensions.value()));
         loss = loss * exampleWeights;
     }
-    loss = loss.withOutputDType(lossDataType);
+    loss = loss.withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
@@ -212,7 +214,7 @@ void NegativeBinomialNLLLoss::buildSupportLayersAndAddToNetwork() {
             .labels(raggedLabelsTensor.value())
             .secondaryInput(raggedDispersionTensor.value(), kDispersionName)
             .lossExpression(makeNegativeBinomialNLLLossExpression(
-                lossDataType, logMean, logDispersion, eps, broadcastWeights.has_value(),
+                logMean, logDispersion, eps, broadcastWeights.has_value(),
                 broadcastWeights.has_value() ? optional<vector<uint64_t>>(dims) : nullopt))
             .gradientExpression(makeNegativeBinomialNLLGradientExpression(
                 predictionsTensor.getDataType(), dispersionTensor.getDataType(), logMean, logDispersion, eps,
@@ -220,7 +222,6 @@ void NegativeBinomialNLLLoss::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kMeanName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
         if (broadcastWeights.has_value())
             builder.exampleWeights(broadcastWeights.value()).exampleWeightsName(kExampleWeightsName);
@@ -255,7 +256,7 @@ void NegativeBinomialNLLLoss::buildSupportLayersAndAddToNetwork() {
 
     MultiInputCustomLoss::Builder builder;
     builder.network(*network)
-        .lossExpression(makeNegativeBinomialNLLLossExpression(lossDataType, logMean, logDispersion, eps, exampleWeightsTensor.has_value()))
+        .lossExpression(makeNegativeBinomialNLLLossExpression(logMean, logDispersion, eps, exampleWeightsTensor.has_value()))
         .gradientExpression(makeNegativeBinomialNLLGradientExpression(predictionsTensor.getDataType(),
                                                                       dispersionTensor.getDataType(),
                                                                       logMean,
@@ -266,7 +267,6 @@ void NegativeBinomialNLLLoss::buildSupportLayersAndAddToNetwork() {
         .input(kDispersionName, dispersionTensor)
         .auxiliaryInput(kLabelsName, labelsTensor)
         .lossName(kLossName)
-        .lossDataType(lossDataType)
         .lossWeight(lossWeight.value_or(1.0f))
         .reportsRawLoss();
     if (exampleWeightsTensor.has_value())
@@ -310,7 +310,6 @@ void NegativeBinomialNLLLoss::deserialize(const json& j, Network* network) {
             .logMean(j.at("log_mean").get<bool>())
             .logDispersion(j.at("log_dispersion").get<bool>())
             .eps(j.at("eps").get<float>())
-            .lossDataType(j.at("loss_data_type").get<DataType>())
             .lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         if (j.contains("example_weights_tensor"))
             builder.exampleWeights(network->getApiTensorByOriginalId(j["example_weights_tensor"].at("id").get<uint64_t>()));
@@ -334,7 +333,6 @@ void NegativeBinomialNLLLoss::deserialize(const json& j, Network* network) {
 
     NegativeBinomialNLLLoss loss;
     loss.lossShape = j.at("loss_shape").get<LossShape>();
-    loss.lossDataType = j.at("loss_data_type").get<DataType>();
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     loss.logMean = j.at("log_mean").get<bool>();
     loss.logDispersion = j.at("log_dispersion").get<bool>();

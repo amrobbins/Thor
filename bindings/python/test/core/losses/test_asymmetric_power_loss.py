@@ -64,7 +64,6 @@ def _run_network(
         labels_input.get_feature_output(),
         level,
         exponent,
-        dtype,
         reported_loss_shape,
         example_weights=example_weights_tensor,
     )
@@ -104,7 +103,6 @@ def test_asymmetric_power_loss_constructs_forecast_horizon_and_example_weights()
         labels,
         0.9,
         1.5,
-        thor.DataType.fp32,
         thor.losses.LossShape.raw,
         loss_weight=2.6667,
         example_weights=weights,
@@ -133,8 +131,6 @@ def test_asymmetric_power_loss_rejects_invalid_inputs():
     n = _net()
     with pytest.raises(ValueError, match=r"labels dimensions [\s\S]* must match predictions dimensions"):
         thor.losses.AsymmetricPowerLoss(n, _tensor_1d(2), _tensor_1d(3))
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.AsymmetricPowerLoss(n, _tensor_1d(1), _tensor_1d(1), 0.5, 1.5, thor.DataType.int32)
 
 
 def test_asymmetric_power_loss_constructs_multidimensional_outputs():
@@ -195,7 +191,6 @@ def test_exponent_two_matches_expectile_reference():
     expected = _reference(predictions, labels, level, 2.0)
     actual = _run_network(predictions, labels, level, 2.0, thor.losses.LossShape.raw)
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
-
 
 
 def _ragged_pair(network, prediction_dtype=thor.DataType.fp32, label_dtype=None):
@@ -268,7 +263,7 @@ def test_asymmetricpowerloss_accepts_dense_per_row_example_weights():
     [
         (thor.DataType.fp8_e4m3, thor.DataType.fp32),
         (thor.DataType.fp8_e5m2, thor.DataType.fp32),
-        (thor.DataType.fp16, thor.DataType.fp16),
+        (thor.DataType.fp16, thor.DataType.fp32),
         (thor.DataType.bf16, thor.DataType.fp32),
         (thor.DataType.fp32, thor.DataType.fp32),
     ],

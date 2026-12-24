@@ -23,7 +23,7 @@ class ListNetLoss(thor.losses.Loss):
     later segment/ragged scaffolding.
     """
 
-    def __init__(self, network: thor.Network, predictions: thor.Tensor, labels: thor.Tensor, score_temperature: float = 1.0, label_temperature: float = 1.0, loss_data_type: thor.DataType | None = None, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, mask: thor.Tensor | None = None, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: thor.Tensor, labels: thor.Tensor, score_temperature: float = 1.0, label_temperature: float = 1.0, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, mask: thor.Tensor | None = None, *, loss_weight: float | None = None) -> None:
         """Construct a ListNet loss over fixed-size query/document lists."""
 
     @property
@@ -50,7 +50,7 @@ class ListwiseSoftmaxCrossEntropyLoss(thor.losses.Loss):
     nonnegative weights, the gradient uses the per-list target mass.
     """
 
-    def __init__(self, network: thor.Network, predictions: thor.Tensor, labels: thor.Tensor, temperature: float = 1.0, loss_data_type: thor.DataType | None = None, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, mask: thor.Tensor | None = None, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: thor.Tensor, labels: thor.Tensor, temperature: float = 1.0, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, mask: thor.Tensor | None = None, *, loss_weight: float | None = None) -> None:
         """
         Construct a listwise softmax cross entropy loss over fixed-size query/document lists.
         """
@@ -73,7 +73,7 @@ class MarginRankingLoss(thor.losses.Loss):
     non-differentiable input.
     """
 
-    def __init__(self, network: thor.Network, input1: thor.Tensor, input2: thor.Tensor, target: thor.Tensor, margin: float = 0.0, loss_data_type: thor.DataType | None = None, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, input1: thor.Tensor, input2: thor.Tensor, target: thor.Tensor, margin: float = 0.0, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
         """
         Construct a MarginRankingLoss over two score tensors and a target tensor.
         """

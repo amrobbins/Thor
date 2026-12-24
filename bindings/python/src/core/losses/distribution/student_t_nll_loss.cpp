@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 #include <cmath>
 #include <optional>
@@ -18,7 +19,7 @@ using DataType = ThorImplementation::DataType;
 using LossShape = Loss::LossShape;
 
 namespace {
-bool isFloatingDType(DataType dtype) { return dtype == DataType::FP16 || dtype == DataType::FP32; }
+bool isFloatingDType(DataType dtype) { return ThorImplementation::LossDType::isFloatingDType(dtype); }
 
 void validateReportedLossShape(LossShape shape, const string& lossName) {
     if (shape != LossShape::NONE && shape != LossShape::BATCH && shape != LossShape::PER_OUTPUT && shape != LossShape::PER_EXAMPLE &&
@@ -49,7 +50,6 @@ void validateArguments(Tensor location,
                        optional<float> degreesOfFreedom,
                        optional<Tensor> learnedLogDegreesOfFreedom,
                        float minimumDegreesOfFreedom,
-                       optional<DataType> lossDataType,
                        LossShape reportedLossShape) {
     const string lossName = "StudentTNLLLoss instance";
     if (location.getDimensions().empty())
@@ -71,13 +71,13 @@ void validateArguments(Tensor location,
         throw nb::value_error(message.c_str());
     }
     if (!isFloatingDType(location.getDataType()))
-        throw nb::value_error("StudentTNLLLoss instance: location must use fp16 or fp32 dtype.");
+        throw nb::value_error("StudentTNLLLoss instance: location must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (!isFloatingDType(logScale.getDataType()))
-        throw nb::value_error("StudentTNLLLoss instance: log_scale must use fp16 or fp32 dtype.");
+        throw nb::value_error("StudentTNLLLoss instance: log_scale must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (!isFloatingDType(labels.getDataType()))
-        throw nb::value_error("StudentTNLLLoss instance: labels must use fp16 or fp32 dtype.");
+        throw nb::value_error("StudentTNLLLoss instance: labels must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (learnedLogDegreesOfFreedom.has_value() && !isFloatingDType(learnedLogDegreesOfFreedom.value().getDataType()))
-        throw nb::value_error("StudentTNLLLoss instance: learned_log_degrees_of_freedom must use fp16 or fp32 dtype.");
+        throw nb::value_error("StudentTNLLLoss instance: learned_log_degrees_of_freedom must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (degreesOfFreedom.has_value() && learnedLogDegreesOfFreedom.has_value())
         throw nb::value_error(
             "StudentTNLLLoss instance: specify either fixed degrees_of_freedom or learned_log_degrees_of_freedom, not both.");
@@ -89,9 +89,6 @@ void validateArguments(Tensor location,
     if (!learnedLogDegreesOfFreedom.has_value() && effectiveFixedDegreesOfFreedom <= minimumDegreesOfFreedom)
         throw nb::value_error(
             "StudentTNLLLoss instance: fixed degrees_of_freedom must be greater than minimum_degrees_of_freedom.");
-    DataType effectiveLossDataType = lossDataType.value_or(location.getDataType());
-    if (!isFloatingDType(effectiveLossDataType))
-        throw nb::value_error("StudentTNLLLoss instance: loss_data_type must be fp16 or fp32.");
     validateReportedLossShape(reportedLossShape, lossName);
 }
 
@@ -109,7 +106,7 @@ void maybeSetExampleWeights(StudentTNLLLoss::Builder& builder,
             "StudentTNLLLoss instance: example_weights must be distinct from location, log_scale, labels, and learned degrees of freedom.");
     }
     if (!isFloatingDType(exampleWeights.value().getDataType()))
-        throw nb::value_error("StudentTNLLLoss instance: example_weights must use fp16 or fp32 dtype.");
+        throw nb::value_error("StudentTNLLLoss instance: example_weights must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     const vector<uint64_t>& dims = exampleWeights.value().getDimensions();
     if (dims != vector<uint64_t>{1} && dims != location.getDimensions()) {
         string message =
@@ -127,11 +124,10 @@ void validateRaggedArguments(const RaggedTensor& location,
                             optional<float> degreesOfFreedom,
                             optional<RaggedTensor> learnedLogDegreesOfFreedom,
                             float minimumDegreesOfFreedom,
-                            optional<DataType> lossDataType,
                             LossShape reportedLossShape) {
     if (!isFloatingDType(location.getValuesDataType()) || !isFloatingDType(logScale.getValuesDataType()) ||
         !isFloatingDType(labels.getValuesDataType()))
-        throw nb::value_error("StudentTNLLLoss instance: ragged location, log_scale, and labels must use fp16 or fp32 dtype.");
+        throw nb::value_error("StudentTNLLLoss instance: ragged location, log_scale, and labels must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (!location.sharesPartitionWith(logScale) || !location.sharesPartitionWith(labels))
         throw nb::value_error("StudentTNLLLoss instance: ragged location, log_scale, and labels must use the exact same row partition.");
     if (location.getValuesDimensions() != logScale.getValuesDimensions() ||
@@ -140,7 +136,7 @@ void validateRaggedArguments(const RaggedTensor& location,
     if (learnedLogDegreesOfFreedom.has_value()) {
         const RaggedTensor& dof = learnedLogDegreesOfFreedom.value();
         if (!isFloatingDType(dof.getValuesDataType()))
-            throw nb::value_error("StudentTNLLLoss instance: learned_log_degrees_of_freedom must use fp16 or fp32 dtype.");
+            throw nb::value_error("StudentTNLLLoss instance: learned_log_degrees_of_freedom must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
         if (!dof.sharesPartitionWith(location))
             throw nb::value_error("StudentTNLLLoss instance: ragged learned_log_degrees_of_freedom must use the exact same row partition.");
         if (dof.getValuesDimensions() != location.getValuesDimensions())
@@ -155,9 +151,6 @@ void validateRaggedArguments(const RaggedTensor& location,
     const float effectiveFixedDegreesOfFreedom = degreesOfFreedom.value_or(3.0f);
     if (!learnedLogDegreesOfFreedom.has_value() && effectiveFixedDegreesOfFreedom <= minimumDegreesOfFreedom)
         throw nb::value_error("StudentTNLLLoss instance: fixed degrees_of_freedom must be greater than minimum_degrees_of_freedom.");
-    DataType effectiveLossDataType = lossDataType.value_or(location.getValuesDataType());
-    if (!isFloatingDType(effectiveLossDataType))
-        throw nb::value_error("StudentTNLLLoss instance: loss_data_type must be fp16 or fp32.");
     validateReportedLossShape(reportedLossShape, "StudentTNLLLoss instance");
     if (reportedLossShape == LossShape::PER_OUTPUT)
         throw nb::value_error("StudentTNLLLoss instance: reported_loss_shape per_output is undefined for ragged sequences.");
@@ -175,7 +168,7 @@ void maybeSetRaggedExampleWeights(StudentTNLLLoss::Builder& builder,
         (learnedLogDegreesOfFreedom.has_value() && exampleWeights.value() == learnedLogDegreesOfFreedom->getValues()))
         throw nb::value_error("StudentTNLLLoss instance: example_weights must be distinct from ragged differentiable/label values.");
     if (!isFloatingDType(exampleWeights->getDataType()))
-        throw nb::value_error("StudentTNLLLoss instance: example_weights must use fp16 or fp32 dtype.");
+        throw nb::value_error("StudentTNLLLoss instance: example_weights must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (exampleWeights->getDimensions() != vector<uint64_t>{1})
         throw nb::value_error("StudentTNLLLoss instance: ragged example_weights dimensions must be [1] for one scalar weight per logical row.");
     builder.exampleWeights(exampleWeights.value());
@@ -194,7 +187,6 @@ void bind_student_t_nll_loss(nb::module_& losses) {
            nb::object logScaleObject,
            nb::object labelsObject,
            optional<float> degrees_of_freedom,
-           optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            float minimum_degrees_of_freedom,
            nb::object learnedLogDegreesOfFreedomObject,
@@ -211,8 +203,8 @@ void bind_student_t_nll_loss(nb::module_& losses) {
                 Tensor labels = nb::cast<Tensor>(labelsObject);
                 optional<Tensor> learnedDof = noLearnedDof ? nullopt : optional<Tensor>(nb::cast<Tensor>(learnedLogDegreesOfFreedomObject));
                 validateArguments(location, logScale, labels, degrees_of_freedom, learnedDof, minimum_degrees_of_freedom,
-                                  loss_data_type, reported_loss_shape);
-                builder.location(location).logScale(logScale).labels(labels).lossDataType(loss_data_type.value_or(location.getDataType()));
+                                  reported_loss_shape);
+                builder.location(location).logScale(logScale).labels(labels);
                 if (learnedDof.has_value()) builder.logDegreesOfFreedom(learnedDof.value());
                 maybeSetExampleWeights(builder, location, logScale, labels, learnedDof, example_weights);
             } else if (nb::isinstance<RaggedTensor>(locationObject) && nb::isinstance<RaggedTensor>(logScaleObject) &&
@@ -223,8 +215,8 @@ void bind_student_t_nll_loss(nb::module_& losses) {
                 RaggedTensor labels = nb::cast<RaggedTensor>(labelsObject);
                 optional<RaggedTensor> learnedDof = noLearnedDof ? nullopt : optional<RaggedTensor>(nb::cast<RaggedTensor>(learnedLogDegreesOfFreedomObject));
                 validateRaggedArguments(location, logScale, labels, degrees_of_freedom, learnedDof, minimum_degrees_of_freedom,
-                                        loss_data_type, reported_loss_shape);
-                builder.location(location).logScale(logScale).labels(labels).lossDataType(loss_data_type.value_or(location.getValuesDataType()));
+                                        reported_loss_shape);
+                builder.location(location).logScale(logScale).labels(labels);
                 if (learnedDof.has_value()) builder.logDegreesOfFreedom(learnedDof.value());
                 maybeSetRaggedExampleWeights(builder, location, logScale, labels, learnedDof, example_weights);
             } else {
@@ -245,7 +237,6 @@ void bind_student_t_nll_loss(nb::module_& losses) {
         "log_scale"_a,
         "labels"_a,
         "degrees_of_freedom"_a.none() = nb::none(),
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "minimum_degrees_of_freedom"_a = 0.0f,

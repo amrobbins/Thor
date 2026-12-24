@@ -22,9 +22,6 @@ bool InstanceNorm::isInstanceNormInputDataType(DataType dataType) {
 
 namespace {
 
-bool isReducedPrecisionInstanceNormInputDataType(DataType dataType) {
-    return dataType == DataType::FP16 || dataType == DataType::BF16;
-}
 
 }  // namespace
 
@@ -56,14 +53,6 @@ void InstanceNorm::validateInputShape(const vector<uint64_t>& inputDims) {
             throw invalid_argument("InstanceNorm spatial element count overflows uint64_t.");
         }
         spatial *= inputDims[i];
-    }
-}
-
-void InstanceNorm::validateCudnnFrontendContract(uint64_t channelCount, DataType inputDataType) {
-    if (isReducedPrecisionInstanceNormInputDataType(inputDataType) && channelCount % 8 != 0) {
-        throw invalid_argument(
-            "InstanceNorm cuDNN Frontend primary engines require fp16/bf16 channel count to be a multiple of 8; got " +
-            to_string(channelCount) + ".");
     }
 }
 
@@ -124,7 +113,7 @@ void InstanceNorm::Builder::verifyConfig() const {
         throw invalid_argument("InstanceNorm epsilon must be > 0.");
     }
     if (_parameterDataType.value() != DataType::FP32) {
-        throw invalid_argument("InstanceNorm currently requires fp32 weights/biases for cuDNN Frontend InstanceNorm.");
+        throw invalid_argument("InstanceNorm requires fp32 weights/biases.");
     }
     const DataType inputDataType = _featureInputs.front().getDataType();
     if (!InstanceNorm::isInstanceNormInputDataType(inputDataType)) {
@@ -132,7 +121,6 @@ void InstanceNorm::Builder::verifyConfig() const {
     }
     const vector<uint64_t> inputDims = _featureInputs.front().getDimensions();
     InstanceNorm::validateInputShape(inputDims);
-    InstanceNorm::validateCudnnFrontendContract(inputDims.back(), inputDataType);
     for (uint32_t i = 0; i < _featureInputs.size(); ++i) {
         if (!_featureInputs[i].isInitialized()) {
             throw invalid_argument("InstanceNorm feature input is not initialized.");
@@ -162,8 +150,9 @@ shared_ptr<ThorImplementation::Layer> InstanceNorm::stamp(ThorImplementation::Te
         physicalParameters.push_back(parameter->stamp());
     }
 
-    return make_shared<ThorImplementation::InstanceNorm>(
-        placement, inferenceOnly, channelCount, epsilon, parameterDataType, physicalParameters, getId());
+    // Instance normalization is group normalization with a group a channel.
+    return make_shared<ThorImplementation::GroupNorm>(
+        placement, inferenceOnly, channelCount, channelCount, epsilon, parameterDataType, physicalParameters, getId());
 }
 
 json InstanceNorm::architectureJson() const {

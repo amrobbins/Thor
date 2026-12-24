@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/HingeGANDiscriminatorLoss.h"
 
@@ -16,7 +17,7 @@ constexpr const char* kFakeScoresName = "fake_scores";
 constexpr const char* kLossName = "loss";
 
 void validateScoreDType(const char* tensorName, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error(string("Unsupported HingeGANDiscriminatorLoss ") + tensorName + " dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
@@ -29,9 +30,7 @@ void validateHingeGANDiscriminatorDTypes(DataType realScoresDType, DataType fake
         throw runtime_error("HingeGANDiscriminatorLoss real_scores and fake_scores tensors must have the same dtype.");
 }
 
-ThorImplementation::DynamicExpression makeHingeGANDiscriminatorLossExpression(DataType lossDataType) {
-    validateScoreDType("loss", lossDataType);
-
+ThorImplementation::DynamicExpression makeHingeGANDiscriminatorLossExpression() {
     ThorImplementation::Expression realScores = ThorImplementation::Expression::input(kRealScoresName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression fakeScores = ThorImplementation::Expression::input(kFakeScoresName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression zero(0.0);
@@ -42,7 +41,7 @@ ThorImplementation::DynamicExpression makeHingeGANDiscriminatorLossExpression(Da
     ThorImplementation::Expression fakeMargin = one + fakeScores;
     ThorImplementation::Expression realHinge = ThorImplementation::Expression::where(realMargin > zero, realMargin, zero);
     ThorImplementation::Expression fakeHinge = ThorImplementation::Expression::where(fakeMargin > zero, fakeMargin, zero);
-    ThorImplementation::Expression loss = (realHinge + fakeHinge).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = (realHinge + fakeHinge).withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
@@ -58,11 +57,10 @@ void HingeGANDiscriminatorLoss::buildSupportLayersAndAddToNetwork() {
 
     MultiInputCustomLoss rawHingeGANDiscriminatorLoss = MultiInputCustomLoss::Builder()
                                                             .network(*network)
-                                                            .lossExpression(makeHingeGANDiscriminatorLossExpression(lossDataType))
+                                                            .lossExpression(makeHingeGANDiscriminatorLossExpression())
                                                             .input(kRealScoresName, realScoresTensor)
                                                             .input(kFakeScoresName, fakeScoresTensor)
                                                             .lossName(kLossName)
-                                                            .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
                                                             .reportsRawLoss()
                                                             .build();
@@ -79,7 +77,6 @@ json HingeGANDiscriminatorLoss::architectureJson() const {
     j["layer_type"] = "hinge_gan_discriminator_loss";
     j["layer_name"] = string("layer") + to_string(getId());
     j["loss_shape"] = lossShape;
-    j["loss_data_type"] = lossDataType;
     j["real_scores_tensor"] = realScoresTensor.architectureJson();
     j["fake_scores_tensor"] = fakeScoresTensor.architectureJson();
     j["loss_shaper_input_tensor"] = lossShaperInput.architectureJson();
@@ -101,7 +98,6 @@ void HingeGANDiscriminatorLoss::deserialize(const json& j, Network* network) {
 
     HingeGANDiscriminatorLoss hingeGANDiscriminatorLoss;
     hingeGANDiscriminatorLoss.lossShape = j.at("loss_shape").get<LossShape>();
-    hingeGANDiscriminatorLoss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     hingeGANDiscriminatorLoss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     hingeGANDiscriminatorLoss.realScoresTensor = realScores;

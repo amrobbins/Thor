@@ -98,9 +98,6 @@ class CosineEmbeddingLoss::Builder {
 
         if (!_lossShape.has_value())
             _lossShape = LossShape::BATCH;
-        if (!_lossDataType.has_value())
-            _lossDataType = _input1.value().getDataType();
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
 
         float margin = _margin.value_or(0.0f);
         float eps = _eps.value_or(1.0e-8f);
@@ -111,7 +108,6 @@ class CosineEmbeddingLoss::Builder {
         cosineEmbeddingLoss.input1Tensor = _input1.value();
         cosineEmbeddingLoss.input2Tensor = _input2.value();
         cosineEmbeddingLoss.targetTensor = _target.value();
-        cosineEmbeddingLoss.lossDataType = _lossDataType.value();
 
         cosineEmbeddingLoss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         cosineEmbeddingLoss.lossShape = _lossShape.value();
@@ -203,20 +199,12 @@ class CosineEmbeddingLoss::Builder {
         return *this;
     }
 
-    virtual CosineEmbeddingLoss::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP16 || _lossDataType == DataType::FP32);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _input1;
     std::optional<Tensor> _input2;
     std::optional<Tensor> _target;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
     std::optional<float> _margin;
     std::optional<float> _eps;

@@ -2,14 +2,20 @@
 
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
+#include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Expression/ExecutionDiagnostics.h"
+#include "Utilities/Expression/StageFusion.h"
 
 namespace ThorImplementation {
+
+struct CompiledExecutionStage;
 
 // The kinds of stamped stage. Each has one stamped class, which returns it from kind().
 enum class StampedStageKind {
@@ -45,6 +51,7 @@ enum class StampedStageKind {
     DirectConvNd,
     DirectConvNdBackward,
     Fp8BlockStore,
+    Fp8Convolution,
     Einsum,
     EinsumBackward
 };
@@ -115,6 +122,8 @@ enum class StampedStageKind {
             return "TakeAlongAxisBackward";
         case StampedStageKind::Fp8BlockStore:
             return "Fp8BlockStore";
+        case StampedStageKind::Fp8Convolution:
+            return "Fp8Convolution";
         case StampedStageKind::Einsum:
             return "Einsum";
         case StampedStageKind::EinsumBackward:
@@ -141,6 +150,28 @@ class StampedStage {
         (void)runtime_scalars;
         runOn(run_stream);
     }
+    // Of a stage that gives a fused kernel one of its outputs (CompiledStagePayload::onlyFusedOutput): everything runOn
+    // does but the launch that writes that output.
+    virtual void runRestOn(Stream& run_stream) const {
+        (void)run_stream;
+        throw std::logic_error(kindName() + ": the stage does not run in part.");
+    }
+    // Tensors its kernel reads that are none of the stage's inputs (the statistics a LayerNorm's backward has of its
+    // forward), as they are now: a fused kernel reads them too, and stageFusion has them after the inputs.
+    [[nodiscard]] virtual std::vector<Tensor> alsoReads() const { return {}; }
+    // Tensors its kernel writes that are none of the stage's outputs (the statistics a LayerNorm keeps for its backward),
+    // as they are now: a fused kernel writes them too, and stageFusion has them after the outputs. Any that only a fused kernel
+    // needs is made when it is first asked for, and freed by releaseFusionMemory.
+    [[nodiscard]] virtual std::vector<Tensor> alsoWrites() const { return {}; }
+    // The stage is not fused after all: what alsoWrites made for it is not needed.
+    virtual void releaseFusionMemory() const {}
+    // CompiledStagePayload::stageFusion of the stage it is stamped from, or, of a kernel whose form is chosen for the device,
+    // the stamped stage's own.
+    [[nodiscard]] virtual StageFusion stageFusion(const CompiledExecutionStage& stage,
+                                                  const std::vector<StageFusionTensor>& inputs,
+                                                  const std::vector<StageFusionTensor>& outputs) const;
+    // In place of runOn, each time a fused kernel does all of the stage's work: what runOn notes on the host.
+    virtual void ranFused() const {}
     // The runtime scalars the stage reads (empty when it reads none).
     [[nodiscard]] virtual std::unordered_set<std::string> runtimeScalarNames() const { return {}; }
 

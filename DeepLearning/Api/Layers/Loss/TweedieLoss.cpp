@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/TweedieLoss.h"
 #include "DeepLearning/Api/Layers/Loss/MultiInputCustomLoss.h"
@@ -28,7 +29,7 @@ constexpr const char* kGradientName = "predictions_grad";
 constexpr float kSpecialPowerTolerance = 1.0e-6f;
 
 void validateFloatingDType(const char* tensorName, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error(string("Unsupported TweedieLoss ") + tensorName + " dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
@@ -60,8 +61,7 @@ vector<uint64_t> raggedPackedScalarWeightBroadcastDimensions(const vector<uint64
     return dimensions;
 }
 
-ThorImplementation::DynamicExpression makeTweedieLossExpression(DataType lossDataType, float power, float eps) {
-    validateFloatingDType("loss", lossDataType);
+ThorImplementation::DynamicExpression makeTweedieLossExpression(float power, float eps) {
     THOR_THROW_IF_FALSE(std::isfinite(power));
 
     ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
@@ -90,15 +90,14 @@ ThorImplementation::DynamicExpression makeTweedieLossExpression(DataType lossDat
         return two * (safeTarget.pow(twoMinusP) / (oneMinusP * twoMinusP) -
                       target * mean.pow(oneMinusP) / oneMinusP + mean.pow(twoMinusP) / twoMinusP);
     }();
-    loss = loss.withOutputDType(lossDataType);
+    loss = loss.withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::DynamicExpression makeWeightedTweedieLossExpression(DataType lossDataType, float power, float eps, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
-    validateFloatingDType("loss", lossDataType);
+ThorImplementation::DynamicExpression makeWeightedTweedieLossExpression(float power, float eps, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
     THOR_THROW_IF_FALSE(std::isfinite(power));
 
     ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
@@ -131,7 +130,7 @@ ThorImplementation::DynamicExpression makeWeightedTweedieLossExpression(DataType
         return two * (safeTarget.pow(twoMinusP) / (oneMinusP * twoMinusP) -
                       target * mean.pow(oneMinusP) / oneMinusP + mean.pow(twoMinusP) / twoMinusP);
     }();
-    loss = (loss * exampleWeights).withOutputDType(lossDataType);
+    loss = (loss * exampleWeights).withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
@@ -197,17 +196,17 @@ void TweedieLoss::buildSupportLayersAndAddToNetwork() {
         RaggedCustomLoss::Builder rawBuilder;
         rawBuilder.network(*network).predictions(raggedPredictionsTensor.value()).labels(raggedLabelsTensor.value())
             .predictionsName(kPredictionsName).labelsName(kLabelsName).lossName(kLossName)
-            .lossDataType(lossDataType).lossWeight(lossWeight.value_or(1.0f));
+            .lossWeight(lossWeight.value_or(1.0f));
         if (exampleWeightsTensor.has_value()) {
             if (exampleWeightsTensor->getDimensions() != vector<uint64_t>{1}) throw invalid_argument("TweedieLoss ragged example_weights must have dimensions [1] for one scalar weight per logical row.");
             TypeConverter weightConverter = TypeConverter::Builder().network(*network).featureInput(exampleWeightsTensor.value()).newDataType(DataType::FP32).build();
             SegmentedBroadcast weightBroadcast = SegmentedBroadcast::Builder().network(*network).featureInput(weightConverter.getFeatureOutput().value()).partitionInput(raggedPredictionsTensor.value()).build();
             const vector<uint64_t> dims = raggedPredictionsTensor->getValuesDimensions();
-            rawBuilder.lossExpression(makeWeightedTweedieLossExpression(lossDataType, power, eps, dims))
+            rawBuilder.lossExpression(makeWeightedTweedieLossExpression(power, eps, dims))
                 .gradientExpression(makeWeightedTweedieGradientExpression(predictionsTensor.getDataType(), power, eps, dims))
                 .exampleWeights(weightBroadcast.getRaggedFeatureOutput()).exampleWeightsName(kExampleWeightsName);
         } else {
-            rawBuilder.lossExpression(makeTweedieLossExpression(lossDataType, power, eps))
+            rawBuilder.lossExpression(makeTweedieLossExpression(power, eps))
                 .gradientExpression(makeTweedieGradientExpression(predictionsTensor.getDataType(), power, eps));
         }
         RaggedCustomLoss rawLoss = rawBuilder.build();
@@ -224,14 +223,13 @@ void TweedieLoss::buildSupportLayersAndAddToNetwork() {
     if (exampleWeightsTensor.has_value()) {
         MultiInputCustomLoss rawTweedieLoss = MultiInputCustomLoss::Builder()
                                                    .network(*network)
-                                                   .lossExpression(makeWeightedTweedieLossExpression(lossDataType, power, eps))
+                                                   .lossExpression(makeWeightedTweedieLossExpression(power, eps))
                                                    .gradientExpression(
                                                        makeWeightedTweedieGradientExpression(predictionsTensor.getDataType(), power, eps))
                                                    .input(kPredictionsName, predictionsTensor)
                                                    .auxiliaryInput(kLabelsName, labelsTensor)
                                                    .auxiliaryInput(kExampleWeightsName, exampleWeightsTensor.value())
                                                    .lossName(kLossName)
-                                                   .lossDataType(lossDataType)
                                                    .lossWeight(lossWeight.value_or(1.0f))
                                                    .reportsRawLoss()
                                                    .build();
@@ -239,14 +237,13 @@ void TweedieLoss::buildSupportLayersAndAddToNetwork() {
     } else {
         CustomLoss rawTweedieLoss = CustomLoss::Builder()
                                         .network(*network)
-                                        .lossExpression(makeTweedieLossExpression(lossDataType, power, eps))
+                                        .lossExpression(makeTweedieLossExpression(power, eps))
                                         .gradientExpression(makeTweedieGradientExpression(predictionsTensor.getDataType(), power, eps))
                                         .predictions(predictionsTensor)
                                         .labels(labelsTensor)
                                         .predictionsName(kPredictionsName)
                                         .labelsName(kLabelsName)
                                         .lossName(kLossName)
-                                        .lossDataType(lossDataType)
                                         .lossWeight(lossWeight.value_or(1.0f))
                                         .reportsRawLoss()
                                         .build();
@@ -279,7 +276,7 @@ void TweedieLoss::deserialize(const json& j, Network* network) {
         RaggedTensor predictions = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("predictions_tensor"), *partition, network, "TweedieLoss");
         RaggedTensor labels = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("labels_tensor"), *partition, network, "TweedieLoss");
         Builder builder; builder.network(*network).predictions(predictions).labels(labels).power(j.at("power").get<float>()).eps(j.at("eps").get<float>())
-            .lossDataType(j.at("loss_data_type").get<DataType>()).lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
+            .lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         if (j.contains("example_weights_tensor")) builder.exampleWeights(network->getApiTensorByOriginalId(j["example_weights_tensor"].at("id").get<uint64_t>()));
         switch (j.at("loss_shape").get<LossShape>()) { case LossShape::NONE: builder.reportsNoLoss(); break; case LossShape::RAW: builder.reportsRawLoss(); break; case LossShape::PER_EXAMPLE: builder.reportsPerExampleLoss(); break; case LossShape::BATCH: builder.reportsBatchLoss(); break; case LossShape::PER_OUTPUT: throw runtime_error("TweedieLoss serialized ragged PER_OUTPUT is unsupported."); }
         (void)builder.build(); return;
@@ -292,7 +289,6 @@ void TweedieLoss::deserialize(const json& j, Network* network) {
 
     TweedieLoss loss;
     loss.lossShape = j.at("loss_shape").get<LossShape>();
-    loss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     loss.power = j.at("power").get<float>();

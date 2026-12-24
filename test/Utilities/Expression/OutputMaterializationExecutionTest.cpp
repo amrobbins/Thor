@@ -1,5 +1,6 @@
 #include "Utilities/Expression/AutoDiff.h"
 #include "test/Utilities/Expression/AutoDiffTestSupport.h"
+#include "test/Utilities/Expression/PlanningTestSupport.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/FusedEquation.h"
@@ -212,6 +213,63 @@ TEST(ExpressionOutputMaterialization, AutoDiffDuplicateGradientsShareValueButRet
     EXPECT_EQ(plan.output("rhs_grad").getTensorId(), rhs_grad_id);
     expectInputValues(plan.output("lhs_grad"), stream);
     expectInputValues(plan.output("rhs_grad"), stream);
+}
+
+// One computed value two outputs need in distinct storage is one fused launch with two stores: one stage, two outputs
+// of the same node under value ids of their own (no copy of the value after the launch).
+TEST(ExpressionOutputMaterialization, DistinctStorageOfOneComputedValueIsASecondStoreOfItsLaunch) {
+    for (const bool flag_on_first : {true, false}) {
+        SCOPED_TRACE(flag_on_first ? "contract on the first output" : "contract on the second output");
+        PhysicalOutputs outputs = duplicateComputedOutputs(false);
+        outputs.outputs[flag_on_first ? 0 : 1].materialization.require_distinct_storage = true;
+        const std::vector<PhysicalExecutionStage> stages = planStagesForTest(outputs);
+        ASSERT_EQ(stages.size(), 1u);
+        const PhysicalExecutionStage& stage = stages.front();
+        EXPECT_EQ(stage.kind, PhysicalExecutionStage::Kind::FusedKernel);
+        ASSERT_EQ(stage.outputs.size(), 2u);
+        EXPECT_EQ(stage.outputs[0].local_node_idx, stage.outputs[1].local_node_idx);
+        EXPECT_NE(stage.outputs[0].value_id, stage.outputs[1].value_id);
+    }
+    // Without the contract the two outputs are one value: one store.
+    const std::vector<PhysicalExecutionStage> shared = planStagesForTest(duplicateComputedOutputs(false));
+    ASSERT_EQ(shared.size(), 1u);
+    EXPECT_EQ(shared.front().outputs.size(), 1u);
+}
+
+TEST(ExpressionOutputMaterialization, OneLaunchStoresAComputedValueIntoEachDistinctCallerBuffer) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    Tensor input = makeInput(stream);
+    const std::vector<float> expected{2.0f, -1.0f, 4.5f, 8.0f};
+    for (const bool preallocate_both : {true, false}) {
+        SCOPED_TRACE(preallocate_both ? "both caller buffers" : "one caller buffer");
+        Tensor a_destination(gpuPlacement, TensorDescriptor(DataType::FP32, {4}));
+        Tensor b_destination(gpuPlacement, TensorDescriptor(DataType::FP32, {4}));
+        a_destination.memsetAsync(stream, 0xFF);
+        b_destination.memsetAsync(stream, 0xFF);
+
+        FusedEquation equation = FusedEquation::compile(duplicateComputedOutputs(true), 0);
+        std::unordered_map<std::string, Tensor> preallocated{{"a", a_destination}};
+        if (preallocate_both)
+            preallocated.emplace("b", b_destination);
+        StampedExecutionPlan plan = equation.stamp({{"x", input}}, stream, {}, preallocated);
+        EXPECT_EQ(plan.stageCountForDiagnostics(), 1u) << "one launch writes both outputs";
+        EXPECT_EQ(plan.output("a").getTensorId(), a_destination.getTensorId());
+        if (preallocate_both)
+            EXPECT_EQ(plan.output("b").getTensorId(), b_destination.getTensorId());
+        EXPECT_NE(plan.output("a").getTensorId(), plan.output("b").getTensorId());
+
+        plan.run();
+        stream.synchronize();
+        const std::vector<float> a_values = copyToCpu(plan.output("a"), stream);
+        const std::vector<float> b_values = copyToCpu(plan.output("b"), stream);
+        ASSERT_EQ(a_values.size(), expected.size());
+        ASSERT_EQ(b_values.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_FLOAT_EQ(a_values[i], expected[i]) << "a index " << i;
+            EXPECT_FLOAT_EQ(b_values[i], expected[i]) << "b index " << i;
+        }
+    }
 }
 
 // 2280: two outputs of one value handed one caller allocation are the caller sharing it (an identity gradient sent

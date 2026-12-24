@@ -463,7 +463,7 @@ TEST(UtilityApiLayers, RMSNormMultiInputEpilogueRunsForwardBackwardResidualAddAn
                       "rmsnorm residual epilogue weights after");
 
     // Run a second, different batch through the same stamped training plan. The
-    // saved cuDNN invVariance must be refreshed by this forward pass rather than
+    // saved invVariance must be refreshed by this forward pass rather than
     // reusing the statistic retained for the first backward pass.
     const vector<float> secondInputValues = {
         -0.75f, 1.25f, 2.5f,
@@ -1012,28 +1012,16 @@ TEST(UtilityApiLayers, RaggedRMSNormForwardBackwardUsesCapacityBucketsAndIgnores
                           3e-4f,
                           "ragged rmsnorm forward active prefix");
 
-        // Forward cuDNN consumes exactly the selected bucket: only [active,bucket)
-        // is sanitized. Neither the consumer nor the producer touches [bucket,capacity).
+        // Thor's RMSNorm reads and writes the active rows only: nothing past them is prepared, read or written, so the
+        // poison stays in the input and the output (a performance guard as well: no full-capacity write).
+        (void)selectedRows;
         const vector<float> consumedInput = rmsReadCpuTensor(rmsCopyTensorToCpu(packedInput, stream));
-        for (uint64_t row = activeRows; row < selectedRows; ++row) {
-            for (uint64_t col = 0; col < hidden; ++col) {
-                EXPECT_EQ(consumedInput[row * hidden + col], 0.0f)
-                    << "RMSNorm forward bucket slack was not sanitized";
-            }
-        }
-        for (uint64_t row = selectedRows; row < fullRows; ++row) {
+        for (uint64_t row = activeRows; row < fullRows; ++row) {
             for (uint64_t col = 0; col < hidden; ++col) {
                 EXPECT_TRUE(std::isnan(consumedInput[row * hidden + col]))
-                    << "RMSNorm forward touched storage beyond its selected bucket";
-            }
-        }
-        // The bucketed RMSNorm producer must not turn a short execution into a
-        // full-capacity write through generic output materialization.  Preserve
-        // poison beyond the selected bucket as a performance regression guard.
-        for (uint64_t row = selectedRows; row < fullRows; ++row) {
-            for (uint64_t col = 0; col < hidden; ++col) {
+                    << "RMSNorm forward touched input storage past the active rows";
                 EXPECT_TRUE(std::isnan(actualForward[row * hidden + col]))
-                    << "RMSNorm producer canonicalized output beyond its selected bucket";
+                    << "RMSNorm forward wrote output past the active rows";
             }
         }
 
@@ -1074,18 +1062,12 @@ TEST(UtilityApiLayers, RaggedRMSNormForwardBackwardUsesCapacityBucketsAndIgnores
                           "ragged rmsnorm dX active prefix");
 
         const vector<float> consumedDY = rmsReadCpuTensor(rmsCopyTensorToCpu(errorInput, stream));
-        for (uint64_t row = activeRows; row < selectedRows; ++row) {
-            for (uint64_t col = 0; col < hidden; ++col) {
-                EXPECT_EQ(consumedDY[row * hidden + col], 0.0f)
-                    << "RMSNorm backward bucket slack was not sanitized";
-            }
-        }
-        for (uint64_t row = selectedRows; row < fullRows; ++row) {
+        for (uint64_t row = activeRows; row < fullRows; ++row) {
             for (uint64_t col = 0; col < hidden; ++col) {
                 EXPECT_TRUE(std::isnan(consumedDY[row * hidden + col]))
-                    << "RMSNorm backward touched dY storage beyond its selected bucket";
+                    << "RMSNorm backward touched dY storage past the active rows";
                 EXPECT_TRUE(std::isnan(actualDX[row * hidden + col]))
-                    << "RMSNorm producer canonicalized dX beyond its selected bucket";
+                    << "RMSNorm backward wrote dX past the active rows";
             }
         }
 

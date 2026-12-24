@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/MeanAbsolutePercentageError.h"
 
@@ -29,7 +30,10 @@ void validateLabelsDType(DataType dtype) {
         case DataType::UINT8:
         case DataType::UINT16:
         case DataType::UINT32:
+        case DataType::FP8_E4M3:
+        case DataType::FP8_E5M2:
         case DataType::FP16:
+        case DataType::BF16:
         case DataType::FP32:
             return;
         default:
@@ -38,7 +42,7 @@ void validateLabelsDType(DataType dtype) {
 }
 
 void validatePredictionsDType(DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32)
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype))
         throw runtime_error("Unsupported MAPE predictions dtype: " + ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
 }
 
@@ -60,7 +64,7 @@ ThorImplementation::Expression stabilizedMapeLabels(const ThorImplementation::Ex
         ThorImplementation::Expression::where(labels > positiveEpsilon, labels, positiveEpsilon));
 }
 
-ThorImplementation::DynamicExpression makeMapeLossExpression(DataType lossDataType) {
+ThorImplementation::DynamicExpression makeMapeLossExpression() {
     ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression zero(0.0f);
@@ -70,7 +74,7 @@ ThorImplementation::DynamicExpression makeMapeLossExpression(DataType lossDataTy
     ThorImplementation::Expression percentage = (effectiveDiff / effectiveLabels).abs() * ThorImplementation::Expression(100.0f);
     ThorImplementation::Expression capped = percentage.min(ThorImplementation::Expression(kMaxMagnitude));
     ThorImplementation::Expression loss =
-        ThorImplementation::Expression::where(originalDiff == zero, zero, capped).withOutputDType(lossDataType);
+        ThorImplementation::Expression::where(originalDiff == zero, zero, capped).withOutputDType(DataType::FP32);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
@@ -98,7 +102,6 @@ ThorImplementation::DynamicExpression makeMapeGradientExpression(DataType predic
 void MAPE::buildSupportLayersAndAddToNetwork() {
     validatePredictionsDType(predictionsTensor.getDataType());
     validateLabelsDType(labelsTensor.getDataType());
-    THOR_THROW_IF_FALSE(lossDataType == DataType::FP16 || lossDataType == DataType::FP32);
 
     if (isRagged()) {
         if (lossShape == LossShape::PER_OUTPUT)
@@ -106,14 +109,13 @@ void MAPE::buildSupportLayersAndAddToNetwork() {
 
         RaggedCustomLoss rawMape = RaggedCustomLoss::Builder()
                                         .network(*network)
-                                        .lossExpression(makeMapeLossExpression(lossDataType))
+                                        .lossExpression(makeMapeLossExpression())
                                         .gradientExpression(makeMapeGradientExpression(predictionsTensor.getDataType()))
                                         .predictions(raggedPredictionsTensor.value())
                                         .labels(raggedLabelsTensor.value())
                                         .predictionsName(kPredictionsName)
                                         .labelsName(kLabelsName)
                                         .lossName(kLossName)
-                                        .lossDataType(lossDataType)
                                         .lossWeight(lossWeight.value_or(1.0f))
                                         .build();
         raggedRawLossTensor = rawMape.getRaggedRawLoss();
@@ -146,14 +148,13 @@ void MAPE::buildSupportLayersAndAddToNetwork() {
 
     CustomLoss rawMape = CustomLoss::Builder()
                              .network(*network)
-                             .lossExpression(makeMapeLossExpression(lossDataType))
+                             .lossExpression(makeMapeLossExpression())
                              .gradientExpression(makeMapeGradientExpression(predictionsTensor.getDataType()))
                              .predictions(predictionsTensor)
                              .labels(labelsTensor)
                              .predictionsName(kPredictionsName)
                              .labelsName(kLabelsName)
                              .lossName(kLossName)
-                             .lossDataType(lossDataType)
                              .lossWeight(lossWeight.value_or(1.0f))
                              .reportsRawLoss()
                              .build();
@@ -184,7 +185,6 @@ void MAPE::deserialize(const json &j, Network *network) {
         RaggedTensor labels = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("labels_tensor"), *partition, network, "MAPE");
         MAPE::Builder builder;
         builder.network(*network).predictions(predictions).labels(labels);
-        builder.lossDataType(j.at("loss_data_type").get<DataType>());
         builder.lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         switch (j.at("loss_shape").get<LossShape>()) {
             case LossShape::NONE: builder.reportsNoLoss(); break;
@@ -205,7 +205,6 @@ void MAPE::deserialize(const json &j, Network *network) {
 
     MAPE meanAbsolutePercentageError;
     meanAbsolutePercentageError.lossShape = j.at("loss_shape").get<LossShape>();
-    meanAbsolutePercentageError.lossDataType = j.at("loss_data_type").get<DataType>();
     meanAbsolutePercentageError.lossWeight = ThorImplementation::lossWeightFromJson(j);
     meanAbsolutePercentageError.predictionsTensor = predictions;
     meanAbsolutePercentageError.labelsTensor = labels;

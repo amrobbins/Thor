@@ -41,7 +41,6 @@ TEST(AsymmetricPowerLossApi, ConstructsForecastHorizonWidth100RawLossWithExample
                                         .exampleWeights(exampleWeights)
                                         .level(0.9f)
                                         .exponent(1.5f)
-                                        .lossDataType(Api::DataType::FP32)
                                         .reportsRawLoss()
                                         .lossWeight(2.6667f)
                                         .build();

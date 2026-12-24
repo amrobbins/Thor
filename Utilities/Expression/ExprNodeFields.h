@@ -221,14 +221,6 @@ struct ExprEnumNames<AttentionMaskKind> {
 };
 
 template <>
-struct ExprEnumNames<CudnnRmsNormFusedActivation> {
-    static constexpr std::array kNames = {
-        std::pair{CudnnRmsNormFusedActivation::NONE, "none"},
-        std::pair{CudnnRmsNormFusedActivation::SWISH, "swish"},
-    };
-};
-
-template <>
 struct ExprEnumNames<cudnnSoftmaxAlgorithm_t> {
     static constexpr std::array kNames = {
         std::pair{CUDNN_SOFTMAX_FAST, "fast"},

@@ -1724,6 +1724,9 @@ class ExecutionPlanner {
 
         for (const NamedOutput& output : requested_outputs) {
             final_output_name_by_node.emplace(output.node_idx, output.name);
+            if (output.materialization.require_distinct_storage) {
+                distinct_storage_nodes.insert(output.node_idx);
+            }
         }
 
         auto builderOf = [&](PhysicalExecutionStage (*build)(const PhysicalExpression&,
@@ -1973,6 +1976,29 @@ class ExecutionPlanner {
         }
 
         return target;
+    }
+
+    // A further output of the value a pending terminal group computes at node_idx: one more stage output of the same node,
+    // under a value id of its own, which the launch stores alongside the first. nullopt where no pending group roots
+    // node_idx (the value is written by a launch already planned, or by a stage of another kind).
+    std::optional<uint32_t> addStoreToPendingTerminalGroup(uint32_t node_idx, const std::string& name) {
+        auto pending_it = pending_terminal_root_to_group.find(node_idx);
+        if (pending_it == pending_terminal_root_to_group.end() || pending_it->second >= terminal_groups.size() ||
+            !terminal_groups[pending_it->second].has_value() || terminal_groups[pending_it->second]->emitted) {
+            return std::nullopt;
+        }
+        TerminalFusedGroup& group = *terminal_groups[pending_it->second];
+        auto first_it = std::find_if(group.outputs.begin(), group.outputs.end(), [&](const RequestedStageOutput& output) {
+            return output.old_root_idx == node_idx;
+        });
+        if (first_it == group.outputs.end()) {
+            return std::nullopt;
+        }
+        RequestedStageOutput store = *first_it;
+        store.name = name;
+        store.value_id = next_value_id++;
+        group.outputs.push_back(store);
+        return store.value_id;
     }
 
     void materializeTerminalGroup(size_t group_idx) {
@@ -2476,6 +2502,16 @@ class ExecutionPlanner {
         if (requested != nullptr) {
             auto existing_value_it = node_output_value_id.find(node_idx);
             if (existing_value_it != node_output_value_id.end()) {
+                // One value that outputs need in distinct storage: where its fused launch is still pending, that launch
+                // stores it once more, into this output's own value (one computation, one more store), instead of the
+                // stamp copying it after the launch.
+                if (distinct_storage_nodes.contains(node_idx)) {
+                    if (const std::optional<uint32_t> own_value_id = addStoreToPendingTerminalGroup(node_idx, requested->name);
+                        own_value_id.has_value()) {
+                        recordFinalOutput(own_value_id.value());
+                        return;
+                    }
+                }
                 recordFinalOutput(existing_value_it->second);
                 return;
             }
@@ -2765,6 +2801,8 @@ class ExecutionPlanner {
     uint32_t next_value_id = 0;
 
     std::unordered_map<uint32_t, std::string> final_output_name_by_node;
+    // Nodes an output needs in storage of its own (OutputMaterializationContract::require_distinct_storage).
+    std::unordered_set<uint32_t> distinct_storage_nodes;
     std::vector<BoundaryStageBuilder> boundary_stage_builders;
 };
 

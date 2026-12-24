@@ -62,7 +62,7 @@ TEST(Activations, SigmoidBuilds) {
     ASSERT_EQ(cloneOutput.value().getDataType(), dataType);
     ASSERT_EQ(cloneOutput.value().getDimensions(), dimensions);
 
-    ASSERT_NE(sigmoid->getId(), clone->getId());
+    ASSERT_EQ(sigmoid->getId(), clone->getId());
     ASSERT_GT(sigmoid->getId(), 1u);
 }
 

@@ -13,9 +13,8 @@ class BilinearGlu : public GatedLinearUnitActivation {
     ~BilinearGlu() override = default;
 
     std::shared_ptr<Layer> clone() const override {
-        std::shared_ptr<BilinearGlu> myClone = std::make_shared<BilinearGlu>(*this);
-        myClone->id = getUnusedId();
-        return myClone;
+        // The clone keeps the id, as every layer's clone does, so the network's copy is named by the layer build() returned.
+        return std::make_shared<BilinearGlu>(*this);
     }
 
     std::string getLayerType() const override { return "BilinearGlu"; }

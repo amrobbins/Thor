@@ -73,7 +73,6 @@ def _run_tversky_loss_network(
         alpha,
         beta,
         smooth,
-        dtype,
         reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -106,7 +105,7 @@ def test_tversky_loss_constructs_multidimensional_probabilities():
     preds = _tensor([2, 3, 4], thor.DataType.fp16)
     labels = _tensor([2, 3, 4], thor.DataType.uint8)
 
-    loss = thor.losses.segmentation.TverskyLoss(n, preds, labels, 0.3, 0.7, 0.25, thor.DataType.fp32, thor.losses.LossShape.raw)
+    loss = thor.losses.segmentation.TverskyLoss(n, preds, labels, 0.3, 0.7, 0.25, thor.losses.LossShape.raw)
     assert isinstance(loss, thor.losses.segmentation.TverskyLoss)
     assert loss.alpha == pytest.approx(0.3)
     assert loss.beta == pytest.approx(0.7)
@@ -119,7 +118,7 @@ def test_tversky_loss_reported_loss_shape_variants_construct(shape):
     preds = _tensor([2, 3, 4])
     labels = _tensor([2, 3, 4])
 
-    loss = thor.losses.segmentation.TverskyLoss(n, preds, labels, 0.5, 0.5, 1.0, None, getattr(thor.losses.LossShape, shape))
+    loss = thor.losses.segmentation.TverskyLoss(n, preds, labels, 0.5, 0.5, 1.0, getattr(thor.losses.LossShape, shape))
     assert isinstance(loss, thor.losses.segmentation.TverskyLoss)
 
 
@@ -141,8 +140,6 @@ def test_tversky_loss_rejects_bad_params():
         thor.losses.segmentation.TverskyLoss(n, _tensor_1d(3), _tensor_1d(3), 0.5, -0.1)
     with pytest.raises(ValueError, match=r"smooth must be non-negative"):
         thor.losses.segmentation.TverskyLoss(n, _tensor_1d(3), _tensor_1d(3), 0.5, 0.5, -0.1)
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.segmentation.TverskyLoss(n, _tensor_1d(3), _tensor_1d(3), 0.5, 0.5, 1.0, thor.DataType.int32)
 
 
 @pytest.mark.cuda

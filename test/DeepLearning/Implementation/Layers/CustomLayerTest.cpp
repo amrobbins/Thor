@@ -1155,6 +1155,25 @@ DynamicExpression buildSquaredErrorGradientExpression(const TensorPlacement& pla
     });
 }
 
+// (x * y) * scale: the two inputs' gradients differ (g * scale * y, g * scale * x).
+DynamicExpression buildTwoInputProductScaleExpression(const TensorPlacement& placement) {
+    return DynamicExpression([placement](const DynamicExpression::TensorMap& inputs,
+                                         const DynamicExpression::TensorMap& outputs,
+                                         Stream& stream) -> DynamicExpressionBuild {
+        (void)stream;
+        auto x = Expression::input("x");
+        auto y = Expression::input("y");
+        auto scale = Expression::input("scale");
+        auto expressionOutputs = Expression::outputs({{"out", (x * y) * scale}});
+        return DynamicExpressionBuild{
+            std::make_shared<FusedEquation>(FusedEquation::compile(expressionOutputs.physicalOutputs(), placement.getDeviceNum())),
+            inputs,
+            {},
+            outputs,
+            {}};
+    });
+}
+
 DynamicExpression buildTwoInputSharedScaleExpression(const TensorPlacement& placement) {
     return DynamicExpression([placement](const DynamicExpression::TensorMap& inputs,
                                          const DynamicExpression::TensorMap& outputs,
@@ -3492,6 +3511,89 @@ TEST(CustomLayer, CustomLossGradientFusesIntoDrivingCustomLayerAndMatchesNumeric
     Tensor scaleGrad_h = copyTensorToCpu(scale->getOptimizer()->getWeightsGradient().value(), gradientUpdateStream);
 
     expectAllClose(readCpuTensor(loss_h), expectedLoss, 2e-5f, 2e-5f);
+    expectAllClose(readCpuTensor(xGrad_h), expectedXGrad, 3e-5f, 3e-5f);
+    expectAllClose(readCpuTensor(yGrad_h), expectedYGrad, 3e-5f, 3e-5f);
+    expectAllClose(readCpuTensor(scaleGrad_h), expectedScaleGrad, 4e-5f, 4e-5f);
+
+    cleanupLayers({&xInput, &yInput, &labelsInput, &xRivet, &yRivet, &xBridge, &yBridge, &custom, &loss, &lossSink});
+}
+
+// Two inputs whose gradients differ, with the loss's gradient fused in: each input's gradient is its own value, and both
+// match the numerical reference.
+TEST(CustomLayer, CustomLossGradientFusesIntoATwoInputLayerWhoseInputGradientsDiffer) {
+    const uint64_t batchSize = 2;
+    const uint64_t features = 3;
+
+    TensorDescriptor descriptor(DataType::FP32, {batchSize, features});
+    Tensor x_h(cpuPlacement, descriptor);
+    Tensor y_h(cpuPlacement, descriptor);
+    Tensor labels_h(cpuPlacement, descriptor);
+
+    const std::vector<float> xValues{1.0f, 2.0f, -1.0f, 0.5f, -2.0f, 3.0f};
+    const std::vector<float> yValues{-0.5f, 1.5f, 2.0f, 1.0f, 0.25f, -1.0f};
+    const std::vector<float> labelValues{0.0f, -1.0f, 2.0f, 1.0f, -2.0f, 4.0f};
+    const std::vector<float> initialScale{1.5f, -2.0f, 0.5f};
+
+    writeCpuTensor(x_h, xValues);
+    writeCpuTensor(y_h, yValues);
+    writeCpuTensor(labels_h, labelValues);
+
+    auto scale = std::make_shared<FixedVectorParameter>("scale", initialScale, true);
+    scale->setOptimizer(std::static_pointer_cast<Optimizer>(std::make_shared<Sgd>(905, 1.0f, 0.0f, 0.0f, false)));
+
+    NetworkInput xInput(gpuPlacement, DataType::FP32, descriptor.getDimensions());
+    NetworkInput yInput(gpuPlacement, DataType::FP32, descriptor.getDimensions());
+    NetworkInput labelsInput(gpuPlacement, DataType::FP32, descriptor.getDimensions());
+    GradientRivet xRivet;
+    GradientRivet yRivet;
+    CountingPassthrough xBridge;
+    CountingPassthrough yBridge;
+    CustomLayer custom(buildTwoInputProductScaleExpression(gpuPlacement), {"x", "y"}, {"out"}, gpuPlacement, {scale}, false);
+    CustomLoss loss(buildSquaredErrorLossExpression(gpuPlacement), buildSquaredErrorGradientExpression(gpuPlacement));
+    CountingPassthrough lossSink;
+
+    xInput.connectToNextLayer(&xRivet);
+    xRivet.connectToNextLayer(&xBridge);
+    xBridge.connectToNextLayer(&custom, 0, 0);
+    yInput.connectToNextLayer(&yRivet);
+    yRivet.connectToNextLayer(&yBridge);
+    yBridge.connectToNextLayer(&custom, 0, 1);
+    custom.connectToNextLayer(&loss, 0, static_cast<int>(Loss::ConnectionType::FORWARD_BACKWARD));
+    labelsInput.connectToNextLayer(&loss, 0, static_cast<int>(Loss::ConnectionType::LABELS));
+    loss.connectToNextLayer(&lossSink);
+
+    compileAndInitialize({&xInput, &yInput, &labelsInput, &xRivet, &yRivet, &xBridge, &yBridge, &custom, &loss, &lossSink});
+
+    ASSERT_TRUE(loss.isGradientFusedIntoDrivingLayer());
+    EXPECT_EQ(custom.getNumFusedCustomLossGradients(), 1u);
+    ASSERT_NE(custom.getErrorOutputs()[0].value().getTensorId(), custom.getErrorOutputs()[1].value().getTensorId());
+
+    std::vector<float> expectedXGrad(xValues.size());
+    std::vector<float> expectedYGrad(yValues.size());
+    std::vector<float> expectedScaleGrad(features, 0.0f);
+    for (uint64_t i = 0; i < xValues.size(); ++i) {
+        const uint64_t f = i % features;
+        const float product = xValues[i] * yValues[i];
+        const float diff = product * initialScale[f] - labelValues[i];
+        const float predictionGrad = 2.0f * Loss::getLossScalingFactor() * diff;
+        expectedXGrad[i] = predictionGrad * initialScale[f] * yValues[i];
+        expectedYGrad[i] = predictionGrad * initialScale[f] * xValues[i];
+        expectedScaleGrad[f] += product * predictionGrad;
+    }
+
+    xInput.forward(x_h, false, batchSize);
+    yInput.forward(y_h, false, batchSize);
+    labelsInput.forward(labels_h, false, batchSize);
+
+    ASSERT_EQ(lossSink.forwardCalls, 1);
+    ASSERT_EQ(xBridge.backwardCalls, 1);
+    ASSERT_EQ(yBridge.backwardCalls, 1);
+
+    Stream gradientUpdateStream = custom.getGradientUpdateStream().value();
+    Tensor xGrad_h = copyTensorToCpu(custom.getErrorOutputs()[0].value(), custom.getStreams()[0]);
+    Tensor yGrad_h = copyTensorToCpu(custom.getErrorOutputs()[1].value(), custom.getStreams()[0]);
+    Tensor scaleGrad_h = copyTensorToCpu(scale->getOptimizer()->getWeightsGradient().value(), gradientUpdateStream);
+
     expectAllClose(readCpuTensor(xGrad_h), expectedXGrad, 3e-5f, 3e-5f);
     expectAllClose(readCpuTensor(yGrad_h), expectedYGrad, 3e-5f, 3e-5f);
     expectAllClose(readCpuTensor(scaleGrad_h), expectedScaleGrad, 4e-5f, 4e-5f);

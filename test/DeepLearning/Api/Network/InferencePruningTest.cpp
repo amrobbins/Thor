@@ -65,7 +65,6 @@ TEST(NetworkInferencePruning, KeepsOnlyLiveOutputPortsFromMultiOutputLayer) {
                                 .network(network)
                                 .predictions(lossOnly)
                                 .labels(labels.getFeatureOutput().value())
-                                .lossDataType(Impl::DataType::FP32)
                                 .reportsBatchLoss()
                                 .build();
 

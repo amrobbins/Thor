@@ -86,7 +86,6 @@ struct Spec {
     bool probabilities = false;  // the launch also stores softmax(logits)
     bool softmaxOnly = false;    // launchSoftmaxOfLogits: the probabilities alone (no labels, loss or gradient)
     DataType labelsType = DataType::UINT32;
-    DataType lossType = DataType::FP32;
     std::optional<DataType> maskType;
     bool ignore = false;                 // the ignore index is classes / 2
     std::optional<uint64_t> activeRows;  // a device active count (may exceed rows)
@@ -137,7 +136,7 @@ std::string describe(const Spec& s, const Shape& shape) {
     std::ostringstream text;
     text << (s.softmaxOnly ? "softmax only | " : "") << "logits " << nameOf(s.logitsType) << " rows " << s.rows << " classes " << s.classes
          << " gradient " << s.gradient << " probabilities " << s.probabilities << " labels "
-         << nameOf(s.labelsType) << " loss " << nameOf(s.lossType) << " mask " << (s.maskType.has_value() ? nameOf(s.maskType.value()) : "none")
+         << nameOf(s.labelsType) << " mask " << (s.maskType.has_value() ? nameOf(s.maskType.value()) : "none")
          << " ignore " << s.ignore << " active " << (s.activeRows.has_value() ? std::to_string(s.activeRows.value()) : std::string("all"))
          << " offset " << s.baseOffsetElements << " smoothing " << s.labelSmoothing << " | " << (shape.singlePass ? "single-pass" : "two-pass") << " vecs " << shape.vecs
          << " threads/row " << shape.threadsPerRow << " rows/block " << shape.rowsPerBlock << " block " << shape.blockThreads << " grid "
@@ -154,7 +153,7 @@ Outcome runAndCheck(const Spec& s) {
     const uint32_t C = s.classes;
     const uint32_t logitBytes = bytesOf(s.logitsType);
     const uint32_t labelBytes = bytesOf(s.labelsType);
-    const uint32_t lossBytes = bytesOf(s.lossType);
+    const uint32_t lossBytes = sizeof(float);  // the loss is FP32
     const uint64_t active = s.activeRows.has_value() ? std::min<uint64_t>(rows, s.activeRows.value()) : rows;
     const uint32_t ignoreIndex = C / 2;
     const uint64_t labelLimit = labelBytes == 1 ? 256ull : (labelBytes == 2 ? 65536ull : (1ull << 32));
@@ -267,8 +266,7 @@ Outcome runAndCheck(const Spec& s) {
         s.probabilities ? static_cast<uint8_t*>(probabilitiesD.getMemPtr()) + static_cast<size_t>(s.baseOffsetElements) * logitBytes : nullptr;
     args.labels = labelsD.getMemPtr();
     args.labelsDataType = s.labelsType;
-    args.loss = lossD.getMemPtr();
-    args.lossDataType = s.lossType;
+    args.loss = static_cast<float*>(lossD.getMemPtr());
     if (s.maskType.has_value()) {
         args.mask = maskD.getMemPtr();
         args.maskDataType = s.maskType.value();
@@ -381,7 +379,7 @@ Outcome runAndCheck(const Spec& s) {
         }
         if (!s.gradient && !untouched(g, static_cast<size_t>(C) * logitBytes)) fail("gradient written by a loss-only launch", r, 0, 0, 0);
         if (s.probabilities) checkProbabilities(r);
-        const float gotLoss = loadFloat(s.lossType, outcome.lossBytes.data(), r);
+        const float gotLoss = loadFloat(DataType::FP32, outcome.lossBytes.data(), r);
         const uint32_t label = labels[r];
         const bool valid = label < C && !(s.ignore && label == ignoreIndex) && keep[r] != 0;
         if (!valid) {
@@ -441,8 +439,7 @@ Outcome runAndCheck(const Spec& s) {
             const double smoothingTerms = epsilon == 0.0 ? 0.0 : epsilon * meanAbsShifted * (1.0 + C * 0x1p-24 / arithmetic);
             const double terms = (std::abs(std::log(S)) + std::abs(M) + std::abs(static_cast<double>(z[label])) + smoothingTerms) *
                                  std::abs(static_cast<double>(s.lossScale));
-            const double half = s.lossType == DataType::FP16 ? 1.0 : 0.0;
-            const double tolerance = terms * (arithmetic + half * 0x1p-11) + std::abs(wantLoss) * half * 0x1p-10 + arithmetic + half * 0x1p-24;
+            const double tolerance = terms * arithmetic + arithmetic;
             if (!(std::abs(static_cast<double>(gotLoss) - wantLoss) <= tolerance)) fail("loss", r, 0, gotLoss, wantLoss);
         }
         if (!s.gradient) continue;
@@ -502,7 +499,7 @@ TEST(SparseCategoricalCrossEntropyWithLogitsLoss, SmallHandComputedCase) {
     args.logits = logits.getMemPtr();
     args.gradient = gradient.getMemPtr();
     args.labels = labels.getMemPtr();
-    args.loss = loss.getMemPtr();
+    args.loss = static_cast<float*>(loss.getMemPtr());
     args.rows = 2;
     args.classes = 3;
     args.gradientScale = 3.0f * 0.25f;  // lossScalingFactor 3, lossWeight 0.25
@@ -531,7 +528,6 @@ TEST(SparseCategoricalCrossEntropyWithLogitsLoss, MatchesReferenceAcrossTypesAnd
                 s.seed = ++i;
                 s.labelsType = labelTypeFor(classes, i);
                 s.maskType = maskTypeFor(i);
-                s.lossType = i % 2 == 0 ? DataType::FP16 : DataType::FP32;
                 s.ignore = i % 3 == 0;
                 s.gradient = i % 4 != 0;
                 s.probabilities = i % 7 < 3;  // with and without a gradient
@@ -818,7 +814,7 @@ TEST(SparseCategoricalCrossEntropyWithLogitsLoss, NonFiniteLogitsMakeTheirRowNaN
             args.labels = labels.getMemPtr();
             args.mask = mask.getMemPtr();
             args.maskDataType = DataType::UINT8;
-            args.loss = loss.getMemPtr();
+            args.loss = static_cast<float*>(loss.getMemPtr());
             args.rows = rows;
             args.classes = classes;
             Tuning tuning;
@@ -1172,7 +1168,6 @@ TEST(SparseCategoricalCrossEntropyWithLogitsLoss, ShortRowsFormMatchesReference)
                 s.gradient = i % 4 != 0;
                 s.maskType = maskTypeFor(i);
                 s.ignore = i % 3 != 0;
-                s.lossType = i % 2 == 0 ? DataType::FP16 : DataType::FP32;
                 s.labelsType = i % 3 == 0 ? DataType::UINT8 : (i % 3 == 1 ? DataType::UINT16 : DataType::UINT32);
                 if (classes > 255 && s.labelsType == DataType::UINT8) s.labelsType = DataType::UINT16;
                 s.activeRows = i % 5 == 0 ? std::optional<uint64_t>(i % (rows + 3)) : std::nullopt;
@@ -1415,7 +1410,7 @@ TEST(SparseCategoricalCrossEntropyWithLogitsLoss, RejectsBadArguments) {
     good.logits = logits.getMemPtr();
     good.gradient = gradient.getMemPtr();
     good.labels = labels.getMemPtr();
-    good.loss = loss.getMemPtr();
+    good.loss = static_cast<float*>(loss.getMemPtr());
     good.rows = 4;
     good.classes = 60;
     EXPECT_NO_THROW(launchSparseCategoricalCrossEntropyWithLogits(good, stream));
@@ -1434,9 +1429,6 @@ TEST(SparseCategoricalCrossEntropyWithLogitsLoss, RejectsBadArguments) {
     a = good;
     a.labelsDataType = DataType::INT32;
     expectThrow("INT32 labels", a);
-    a = good;
-    a.lossDataType = DataType::BF16;
-    expectThrow("BF16 loss", a);
     a = good;
     a.mask = labels.getMemPtr();
     a.maskDataType = DataType::UINT32;

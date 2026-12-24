@@ -763,7 +763,7 @@ def _build_c3d_ucf101(name: str, *, num_classes: int, clip_frames: int, image_si
     logits = thor.layers.FullyConnected(network, drop7.get_feature_output(), num_classes, True, activation=None)
 
     loss = thor.losses.CategoricalCrossEntropy(
-        network, logits.get_feature_output(), labels.get_feature_output(), thor.DataType.fp32)
+        network, logits.get_feature_output(), labels.get_feature_output())
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
     thor.layers.NetworkOutput(network, "scores", logits.get_feature_output(), dtype)
     return network
@@ -820,7 +820,7 @@ def _build_r2plus1d_ucf101(name: str, *, num_classes: int, clip_frames: int, ima
     logits = thor.layers.FullyConnected(network, drop.get_feature_output(), num_classes, True, activation=None)
 
     loss = thor.losses.CategoricalCrossEntropy(
-        network, logits.get_feature_output(), labels.get_feature_output(), thor.DataType.fp32)
+        network, logits.get_feature_output(), labels.get_feature_output())
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
     thor.layers.NetworkOutput(network, "scores", logits.get_feature_output(), dtype)
     return network

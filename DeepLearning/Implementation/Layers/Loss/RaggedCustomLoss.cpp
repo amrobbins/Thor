@@ -3,7 +3,7 @@
 #include "DeepLearning/Implementation/Layers/DistinctTargetStreamFanout.h"
 
 #include "DeepLearning/Implementation/Layers/Loss/LossGradientExpression.h"
-#include "DeepLearning/Implementation/Layers/Loss/RegressionLossDType.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Layers/Loss/WeightedLossExpression.h"
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionDescriptor.h"
@@ -65,12 +65,10 @@ RaggedCustomLoss::RaggedCustomLoss(DynamicExpression lossExpression,
                                    string predictionsName,
                                    string labelsName,
                                    string lossName,
-                                   DataType lossDataType,
                                    optional<float> lossWeight,
                                    optional<string> exampleWeightsName,
                                    vector<string> secondaryInputNames)
-    : Loss(lossDataType),
-      lossExpression(std::move(lossExpression)),
+    : lossExpression(std::move(lossExpression)),
       gradientExpression(std::move(gradientExpression)),
       batchSize(batchSize),
       maxTotalValues(maxTotalValues),
@@ -149,7 +147,7 @@ void RaggedCustomLoss::validateExpressionContract(const DynamicExpression& expre
 
 optional<Tensor> RaggedCustomLoss::createFeatureOutputTensor() {
     THOR_THROW_IF_FALSE(featureInput.has_value());
-    return featureInput.value().clone(lossDataType);
+    return featureInput.value().clone(LOSS_DATA_TYPE);
 }
 
 optional<Tensor> RaggedCustomLoss::connectToPreviousLayer(Layer* previousLayer,
@@ -189,7 +187,7 @@ optional<Tensor> RaggedCustomLoss::connectToPreviousLayer(Layer* previousLayer,
             if (exampleWeightsInput.has_value())
                 throw logic_error("RaggedCustomLoss example_weights input is already connected.");
             const Tensor& weights = connectedInput.value();
-            RegressionLossDType::validateExampleWeightDType("RaggedCustomLoss", weights.getDataType());
+            LossDType::validateExampleWeightDType("RaggedCustomLoss", weights.getDataType());
             if (weights.getDimensions() != vector<uint64_t>{maxTotalValues, 1})
                 throw invalid_argument("RaggedCustomLoss example_weights must be packed scalar weights with shape [max_total_values, 1].");
             exampleWeightsInput = weights;
@@ -340,18 +338,17 @@ void RaggedCustomLoss::compileImpl() {
         throw invalid_argument("RaggedCustomLoss predictions must have leading packed capacity max_total_values.");
     if (labelDimensions != predictionDimensions)
         throw invalid_argument("RaggedCustomLoss labels must have the same packed value shape as predictions.");
-    RegressionLossDType::validatePredictionsDType("RaggedCustomLoss", predictions.getDataType());
-    RegressionLossDType::validateLabelsDType("RaggedCustomLoss", labels.getDataType());
+    LossDType::validatePredictionsDType("RaggedCustomLoss", predictions.getDataType());
+    LossDType::validateLabelsDType("RaggedCustomLoss", labels.getDataType());
     for (const SecondaryInputState& secondary : secondaryInputs)
         if (!secondary.input.has_value() || secondary.input->getDimensions() != predictionDimensions)
             throw invalid_argument("RaggedCustomLoss secondary differentiable inputs must match prediction packed geometry.");
     if (exampleWeightsInput.has_value()) {
-        RegressionLossDType::validateExampleWeightDType("RaggedCustomLoss", exampleWeightsInput->getDataType());
+        LossDType::validateExampleWeightDType("RaggedCustomLoss", exampleWeightsInput->getDataType());
         if (exampleWeightsInput->getDimensions() != vector<uint64_t>{maxTotalValues, 1})
             throw invalid_argument("RaggedCustomLoss example_weights must have packed shape [max_total_values, 1].");
     }
-    RegressionLossDType::validateLossDType("RaggedCustomLoss", lossDataType);
-    if (featureOutput.value().getDimensions() != predictionDimensions || featureOutput.value().getDataType() != lossDataType)
+    if (featureOutput.value().getDimensions() != predictionDimensions || featureOutput.value().getDataType() != LOSS_DATA_TYPE)
         throw logic_error("RaggedCustomLoss raw loss tensor must preserve the packed value shape.");
     if (!isInferenceOnly()) {
         if (!errorOutput.has_value())
@@ -369,7 +366,7 @@ void RaggedCustomLoss::compileImpl() {
     (void)elementsPerValue();
 
     TensorMap inputs = buildInputs();
-    const DynamicExpression wrappedLoss = withRaggedExtent(weightedLossExpression(), {{lossName, lossDataType}}, "loss");
+    const DynamicExpression wrappedLoss = withRaggedExtent(weightedLossExpression(), {{lossName, LOSS_DATA_TYPE}}, "loss");
     TensorMap lossOutputs{{lossName, featureOutput.value()}};
     lossPrepared = make_shared<PreparedDynamicExpression>(wrappedLoss.prepare(inputs, lossOutputs, stream));
     lossPreRunHook = lossPrepared->preForwardHook();
@@ -404,7 +401,7 @@ void RaggedCustomLoss::compileImpl() {
 }
 
 DynamicExpression RaggedCustomLoss::weightedLossExpression() const {
-    return applyLossWeightToDynamicExpression(lossExpression, {{lossName, lossDataType}}, lossWeight, "RaggedCustomLoss loss");
+    return weightedFp32LossExpression(lossExpression, lossName, lossWeight, "RaggedCustomLoss loss");
 }
 
 vector<string> RaggedCustomLoss::differentiableInputNames() const {
@@ -438,10 +435,10 @@ optional<DynamicExpressionBuild> RaggedCustomLoss::buildWeightedLossAndGradient(
     if (!gradientExpression.has_value()) {
         DynamicExpression lossAndGradient = autodiffLossAndGradientExpression(
             weightedLossExpression(), differentiableInputNames(), outputDTypes, "RaggedCustomLoss");
-        outputDTypes.emplace(lossName, lossDataType);
+        outputDTypes.emplace(lossName, LOSS_DATA_TYPE);
         return withRaggedExtent(lossAndGradient, outputDTypes, "loss and gradient").build(inputs, outputs, stream);
     }
-    const DynamicExpression wrappedLoss = withRaggedExtent(weightedLossExpression(), {{lossName, lossDataType}}, "loss");
+    const DynamicExpression wrappedLoss = withRaggedExtent(weightedLossExpression(), {{lossName, LOSS_DATA_TYPE}}, "loss");
     const DynamicExpression wrappedGradient = withRaggedExtent(weightedGradientExpression(), outputDTypes, "gradient");
     return combineLossAndGradientBuilds(
         wrappedLoss.build(inputs, {}, stream), wrappedGradient.build(inputs, {}, stream), outputs, stream.getGpuNum());

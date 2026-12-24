@@ -113,15 +113,7 @@ void bind_scaled_dot_product_attention(nb::module_& layers) {
            std::optional<Tensor> key_value_sequence_lengths,
            float dropout_probability,
            std::optional<int64_t> dropout_seed,
-           int64_t dropout_offset,
-           std::optional<Tensor> fp8_descale_q,
-           std::optional<Tensor> fp8_descale_k,
-           std::optional<Tensor> fp8_descale_v,
-           std::optional<Tensor> fp8_descale_s,
-           std::optional<Tensor> fp8_scale_s,
-           std::optional<Tensor> fp8_scale_o,
-           std::optional<Tensor> fp8_amax_s,
-           std::optional<Tensor> fp8_amax_o) {
+           int64_t dropout_offset) {
             requireNoMixedConvenienceAndExplicit(sequence_lengths, query_sequence_lengths, key_value_sequence_lengths, "sequence_lengths");
             if (attention_scale.has_value() && (!std::isfinite(attention_scale.value()) || attention_scale.value() <= 0.0)) {
                 throw nb::value_error("ScaledDotProductAttention instance: attention_scale must be finite and > 0.");
@@ -212,26 +204,6 @@ void bind_scaled_dot_product_attention(nb::module_& layers) {
                     builder.keyValueSequenceLengthsInput(key_value_sequence_lengths.value());
                 }
             }
-            const bool any_fp8_scale = fp8_descale_q.has_value() || fp8_descale_k.has_value() || fp8_descale_v.has_value() ||
-                                       fp8_descale_s.has_value() || fp8_scale_s.has_value() || fp8_scale_o.has_value() ||
-                                       fp8_amax_s.has_value() || fp8_amax_o.has_value();
-            const bool all_fp8_scale = fp8_descale_q.has_value() && fp8_descale_k.has_value() && fp8_descale_v.has_value() &&
-                                       fp8_descale_s.has_value() && fp8_scale_s.has_value() && fp8_scale_o.has_value() &&
-                                       fp8_amax_s.has_value() && fp8_amax_o.has_value();
-            if (any_fp8_scale != all_fp8_scale) {
-                throw nb::value_error("ScaledDotProductAttention instance: FP8 forward requires all descale/scale/amax tensors.");
-            }
-            if (all_fp8_scale) {
-                builder.fp8ForwardScalingInputs(fp8_descale_q.value(),
-                                                fp8_descale_k.value(),
-                                                fp8_descale_v.value(),
-                                                fp8_descale_s.value(),
-                                                fp8_scale_s.value(),
-                                                fp8_scale_o.value(),
-                                                fp8_amax_s.value(),
-                                                fp8_amax_o.value());
-            }
-
             new (self) ScaledDotProductAttention(std::move(builder.build()));
         },
         "network"_a,
@@ -252,15 +224,7 @@ void bind_scaled_dot_product_attention(nb::module_& layers) {
         "key_value_sequence_lengths"_a.none() = nb::none(),
         "dropout_probability"_a = 0.0f,
         "dropout_seed"_a.none() = nb::none(),
-        "dropout_offset"_a = int64_t{0},
-        "fp8_descale_q"_a.none() = nb::none(),
-        "fp8_descale_k"_a.none() = nb::none(),
-        "fp8_descale_v"_a.none() = nb::none(),
-        "fp8_descale_s"_a.none() = nb::none(),
-        "fp8_scale_s"_a.none() = nb::none(),
-        "fp8_scale_o"_a.none() = nb::none(),
-        "fp8_amax_s"_a.none() = nb::none(),
-        "fp8_amax_o"_a.none() = nb::none());
+        "dropout_offset"_a = int64_t{0});
 
     sdpa.def(
         "get_feature_output",
@@ -290,15 +254,6 @@ void bind_scaled_dot_product_attention(nb::module_& layers) {
     sdpa.def("get_query_ragged_input", &ScaledDotProductAttention::getQueryRaggedInput);
     sdpa.def("get_key_ragged_input", &ScaledDotProductAttention::getKeyRaggedInput);
     sdpa.def("get_value_ragged_input", &ScaledDotProductAttention::getValueRaggedInput);
-    sdpa.def("get_use_fp8_forward_scaling", &ScaledDotProductAttention::getUseFp8ForwardScaling);
-    sdpa.def("get_fp8_descale_q_input", &ScaledDotProductAttention::getFp8DescaleQInput);
-    sdpa.def("get_fp8_descale_k_input", &ScaledDotProductAttention::getFp8DescaleKInput);
-    sdpa.def("get_fp8_descale_v_input", &ScaledDotProductAttention::getFp8DescaleVInput);
-    sdpa.def("get_fp8_descale_s_input", &ScaledDotProductAttention::getFp8DescaleSInput);
-    sdpa.def("get_fp8_scale_s_input", &ScaledDotProductAttention::getFp8ScaleSInput);
-    sdpa.def("get_fp8_scale_o_input", &ScaledDotProductAttention::getFp8ScaleOInput);
-    sdpa.def("get_fp8_amax_s_input", &ScaledDotProductAttention::getFp8AmaxSInput);
-    sdpa.def("get_fp8_amax_o_input", &ScaledDotProductAttention::getFp8AmaxOInput);
     sdpa.def("get_compute_data_type", &ScaledDotProductAttention::getComputeDataType);
     sdpa.def("get_output_data_type", &ScaledDotProductAttention::getOutputDataType);
 
@@ -342,20 +297,9 @@ FP16/BF16 production support:
   ``B * Hq * Sq * Skv``.  ``dropout_seed=None`` (the default) takes each stamp's seed
   from the network's seed (``Network.seed``), so a seeded network repeats its masks.
 
-Experimental FP8 forward-only support:
-
-* Enable by passing all eight scalar FP32 tensors:
-  ``fp8_descale_q``, ``fp8_descale_k``, ``fp8_descale_v``, ``fp8_descale_s``,
-  ``fp8_scale_s``, ``fp8_scale_o``, ``fp8_amax_s``, and ``fp8_amax_o``.
-* Q/K/V/O must all be the same FP8 format, either E4M3 or E5M2.  QK and V head
-  dimensions must be multiples of 16 and no larger than 128 on the validated
-  production surface.
-* FP8 backward is not supported.  FP8 additive bias, dropout, ragged, paged KV,
-  and decode-style ``Sq=1, Skv>1`` are rejected on the validated public surface.
-  ALiBi and the causal and sliding-window masks (top-left and bottom-right) are
-  supported.
-* FP8 padding masks / sequence lengths are supported for forward; canonical RaggedTensor
-  inputs remain disabled for FP8.
+Q, K, V and the output are FP16 or BF16. There is no FP8 attention core: cuDNN's scales tensor-wide, and Thor's
+scaled FP8 is block-scaled only (an attention layer's projections run in FP8 with ``Attention``'s
+``fp8_block_scaling``).
 
 Important combination rules:
 

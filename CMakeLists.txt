@@ -1022,6 +1022,17 @@ endfunction()
 thor_embed_jit_header(Utilities/Common/Rounding.h Utilities/Common/RoundingSource.h thor::rounding ThorRoundingHeaderSource)
 # DeviceMath.h (Utilities/Common/DeviceMathSource.h): Thor's device math functions, "thor/Math.h" in JIT kernels.
 thor_embed_jit_header(Utilities/Common/DeviceMath.h Utilities/Common/DeviceMathSource.h thor::math ThorDeviceMathHeaderSource)
+# LayerNormForwardKernels.cuh: the row norms' forward kernels, annotated for the kernel stitcher
+# (Utilities/Expression/AnnotatedKernels.h). LayerNormForward.cpp takes them out of the text.
+thor_embed_jit_header(Utilities/TensorOperations/DeepLearning/LayerNormForwardKernels.cuh
+        Utilities/TensorOperations/DeepLearning/LayerNormForwardText.h thor::normforward ThorLayerNormForwardKernels)
+# PackedLayerNormBackwardKernels.cuh: their backward kernels, which PackedLayerNormBackwardKernel.cpp takes the same way.
+thor_embed_jit_header(Utilities/Expression/PackedLayerNormBackwardKernels.cuh
+        Utilities/Expression/PackedLayerNormBackwardText.h thor::normbackward ThorNormBackwardKernels)
+# BatchNormKernels.cuh: the batch, instance and group normalization kernels, which BatchNormKernels.cpp and
+# Utilities/Expression/BatchNormEpilogueKernels.cpp (those with an activation) take the same way.
+thor_embed_jit_header(Utilities/TensorOperations/DeepLearning/BatchNormKernels.cuh
+        Utilities/TensorOperations/DeepLearning/BatchNormKernelsText.h thor::batchnorm ThorBatchNormKernels)
 
 # cuDNN frontend specializes nlohmann::adl_serializer<float> (floats as hex strings). A source that includes it compiles
 # nlohmann in its own ABI namespace, so its nlohmann symbols cannot replace the rest of Thor's at link time (see
@@ -2305,6 +2316,88 @@ target_compile_options(thor_small_network_step_benchmark PRIVATE
         $<$<CONFIG:Debug>:-O0>
 )
 
+# Convolution blocks (MobileNetV2, ConvNeXt, ResNet-50) as placed BF16 networks: a step's and a forward's GPU time
+# (gated), each layer's plans, and the block without its norm layers; --engines: the blocks' 1x1 shapes on Convolution2d,
+# cuBLASLt BF16 and block-scaled FP8; --norms: cuDNN's batch normalization by itself at the blocks' shapes.
+add_executable(thor_conv_block_benchmark EXCLUDE_FROM_ALL
+        benchmarks/ConvBlockBenchmark.cpp
+        benchmarks/SmallNetworkStepBenchmarkKernels.cu
+        # The rivet that makes a block's first layer compute dX is a test-only API layer.
+        test/DeepLearning/Api/Helpers/GradientRivet.cpp
+)
+thor_apply_linker_settings(thor_conv_block_benchmark)
+# Has a CUDA translation unit: no host-only IPO (it would enable CUDA device LTO without the device-link configuration).
+thor_enable_release_no_semantic_interposition(thor_conv_block_benchmark)
+target_link_libraries(thor_conv_block_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES} ${CMAKE_DL_LIBS})
+target_link_libraries(thor_conv_block_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_conv_block_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_conv_block_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0>
+)
+
+# A loss's training step by itself as a placed network (the loss, its gradient and its reported loss), the GPU's time
+# a batch (gated): the before / after measurement of the loss dtype and fused-reduction work (follow-up plan item 7).
+add_executable(thor_loss_step_benchmark EXCLUDE_FROM_ALL
+        benchmarks/LossStepBenchmark.cpp
+        benchmarks/SmallNetworkStepBenchmarkKernels.cu
+        # The rivet that keeps the loss's gradient is a test-only API layer.
+        test/DeepLearning/Api/Helpers/GradientRivet.cpp
+)
+thor_apply_linker_settings(thor_loss_step_benchmark)
+# Has a CUDA translation unit: no host-only IPO (it would enable CUDA device LTO without the device-link configuration).
+thor_enable_release_no_semantic_interposition(thor_loss_step_benchmark)
+target_link_libraries(thor_loss_step_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES} ${CMAKE_DL_LIBS})
+target_link_libraries(thor_loss_step_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_loss_step_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_loss_step_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0>
+)
+
+# Kernels fused across the layers of a placed network (Network::setKernelFusionEnabled) against the same network placed
+# without: residual convolution blocks and chains of pointwise layers, a batch's GPU time (gated) and what fusing adds to
+# placement.
+add_executable(thor_network_fusion_benchmark EXCLUDE_FROM_ALL
+        benchmarks/NetworkFusionBenchmark.cpp
+        benchmarks/SmallNetworkStepBenchmarkKernels.cu
+        # The rivet that makes the first layer compute dX is a test-only API layer.
+        test/DeepLearning/Api/Helpers/GradientRivet.cpp
+)
+thor_apply_linker_settings(thor_network_fusion_benchmark)
+# Has a CUDA translation unit: no host-only IPO (it would enable CUDA device LTO without the device-link configuration).
+thor_enable_release_no_semantic_interposition(thor_network_fusion_benchmark)
+target_link_libraries(thor_network_fusion_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES} ${CMAKE_DL_LIBS})
+target_link_libraries(thor_network_fusion_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_network_fusion_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_network_fusion_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0>
+)
+
+# Transformer blocks (pre-norm: RMSNorm + SwiGLU, LayerNorm + GELU) as placed networks in BF16, with the residuals as Add
+# layers, and in block-scaled FP8: a step's and a forward's GPU time (gated), each layer's plans, and each stage by itself.
+add_executable(thor_transformer_block_benchmark EXCLUDE_FROM_ALL
+        benchmarks/TransformerBlockBenchmark.cpp
+        benchmarks/SmallNetworkStepBenchmarkKernels.cu
+        # The rivet that makes the first block compute its input's gradient is a test-only API layer.
+        test/DeepLearning/Api/Helpers/GradientRivet.cpp
+)
+thor_apply_linker_settings(thor_transformer_block_benchmark)
+# Has a CUDA translation unit: no host-only IPO (it would enable CUDA device LTO without the device-link configuration).
+thor_enable_release_no_semantic_interposition(thor_transformer_block_benchmark)
+target_link_libraries(thor_transformer_block_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES} ${CMAKE_DL_LIBS})
+target_link_libraries(thor_transformer_block_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_transformer_block_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_transformer_block_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0>
+)
+
 # Rounding.h over all 2^32 FP32 inputs (host, compiled and JIT kernels, every target, both rounding modes). Too long
 # for thor_tests, which runs a sample of the same check (test/Utilities/Common/RoundingKernelTest.cu).
 add_executable(thor_rounding_exhaustive_test EXCLUDE_FROM_ALL
@@ -2671,6 +2764,49 @@ target_link_libraries(thor_convnd_kernel_benchmark PRIVATE Thor ${THOR_CUDA_LINK
 target_link_libraries(thor_convnd_kernel_benchmark PRIVATE OpenMP::OpenMP_CXX)
 target_link_libraries(thor_convnd_kernel_benchmark PRIVATE PkgConfig::LIBURING)
 target_compile_options(thor_convnd_kernel_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0 -ggdb>
+)
+
+# Thor's norm kernels (LayerNorm, RMSNorm, AdaptiveLayerNorm, BatchNorm, InstanceNorm) over a wide sweep of shapes and
+# types, each pass against the device's copy rate at the same tensor size, to find the weak points. Measures only.
+# --precompiled: the batch, instance and group normalizations beside the precompiled kernels they were until 2457, kept for
+# that comparison alone and compiled as the library compiled them (whole-program, no device LTO).
+add_library(thor_precompiled_batch_norm OBJECT EXCLUDE_FROM_ALL benchmarks/PrecompiledBatchNorm.cu)
+set_target_properties(thor_precompiled_batch_norm PROPERTIES
+        CUDA_STANDARD ${THOR_CUDA_CXX_STANDARD}
+        CUDA_SEPARABLE_COMPILATION OFF
+        INTERPROCEDURAL_OPTIMIZATION_RELEASE FALSE
+)
+target_link_libraries(thor_precompiled_batch_norm PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_precompiled_batch_norm PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_precompiled_batch_norm PRIVATE $<$<CONFIG:Release>:-O3> $<$<CONFIG:RelWithDebInfo>:-O3>)
+add_executable(thor_norm_sweep_benchmark EXCLUDE_FROM_ALL
+        benchmarks/NormSweepBenchmark.cpp
+        $<TARGET_OBJECTS:thor_precompiled_batch_norm>
+)
+thor_apply_linker_settings(thor_norm_sweep_benchmark)
+thor_enable_release_no_semantic_interposition(thor_norm_sweep_benchmark)
+target_link_libraries(thor_norm_sweep_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_norm_sweep_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_norm_sweep_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_norm_sweep_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0 -ggdb>
+)
+
+# The kernel stitcher on the direct convolutions: the operations after one (activation, batch normalization, a skip add)
+# fused into its kernel or not, against the convolution and then Thor's kernels for the rest.
+add_executable(thor_fused_convolution_benchmark EXCLUDE_FROM_ALL
+        benchmarks/FusedConvolutionBenchmark.cpp
+)
+thor_apply_linker_settings(thor_fused_convolution_benchmark)
+target_link_libraries(thor_fused_convolution_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_fused_convolution_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_fused_convolution_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_fused_convolution_benchmark PRIVATE
         $<$<CONFIG:Release>:-O3>
         $<$<CONFIG:RelWithDebInfo>:-O3>
         $<$<CONFIG:Debug>:-O0 -ggdb>

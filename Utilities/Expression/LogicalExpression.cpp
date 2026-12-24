@@ -561,15 +561,6 @@ bool dependencyAllowedForOp(ExprOp op, LogicalDependencyKind kind) {
         case LogicalDependencyKind::AttentionDropoutSeed:
         case LogicalDependencyKind::AttentionDropoutOffset:
             return isAnyAttentionOp(op);
-        case LogicalDependencyKind::AttentionDescaleQ:
-        case LogicalDependencyKind::AttentionDescaleK:
-        case LogicalDependencyKind::AttentionDescaleV:
-        case LogicalDependencyKind::AttentionDescaleS:
-        case LogicalDependencyKind::AttentionScaleS:
-        case LogicalDependencyKind::AttentionScaleO:
-        case LogicalDependencyKind::AttentionAmaxS:
-        case LogicalDependencyKind::AttentionAmaxO:
-            return op == ExprOp::ATTENTION;
         case LogicalDependencyKind::MatmulBlockScalesLhs:
         case LogicalDependencyKind::MatmulBlockScalesRhs:
             // Physical only: the planner sets them (Fp8BlockLowering.h); no logical expression carries them.
@@ -639,21 +630,6 @@ void validateLogicalNodeContract(const LogicalExpressionNode& node) {
         if (op == ExprOp::ATTENTION) {
             if (semantics.attention->use_bias != node.hasDependency(LogicalDependencyKind::Alpha)) {
                 throw std::runtime_error("Logical attention bias dependency does not match the attention's use_bias.");
-            }
-            const std::array<LogicalDependencyKind, 8> fp8_roles = {
-                LogicalDependencyKind::AttentionDescaleQ,
-                LogicalDependencyKind::AttentionDescaleK,
-                LogicalDependencyKind::AttentionDescaleV,
-                LogicalDependencyKind::AttentionDescaleS,
-                LogicalDependencyKind::AttentionScaleS,
-                LogicalDependencyKind::AttentionScaleO,
-                LogicalDependencyKind::AttentionAmaxS,
-                LogicalDependencyKind::AttentionAmaxO,
-            };
-            for (LogicalDependencyKind role : fp8_roles) {
-                if (semantics.attention->use_fp8_forward_scaling != node.hasDependency(role)) {
-                    throw std::runtime_error("Logical attention FP8 dependency presence does not match the attention's use_fp8_forward_scaling.");
-                }
             }
         } else {
             if (!node.hasDependency(LogicalDependencyKind::Alpha)) {

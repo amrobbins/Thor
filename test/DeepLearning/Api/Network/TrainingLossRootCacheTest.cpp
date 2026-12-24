@@ -116,7 +116,6 @@ class TwoHeadNetwork {
                        .network(network)
                        .predictions(prediction.getFeatureOutput().value())
                        .labels(labels.getFeatureOutput().value())
-                       .lossDataType(DataType::FP32)
                        .build();
         NetworkOutput::Builder().network(network).name("loss_" + suffix).inputTensor(loss.getLoss()).dataType(DataType::FP32).build();
         return Head{prediction.getId(), loss.getRawLoss()};

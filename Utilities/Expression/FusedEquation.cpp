@@ -964,14 +964,24 @@ std::vector<uint64_t> inferRmsNormOutputDims(const CompiledRmsNorm& compiled,
     return inferRmsNormOutputDims(compiled.normalized_feature_count, input_dims, scale_dims);
 }
 
+// Its scale (and bias) is one row for all of x's, [hidden], or [samples, hidden], a row for each of as many equal runs of rows.
+static void requireLayerNormAffineDims(uint64_t normalized_feature_count, const std::vector<uint64_t>& input_dims, const std::vector<uint64_t>& affine_dims) {
+    const bool one = affine_dims == std::vector<uint64_t>{normalized_feature_count};
+    const bool a_sample = affine_dims.size() == 2 && affine_dims[1] == normalized_feature_count && affine_dims[0] != 0 && input_dims.at(0) % affine_dims[0] == 0;
+    if (!one && !a_sample) {
+        throw std::runtime_error("LayerNorm expression scale and bias must be [hidden], or [samples, hidden] with whole samples of the input's rows.");
+    }
+}
+
 std::vector<uint64_t> inferLayerNormOutputDims(uint64_t normalized_feature_count,
                                                       const std::vector<uint64_t>& input_dims,
                                                       const std::vector<uint64_t>& scale_dims,
                                                       const std::vector<uint64_t>& bias_dims) {
     const std::vector<uint64_t> output_dims =
-        inferRmsNormOutputDims(normalized_feature_count, input_dims, scale_dims);
-    if (bias_dims != std::vector<uint64_t>{normalized_feature_count}) {
-        throw std::runtime_error("LayerNorm expression bias dimension does not match the normalized feature count.");
+        inferRmsNormOutputDims(normalized_feature_count, input_dims, {normalized_feature_count});
+    requireLayerNormAffineDims(normalized_feature_count, input_dims, scale_dims);
+    if (bias_dims != scale_dims) {
+        throw std::runtime_error("LayerNorm expression bias and scale must have the same dimensions.");
     }
     return output_dims;
 }
@@ -988,7 +998,8 @@ std::vector<uint64_t> inferLayerNormBackwardOutputDims(const ExprNode& node,
                                                               const std::vector<uint64_t>& scale_dims,
                                                               const std::vector<uint64_t>& dy_dims) {
     const std::vector<uint64_t> forward_dims = inferRmsNormOutputDims(
-        node.layer_norm_normalized_feature_count, x_dims, scale_dims);
+        node.layer_norm_normalized_feature_count, x_dims, {node.layer_norm_normalized_feature_count});
+    requireLayerNormAffineDims(node.layer_norm_normalized_feature_count, x_dims, scale_dims);
     if (dy_dims != forward_dims) {
         throw std::runtime_error("LayerNorm backward dY dimensions must match LayerNorm output dimensions.");
     }

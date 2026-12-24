@@ -506,7 +506,6 @@ def _build_tiny_regressor(name: str):
         network,
         predictions.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
         loss_weight=2.0,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
@@ -532,7 +531,6 @@ def _build_tiny_regressor_with_label_mean_report(name: str):
         network,
         predictions.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
     )
     true_mean = thor.metrics.Mean(network, labels.get_feature_output())
     prediction_mean = thor.metrics.Mean(network, predictions.get_feature_output())
@@ -573,7 +571,6 @@ def _build_tiny_regressor_with_hidden_metric_report(name: str):
         network,
         predictions.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
     )
     hidden_mean = thor.metrics.Mean(network, hidden["hidden"])
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
@@ -609,7 +606,6 @@ def _build_tiny_regressor_with_hidden_loss_report(name: str):
         network,
         hidden_prediction.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
     )
     thor.layers.NetworkOutput(network, "hidden_loss", hidden_loss.get_loss(), thor.DataType.fp32)
     thor.layers.NetworkOutput(network, "prediction", deployable_prediction.get_feature_output(), thor.DataType.fp32)
@@ -643,13 +639,11 @@ def _build_tiny_regressor_with_loss_and_hidden_loss_report(name: str):
         network,
         prediction.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
     )
     hidden_loss = thor.losses.MSE(
         network,
         hidden_prediction.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
     thor.layers.NetworkOutput(network, "hidden_loss", hidden_loss.get_loss(), thor.DataType.fp32)
@@ -676,7 +670,6 @@ def _build_weighted_tiny_regressor(name: str):
         network,
         predictions.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
         example_weights=example_weights.get_feature_output(),
     )
     thor.layers.NetworkOutput(network, "weighted_mse_loss", loss.get_loss(), thor.DataType.fp32)
@@ -702,7 +695,6 @@ def _build_named_graph_loss_regressor(name: str):
         network,
         predictions.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
         loss_weight=2.0,
     )
     # Name the graph loss through the graph itself.  This test is about rejecting
@@ -731,14 +723,12 @@ def _build_two_loss_regressor(name: str):
         network,
         predictions.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
         loss_weight=2.0,
     )
     mae = thor.losses.MAE(
         network,
         predictions.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
         loss_weight=3.0,
     )
     thor.layers.NetworkOutput(network, "mae_loss", mae.get_loss(), thor.DataType.fp32)
@@ -779,21 +769,18 @@ def _build_mae_low_high_quantile_regressor(
         network,
         point_forecast.get_feature_output(),
         demand.get_feature_output(),
-        thor.DataType.fp32,
     )
     low_quantile = thor.losses.QuantileLoss(
         network,
         low_quantile_forecast.get_feature_output(),
         demand.get_feature_output(),
         0.1,
-        thor.DataType.fp32,
     )
     high_quantile = thor.losses.QuantileLoss(
         network,
         high_quantile_forecast.get_feature_output(),
         demand.get_feature_output(),
         0.9,
-        thor.DataType.fp32,
     )
     thor.layers.NetworkOutput(network, "mae_loss", mae.get_loss(), thor.DataType.fp32)
     thor.layers.NetworkOutput(network, "quantile_low_loss", low_quantile.get_loss(), thor.DataType.fp32)
@@ -842,21 +829,18 @@ def _build_airfoil_mae_low_high_quantile_regressor(name: str, *, width: int = 16
         network,
         point_forecast.get_feature_output(),
         demand.get_feature_output(),
-        thor.DataType.fp32,
     )
     low_quantile = thor.losses.QuantileLoss(
         network,
         low_quantile_forecast.get_feature_output(),
         demand.get_feature_output(),
         0.1,
-        thor.DataType.fp32,
     )
     high_quantile = thor.losses.QuantileLoss(
         network,
         high_quantile_forecast.get_feature_output(),
         demand.get_feature_output(),
         0.9,
-        thor.DataType.fp32,
     )
     mae_accuracy = thor.metrics.LossMetric(
         network,
@@ -921,7 +905,6 @@ def _build_airfoil_two_phase_joint_quantile_regressor(
         point_network,
         point_forecast.get_feature_output(),
         point_demand.get_feature_output(),
-        thor.DataType.fp32,
     )
     point_mae = thor.metrics.LossMetric(
         point_network,
@@ -989,14 +972,12 @@ def _build_airfoil_two_phase_joint_quantile_regressor(
         joint_network,
         joint_forecast_projection["joint_forecast"],
         joint_demand_projection["joint_demand"],
-        thor.DataType.fp32,
     )
     high_quantile = thor.losses.QuantileLoss(
         joint_network,
         high_quantile_forecast.get_feature_output(),
         joint_demand.get_feature_output(),
         0.9,
-        thor.DataType.fp32,
     )
     joint_mae = thor.metrics.LossMetric(
         joint_network,
@@ -1073,7 +1054,6 @@ def _build_airfoil_two_phase_mae_then_mse_regressor(
         mae_network,
         mae_forecast.get_feature_output(),
         mae_demand.get_feature_output(),
-        thor.DataType.fp32,
     )
     mae_head_mae = thor.metrics.LossMetric(
         mae_network,
@@ -1143,7 +1123,6 @@ def _build_airfoil_two_phase_mae_then_mse_regressor(
         mse_network,
         mse_forecast.get_feature_output(),
         mse_demand.get_feature_output(),
-        thor.DataType.fp32,
     )
     mse_head_mae = thor.metrics.LossMetric(
         mse_network,
@@ -1193,7 +1172,6 @@ def _build_tiny_classifier(name: str):
         network,
         scores.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
     thor.layers.NetworkOutput(network, "scores", scores.get_feature_output(), thor.DataType.fp32)
@@ -1570,7 +1548,6 @@ def _make_two_phase_trainer_with_inactive_future_reports(name: str):
         first_network,
         first_prediction.get_feature_output(),
         first_labels.get_feature_output(),
-        thor.DataType.fp32,
     )
     first_metric = thor.metrics.LossMetric(
         first_network,
@@ -1604,7 +1581,6 @@ def _make_two_phase_trainer_with_inactive_future_reports(name: str):
         second_network,
         second_prediction.get_feature_output(),
         second_labels.get_feature_output(),
-        thor.DataType.fp32,
     )
     second_metric = thor.metrics.LossMetric(
         second_network,
@@ -3285,7 +3261,6 @@ def _make_probabilities_classifier_trainer(
             logits.get_feature_output(),
             labels.get_feature_output(),
             _PROBABILITIES_CLASSES,
-            thor.DataType.fp32,
             ignore_index=ignore_index,
             label_smoothing=label_smoothing,
         )
@@ -3294,7 +3269,6 @@ def _make_probabilities_classifier_trainer(
             network,
             logits.get_feature_output(),
             labels.get_feature_output(),
-            thor.DataType.fp32,
         )
     thor.layers.NetworkOutput(network, "ce_loss", loss.get_loss(), thor.DataType.fp32)
     thor.layers.NetworkOutput(network, "probabilities", loss.get_predictions(), thor.DataType.fp32)
@@ -5825,7 +5799,7 @@ def _build_demand_end_to_end_network(name: str) -> thor.Network:
             "forecast_quantile_high": context.input("forecast") + 1.0
         },
     )
-    loss = thor.losses.MSE(network, forecast.get_feature_output(), labels.get_feature_output(), thor.DataType.fp32)
+    loss = thor.losses.MSE(network, forecast.get_feature_output(), labels.get_feature_output())
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
     thor.layers.NetworkOutput(network, "forecast", forecast.get_feature_output(), thor.DataType.fp32)
     thor.layers.NetworkOutput(network, "forecast_quantile_high", quantile["forecast_quantile_high"], thor.DataType.fp32)

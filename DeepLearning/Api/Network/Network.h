@@ -257,6 +257,15 @@ class Network {
         return reductionTuningDepth.value_or(ThorImplementation::ReductionTuningDepth::Regular);
     }
 
+    // Whether placing this network fuses kernels across its layers (on unless set off): neighbouring kernels that fit run
+    // as one, and what only they read is not written to memory. Where a fused kernel would hold a convolution, place()
+    // times it against the kernels apart and keeps the fastest. Between fused kernels a value keeps its FP32 precision
+    // instead of the tensor's dtype, so results differ in their last bits from the same network placed without. A
+    // network composed from others (cloneSubgraphInto) is placed without where any of them is. Used by future
+    // placements, not serialized. THOR_KERNEL_FUSION=0 turns it off for every network of the process.
+    void setKernelFusionEnabled(bool enabled) { kernelFusionEnabled = enabled; }
+    [[nodiscard]] bool isKernelFusionEnabled() const { return kernelFusionEnabled; }
+
     // Set transient training-time dropout policy on the logical API graph.
     // The policy is used by future placements and is not serialized.
     void setTrainingDropoutEnabled(bool enabled);
@@ -285,6 +294,9 @@ class Network {
     uint32_t getNumTrainableLayers() { return allTrainableLayersInNetwork.size(); }
     std::shared_ptr<TrainableLayer> getTrainableLayer(uint32_t i) { return allTrainableLayersInNetwork[i]; }
     std::vector<ParameterReference> getTrainableParameterReferences(bool trainingEnabledOnly = true) const;
+    // Every parameter of the network, those no optimizer trains included (a BatchNormalization's running mean and
+    // variance): what a placement's state is, where getTrainableParameterReferences is what its training updates.
+    std::vector<ParameterReference> getStateParameterReferences() const;
     BoundParameter resolveParameterReference(PlacedNetwork* placedNetwork, const ParameterReference& parameterReference) const;
     std::vector<BoundParameter> resolveParameterReferences(PlacedNetwork* placedNetwork, const std::vector<ParameterReference>& parameterReferences) const;
 
@@ -327,6 +339,7 @@ class Network {
     static const bool DEBUG_STAMP = false;
 
     std::optional<ThorImplementation::ReductionTuningDepth> reductionTuningDepth;
+    bool kernelFusionEnabled = true;
 
     friend class Trainer;
     friend class PlacedNetwork;
@@ -425,6 +438,11 @@ class Network {
                             uint32_t batchSize,
                             ThorImplementation::StampedNetwork &stampedNetwork,
                             const bool inferenceOnly);
+    // Folding at inference (Layer::foldsNextLayerAtInference): the layer an inference-only stamp folds into `layer`, or
+    // nullptr. It is the only reader of `layer`'s one output (another reader, a network output among them, needs the
+    // value the fold no longer computes), and `layer` takes it: a batch normalization behind a Convolution2d.
+    // THOR_BATCHNORM_FOLD=0 gives nullptr for every layer (a reference for tests and benchmarks).
+    [[nodiscard]] std::shared_ptr<Layer> layerFoldedInto(const std::shared_ptr<Layer> &layer) const;
 
     void createBatchDimensions(std::vector<uint64_t> &batchDimensions, std::vector<uint64_t> tensorDimensions, uint32_t batchSize);
 

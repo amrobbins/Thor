@@ -125,3 +125,26 @@ def test_batch_norm_getters_default_to_none_or_float():
         assert eraf == pytest.approx(0.05)
     if eps is not None:
         assert eps == pytest.approx(1e-4)
+
+
+def test_batch_norm_takes_a_pointwise_activation():
+    n = _net()
+    x = _input_tensor(n)
+
+    plain = thor.layers.BatchNormalization(n, x)
+    assert plain.get_activation() is None
+
+    bn = thor.layers.BatchNormalization(n, plain.get_feature_output(), activation=thor.activations.Swish())
+    assert isinstance(bn.get_activation(), thor.activations.Swish)
+    assert bn.get_feature_output() is not None
+
+
+def test_batch_norm_rejects_an_activation_its_kernels_cannot_run():
+    n = _net()
+    x = _input_tensor(n)
+
+    with pytest.raises(ValueError):
+        thor.layers.BatchNormalization(n, x, activation=thor.activations.Softmax())
+
+    with pytest.raises(TypeError):
+        thor.layers.BatchNormalization(n, x, activation="relu")

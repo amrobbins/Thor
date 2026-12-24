@@ -146,6 +146,10 @@ struct CompiledEquation : public CompiledStagePayload {
     [[nodiscard]] bool stageInputTakesStridedSpan(const CompiledExecutionStage& stage,
                                                   size_t input_idx,
                                                   const StridedSpan& span) const override;
+    // Every pointwise expression opts in (StageFusion.cpp).
+    [[nodiscard]] StageFusion stageFusion(const CompiledExecutionStage& stage,
+                                          const std::vector<StageFusionTensor>& inputs,
+                                          const std::vector<StageFusionTensor>& outputs) const override;
     void stampStage(StageStampRequest& request) const override;
 };
 

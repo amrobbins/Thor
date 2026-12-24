@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/ContrastiveLoss.h"
 
@@ -21,7 +22,10 @@ void validateLabelsDType(DataType dtype) {
         case DataType::UINT8:
         case DataType::UINT16:
         case DataType::UINT32:
+        case DataType::FP8_E4M3:
+        case DataType::FP8_E5M2:
         case DataType::FP16:
+        case DataType::BF16:
         case DataType::FP32:
             return;
         default:
@@ -30,7 +34,7 @@ void validateLabelsDType(DataType dtype) {
 }
 
 void validatePredictionsDType(DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error("Unsupported ContrastiveLoss predictions dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
@@ -45,9 +49,7 @@ ThorImplementation::Expression hingeDistance(const ThorImplementation::Expressio
     return (ThorImplementation::Expression(margin) - distances).max(zero);
 }
 
-ThorImplementation::DynamicExpression makeContrastiveLossExpression(DataType lossDataType, float margin) {
-    validatePredictionsDType(lossDataType);
-
+ThorImplementation::DynamicExpression makeContrastiveLossExpression(float margin) {
     ThorImplementation::Expression distances = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
 
@@ -55,7 +57,7 @@ ThorImplementation::DynamicExpression makeContrastiveLossExpression(DataType los
     ThorImplementation::Expression hinge = hingeDistance(distances, margin);
     ThorImplementation::Expression negativeLoss = hinge * hinge;
     ThorImplementation::Expression loss = ThorImplementation::Expression::where(positivePairMask(labels), positiveLoss, negativeLoss)
-                                          .withOutputDType(lossDataType);
+                                          .withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
@@ -71,13 +73,12 @@ void ContrastiveLoss::buildSupportLayersAndAddToNetwork() {
 
     CustomLoss rawContrastiveLoss = CustomLoss::Builder()
                                         .network(*network)
-                                        .lossExpression(makeContrastiveLossExpression(lossDataType, margin))
+                                        .lossExpression(makeContrastiveLossExpression(margin))
                                         .predictions(predictionsTensor)
                                         .labels(labelsTensor)
                                         .predictionsName(kPredictionsName)
                                         .labelsName(kLabelsName)
                                         .lossName(kLossName)
-                                        .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
                                         .reportsRawLoss()
                                         .build();
@@ -107,7 +108,6 @@ void ContrastiveLoss::deserialize(const json& j, Network* network) {
 
     ContrastiveLoss contrastiveLoss;
     contrastiveLoss.lossShape = j.at("loss_shape").get<LossShape>();
-    contrastiveLoss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     contrastiveLoss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     contrastiveLoss.margin = j.at("margin").get<float>();

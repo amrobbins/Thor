@@ -1,4 +1,6 @@
 #include "DeepLearning/Api/Layers/Learning/Convolution1d.h"
+#include "DeepLearning/Api/Layers/Utility/BatchNormalization.h"
+#include "DeepLearning/Api/Layers/Utility/DropOut.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Api/Layers/Utility/RaggedNetworkInput.h"
 #include "DeepLearning/Api/Layers/Utility/RaggedNetworkOutput.h"
@@ -304,6 +306,71 @@ TEST(Convolution1dApi, DefaultsToValidPaddingAndOwnsRankThreeWeights) {
     EXPECT_EQ(arch.at("compute_data_type").get<DataType>(), DataType::FP32);
     EXPECT_EQ(arch.at("activation").at("layer_type").get<string>(), "swish");  // the default; noActivation() for none
     EXPECT_EQ(arch.at("parameters").at("weights").at("shape"), json::array({5, 3, 3}));  // [K, R, C / groups]
+}
+
+// batchNormalization(): the convolution (no bias, no activation), then BatchNormalization with the layer's activation in
+// its kernels, then DropOut; the layer the builder returns has the convolution's id and the last stage's output. A bias
+// or an epilogue with it is refused, and an activation the kernels cannot run (Softmax) is a layer of its own.
+TEST(Convolution1dApi, BatchNormalizationFollowsTheConvolutionAndTakesTheActivation) {
+    Api::Network network("conv1dBatchNorm");
+    Api::NetworkInput input =
+        Api::NetworkInput::Builder().network(network).name("input").dimensions({16, 3}).dataType(DataType::BF16).build();
+    const uint32_t layersBefore = network.getNumLayers();
+    Api::Convolution1d conv = Api::Convolution1d::Builder()
+                                  .network(network)
+                                  .featureInput(input.getFeatureOutput().value())
+                                  .numOutputChannels(5)
+                                  .filterWidth(3)
+                                  .samePadding()
+                                  .activation(Api::Relu::Builder().build())
+                                  .batchNormalization()
+                                  .dropOut(0.25f)
+                                  .build();
+
+    ASSERT_EQ(network.getNumLayers(), layersBefore + 3);
+    const auto inner = std::dynamic_pointer_cast<Api::Convolution1d>(network.getLayer(layersBefore));
+    const auto batchNorm = std::dynamic_pointer_cast<Api::BatchNormalization>(network.getLayer(layersBefore + 1));
+    const auto dropOut = std::dynamic_pointer_cast<Api::DropOut>(network.getLayer(layersBefore + 2));
+    ASSERT_NE(inner, nullptr);
+    ASSERT_NE(batchNorm, nullptr);
+    ASSERT_NE(dropOut, nullptr);
+    const json innerJson = inner->architectureJson();
+    EXPECT_TRUE(innerJson.at("activation").is_null());
+    EXPECT_FALSE(innerJson.at("has_bias").get<bool>());
+    EXPECT_EQ(conv.getId(), inner->getId());
+    EXPECT_EQ(batchNorm->getFeatureInput().value(), inner->getFeatureOutput().value());
+    EXPECT_NE(std::dynamic_pointer_cast<Api::Relu>(batchNorm->getActivation()), nullptr);
+    EXPECT_EQ(dropOut->getFeatureInput().value(), batchNorm->getFeatureOutput().value());
+    EXPECT_EQ(conv.getFeatureOutput().value(), dropOut->getFeatureOutput().value());
+    EXPECT_EQ(conv.getFeatureOutput().value().getDimensions(), (vector<uint64_t>{16, 5}));
+
+    const uint32_t softmaxLayersBefore = network.getNumLayers();
+    Api::Convolution1d softmaxConv = Api::Convolution1d::Builder()
+                                         .network(network)
+                                         .featureInput(input.getFeatureOutput().value())
+                                         .numOutputChannels(5)
+                                         .filterWidth(3)
+                                         .samePadding()
+                                         .activation(Api::Softmax::Builder().build())
+                                         .batchNormalization()
+                                         .build();
+    ASSERT_EQ(network.getNumLayers(), softmaxLayersBefore + 3);
+    const auto softmaxBatchNorm = std::dynamic_pointer_cast<Api::BatchNormalization>(network.getLayer(softmaxLayersBefore + 1));
+    const auto softmax = std::dynamic_pointer_cast<Api::Softmax>(network.getLayer(softmaxLayersBefore + 2));
+    ASSERT_NE(softmaxBatchNorm, nullptr);
+    ASSERT_NE(softmax, nullptr);
+    EXPECT_EQ(softmaxBatchNorm->getActivation(), nullptr);
+    EXPECT_EQ(softmaxConv.getFeatureOutput().value(), softmax->getFeatureOutput().value());
+
+    EXPECT_THROW(Api::Convolution1d::Builder()
+                     .network(network)
+                     .featureInput(input.getFeatureOutput().value())
+                     .numOutputChannels(5)
+                     .filterWidth(3)
+                     .hasBias(true)
+                     .batchNormalization()
+                     .build(),
+                 std::invalid_argument);
 }
 
 TEST(Convolution1dApi, ExplicitTf32ComputeIsUserSelectableAndRequiresFp32Storage) {

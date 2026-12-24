@@ -1,7 +1,5 @@
 #include "Utilities/Expression/RaggedMixConv1dDirect.h"
 
-#include "Utilities/Expression/DirectConvSourceText.h"
-
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
@@ -156,9 +154,6 @@ DirectConvNd::ForwardSpec forwardSpecOf(const RaggedMixConv1dSpec& spec, bool ke
 
 bool raggedMixConv1dForwardOnDirectKernels(const RaggedMixConv1dSpec& spec, bool keep_preactivation) {
     if (raggedMixKernels() == RaggedMixKernels::GEMM) return false;
-    // The kernels store an FP8 output under a scale with its amax (DirectConvFp8Store), which a mixing stage does not
-    // give them yet: such a stage stays on the GEMMs.
-    if (!DirectConvText::isValueDType(spec.output_dtype)) return false;
     try {
         const DirectConvNd::ForwardSpec forward = forwardSpecOf(spec, keep_preactivation);
         DirectConvNd::validate(forward);

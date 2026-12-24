@@ -33,6 +33,8 @@ class PlacedNetwork;
 
 namespace ThorImplementation {
 
+class NetworkKernelFusion;
+
 struct ManagedRowPartitionOffsetsInput {
     RowPartitionDescriptor descriptor;
     std::vector<uint64_t> hostOffsets;
@@ -276,6 +278,8 @@ class StampedNetwork {
         uint64_t rawRootCount = 0;                   // how many raw loss roots the request resolved to
     };
     AppliedTrainingLossRoots &getAppliedTrainingLossRoots() { return appliedTrainingLossRoots; }
+    // What fusing the layers' kernels came to; null where the network was placed without.
+    [[nodiscard]] const NetworkKernelFusion* getKernelFusion() const { return kernelFusion.get(); }
     void setTrainingDropoutEnabled(bool enabled);
     [[nodiscard]] bool isTrainingDropoutEnabled() const;
     [[nodiscard]] uint32_t getNumTrainingDropoutControllableLayers() const;
@@ -427,6 +431,12 @@ class StampedNetwork {
     uint64_t floatingPointOperationsPerExampleForward;
     uint64_t floatingPointOperationsPerExampleBackward;
 
+    // The kernels fused across the layers of this stamp (Network::setKernelFusionEnabled). Null where the network's are
+    // not. Shared by the copies of this stamp handle, as its layers are.
+    std::shared_ptr<NetworkKernelFusion> kernelFusion;
+    // Fuses them. Network::place calls it once every layer has compiled.
+    void fuseKernels(bool inferenceOnly);
+
     // Under THOR_MEMORY_DIAGNOSTICS: each processing stream's shared scratch (Stream::leaseScratch), one line per
     // stream with a buffer and a summary line. Network::place calls it once a stamp is complete.
     void reportStreamScratch(const std::string& context);
@@ -438,6 +448,8 @@ class StampedNetwork {
     // before the API layers compile. Under THOR_MEMORY_DIAGNOSTICS it prints what it pooled and why the rest is
     // private.
     void poolBackwardTensors(const std::string& context);
+    // The layers this stamp names; more may be reached from them.
+    std::vector<ThorImplementation::Layer *> ownedLayers() const;
 
    private:
     AppliedTrainingLossRoots appliedTrainingLossRoots;

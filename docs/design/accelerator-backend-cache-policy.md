@@ -121,11 +121,10 @@ No production cuDNN Frontend backend globally retains a finalized executable gra
 old generic cached-execution-plan wrapper has been deleted; code must express either an
 immutable selection recipe or operation-local executable ownership directly.
 
-LayerNorm completed this migration in C3. Its process-global cache now contains only
-`CudnnFrontendPlanSelection` recipes. Every `StampedLayerNorm` and every legacy
-`LayerNorm` connection prepares a distinct move-only `CudnnLayerNormExecutablePlan`
-and allocates its own workspace. Runtime execution consumes only that local plan;
-clearing the global selection cache after preparation cannot invalidate an operation.
+LayerNorm completed this migration in C3 and has since left cuDNN entirely (patch 2395): its
+forward and backward are Thor's own kernels (`LayerNormForward.h`,
+`PackedLayerNormBackwardKernel.h`), with no process-global state. Each `StampedLayerNorm`
+backward owns its backward plan and workspace.
 
 InstanceNorm completed the same end-to-end migration in C4. Its process-global state
 contains only `CudnnFrontendPlanSelection` recipes. Each legacy `InstanceNorm`
@@ -134,18 +133,8 @@ independent workspaces during layer compilation. Runtime execution consumes only
 connection-local plans and may use another stream on the same GPU without consulting
 the global selection cache.
 
-AdaptiveLayerNorm completed the same migration in C5. Its process-global state contains
-only immutable selection recipes, while each independently executable layer/application
-owns its finalized forward/backward plan and workspace. Runtime cannot consult or
-repopulate the selection cache.
-
-RMSNorm completed the migration in C6. Dense legacy connections own private forward and
-backward executables. `StampedRmsNorm` owns a complete local finite forward-plan family
-for packed row capacities, and `StampedRmsNormBackward` owns its complete local backward
-family plus a local fallback-forward family only when saved forward statistics are not
-linked. Runtime row-capacity changes select only among these already-prepared local
-plans. `warmForward()`/`warmBackward()` now warm immutable selections only; they do not
-create a globally executable graph.
+AdaptiveLayerNorm and RMSNorm are expression layers on the same kernels: each stage owns its
+kernels and its backward's plan, and leases the backward's workspace from the stream it runs on.
 
 Attention/SDPA completed the migration in C7. Its global repository contains only
 `CudnnFrontendPlanSelection` recipes. Attention intentionally uses a stronger placement-time

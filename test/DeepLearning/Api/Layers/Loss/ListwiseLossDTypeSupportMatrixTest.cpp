@@ -27,7 +27,6 @@ optional<Api::Tensor> optionalMaskTensor(optional<Api::DataType> dtype) {
 
 void buildListwiseSoftmaxCrossEntropy(Api::DataType predictionsDType,
                                       Api::DataType labelsDType,
-                                      Api::DataType lossDType,
                                       optional<Api::DataType> maskDType = nullopt) {
     Api::Network network("listwise_softmax_cross_entropy_dtype_support");
     Api::ListwiseSoftmaxCrossEntropyLoss::Builder builder;
@@ -35,18 +34,16 @@ void buildListwiseSoftmaxCrossEntropy(Api::DataType predictionsDType,
         .predictions(valueTensor(predictionsDType))
         .labels(valueTensor(labelsDType))
         .temperature(0.75f)
-        .lossDataType(lossDType)
         .reportsRawLoss();
     optional<Api::Tensor> mask = optionalMaskTensor(maskDType);
     if (mask.has_value())
         builder.mask(mask.value());
     Api::ListwiseSoftmaxCrossEntropyLoss loss = builder.build();
-    EXPECT_EQ(loss.getLoss().getDataType(), lossDType);
+    EXPECT_EQ(loss.getLoss().getDataType(), Api::DataType::FP32);
 }
 
 void buildListNet(Api::DataType predictionsDType,
                   Api::DataType labelsDType,
-                  Api::DataType lossDType,
                   optional<Api::DataType> maskDType = nullopt) {
     Api::Network network("list_net_dtype_support");
     Api::ListNetLoss::Builder builder;
@@ -55,47 +52,40 @@ void buildListNet(Api::DataType predictionsDType,
         .labels(valueTensor(labelsDType))
         .scoreTemperature(0.8f)
         .labelTemperature(0.6f)
-        .lossDataType(lossDType)
         .reportsRawLoss();
     optional<Api::Tensor> mask = optionalMaskTensor(maskDType);
     if (mask.has_value())
         builder.mask(mask.value());
     Api::ListNetLoss loss = builder.build();
-    EXPECT_EQ(loss.getLoss().getDataType(), lossDType);
+    EXPECT_EQ(loss.getLoss().getDataType(), Api::DataType::FP32);
 }
 
 void expectBothListwiseLossesAccept(Api::DataType predictionsDType,
                                     Api::DataType labelsDType,
-                                    Api::DataType lossDType,
-                                    optional<Api::DataType> maskDType = nullopt) {
+                                                      optional<Api::DataType> maskDType = nullopt) {
     SCOPED_TRACE("predictions=" + dtypeName(predictionsDType) + ", labels=" + dtypeName(labelsDType) +
-                 ", loss=" + dtypeName(lossDType) +
                  ", mask=" + (maskDType.has_value() ? dtypeName(maskDType.value()) : string("none")));
-    EXPECT_NO_THROW(buildListwiseSoftmaxCrossEntropy(predictionsDType, labelsDType, lossDType, maskDType));
-    EXPECT_NO_THROW(buildListNet(predictionsDType, labelsDType, lossDType, maskDType));
+    EXPECT_NO_THROW(buildListwiseSoftmaxCrossEntropy(predictionsDType, labelsDType, maskDType));
+    EXPECT_NO_THROW(buildListNet(predictionsDType, labelsDType, maskDType));
 }
 
 void expectBothListwiseLossesReject(Api::DataType predictionsDType,
                                     Api::DataType labelsDType,
-                                    Api::DataType lossDType,
-                                    optional<Api::DataType> maskDType = nullopt) {
+                                                      optional<Api::DataType> maskDType = nullopt) {
     SCOPED_TRACE("predictions=" + dtypeName(predictionsDType) + ", labels=" + dtypeName(labelsDType) +
-                 ", loss=" + dtypeName(lossDType) +
                  ", mask=" + (maskDType.has_value() ? dtypeName(maskDType.value()) : string("none")));
-    EXPECT_THROW(buildListwiseSoftmaxCrossEntropy(predictionsDType, labelsDType, lossDType, maskDType), std::exception);
-    EXPECT_THROW(buildListNet(predictionsDType, labelsDType, lossDType, maskDType), std::exception);
+    EXPECT_THROW(buildListwiseSoftmaxCrossEntropy(predictionsDType, labelsDType, maskDType), std::exception);
+    EXPECT_THROW(buildListNet(predictionsDType, labelsDType, maskDType), std::exception);
 }
 
 }  // namespace
 
-TEST(ListwiseLossDTypeSupportMatrix, AcceptsFp16AndFp32ValueAndLossTensors) {
-    const vector<Api::DataType> supportedValueDTypes = {Api::DataType::FP16, Api::DataType::FP32};
+TEST(ListwiseLossDTypeSupportMatrix, AcceptsEveryFloatingValueTensorAndStoresTheLossInFp32) {
+    const vector<Api::DataType> supportedValueDTypes = {
+        Api::DataType::FP8_E4M3, Api::DataType::FP8_E5M2, Api::DataType::FP16, Api::DataType::BF16, Api::DataType::FP32};
     for (Api::DataType predictionsDType : supportedValueDTypes) {
-        for (Api::DataType labelsDType : supportedValueDTypes) {
-            for (Api::DataType lossDType : supportedValueDTypes) {
-                expectBothListwiseLossesAccept(predictionsDType, labelsDType, lossDType);
-            }
-        }
+        for (Api::DataType labelsDType : supportedValueDTypes)
+            expectBothListwiseLossesAccept(predictionsDType, labelsDType);
     }
 }
 
@@ -103,18 +93,16 @@ TEST(ListwiseLossDTypeSupportMatrix, AcceptsBoolUint8Fp16AndFp32Masks) {
     const vector<Api::DataType> supportedMaskDTypes = {
         Api::DataType::BOOLEAN, Api::DataType::UINT8, Api::DataType::FP16, Api::DataType::FP32};
     for (Api::DataType maskDType : supportedMaskDTypes)
-        expectBothListwiseLossesAccept(Api::DataType::FP32, Api::DataType::FP32, Api::DataType::FP32, maskDType);
+        expectBothListwiseLossesAccept(Api::DataType::FP32, Api::DataType::FP32, maskDType);
 }
 
-TEST(ListwiseLossDTypeSupportMatrix, RejectsUnsupportedPredictionLabelAndLossDTypes) {
+TEST(ListwiseLossDTypeSupportMatrix, RejectsUnsupportedPredictionAndLabelDTypes) {
     const vector<Api::DataType> unsupportedValueDTypes = {
-        Api::DataType::BOOLEAN, Api::DataType::UINT8, Api::DataType::UINT16, Api::DataType::INT32, Api::DataType::FP64,
-        Api::DataType::BF16};
+        Api::DataType::BOOLEAN, Api::DataType::UINT8, Api::DataType::UINT16, Api::DataType::INT32, Api::DataType::FP64};
 
     for (Api::DataType unsupportedDType : unsupportedValueDTypes) {
-        expectBothListwiseLossesReject(unsupportedDType, Api::DataType::FP32, Api::DataType::FP32);
-        expectBothListwiseLossesReject(Api::DataType::FP32, unsupportedDType, Api::DataType::FP32);
-        expectBothListwiseLossesReject(Api::DataType::FP32, Api::DataType::FP32, unsupportedDType);
+        expectBothListwiseLossesReject(unsupportedDType, Api::DataType::FP32);
+        expectBothListwiseLossesReject(Api::DataType::FP32, unsupportedDType);
     }
 }
 
@@ -122,5 +110,5 @@ TEST(ListwiseLossDTypeSupportMatrix, RejectsUnsupportedMaskDTypes) {
     const vector<Api::DataType> unsupportedMaskDTypes = {
         Api::DataType::UINT16, Api::DataType::INT32, Api::DataType::FP64, Api::DataType::BF16};
     for (Api::DataType maskDType : unsupportedMaskDTypes)
-        expectBothListwiseLossesReject(Api::DataType::FP32, Api::DataType::FP32, Api::DataType::FP32, maskDType);
+        expectBothListwiseLossesReject(Api::DataType::FP32, Api::DataType::FP32, maskDType);
 }

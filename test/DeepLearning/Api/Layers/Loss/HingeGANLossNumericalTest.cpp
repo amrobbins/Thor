@@ -175,7 +175,6 @@ DiscriminatorRunResult runRawDiscriminatorLossNetwork(const vector<float>& realS
                                               .network(network)
                                               .realScores(realScoresRivet.getFeatureOutput().value())
                                               .fakeScores(fakeScoresRivet.getFeatureOutput().value())
-                                              .lossDataType(Api::DataType::FP32)
                                               .reportsRawLoss()
                                               .build();
     shared_ptr<Api::MultiInputCustomLoss> rawCustomLoss = findRawMultiInputCustomLoss(network);
@@ -246,7 +245,6 @@ GeneratorRunResult runRawGeneratorLossNetwork(const vector<float>& fakeScores) {
     Api::HingeGANGeneratorLoss loss = Api::HingeGANGeneratorLoss::Builder()
                                           .network(network)
                                           .fakeScores(fakeScoresRivet.getFeatureOutput().value())
-                                          .lossDataType(Api::DataType::FP32)
                                           .reportsRawLoss()
                                           .build();
     shared_ptr<Api::MultiInputCustomLoss> rawCustomLoss = findRawMultiInputCustomLoss(network);

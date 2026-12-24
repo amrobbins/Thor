@@ -71,7 +71,7 @@ TEST(Activations, EluBuilds) {
     ASSERT_EQ(cloneOutput.value().getDataType(), dataType);
     ASSERT_EQ(cloneOutput.value().getDimensions(), dimensions);
 
-    ASSERT_NE(elu->getId(), clone->getId());
+    ASSERT_EQ(elu->getId(), clone->getId());
     ASSERT_GT(elu->getId(), 1u);
 }
 

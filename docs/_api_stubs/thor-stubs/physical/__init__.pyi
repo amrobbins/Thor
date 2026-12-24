@@ -1020,7 +1020,7 @@ class Expression:
     def matmul(a: Expression, b: Expression, transpose_a: bool = False, transpose_b: bool = False, output_dtype: object | None = None, compute_dtype: object | None = None) -> Expression: ...
 
     @staticmethod
-    def einsum(equation: str, *operands: Expression, compute_dtype: object | None = None, output_dtype: object | None = None) -> Expression:
+    def einsum(equation: str, *operands, compute_dtype: object | None = None, output_dtype: object | None = None) -> Expression:
         """
         Einsum over the operand expressions, as thor.einsum's layer computes it, but on the operands' own axes (no
         implicit batch axis). It runs as a stage of its own, the einsum plan the Einsum layer runs, so nothing fuses across
@@ -1761,6 +1761,14 @@ class Outputs:
     def from_json(payload: str, allow_unsafe_loaded_cuda_kernel_source: bool = False, trusted_cuda_kernel_public_key: str = '', trusted_cuda_kernel_source_decryption_key: str = '') -> Outputs: ...
 
     def output_names(self) -> list[str]: ...
+
+    def without_kernel_fusion(self) -> Outputs:
+        """
+        Return the same outputs, opted out of kernel fusion: the kernels Thor emits for them, and for their gradients, are never
+        made one with another layer's when a network is placed. The operations of these outputs are still fused with each other.
+        Every expression has opted in unless it says this. Saved with the layer. Network.set_kernel_fusion_enabled turns fusion off
+        for a whole network.
+        """
 
     @staticmethod
     def conditional(predicate: Expression, then_outputs: Outputs, else_outputs: Outputs) -> Outputs:

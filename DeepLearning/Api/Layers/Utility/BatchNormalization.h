@@ -1,8 +1,11 @@
 #pragma once
 #include "DeepLearning/Implementation/ThorError.h"
 
+#include <memory>
 #include <optional>
+#include <stdexcept>
 #include "DeepLearning/Api/Initializers/UniformRandom.h"
+#include "DeepLearning/Api/Layers/Activations/Activation.h"
 #include "DeepLearning/Api/Layers/Learning/TrainableLayer.h"
 #include "DeepLearning/Api/Layers/Utility/TypeConverter.h"
 #include "DeepLearning/Api/Network/Network.h"
@@ -17,6 +20,15 @@ namespace Thor {
  * training batches use the stored running statistics. Partial training batches
  * still propagate gradients to earlier layers, but do not update this layer's
  * scale, bias, running mean, or running variance.
+ *
+ * An activation (Builder::activation) runs in the normalization's kernels: the layer's output is activation(BN(x)), with
+ * neither the normalized value nor the activation's input stored or read again (the backward recomputes them from x). It
+ * must be pointwise (takesActivation: ReLU, ReLU6, GELU, Swish, Tanh and the like; not Softmax or a gated linear unit).
+ * Convolution1d/2d/3d's batchNormalization() hands the convolution's activation to the normalization this way.
+ *
+ * Placed for inference only behind a Convolution2d whose output it alone reads, the layer is folded into the
+ * convolution (Convolution2d::foldsNextLayerAtInference): the convolution's kernels give this layer's output, and this
+ * layer launches nothing. Its parameters are what they were: saved, loaded and returned as trained.
  */
 class BatchNormalization : public TrainableLayer {
    public:
@@ -27,8 +39,19 @@ class BatchNormalization : public TrainableLayer {
 
     std::shared_ptr<Layer> clone() const override { return std::make_shared<BatchNormalization>(*this); }
 
+    // The batches the running statistics average: the next training batch's weight in them is 1 / (that + 1) until the
+    // configured factor is larger, so a placement that took the statistics without it would overwrite them with its
+    // first batch's.
+    void copyPlacedState(ThorImplementation::Layer &destination, const ThorImplementation::Layer &source) const override;
+    void loadPlacedState(ThorImplementation::Layer &destination, const nlohmann::json &savedLayer) const override;
+
     virtual std::optional<double> getExponentialRunningAverageFactor() { return exponentialRunningAverageFactor; }
     virtual std::optional<double> getEpsilon() { return epsilon; }
+    // The activation the layer applies after the normalization, or nullptr.
+    std::shared_ptr<Activation> getActivation() const { return activation; }
+
+    // Whether the normalization's kernels can run `activation` as their epilogue (nullptr: none, which they always can).
+    static bool takesActivation(const std::shared_ptr<Activation> &activation);
 
     std::string getLayerType() const override { return "BatchNormalization"; }
 
@@ -61,15 +84,29 @@ class BatchNormalization : public TrainableLayer {
                                                                      epsilon,
                                                                      DataType::FP32,
                                                                      physicalParameters,
-                                                                     getId());
+                                                                     getId(),
+                                                                     activationExpression());
+
+        // An inference-only stamp behind a convolution that takes this layer (Layer::foldsNextLayerAtInference): the
+        // convolution's stamp reads a filter and a bias with this normalization folded in and runs its activation, and
+        // this layer hands its parameters over and its input on.
+        if (inferenceOnly && stampFoldPartner_ != nullptr)
+            foldInto(drivingLayer, physicalBatchNormalization);
 
         return physicalBatchNormalization;
     }
 
    private:
+    // The activation as the implementation layer takes it: an expression of z (kDirectConv1dEpilogueInput).
+    std::optional<ThorImplementation::Expression> activationExpression() const;
+    // Folds `stamped` into the fold `convolution`, the layer stamped in front of it, holds.
+    static void foldInto(const std::shared_ptr<ThorImplementation::Layer> &convolution,
+                         const std::shared_ptr<ThorImplementation::BatchNormalization> &stamped);
+
     double exponentialRunningAverageFactor;
     double epsilon;
     uint64_t numItemsObserved = 0;
+    std::shared_ptr<Activation> activation;
 };
 
 class BatchNormalization::Builder {
@@ -88,6 +125,13 @@ class BatchNormalization::Builder {
         batchNormalization.epsilon = 0.0001;
         if (_epsilon.has_value())
             batchNormalization.epsilon = _epsilon.value();
+        if (_activation != nullptr) {
+            if (!BatchNormalization::takesActivation(_activation))
+                throw std::invalid_argument("BatchNormalization cannot take the " + _activation->getLayerType() +
+                                            " activation: its kernels run a pointwise activation only. Add it as its own layer "
+                                            "after the normalization.");
+            batchNormalization.activation = _activation;
+        }
 
         // BatchNorm owns trainable scale/bias plus persistent non-trainable running statistics. Register all four as API
         // parameters so initialization and save/load use the same ParameterSpecification machinery as other trainable layers.
@@ -169,6 +213,14 @@ class BatchNormalization::Builder {
         return *this;
     }
 
+    // Applied in the normalization's kernels: the layer's output is activation(BN(x)). Pointwise only (takesActivation).
+    virtual BatchNormalization::Builder &activation(std::shared_ptr<Activation> _activation) {
+        THOR_THROW_IF_FALSE(this->_activation == nullptr);
+        THOR_THROW_IF_FALSE(_activation != nullptr);
+        this->_activation = std::move(_activation);
+        return *this;
+    }
+
     virtual BatchNormalization::Builder &optimizer(std::shared_ptr<Optimizer> _layerOptimizer) {
         THOR_THROW_IF_FALSE(this->_layerOptimizer == nullptr);
         this->_layerOptimizer = _layerOptimizer;
@@ -181,6 +233,7 @@ class BatchNormalization::Builder {
     std::optional<double> _exponentialRunningAverageFactor;
     std::optional<double> _epsilon;
     std::shared_ptr<Optimizer> _layerOptimizer;
+    std::shared_ptr<Activation> _activation;
 };
 
 }  // namespace Thor

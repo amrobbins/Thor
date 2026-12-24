@@ -1,7 +1,9 @@
 #include "DeepLearning/Api/Layers/Utility/AdaptiveLayerNorm.h"
+#include "DeepLearning/Api/Layers/Utility/DenseLayerNormExpression.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitivePlacement.h"
 
+#include "DeepLearning/Implementation/Layers/CustomLayer.h"
 #include "DeepLearning/Implementation/Layers/RaggedCustomLayer.h"
 #include "Utilities/Expression/DynamicExpression.h"
 #include "Utilities/Expression/RaggedExpression.h"
@@ -15,9 +17,6 @@ using namespace std;
 using json = nlohmann::json;
 
 namespace Thor {
-namespace {
-
-} // namespace
 
 bool AdaptiveLayerNorm::isAdaptiveLayerNormInputDataType(DataType dataType) {
     switch (dataType) {
@@ -27,14 +26,6 @@ bool AdaptiveLayerNorm::isAdaptiveLayerNormInputDataType(DataType dataType) {
             return true;
         default:
             return false;
-    }
-}
-
-void AdaptiveLayerNorm::validateCudnnFrontendContract(uint64_t normalizedFeatureCount, DataType inputDataType) {
-    if (inputDataType == DataType::FP32 && normalizedFeatureCount % 32 != 0) {
-        throw invalid_argument(
-            "AdaptiveLayerNorm cuDNN Frontend primary engines require fp32 normalized feature count to be a multiple of 32; got " +
-            to_string(normalizedFeatureCount) + ".");
     }
 }
 
@@ -144,12 +135,12 @@ void AdaptiveLayerNorm::Builder::verifyConfig() const {
     if (!_featureInput.has_value() || !_scaleInput.has_value() || !_biasInput.has_value()) {
         throw invalid_argument("AdaptiveLayerNorm::Builder requires featureInput(), scaleInput(), and biasInput().");
     }
-    const uint64_t normalizedFeatureCount = checkedFeatureCount(_normalizedShape, "normalizedShape");
+    (void)checkedFeatureCount(_normalizedShape, "normalizedShape");
     if (!_epsilon.has_value() || !(_epsilon.value() > 0.0)) {
         throw invalid_argument("AdaptiveLayerNorm epsilon must be > 0.");
     }
     if (_scaleBiasDataType.value() != DataType::FP32) {
-        throw invalid_argument("AdaptiveLayerNorm currently requires fp32 scale/bias tensors for cuDNN Frontend AdaptiveLayerNorm.");
+        throw invalid_argument("AdaptiveLayerNorm requires fp32 scale/bias tensors (Thor's norm kernels).");
     }
 
     const Tensor& featureInput = _featureInput.value();
@@ -173,8 +164,6 @@ void AdaptiveLayerNorm::Builder::verifyConfig() const {
             throw invalid_argument(
                 "AdaptiveLayerNorm(RaggedTensor) normalizedShape must equal the single trailing channel dimension.");
         }
-    } else {
-        AdaptiveLayerNorm::validateCudnnFrontendContract(normalizedFeatureCount, featureInput.getDataType());
     }
     if (scaleInput.getDimensions() != _normalizedShape || biasInput.getDimensions() != _normalizedShape) {
         throw invalid_argument("AdaptiveLayerNorm scale_input and bias_input dimensions must match normalizedShape.");
@@ -309,8 +298,16 @@ shared_ptr<ThorImplementation::Layer> AdaptiveLayerNorm::stamp(ThorImplementatio
         physicalLayer->setLayerName(getLayerType());
         return physicalLayer;
     }
-    return make_shared<ThorImplementation::AdaptiveLayerNorm>(
-        placement, inferenceOnly, normalizedShape, epsilon, scaleBiasDataType, static_cast<int64_t>(getId()));
+    auto dense = make_shared<ThorImplementation::CustomLayer>(
+        denseLayerNormExpression("scale_input", "bias_input", checkedFeatureCount(normalizedShape, "normalizedShape"), epsilon),
+        vector<string>{"feature_input", "scale_input", "bias_input"},
+        vector<string>{"feature_output"},
+        placement,
+        vector<shared_ptr<ThorImplementation::PhysicalParameter>>{},
+        inferenceOnly,
+        getId());
+    dense->setLayerName(getLayerType());
+    return dense;
 }
 
 json AdaptiveLayerNorm::architectureJson() const {

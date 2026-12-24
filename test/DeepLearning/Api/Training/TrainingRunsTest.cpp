@@ -997,14 +997,12 @@ std::shared_ptr<Network> makeLossWeightedDemandNetwork(const std::string& name, 
                         .network(*network)
                         .predictions(daily.getFeatureOutput().value())
                         .labels(observedDaily.getFeatureOutput().value())
-                        .lossDataType(DataType::FP32)
                         .lossWeight(dailyLossWeight)
                         .build();
     MSE aggregateLoss = MSE::Builder()
                             .network(*network)
                             .predictions(aggregate.getFeatureOutput().value())
                             .labels(observedAggregate.getFeatureOutput().value())
-                            .lossDataType(DataType::FP32)
                             .lossWeight(1.5f)
                             .build();
     QuantileLoss p90Loss = QuantileLoss::Builder()
@@ -1012,7 +1010,6 @@ std::shared_ptr<Network> makeLossWeightedDemandNetwork(const std::string& name, 
                                .predictions(p90.getFeatureOutput().value())
                                .labels(observedDaily.getFeatureOutput().value())
                                .quantile(0.9f)
-                               .lossDataType(DataType::FP32)
                                .lossWeight(0.5f)
                                .build();
 
@@ -1252,14 +1249,12 @@ std::shared_ptr<Network> makeAmbiguousDailyLossNetwork(const std::string& name) 
         .network(*network)
         .predictions(daily.getFeatureOutput().value())
         .labels(observedDaily.getFeatureOutput().value())
-        .lossDataType(DataType::FP32)
         .lossWeight(2.0f)
         .build();
     MAE::Builder()
         .network(*network)
         .predictions(daily.getFeatureOutput().value())
         .labels(observedDaily.getFeatureOutput().value())
-        .lossDataType(DataType::FP32)
         .lossWeight(3.0f)
         .build();
 
@@ -1360,7 +1355,6 @@ std::shared_ptr<Network> makePhaseHistoryNetwork(const std::string& networkName,
                    .network(*network)
                    .predictions(prediction.getFeatureOutput().value())
                    .labels(labels.getFeatureOutput().value())
-                   .lossDataType(DataType::FP32)
                    .build();
     NetworkOutput::Builder()
         .network(*network)
@@ -1403,7 +1397,6 @@ std::shared_ptr<Trainer> makePhaseTrainerForValidation(const std::string& name,
                    .network(*phaseNetwork)
                    .predictions(prediction.getFeatureOutput().value())
                    .labels(labels.getFeatureOutput().value())
-                   .lossDataType(DataType::FP32)
                    .build();
 
     NetworkOutput::Builder().network(*phaseNetwork).name("prediction").inputTensor(prediction.getFeatureOutput().value()).build();
@@ -1500,7 +1493,6 @@ TEST(TrainingRuns, InternalNetworkOutputsAreNotPredictionSourcesForReportableLos
                    .network(*network)
                    .predictions(prediction.getFeatureOutput().value())
                    .labels(labels.getFeatureOutput().value())
-                   .lossDataType(DataType::FP32)
                    .build();
 
     NetworkOutput::Builder()
@@ -1551,7 +1543,6 @@ TEST(TrainingRuns, CrossEntropyProbabilitiesOutputIsTheEnsembleCut) {
                                                          .predictions(logits.getFeatureOutput().value())
                                                          .labels(labels.getFeatureOutput().value())
                                                          .numClasses(3)
-                                                         .lossDataType(DataType::FP32)
                                                          .build();
                 probabilities = loss.getPredictions();
                 lossTensor = loss.getLoss();
@@ -1560,7 +1551,6 @@ TEST(TrainingRuns, CrossEntropyProbabilitiesOutputIsTheEnsembleCut) {
                                                    .network(*network)
                                                    .predictions(logits.getFeatureOutput().value())
                                                    .labels(labels.getFeatureOutput().value())
-                                                   .lossDataType(DataType::FP32)
                                                    .build();
                 probabilities = loss.getPredictions();
                 lossTensor = loss.getLoss();
@@ -1876,7 +1866,6 @@ TEST(TrainingRuns, ValidatesEachNetworkOnceAndReusesStartupSnapshotDuringFit) {
                    .network(*network)
                    .predictions(prediction->getFeatureOutput().value())
                    .labels(actual.getFeatureOutput().value())
-                   .lossDataType(DataType::FP32)
                    .build();
     Mean labelMean = Mean::Builder().network(*network).values(actual.getFeatureOutput().value()).build();
     NetworkOutput::Builder()

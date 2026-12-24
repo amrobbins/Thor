@@ -326,7 +326,6 @@ std::shared_ptr<Network> makeInputLossNetwork(bool requiresFullBatch = false) {
                    .predictions(combinedPrediction.getOutput("combined"))
                    .labels(labels.getFeatureOutput().value())
                    .reportsBatchLoss()
-                   .lossDataType(DataType::FP32)
                    .build();
     NetworkOutput::Builder().network(*network).name("loss").inputTensor(loss.getLoss()).dataType(DataType::FP32).build();
     return network;
@@ -506,7 +505,6 @@ TrainableOracleNetwork makeTrainableOracleNetwork() {
                          .predictions(fullyConnected.getFeatureOutput().value())
                          .labels(labels.getFeatureOutput().value())
                          .reportsBatchLoss()
-                         .lossDataType(DataType::FP32)
                          .build();
     NetworkOutput::Builder().network(*network).name("loss").inputTensor(loss.getLoss()).dataType(DataType::FP32).build();
     return {network, fullyConnected.getId()};

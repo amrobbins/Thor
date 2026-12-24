@@ -90,11 +90,11 @@ TEST(LayerNormBackwardCompile, PackedExtentContractDoesNotForceDeviceOffsets) {
     EXPECT_THROW((void)EquationCompiler::compileLayerNormBackward(expr), std::runtime_error);
 }
 
-TEST(LayerNormBackwardCompile, InvalidCuDnnParameterDTypeRejectedDuringCompilation) {
+TEST(LayerNormBackwardCompile, InvalidParameterDTypeRejectedDuringCompilation) {
     PhysicalExpression expr = makeBackwardExpr();
     expr.nodes[1].input_tensor_dtype = DataType::FP16;
     expr.nodes.back().output_dtype = DataType::FP32;
-    // Descriptor validation reports invalid caller configuration as invalid_argument.
+    // The kernels' contract (FP32 scale and bias) reports invalid caller configuration as invalid_argument.
     EXPECT_THROW((void)EquationCompiler::compileLayerNormBackward(expr), std::invalid_argument);
 }
 

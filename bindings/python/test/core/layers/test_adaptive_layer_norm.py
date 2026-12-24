@@ -281,14 +281,14 @@ def test_adaptive_layer_norm_rejects_bad_epsilon():
 
 
 
-def test_adaptive_layer_norm_rejects_fp32_normalized_feature_count_that_cudnn_primary_engines_do_not_support():
+def test_adaptive_layer_norm_accepts_any_fp32_normalized_feature_count():
+    # Thor's kernels take any width (cuDNN's fp32 engines needed a multiple of 32 features).
     n = _net()
     x = _input_tensor(n, "x", [3, 16], thor.DataType.fp32)
     scale = _input_tensor(n, "scale", [16], thor.DataType.fp32)
     bias = _input_tensor(n, "bias", [16], thor.DataType.fp32)
 
-    with pytest.raises((RuntimeError, ValueError), match="multiple of 32"):
-        thor.layers.AdaptiveLayerNorm(n, x, scale, bias)
+    thor.layers.AdaptiveLayerNorm(n, x, scale, bias)
 
 
 def test_adaptive_layer_norm_rejects_unsupported_dtypes_and_shapes():
@@ -360,9 +360,7 @@ def test_adaptive_layer_norm_rejects_wrong_types_and_arity():
     (thor.DataType.fp32, 2.5e-5, 2.5e-5),
 ])
 def test_adaptive_layer_norm_forward_matches_numpy_default_last_dim(dtype, atol, rtol):
-    # cuDNN's primary AdaptiveLayerNorm engines vectorize the normalized
-    # dimension; use hidden=32 to satisfy the fp32 primary-engine
-    # load-vector contract while keeping a small nontrivial leading dimension.
+    # hidden=32 with a small nontrivial leading dimension.
     values = (
         np.arange(2 * 4 * 32, dtype=np.float32).reshape(2, 4, 32) % 23 - 11.0
     ) / 5.0

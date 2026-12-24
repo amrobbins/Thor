@@ -951,7 +951,7 @@ std::unique_ptr<BuiltMatmul> StampedEquation::buildMatmul(const std::shared_ptr<
                        dataTypes.B,
                        dataTypes.C,
                        dataTypes.D,
-                       dataTypes.compute,
+                       CublasMatrixMultiply::resolvedComputeDataType(dataTypes),  // TF32 where an FP32 GEMM runs it
                        device_num,
                        compiled_matmul->fp8BlockScaled());
 

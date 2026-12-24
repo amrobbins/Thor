@@ -62,7 +62,7 @@ class CublasMatrixMultiply {
         DataType D;
         DataType compute;
         // How FP8 A and B are scaled (CublasFp8Scaling): part of what selects a kernel, as the dtypes are.
-        CublasFp8Scaling fp8Scaling = CublasFp8Scaling::Tensorwide;
+        CublasFp8Scaling fp8Scaling = CublasFp8Scaling::Unscaled;
 
         MatmulDataTypes(DataType A, DataType B, DataType C, DataType D)
             : A(A), B(B), C(C), D(D), compute(defaultComputeDataType(A, B, C, D)) {}
@@ -90,6 +90,17 @@ class CublasMatrixMultiply {
 
         // bool operator==(const MatmulDataTypes &other) const = default;
     };
+
+    // GEMMs on FP32 (A, B, C and D FP32) with FP32 compute run on TF32 tensor cores (CUBLAS_COMPUTE_32F_FAST_TF32),
+    // unless strict FP32 is set: one global switch, off by default (an A/B test against TF32 is what it is for). It is
+    // read when a GEMM is selected, planned or materialized, that is when a network is stamped: a stamped GEMM keeps the
+    // mode it was stamped with. A TF32 compute dtype is TF32 either way. GEMMs on other dtypes, and Thor's own kernels
+    // (its convolutions compute in FP32), are not affected.
+    static void setStrictFp32(bool strict);
+    [[nodiscard]] static bool strictFp32();
+    // The compute a GEMM of these dtypes runs with: TF32 for an all-FP32 GEMM with FP32 compute unless strictFp32(),
+    // the dtypes' own compute otherwise.
+    [[nodiscard]] static DataType resolvedComputeDataType(const MatmulDataTypes &dataTypes);
 
     using Fp8MatmulScales = CublasFp8MatmulScales;
 
@@ -687,7 +698,6 @@ class CublasMatrixMultiply {
     bool isSupportedSameDataTypeMatmul(DataType ABCDDataType);
     bool isFp8DataType(DataType dataType);
     bool isFp8Matmul(MatmulDataTypes dataTypes);
-    bool isFp8InputsWithFp32Output(MatmulDataTypes dataTypes);
     bool hasRequiredExplicitFp8Scales(MatmulDataTypes dataTypes, Fp8MatmulScales fp8Scales);
     std::string unsupportedFp8ScaleConfigurationMessage(MatmulDataTypes dataTypes, Fp8MatmulScales fp8Scales, const std::string &context);
     void validateFp8MatmulScaleConfigurationOrThrow(MatmulDataTypes dataTypes, Fp8MatmulScales fp8Scales, const std::string &context);

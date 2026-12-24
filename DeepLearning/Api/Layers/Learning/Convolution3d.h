@@ -151,7 +151,7 @@ class Convolution3d : public TrainableLayer {
     bool mustConnectAllInputsToDriveOutput() const override { return !epilogueInputBindings.empty(); }
 
    protected:
-    virtual bool isMultiLayer() const { return false; }
+    virtual bool isMultiLayer() const { return useBatchNormalization || dropProportion > 0.0f; }
     virtual void buildSupportLayersAndAddToNetwork(Network* network);
 
     std::shared_ptr<ThorImplementation::Layer> stamp(ThorImplementation::TensorPlacement placement,
@@ -185,6 +185,11 @@ class Convolution3d : public TrainableLayer {
     std::shared_ptr<Activation> activation;
     std::shared_ptr<Optimizer> weightsOptimizer;
     std::shared_ptr<Optimizer> biasesOptimizer;
+
+    float dropProportion = 0.0f;
+    bool useBatchNormalization = false;
+    std::optional<double> batchNormExponentialRunningAverageFactor;
+    std::optional<double> batchNormEpsilon;
 
     const std::optional<ThorImplementation::Expression> epilogue;
     std::vector<std::pair<std::string, Tensor>> epilogueInputBindings;
@@ -251,6 +256,17 @@ class Convolution3d::Builder {
             _activation = Swish::Builder().build();
         Activation::requireLearningLayerFusion(_activation, "Convolution3d");
 
+        if (_useBatchNormalization.value_or(false)) {
+            // The normalization subtracts each channel's mean, so a bias in front of it changes nothing: its shift (beta)
+            // is the bias. And it sits between the sums and the activation, where an epilogue would have to run.
+            if (_hasBias.value())
+                throw std::invalid_argument(
+                    "Convolution3d with batchNormalization() has no bias: the normalization removes it, and its shift is the bias.");
+            if (_epilogue.has_value() || !_epilogueInputBindings.empty())
+                throw std::invalid_argument(
+                    "Convolution3d with batchNormalization() takes no epilogue: the normalization runs between the convolution and "
+                    "its activation. Apply the epilogue in a layer after it.");
+        }
         if (!_epilogueInputBindings.empty() && _featureInputs.size() != 1) {
             throw std::invalid_argument("Convolution3d epilogue auxiliary inputs currently require exactly one feature input.");
         }
@@ -336,6 +352,10 @@ class Convolution3d::Builder {
             convolution3d.activation = _activation;
         convolution3d.weightsOptimizer = _weightsOptimizer;
         convolution3d.biasesOptimizer = _biasesOptimizer;
+        convolution3d.dropProportion = _dropProportion.value_or(0.0f);
+        convolution3d.useBatchNormalization = _useBatchNormalization.value_or(false);
+        convolution3d.batchNormExponentialRunningAverageFactor = _batchNormExponentialRunningAverageFactor;
+        convolution3d.batchNormEpsilon = _batchNormEpsilon;
 
         const DataType convolutionDataType = convolution3d.featureInputs.front().getDataType();
         if (convolution3d.computeDataType == DataType::TF32 && convolutionDataType != DataType::FP32)
@@ -579,6 +599,27 @@ class Convolution3d::Builder {
         return *this;
     }
 
+    // Convolution, then BatchNormalization, then the layer's activation (conv -> BN -> activation, as Convolution2d's). The
+    // convolution has no bias (the normalization's shift is the bias) and no epilogue. exponentialRunningAverageFactor
+    // and epsilon take good defaults when not specified.
+    // The activation runs in the normalization's kernels (BatchNormalization::activation) where they can run it, which is any
+    // pointwise one; another (Softmax) is a layer of its own after the normalization.
+    virtual Convolution3d::Builder& batchNormalization(std::optional<double> exponentialRunningAverageFactor = std::nullopt,
+                                                       std::optional<double> epsilon = std::nullopt) {
+        THOR_THROW_IF_FALSE(!_useBatchNormalization.has_value());
+        _useBatchNormalization = true;
+        _batchNormExponentialRunningAverageFactor = exponentialRunningAverageFactor;
+        _batchNormEpsilon = epsilon;
+        return *this;
+    }
+
+    // Adds a DropOut layer after this layer's output: after the activation (and the BatchNormalization before it).
+    virtual Convolution3d::Builder& dropOut(float dropProportion) {
+        THOR_THROW_IF_FALSE(!_dropProportion.has_value());
+        _dropProportion = dropProportion;
+        return *this;
+    }
+
     static uint32_t computeOutputDimension(uint32_t inputSize,
                                            int32_t stride,
                                            uint32_t filterSize,
@@ -647,6 +688,10 @@ class Convolution3d::Builder {
     bool _activationExplicitlyRemoved;
     std::shared_ptr<Optimizer> _weightsOptimizer;
     std::shared_ptr<Optimizer> _biasesOptimizer;
+    std::optional<float> _dropProportion;
+    std::optional<bool> _useBatchNormalization;
+    std::optional<double> _batchNormExponentialRunningAverageFactor;
+    std::optional<double> _batchNormEpsilon;
     std::optional<ThorImplementation::Expression> _epilogue;
     std::vector<std::pair<std::string, Tensor>> _epilogueInputBindings;
 

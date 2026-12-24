@@ -61,7 +61,6 @@ struct CompiledAttentionConfig {
 };
 
 struct CompiledAttention : public CompiledStagePayload, public CompiledAttentionConfig {
-    bool use_fp8_forward_scaling = false;
     DataType output_dtype = DataType::FP16;
     std::string debug_name = "thor_expr_attention";
 
@@ -208,14 +207,6 @@ class StampedAttention final : public StampedStage {
                      const std::optional<Tensor>& page_table_v,
                      const std::optional<Tensor>& dropout_seed,
                      const std::optional<Tensor>& dropout_offset,
-                     const std::optional<Tensor>& descale_q,
-                     const std::optional<Tensor>& descale_k,
-                     const std::optional<Tensor>& descale_v,
-                     const std::optional<Tensor>& descale_s,
-                     const std::optional<Tensor>& scale_s,
-                     const std::optional<Tensor>& scale_o,
-                     const std::optional<Tensor>& amax_s,
-                     const std::optional<Tensor>& amax_o,
                      const Tensor& output,
                      const Stream& stream,
                      std::shared_ptr<AttentionForwardState> forward_state = nullptr);
@@ -236,17 +227,9 @@ class StampedAttention final : public StampedStage {
         detail::addStageTensor(r, "page_table_v", page_table_v);
         detail::addStageTensor(r, "dropout_seed", dropout_seed);
         detail::addStageTensor(r, "dropout_offset", dropout_offset);
-        detail::addStageTensor(r, "descale_q", descale_q);
-        detail::addStageTensor(r, "descale_k", descale_k);
-        detail::addStageTensor(r, "descale_v", descale_v);
-        detail::addStageTensor(r, "descale_s", descale_s);
-        detail::addStageTensor(r, "scale_s", scale_s);
-        detail::addStageTensor(r, "scale_o", scale_o);
         detail::addStageTensor(diagnostic.writes, "output", output);
         if (forward_state != nullptr && forward_state->retain_for_backward)
             detail::addStageTensor(diagnostic.writes, "stats", forward_state->stats);
-        detail::addStageTensor(diagnostic.writes, "amax_s", amax_s);
-        detail::addStageTensor(diagnostic.writes, "amax_o", amax_o);
         return diagnostic;
     }
 
@@ -265,14 +248,6 @@ class StampedAttention final : public StampedStage {
     const std::optional<Tensor> page_table_v;
     const std::optional<Tensor> dropout_seed;
     const std::optional<Tensor> dropout_offset;
-    const std::optional<Tensor> descale_q;
-    const std::optional<Tensor> descale_k;
-    const std::optional<Tensor> descale_v;
-    const std::optional<Tensor> descale_s;
-    const std::optional<Tensor> scale_s;
-    const std::optional<Tensor> scale_o;
-    const std::optional<Tensor> amax_s;
-    const std::optional<Tensor> amax_o;
     Tensor output;
     Stream stream;
     std::shared_ptr<AttentionForwardState> forward_state;

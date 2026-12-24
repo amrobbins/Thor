@@ -538,6 +538,9 @@ struct GemmCase {
     // search preferences (host pointer mode set, MAX_WAVES_COUNT 0) beside the probe's.
     bool scalePointersAfterHeuristic = false;
     bool thorSearchPreferences = false;
+    // An unscaled FP8 case run with no scale pointers at all (cuBLASLt's defaults), as Thor's unscaled FP8 GEMMs run
+    // since patch 2377. The other unscaled FP8 cases pass A's and B's (and an FP8 D's) scale pointers, each at 1.
+    bool noScalePointers = false;
     std::string label;
 };
 
@@ -558,15 +561,17 @@ std::string gemmCaseName(const GemmCase& c) {
     return name.str();
 }
 
-// Whether Thor admits the case today, from Thor's own table and FP8 rules. FP8 runs in any layout and with padded
-// leading dimensions; Thor refuses an odd K and an odd cuBLASLt M (Thor's N), for which cuBLASLt has no algorithm. Thor
-// runs FP8 epilogues into a BF16 or FP16 D with C the same type, not into an FP8 or FP32 D.
+// Whether Thor admits the case today, from Thor's own table and FP8 rules. FP8 without scales runs in any layout and with
+// padded leading dimensions; Thor refuses an odd K and an odd cuBLASLt M (Thor's N), for which cuBLASLt has no
+// algorithm. Thor runs FP8 epilogues into a BF16 or FP16 D with C the same type, not into an FP8 or FP32 D. FP8 into an
+// FP32 D without scales runs at cuBLASLt's default scales (the no-scale-pointers cases). The cases under a scale mode
+// read "guarded": this verdict does not model the block-scaled path's own shape rule (cublasLtFp8GemmShapeProblem),
+// through which Thor runs the 32-element UE8M0 ones.
 std::string thorGemmVerdict(const GemmCase& c) {
     const bool tableAdmits =
         isSupportedCublasLtOperationType(c.compute, CUDA_R_32F, toCuda(c.a), toCuda(c.b), toCuda(c.c), toCuda(c.d));
     if (!tableAdmits)
         return "guarded";
-    // Thor's FP8 GEMMs are tensorwide today.
     if (c.scaleMode.has_value())
         return "guarded";
     const bool fp8 = isFp8(c.a) || isFp8(c.b) || isFp8(c.d);
@@ -852,11 +857,11 @@ class CublasLtProbe {
                 setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, pointerA, "A_SCALE");
                 setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, pointerB, "B_SCALE");
             }
-        } else if (isFp8(c.a) || isFp8(c.b)) {
+        } else if ((isFp8(c.a) || isFp8(c.b)) && !c.noScalePointers) {
             setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, scale, "A_SCALE");
             setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, scale, "B_SCALE");
         }
-        if (isFp8(c.d))
+        if (isFp8(c.d) && !c.noScalePointers)
             setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, scale, "D_SCALE");
         if (c.epilogue.has_value()) {
             setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_EPILOGUE, epilogue, "EPILOGUE");
@@ -1108,6 +1113,22 @@ void runCublasLtSection(const DeviceData& data, Report& report) {
     for (const auto& [a, b] : fp8Inputs)
         for (const auto& [c, d] : fp8Outputs)
             probe.run(gemm(a, b, c, d, CUBLAS_COMPUTE_32F));
+
+    // Unscaled FP8 with no scale pointers, as Thor runs it: into FP32, BF16 and E4M3. (The cases above pass A's and B's
+    // scale pointers at 1. Zip 2379: cuBLASLt runs FP8 into FP32 without them, against the rule Thor's wrapper had.)
+    for (const auto& [a, b, c, d, opA] : std::vector<std::tuple<DataType, DataType, DataType, DataType, cublasOperation_t>>{
+             {e4m3, e4m3, f32, f32, CUBLAS_OP_T},
+             {e4m3, e5m2, f32, f32, CUBLAS_OP_T},
+             {e5m2, e4m3, f32, f32, CUBLAS_OP_T},
+             {e4m3, e4m3, f32, f32, CUBLAS_OP_N},
+             {e4m3, e4m3, bf16, bf16, CUBLAS_OP_T},
+             {e4m3, e4m3, bf16, e4m3, CUBLAS_OP_T}}) {
+        GemmCase g = gemm(a, b, c, d, CUBLAS_COMPUTE_32F);
+        g.opA = opA;
+        g.noScalePointers = true;
+        g.label = "no-scale-pointers";
+        probe.run(g);
+    }
 
     // FP8 layouts other than TN: Thor transposes A or B into a workspace temporary to reach TN. Every output Thor
     // admits, and mixed inputs.

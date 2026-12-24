@@ -9,3 +9,7 @@ Public API metadata source: **python __all__**.
 ::: thor.runtime.ReductionTuningDepth
 
 ::: thor.runtime.StatusCode
+
+::: thor.runtime.set_strict_fp32
+
+::: thor.runtime.strict_fp32

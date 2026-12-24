@@ -217,7 +217,7 @@ struct RowsParams {
     void* gradient;          // null: the loss alone
     const void* labels;
     const void* mask;        // null with kMaskNone
-    void* loss;
+    float* loss;
     const void* activeRows;  // device scalar; null: every row
     uint64_t rows;
     uint32_t classes;
@@ -228,7 +228,6 @@ struct RowsParams {
     uint32_t groups;
     uint8_t labelBytes;  // 1, 2, 4
     uint8_t maskKind;
-    uint8_t lossIsHalf;
     uint8_t hasIgnoreIndex;
     uint8_t activeRowsIs64;
     void* probabilities;  // kProbabilities kernels: [rows, classes] of the logits' type
@@ -307,13 +306,7 @@ __device__ __forceinline__ bool maskKeeps(const void* mask, uint64_t row, uint32
     return static_cast<const float*>(mask)[row] > 0.5f;
 }
 
-__device__ __forceinline__ void storeLoss(void* loss, uint64_t row, float value, uint32_t isHalf) {
-    if (isHalf != 0) {
-        static_cast<__half*>(loss)[row] = ThorLowPrecision::castToStorage<__half>(value);
-    } else {
-        static_cast<float*>(loss)[row] = value;
-    }
-}
+__device__ __forceinline__ void storeLoss(float* loss, uint64_t row, float value) { loss[row] = value; }
 
 // The kernels' body, forced inline into the __global__ functions below. kLabeled false: softmax alone (no labels read,
 // no loss, no gradient; kProbabilities), the probabilities stored by the same statements as the loss kernels'.
@@ -661,7 +654,7 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
                         }
                     }
                     if constexpr (kLabeled) {
-                        storeLoss(p.loss, row, valid ? labelLoss(rowLogits[label]) * p.lossScale : 0.0f, p.lossIsHalf);
+                        storeLoss(p.loss, row, valid ? labelLoss(rowLogits[label]) * p.lossScale : 0.0f);
                     }
                 }
             }
@@ -721,7 +714,7 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
                     }
                 }
             }
-            if (t == 0) storeLoss(p.loss, row, labelLoss(rowLogits[label]) * p.lossScale, p.lossIsHalf);
+            if (t == 0) storeLoss(p.loss, row, labelLoss(rowLogits[label]) * p.lossScale);
         } else if (live) {
             if (writeGradient) {
                 T* const rowGradient = gradient + first;
@@ -736,7 +729,7 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
                     for (uint32_t q = 0; q < edges; ++q) rowGradient[edgeAt(q)] = ThorLowPrecision::castToStorage<T>(0.0f);
                 }
             }
-            if (t == 0) storeLoss(p.loss, row, 0.0f, p.lossIsHalf);
+            if (t == 0) storeLoss(p.loss, row, 0.0f);
         }
     }
 }

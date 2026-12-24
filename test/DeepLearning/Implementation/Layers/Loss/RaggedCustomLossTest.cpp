@@ -193,11 +193,11 @@ DynamicExpressionBuild compileOutputs(const Outputs& outputs,
     };
 }
 
-DynamicExpression makeSquaredErrorLossExpression(DataType lossDType) {
+DynamicExpression makeSquaredErrorLossExpression() {
     return DynamicExpression(
         {"predictions", "labels"},
         {"loss"},
-        [lossDType](const DynamicExpression::TensorMap& inputs,
+        [](const DynamicExpression::TensorMap& inputs,
                     const DynamicExpression::TensorMap& outputs,
                     Stream& stream) -> DynamicExpressionBuild {
             if (inputs.at("predictions").getDimensions() != inputs.at("labels").getDimensions())
@@ -205,7 +205,7 @@ DynamicExpression makeSquaredErrorLossExpression(DataType lossDType) {
             Expression predictions = Expression::input("predictions", DataType::FP32, DataType::FP32);
             Expression labels = Expression::input("labels", DataType::FP32, DataType::FP32);
             Expression diff = predictions - labels;
-            Expression loss = (diff * diff).withOutputDType(lossDType);
+            Expression loss = (diff * diff).withOutputDType(DataType::FP32);
             return compileOutputs(Expression::outputs({{"loss", loss}}), inputs, outputs, stream);
         });
 }
@@ -226,18 +226,18 @@ DynamicExpression makeSquaredErrorGradientExpression() {
         });
 }
 
-DynamicExpression makeWeightedSquaredErrorLossExpression(DataType lossDType) {
+DynamicExpression makeWeightedSquaredErrorLossExpression() {
     return DynamicExpression(
         {"predictions", "labels", "example_weights"},
         {"loss"},
-        [lossDType](const DynamicExpression::TensorMap& inputs,
+        [](const DynamicExpression::TensorMap& inputs,
                     const DynamicExpression::TensorMap& outputs,
                     Stream& stream) -> DynamicExpressionBuild {
             Expression predictions = Expression::input("predictions", DataType::FP32, DataType::FP32);
             Expression labels = Expression::input("labels", DataType::FP32, DataType::FP32);
             Expression weights = Expression::input("example_weights", DataType::FP32, DataType::FP32);
             Expression diff = predictions - labels;
-            Expression loss = (diff * diff * weights).withOutputDType(lossDType);
+            Expression loss = (diff * diff * weights).withOutputDType(DataType::FP32);
             return compileOutputs(Expression::outputs({{"loss", loss}}), inputs, outputs, stream);
         });
 }
@@ -312,7 +312,7 @@ void runActivePrefixCase(DataType predictionDType, DataType labelDType, DataType
     Tensor activeCountTensor = makeGpuActiveCount(activeCountDType, activeValues, stream);
 
     // The gradient is derived by autodiff from the loss, for every prediction dtype.
-    RaggedCustomLoss loss(makeSquaredErrorLossExpression(DataType::FP32), std::nullopt, batchSize, maxTotalValues);
+    RaggedCustomLoss loss(makeSquaredErrorLossExpression(), std::nullopt, batchSize, maxTotalValues);
     PassiveEndpoint predictionsSource;
     PassiveEndpoint labelsSource;
     PassiveEndpoint activeCountSource;
@@ -400,7 +400,7 @@ TEST(RaggedCustomLoss, LogicalBytesUseAuthoredStampedExpressionsAndActiveHostPre
 
         // A derived gradient comes out of the loss's training plan; its backward share is that plan's work beyond the
         // loss plan's.
-        RaggedCustomLoss loss(makeSquaredErrorLossExpression(DataType::FP32), std::nullopt, batchSize, capacity);
+        RaggedCustomLoss loss(makeSquaredErrorLossExpression(), std::nullopt, batchSize, capacity);
         PassiveEndpoint predictionsSource, labelsSource, activeCountSource, lossSink;
         EXPECT_TRUE(loss.connectToPreviousLayer(
                             &predictionsSource,
@@ -486,14 +486,13 @@ TEST(RaggedCustomLoss, PackedScalarExampleWeightsScaleLossAndGradientWithoutTouc
         Tensor weights = makeGpuFloatingTensor(
             DataType::FP32, {maxTotalValues, 1}, {0.5f, 0.5f, 2.0f, 2.0f, 2.0f, NAN, NAN}, stream);
 
-        RaggedCustomLoss loss(makeWeightedSquaredErrorLossExpression(DataType::FP32),
+        RaggedCustomLoss loss(makeWeightedSquaredErrorLossExpression(),
                               makeWeightedSquaredErrorGradientExpression(),
                               batchSize,
                               maxTotalValues,
                               "predictions",
                               "labels",
                               "loss",
-                              DataType::FP32,
                               std::nullopt,
                               std::string("example_weights"));
         PassiveEndpoint predictionsSource, labelsSource, activeCountSource, weightsSource, lossSink;
@@ -551,7 +550,7 @@ TEST(RaggedCustomLoss, AllEmptyBatchDoesNotReadOrWritePackedCapacity) {
     Tensor labels = makeGpuFloatingTensor(DataType::FP32, {maxTotalValues}, std::vector<float>(maxTotalValues, 1234.0f), stream);
     Tensor activeCount = makeGpuActiveCount(DataType::UINT64, 0, stream);
 
-    RaggedCustomLoss loss(makeSquaredErrorLossExpression(DataType::FP32),
+    RaggedCustomLoss loss(makeSquaredErrorLossExpression(),
                           makeSquaredErrorGradientExpression(),
                           batchSize,
                           maxTotalValues);
@@ -588,7 +587,7 @@ TEST(RaggedCustomLoss, ReusesStampedPlansAcrossShortLongShortRuntimeExtents) {
     Tensor labels = makeGpuFloatingTensor(DataType::FP32, {maxTotalValues}, std::vector<float>(maxTotalValues, 0.0f), stream);
     Tensor activeCount = makeGpuActiveCount(DataType::UINT32, 2, stream);
 
-    RaggedCustomLoss loss(makeSquaredErrorLossExpression(DataType::FP32),
+    RaggedCustomLoss loss(makeSquaredErrorLossExpression(),
                           makeSquaredErrorGradientExpression(),
                           batchSize,
                           maxTotalValues);
@@ -649,7 +648,7 @@ TEST(RaggedCustomLoss, PartialBatchCardinalityUsesLogicalRowsRatherThanPackedCap
     // logical partial-batch cardinality is carried independently by validExamples.
     Tensor activeCount = makeGpuActiveCount(DataType::UINT32, 3, stream);
 
-    RaggedCustomLoss loss(makeSquaredErrorLossExpression(DataType::FP32),
+    RaggedCustomLoss loss(makeSquaredErrorLossExpression(),
                           makeSquaredErrorGradientExpression(),
                           batchSize,
                           maxTotalValues);

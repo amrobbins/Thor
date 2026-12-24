@@ -269,127 +269,14 @@ def test_scaled_dot_product_attention_rejects_invalid_dropout_configuration():
         thor.layers.ScaledDotProductAttention(n, q, mask_kind="causal_bottom_right", dropout_probability=0.1)
 
 
-def _fp8_scale_inputs(n: thor.Network):
-    names = [
-        "descale_q",
-        "descale_k",
-        "descale_v",
-        "descale_s",
-        "scale_s",
-        "scale_o",
-        "amax_s",
-        "amax_o",
-    ]
-    return {
-        name: _input_tensor(n, name, [1, 1, 1, 1], thor.DataType.fp32) for name in names
-    }
-
-
-def test_scaled_dot_product_attention_exposes_experimental_fp8_forward_surface():
-    n = _net("test_sdpa_experimental_fp8_forward_surface")
+def test_scaled_dot_product_attention_takes_no_fp8():
+    # No FP8 attention core: cuDNN's scales tensor-wide, and Thor's scaled FP8 is block-scaled only.
+    n = _net("test_sdpa_takes_no_fp8")
     q = _input_tensor(n, "q", [4, 4, 64], thor.DataType.fp8_e4m3)
-    scales = _fp8_scale_inputs(n)
-    seq = _input_tensor(n, "seq", [1], thor.DataType.int32)
-
-    attention = thor.layers.ScaledDotProductAttention(
-        n,
-        q,
-        tensor_layout="bshd",
-        mask_kind="causal_top_left",
-        sequence_lengths=seq,
-        output_data_type=thor.DataType.fp8_e4m3,
-        fp8_descale_q=scales["descale_q"],
-        fp8_descale_k=scales["descale_k"],
-        fp8_descale_v=scales["descale_v"],
-        fp8_descale_s=scales["descale_s"],
-        fp8_scale_s=scales["scale_s"],
-        fp8_scale_o=scales["scale_o"],
-        fp8_amax_s=scales["amax_s"],
-        fp8_amax_o=scales["amax_o"],
-    )
-
-    assert attention.get_use_fp8_forward_scaling()
-    assert attention.get_feature_output().get_data_type() == thor.DataType.fp8_e4m3
-    assert attention.get_feature_output().get_dimensions() == [4, 4, 64]
-    assert attention.get_input_names() == [
-        "query",
-        "key",
-        "value",
-        "query_sequence_lengths",
-        "key_value_sequence_lengths",
-        "fp8_descale_q",
-        "fp8_descale_k",
-        "fp8_descale_v",
-        "fp8_descale_s",
-        "fp8_scale_s",
-        "fp8_scale_o",
-        "fp8_amax_s",
-        "fp8_amax_o",
-    ]
-
-    arch = _only_layer_architecture(n, "scaled_dot_product_attention")
-    assert arch["use_fp8_forward_scaling"] is True
-    assert arch["output_data_type"] == "fp8_e4m3"
-    assert arch["fp8_descale_q_input"]["id"] == scales["descale_q"].get_id()
-    assert arch["fp8_amax_o_input"]["id"] == scales["amax_o"].get_id()
-
-
-def test_scaled_dot_product_attention_rejects_unsupported_experimental_fp8_forward_surface():
-    n = _net("test_sdpa_rejects_unsupported_experimental_fp8_forward_surface")
-    q = _input_tensor(n, "q", [4, 4, 64], thor.DataType.fp8_e4m3)
-    scales = _fp8_scale_inputs(n)
-    bias = _input_tensor(n, "bias", [1, 4, 4], thor.DataType.fp32)
-
-    with pytest.raises((RuntimeError, ValueError), match="FP8 forward requires all"):
-        thor.layers.ScaledDotProductAttention(n, q, fp8_descale_q=scales["descale_q"])
-
-    with pytest.raises((RuntimeError, ValueError), match="additive score bias"):
-        thor.layers.ScaledDotProductAttention(
-            n,
-            q,
-            bias_input=bias,
-            output_data_type=thor.DataType.fp8_e4m3,
-            fp8_descale_q=scales["descale_q"],
-            fp8_descale_k=scales["descale_k"],
-            fp8_descale_v=scales["descale_v"],
-            fp8_descale_s=scales["descale_s"],
-            fp8_scale_s=scales["scale_s"],
-            fp8_scale_o=scales["scale_o"],
-            fp8_amax_s=scales["amax_s"],
-            fp8_amax_o=scales["amax_o"],
-        )
-
-    with pytest.raises((RuntimeError, ValueError), match="dropout"):
-        thor.layers.ScaledDotProductAttention(
-            n,
-            q,
-            dropout_probability=0.1,
-            output_data_type=thor.DataType.fp8_e4m3,
-            fp8_descale_q=scales["descale_q"],
-            fp8_descale_k=scales["descale_k"],
-            fp8_descale_v=scales["descale_v"],
-            fp8_descale_s=scales["descale_s"],
-            fp8_scale_s=scales["scale_s"],
-            fp8_scale_o=scales["scale_o"],
-            fp8_amax_s=scales["amax_s"],
-            fp8_amax_o=scales["amax_o"],
-        )
-
-    q_d256 = _input_tensor(n, "q_d256", [4, 4, 256], thor.DataType.fp8_e4m3)
-    with pytest.raises((RuntimeError, ValueError), match="<= 128"):
-        thor.layers.ScaledDotProductAttention(
-            n,
-            q_d256,
-            output_data_type=thor.DataType.fp8_e4m3,
-            fp8_descale_q=scales["descale_q"],
-            fp8_descale_k=scales["descale_k"],
-            fp8_descale_v=scales["descale_v"],
-            fp8_descale_s=scales["descale_s"],
-            fp8_scale_s=scales["scale_s"],
-            fp8_scale_o=scales["scale_o"],
-            fp8_amax_s=scales["amax_s"],
-            fp8_amax_o=scales["amax_o"],
-        )
+    with pytest.raises((RuntimeError, ValueError), match="must be fp16 or bf16"):
+        thor.layers.ScaledDotProductAttention(n, q, output_data_type=thor.DataType.fp8_e4m3)
+    with pytest.raises(TypeError):
+        thor.layers.ScaledDotProductAttention(n, q, fp8_descale_q=q)
 
 
 def test_scaled_dot_product_attention_dense_query_ragged_kv_public_surface():

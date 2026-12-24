@@ -97,7 +97,6 @@ def _build_poisson_head(name: str, *, fused: bool, initial_bias: float = 0.0):
         log_input=True,
         full=False,
         eps=1.0e-8,
-        loss_data_type=thor.DataType.fp32,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
     thor.layers.NetworkOutput(network, "residual", residual, thor.DataType.fp32)
@@ -433,7 +432,6 @@ def _build_scalar_bias_poisson_head(
         log_input=True,
         full=False,
         eps=1.0e-8,
-        loss_data_type=thor.DataType.fp32,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
     return network
@@ -545,7 +543,6 @@ def _build_scalar_residual_through_multi_input_add_head(name: str, *, initial_bi
         log_input=True,
         full=False,
         eps=1.0e-8,
-        loss_data_type=thor.DataType.fp32,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
     return network
@@ -693,7 +690,6 @@ def _build_fc_no_bias_explicit_rtanh_head(name: str, *, initial_weight: float):
         log_input=True,
         full=False,
         eps=1.0e-8,
-        loss_data_type=thor.DataType.fp32,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
     return network
@@ -756,7 +752,6 @@ def _build_two_parameter_affine_explicit_rtanh_head(
         log_input=True,
         full=False,
         eps=1.0e-8,
-        loss_data_type=thor.DataType.fp32,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
     return network

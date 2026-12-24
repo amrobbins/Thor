@@ -74,7 +74,6 @@ vector<float> runRawLossNetwork(LossKind lossKind, const vector<float>& predicti
                                      .predictions(predictionsInput.getFeatureOutput().value())
                                      .labels(labelsInput.getFeatureOutput().value())
                                      .beta(threshold)
-                                     .lossDataType(Api::DataType::FP32)
                                      .reportsRawLoss()
                                      .build();
         lossTensor = loss.getLoss();
@@ -84,7 +83,6 @@ vector<float> runRawLossNetwork(LossKind lossKind, const vector<float>& predicti
                                   .predictions(predictionsInput.getFeatureOutput().value())
                                   .labels(labelsInput.getFeatureOutput().value())
                                   .delta(threshold)
-                                  .lossDataType(Api::DataType::FP32)
                                   .reportsRawLoss()
                                   .build();
         lossTensor = loss.getLoss();

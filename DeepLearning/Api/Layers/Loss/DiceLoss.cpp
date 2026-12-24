@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/DiceLoss.h"
 
@@ -24,7 +25,10 @@ void validateLabelsDType(DataType dtype) {
         case DataType::UINT8:
         case DataType::UINT16:
         case DataType::UINT32:
+        case DataType::FP8_E4M3:
+        case DataType::FP8_E5M2:
         case DataType::FP16:
+        case DataType::BF16:
         case DataType::FP32:
             return;
         default:
@@ -33,7 +37,7 @@ void validateLabelsDType(DataType dtype) {
 }
 
 void validatePredictionsDType(DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error("Unsupported DiceLoss predictions dtype: " + ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
 }
@@ -57,8 +61,7 @@ std::vector<uint64_t> getLossSqueezeAxes(const std::vector<uint64_t>& apiFeature
     return spatialReductionAxes;
 }
 
-ThorImplementation::DynamicExpression makeDiceLossExpression(DataType lossDataType,
-                                                             float smooth,
+ThorImplementation::DynamicExpression makeDiceLossExpression(float smooth,
                                                              const std::vector<uint64_t>& spatialReductionAxes,
                                                              const std::vector<uint64_t>& lossSqueezeAxes) {
     ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
@@ -72,7 +75,7 @@ ThorImplementation::DynamicExpression makeDiceLossExpression(DataType lossDataTy
     ThorImplementation::Expression labelSum = labels.reduce_sum(spatialReductionAxes, lossSqueezeAxes, DataType::FP32);
     ThorImplementation::Expression numerator = (two * intersection) + smoothExpr;
     ThorImplementation::Expression denominator = (predictionSum + labelSum + smoothExpr).max(ThorImplementation::Expression(kOverlapEpsilon));
-    ThorImplementation::Expression loss = (one - (numerator / denominator)).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = (one - (numerator / denominator)).withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
@@ -92,13 +95,12 @@ void DiceLoss::buildSupportLayersAndAddToNetwork() {
 
     CustomLoss rawLoss = CustomLoss::Builder()
                              .network(*network)
-                             .lossExpression(makeDiceLossExpression(lossDataType, smooth, spatialReductionAxes, lossSqueezeAxes))
+                             .lossExpression(makeDiceLossExpression(smooth, spatialReductionAxes, lossSqueezeAxes))
                              .predictions(predictionsTensor)
                              .labels(labelsTensor)
                              .predictionsName(kPredictionsName)
                              .labelsName(kLabelsName)
                              .lossName(kLossName)
-                             .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
                              .reportsRawLoss()
                              .build();
@@ -128,7 +130,6 @@ void DiceLoss::deserialize(const json& j, Network* network) {
 
     DiceLoss loss;
     loss.lossShape = j.at("loss_shape").get<LossShape>();
-    loss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     loss.smooth = j.at("smooth").get<float>();

@@ -101,7 +101,6 @@ class TweedieLoss::Builder {
             THOR_THROW_IF_FALSE(_predictions.value() != _labels.value());
             THOR_THROW_IF_FALSE(!_predictions.value().getDimensions().empty());
             THOR_THROW_IF_FALSE(_predictions.value().getDimensions() == _labels.value().getDimensions());
-            if (!_lossDataType.has_value()) _lossDataType = _predictions.value().getDataType();
             loss.predictionsTensor = _predictions.value();
             loss.labelsTensor = _labels.value();
             loss.exampleWeightsTensor = _exampleWeights;
@@ -116,15 +115,12 @@ class TweedieLoss::Builder {
             if (_exampleWeights.has_value() && _exampleWeights->getDimensions() != std::vector<uint64_t>{1})
                 throw std::invalid_argument("TweedieLoss ragged example_weights must have dimensions [1] for one scalar weight per logical row.");
             if (_lossShape.value() == LossShape::PER_OUTPUT) throw std::invalid_argument("TweedieLoss LossShape::PER_OUTPUT is undefined for ragged sequences.");
-            if (!_lossDataType.has_value()) _lossDataType = predictions.getValuesDataType();
             loss.predictionsTensor = predictions.getValues();
             loss.labelsTensor = labels.getValues();
             loss.raggedPredictionsTensor = predictions;
             loss.raggedLabelsTensor = labels;
             loss.exampleWeightsTensor = _exampleWeights;
         }
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
-        loss.lossDataType = _lossDataType.value();
         loss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         loss.lossShape = _lossShape.value();
         loss.power = power;
@@ -220,13 +216,6 @@ class TweedieLoss::Builder {
         return *this;
     }
 
-    virtual TweedieLoss::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP16 || _lossDataType == DataType::FP32);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _predictions;
@@ -235,7 +224,6 @@ class TweedieLoss::Builder {
     std::optional<RaggedTensor> _raggedLabels;
     std::optional<Tensor> _exampleWeights;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
     std::optional<float> _power;
     std::optional<float> _eps;

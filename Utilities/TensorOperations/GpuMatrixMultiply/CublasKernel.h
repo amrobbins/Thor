@@ -291,7 +291,7 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
         // build/stamp phase.  Keep the common FP16/FP32/BF16 launch path as close to submit-only as possible:
         // no descriptor/dimension validation, no workspace-size recomputation, and no descriptor mutation.
         // FP8 still needs the older path for per-launch scale pointers.
-        if (usesFp8ColumnMajorLtPath() || fp8Scales.hasAnyScalePointer()) {
+        if (usesFp8ColumnMajorLtPath() || fp8Scales.hasAnyBlockScales()) {
             return runWithoutChecks(A, B, C, D, workspace, alpha, beta, stream, pointerMode, fp8Scales);
         }
 
@@ -338,7 +338,7 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
         }
 
         cublasLtMatmulDesc_t operationDesc = getOperationDesc(pointerMode);
-        configureTensorwideFp8Scales(operationDesc, fp8Scales);
+        configureFp8Scales(operationDesc, fp8Scales);
 
         const void *ltA = A.address();
         const void *ltB = B.address();
@@ -347,7 +347,7 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
 
         if (usesFp8ColumnMajorLtPath()) {
             validateFp8GemmShapeOrThrow("CublasKernel::runWithoutChecks");
-            requireFp8InputScalesForFp32Output(fp8Scales);
+            requireTheScalesOfItsFp8Scaling(fp8Scales);
             // FP8 runs column-major, D^T = op(B)^T * op(A)^T: cuBLASLt's first operand is external B and its second is
             // external A, each read as stored, so the row-major contract D = alpha * op(A) * op(B) + beta * C holds.
             ltA = B.address();
@@ -453,7 +453,7 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
 
         cublasLtMatmulHeuristicResult_t result;
         cublasLtMatmulDesc_t operationDesc = getOperationDesc(CublasScalarPointerMode::Host);
-        configureTensorwideFp8Scales(operationDesc, fp8Scales);
+        configureFp8Scales(operationDesc, fp8Scales);
 
         cublasStatus_t cublasStatus = cublasLtMatmulAlgoCheck(ltHandle,
                                                               operationDesc,
@@ -561,36 +561,24 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
         }
     }
 
-    // FP8 inputs into an FP32 C and D run only with explicit tensorwide A and B scales, as chooseOptimalGemmKernel selects them.
-    // A block-scaled GEMM runs only with A's and B's block scales, and with no tensorwide scale.
-    void requireFp8InputScalesForFp32Output(CublasFp8MatmulScales fp8Scales) const {
-        const OperationType &operationType = state->cublasKernelRequirement.operationType;
-        if (operationType.isFp8BlockScaled()) {
-            if (!fp8Scales.hasABlockScales() || !fp8Scales.hasBBlockScales() || fp8Scales.hasAnyTensorwidePointer()) {
+    // A block-scaled GEMM runs with A's and B's block scales; every other GEMM with none.
+    void requireTheScalesOfItsFp8Scaling(CublasFp8MatmulScales fp8Scales) const {
+        if (state->cublasKernelRequirement.operationType.isFp8BlockScaled()) {
+            if (!fp8Scales.hasABlockScales() || !fp8Scales.hasBBlockScales()) {
                 throw std::invalid_argument(
-                    "CublasKernel: a block-scaled FP8 GEMM runs with A's and B's block scales (CublasFp8MatmulScales::blocks) and "
-                    "no tensorwide scale.");
+                    "CublasKernel: a block-scaled FP8 GEMM runs with A's and B's block scales (CublasFp8MatmulScales::blocks).");
             }
             return;
         }
         if (fp8Scales.hasAnyBlockScales()) {
             throw std::invalid_argument("CublasKernel: block scales are given to a GEMM that is not block-scaled.");
         }
-        if (operationType.CDataType != CUDA_R_32F || operationType.DDataType != CUDA_R_32F) {
-            return;
-        }
-        if (fp8Scales.hasAScale() && fp8Scales.hasBScale()) {
-            return;
-        }
-        throw std::invalid_argument(
-            "CublasKernel: an FP8-input GEMM into FP32 C and D needs explicit tensorwide A_SCALE_POINTER and B_SCALE_POINTER.");
     }
 
     size_t totalWorkspaceSizeInBytes() const { return static_cast<size_t>(state->cublasKernelOptions.workspaceSizeInBytes); }
 
-    void configureTensorwideFp8Scales(cublasLtMatmulDesc_t desc, CublasFp8MatmulScales fp8Scales) {
-        configureCublasLtFp8Scales(desc, state->cublasKernelRequirement.operationType, getLtADescDataType(), getLtBDescDataType(),
-                                   getLtFp8Scales(fp8Scales));
+    void configureFp8Scales(cublasLtMatmulDesc_t desc, CublasFp8MatmulScales fp8Scales) {
+        configureCublasLtFp8Scales(desc, state->cublasKernelRequirement.operationType, getLtFp8Scales(fp8Scales));
     }
 
     void allocateCublasResources() {

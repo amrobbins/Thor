@@ -44,15 +44,16 @@ namespace ThorImplementation {
  */
 class Loss : public Layer {
    public:
-    Loss(DataType lossDataType) {
-        THOR_THROW_IF_FALSE(lossDataType == DataType::FP16 || lossDataType == DataType::FP32);
-        this->lossDataType = lossDataType;
-    }
+    // Every loss writes its loss values in FP32: they are read (reported, inspected), and nothing trains on them, so a
+    // narrower type would only lose range and precision.
+    static constexpr DataType LOSS_DATA_TYPE = DataType::FP32;
+
+    Loss() = default;
 
     // Note: featureInput is guaranteed to be connected before createFeatureOutputTensor() is called.
     std::optional<Tensor> createFeatureOutputTensor() override {
         THOR_THROW_IF_FALSE(featureInput.has_value());
-        return featureInput.value().clone(lossDataType);
+        return featureInput.value().clone(LOSS_DATA_TYPE);
     }
 
     // connectToNextLayer's driver connection type for the probabilities output (any other: the raw loss).
@@ -420,7 +421,6 @@ class Loss : public Layer {
 
    protected:
     std::optional<Tensor> labelsInput;
-    DataType lossDataType;
     std::optional<Tensor> probabilitiesOutput;  // [the predictions' dimensions] of their type; only when connected
     std::optional<Layer *> probabilitiesNextLayer;
 

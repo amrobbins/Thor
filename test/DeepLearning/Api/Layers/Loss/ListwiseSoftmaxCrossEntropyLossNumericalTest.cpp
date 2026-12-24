@@ -140,7 +140,6 @@ ListwiseSoftmaxCrossEntropyRunResult runRawListwiseSoftmaxCrossEntropyLossNetwor
                                                     .predictions(predictionsRivet.getFeatureOutput().value())
                                                     .labels(labelsInput.getFeatureOutput().value())
                                                     .temperature(temperature)
-                                                    .lossDataType(Api::DataType::FP32)
                                                     .reportsRawLoss()
                                                     .build();
     shared_ptr<Api::CustomLoss> rawCustomLoss = findRawCustomLoss(network);
@@ -342,7 +341,6 @@ ListwiseSoftmaxCrossEntropyRunResult runRawMaskedListwiseSoftmaxCrossEntropyLoss
                                                     .labels(labelsInput.getFeatureOutput().value())
                                                     .mask(maskInput.getFeatureOutput().value())
                                                     .temperature(temperature)
-                                                    .lossDataType(Api::DataType::FP32)
                                                     .reportsRawLoss()
                                                     .build();
     shared_ptr<Api::MultiInputCustomLoss> rawCustomLoss = findRawMultiInputCustomLoss(network);

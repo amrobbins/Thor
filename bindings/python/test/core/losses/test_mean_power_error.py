@@ -35,23 +35,6 @@ def test_mean_power_error_constructs_mae_and_mse_exponents():
     assert mse_like.exponent == pytest.approx(2.0)
 
 
-def test_mean_power_error_constructs_with_loss_data_type():
-    n = _net()
-    preds = _tensor_1d(1, thor.DataType.fp16)
-    labels = _tensor_1d(1, thor.DataType.fp16)
-
-    loss = thor.losses.MeanPowerError(
-        n,
-        preds,
-        labels,
-        1.25,
-        thor.DataType.fp32,
-        thor.losses.LossShape.batch,
-    )
-    assert isinstance(loss, thor.losses.MeanPowerError)
-    assert loss.exponent == pytest.approx(1.25)
-
-
 def test_mean_power_error_constructs_reports_per_example():
     n = _net()
     preds = _tensor_1d(1, thor.DataType.fp32)
@@ -62,7 +45,6 @@ def test_mean_power_error_constructs_reports_per_example():
         preds,
         labels,
         1.5,
-        None,
         thor.losses.LossShape.per_example,
     )
     assert isinstance(loss, thor.losses.MeanPowerError)
@@ -239,7 +221,7 @@ def test_mean_power_error_ragged_accepts_dense_per_row_example_weights():
     [
         (thor.DataType.fp8_e4m3, thor.DataType.fp32),
         (thor.DataType.fp8_e5m2, thor.DataType.fp32),
-        (thor.DataType.fp16, thor.DataType.fp16),
+        (thor.DataType.fp16, thor.DataType.fp32),
         (thor.DataType.bf16, thor.DataType.fp32),
         (thor.DataType.fp32, thor.DataType.fp32),
     ],

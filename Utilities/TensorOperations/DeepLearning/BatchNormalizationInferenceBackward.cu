@@ -32,7 +32,7 @@ __device__ float toFloat(T value) {
 }
 
 // errorOutput = errorInput * factor[c], factor[c] = scale[c] * rsqrt(runningVariance[c] + epsilon), over a channels-last
-// tensor, [rows, C] in memory ([N, C], [N, H, W, C] or [N, D, H, W, C]). Each thread converts one 16-byte packet of E
+// tensor, [rows, C] in memory ([N, C], [N, W, C], [N, H, W, C] or [N, D, H, W, C]). Each thread converts one 16-byte packet of E
 // elements, so a block covers S = 256 * E consecutive elements, which touch W = min(C, S) consecutive channels (wrapping
 // at C). The block first puts those W factors in shared memory, with coalesced loads and one rsqrt per channel per
 // block rather than one per element; element o of the block (o < S) then reads window entry o % W, the window starting
@@ -146,8 +146,7 @@ void validate(const Tensor& errorInput,
     THOR_THROW_IF_FALSE(epsilon > 0.0);
 
     const std::vector<uint64_t> dimensions = errorInput.getDimensions();
-    THOR_THROW_IF_FALSE(dimensions.size() == 2 || dimensions.size() == 4 ||
-                        dimensions.size() == 5);
+    THOR_THROW_IF_FALSE(dimensions.size() >= 2 && dimensions.size() <= 5);
     THOR_THROW_IF_FALSE(dimensions.back() == numChannels);  // channels-last
     THOR_THROW_IF_FALSE(errorInput.getTotalNumElements() >= 1);
 }

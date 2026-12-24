@@ -61,7 +61,6 @@ def _run_soft_target_cross_entropy_network(
         n,
         predictions_input.get_feature_output(),
         labels_input.get_feature_output(),
-        dtype,
         reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -95,7 +94,6 @@ def test_soft_target_cross_entropy_constructs_with_loss_dtype_and_shape():
         n,
         preds,
         labels,
-        thor.DataType.fp32,
         thor.losses.LossShape.per_example,
     )
     assert isinstance(loss, thor.losses.SoftTargetCrossEntropy)
@@ -107,7 +105,7 @@ def test_soft_target_cross_entropy_reported_loss_shape_variants_construct(shape)
     preds = _tensor_1d(3)
     labels = _tensor_1d(3)
 
-    loss = thor.losses.SoftTargetCrossEntropy(n, preds, labels, None, getattr(thor.losses.LossShape, shape))
+    loss = thor.losses.SoftTargetCrossEntropy(n, preds, labels, getattr(thor.losses.LossShape, shape))
     assert isinstance(loss, thor.losses.SoftTargetCrossEntropy)
 
 
@@ -134,17 +132,8 @@ def test_soft_target_cross_entropy_rejects_integer_labels():
     preds = _tensor_1d(3)
     labels = _tensor_1d(3, thor.DataType.uint16)
 
-    with pytest.raises(ValueError, match=r"labels must use fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"labels must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.SoftTargetCrossEntropy(n, preds, labels)
-
-
-def test_soft_target_cross_entropy_rejects_invalid_loss_data_type():
-    n = _net()
-    preds = _tensor_1d(1)
-    labels = _tensor_1d(1)
-
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.SoftTargetCrossEntropy(n, preds, labels, thor.DataType.int32)
 
 
 @pytest.mark.cuda

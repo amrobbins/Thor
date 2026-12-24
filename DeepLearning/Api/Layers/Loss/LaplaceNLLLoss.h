@@ -149,7 +149,6 @@ class LaplaceNLLLoss::Builder {
             THOR_THROW_IF_FALSE(!_location.value().getDimensions().empty());
             THOR_THROW_IF_FALSE(_location.value().getDimensions() == _scale.value().getDimensions());
             THOR_THROW_IF_FALSE(_location.value().getDimensions() == _labels.value().getDimensions());
-            if (!_lossDataType.has_value()) _lossDataType = _location.value().getDataType();
             loss.predictionsTensor = _location.value();
             loss.scaleTensor = _scale.value();
             loss.labelsTensor = _labels.value();
@@ -171,7 +170,6 @@ class LaplaceNLLLoss::Builder {
                 throw std::invalid_argument("LaplaceNLLLoss ragged example_weights must have dimensions [1] for one scalar weight per logical row.");
             if (_lossShape.value() == LossShape::PER_OUTPUT)
                 throw std::invalid_argument("LaplaceNLLLoss LossShape::PER_OUTPUT is undefined for ragged sequences.");
-            if (!_lossDataType.has_value()) _lossDataType = location.getValuesDataType();
             loss.predictionsTensor = location.getValues();
             loss.scaleTensor = scale.getValues();
             loss.labelsTensor = target.getValues();
@@ -180,8 +178,6 @@ class LaplaceNLLLoss::Builder {
             loss.raggedLabelsTensor = target;
             loss.exampleWeightsTensor = _exampleWeights;
         }
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
-        loss.lossDataType = _lossDataType.value();
         loss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         loss.lossShape = _lossShape.value();
         loss.logScale = _logScale.value_or(true);
@@ -300,13 +296,6 @@ class LaplaceNLLLoss::Builder {
         return *this;
     }
 
-    virtual LaplaceNLLLoss::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP16 || _lossDataType == DataType::FP32);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _location;
@@ -317,7 +306,6 @@ class LaplaceNLLLoss::Builder {
     std::optional<RaggedTensor> _raggedLabels;
     std::optional<Tensor> _exampleWeights;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
     std::optional<bool> _logScale;
     std::optional<float> _eps;

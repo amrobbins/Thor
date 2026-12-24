@@ -38,6 +38,11 @@ class RaggedLossShaper : public MultiConnectionLayer {
     void resetGraphTraversalState() override;
     [[nodiscard]] std::optional<std::string> getInputPortName(const Tensor& inputTensor) const override;
     [[nodiscard]] std::optional<std::string> getOutputPortName(const Tensor& outputTensor) const override;
+    // BATCH reduces the batch away ([1]): no batch-capacity axis, as LossShaper's BATCH output. PER_EXAMPLE keeps it.
+    [[nodiscard]] bool outputTensorDimensionsIncludeBatch(const Tensor& outputTensor) const override {
+        THOR_THROW_IF_FALSE(outputTensor == lossOutput);
+        return outputLossType == ThorImplementation::RaggedLossShaper::OutputLossType::BATCH;
+    }
     [[nodiscard]] uint64_t getOutputTensorBytes(uint32_t batchSize) const override;
     [[nodiscard]] uint64_t getFirstInstanceMemRequirementInBytes(
         uint32_t batchSize, ThorImplementation::TensorPlacement tensorPlacement) const override;

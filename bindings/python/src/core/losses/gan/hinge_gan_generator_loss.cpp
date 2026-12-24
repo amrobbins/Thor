@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 #include <optional>
 
@@ -42,19 +43,13 @@ void setReportedLossShape(HingeGANGeneratorLoss::Builder& builder, LossShape rep
 
 void validateHingeGANGeneratorLossArguments(const string& loss_name,
                                             Tensor fake_scores,
-                                            optional<DataType> loss_data_type,
                                             LossShape reported_loss_shape) {
     if (fake_scores.getDimensions().empty()) {
         string error_message = loss_name + ": fake_scores must have at least one non-batch dimension";
         throw nb::value_error(error_message.c_str());
     }
-    if (fake_scores.getDataType() != DataType::FP16 && fake_scores.getDataType() != DataType::FP32) {
-        string error_message = loss_name + ": fake_scores must use fp16 or fp32 dtype";
-        throw nb::value_error(error_message.c_str());
-    }
-    DataType effectiveLossDataType = loss_data_type.value_or(fake_scores.getDataType());
-    if (effectiveLossDataType != DataType::FP16 && effectiveLossDataType != DataType::FP32) {
-        string error_message = loss_name + ": loss_data_type must be fp16 or fp32";
+    if (!ThorImplementation::LossDType::isFloatingDType(fake_scores.getDataType())) {
+        string error_message = loss_name + ": fake_scores must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
     validateReportedLossShape(reported_loss_shape, loss_name);
@@ -70,15 +65,13 @@ void bind_hinge_gan_generator_loss(nb::module_& losses) {
         [](HingeGANGeneratorLoss* self,
            Network& network,
            Tensor fake_scores,
-           std::optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            std::optional<float> loss_weight) {
             const string loss_name = "HingeGANGeneratorLoss instance";
-            validateHingeGANGeneratorLossArguments(loss_name, fake_scores, loss_data_type, reported_loss_shape);
+            validateHingeGANGeneratorLossArguments(loss_name, fake_scores, reported_loss_shape);
 
-            DataType effectiveLossDataType = loss_data_type.value_or(fake_scores.getDataType());
             HingeGANGeneratorLoss::Builder builder;
-            builder.network(network).fakeScores(fake_scores).lossDataType(effectiveLossDataType)
+            builder.network(network).fakeScores(fake_scores)
                 .lossWeight(loss_weight.value_or(1.0f));
             setReportedLossShape(builder, reported_loss_shape);
             HingeGANGeneratorLoss built = builder.build();
@@ -87,7 +80,6 @@ void bind_hinge_gan_generator_loss(nb::module_& losses) {
         },
         "network"_a,
         "fake_scores"_a,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),

@@ -236,7 +236,7 @@ def test_concatenate_ragged_backward_preserves_batch_size_for_upstream_fused_opt
         [feature_width],
         thor.DataType.fp32,
     ).get_feature_output()
-    loss = thor.losses.MSE(network, pooled, labels, thor.DataType.fp32)
+    loss = thor.losses.MSE(network, pooled, labels)
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
 
     offsets = np.asarray([0, 2, 5], dtype=np.uint32)

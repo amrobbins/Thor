@@ -1221,7 +1221,7 @@ def _build_alexnet_imagenet100(name: str, *, num_classes: int, dtype=thor.DataTy
     logits = thor.layers.FullyConnected(network, x, num_classes, True, activation=None)
 
     loss = thor.losses.CategoricalCrossEntropy(
-        network, logits.get_feature_output(), labels.get_feature_output(), thor.DataType.fp32)
+        network, logits.get_feature_output(), labels.get_feature_output())
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
     thor.layers.NetworkOutput(network, "scores", logits.get_feature_output(), dtype)
     return network
@@ -1247,7 +1247,7 @@ def _build_resnet18_imagenet100(name: str, *, num_classes: int, dtype=thor.DataT
     logits = thor.layers.FullyConnected(network, x, num_classes, True, activation=None)
 
     loss = thor.losses.CategoricalCrossEntropy(
-        network, logits.get_feature_output(), labels.get_feature_output(), thor.DataType.fp32)
+        network, logits.get_feature_output(), labels.get_feature_output())
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
     thor.layers.NetworkOutput(network, "scores", logits.get_feature_output(), dtype)
     return network
@@ -1295,7 +1295,6 @@ def _build_tiny_voc2012_box_detector(
         target_box.get_feature_output(),
         "xyxy",
         1.0e-5,
-        thor.DataType.fp32,
         thor.losses.LossShape.batch,
     )
     thor.layers.NetworkOutput(network, "loss", box_loss.get_loss(), thor.DataType.fp32)

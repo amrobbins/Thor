@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/TripletLoss.h"
 
@@ -17,7 +18,7 @@ constexpr const char* kNegativeName = "negative";
 constexpr const char* kLossName = "loss";
 
 void validateEmbeddingDType(const char* tensorName, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error(string("Unsupported TripletLoss ") + tensorName + " dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
@@ -38,9 +39,7 @@ ThorImplementation::Expression squaredDistance(const ThorImplementation::Express
     return (diff.reduce_sum_squares({1}, {}, DataType::FP32) + ThorImplementation::Expression(eps));
 }
 
-ThorImplementation::DynamicExpression makeTripletLossExpression(DataType lossDataType, float margin, float eps) {
-    validateEmbeddingDType("loss", lossDataType);
-
+ThorImplementation::DynamicExpression makeTripletLossExpression(float margin, float eps) {
     ThorImplementation::Expression anchor = ThorImplementation::Expression::input(kAnchorName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression positive = ThorImplementation::Expression::input(kPositiveName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression negative = ThorImplementation::Expression::input(kNegativeName, DataType::FP32, DataType::FP32);
@@ -50,7 +49,7 @@ ThorImplementation::DynamicExpression makeTripletLossExpression(DataType lossDat
     ThorImplementation::Expression dAn = squaredDistance(anchor, negative, eps).sqrt();
     // max(hinge, 0), written so the gradient at hinge = 0 is 0.
     ThorImplementation::Expression hinge = dAp - dAn + ThorImplementation::Expression(margin);
-    ThorImplementation::Expression loss = ThorImplementation::Expression::where(hinge > zero, hinge, zero).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = ThorImplementation::Expression::where(hinge > zero, hinge, zero).withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
@@ -69,12 +68,11 @@ void TripletLoss::buildSupportLayersAndAddToNetwork() {
 
     MultiInputCustomLoss rawTripletLoss = MultiInputCustomLoss::Builder()
                                               .network(*network)
-                                              .lossExpression(makeTripletLossExpression(lossDataType, margin, eps))
+                                              .lossExpression(makeTripletLossExpression(margin, eps))
                                               .input(kAnchorName, anchorTensor)
                                               .input(kPositiveName, positiveTensor)
                                               .input(kNegativeName, negativeTensor)
                                               .lossName(kLossName)
-                                              .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
                                               .reportsRawLoss()
                                               .build();
@@ -91,7 +89,6 @@ json TripletLoss::architectureJson() const {
     j["layer_type"] = "triplet_loss";
     j["layer_name"] = string("layer") + to_string(getId());
     j["loss_shape"] = lossShape;
-    j["loss_data_type"] = lossDataType;
     j["anchor_tensor"] = anchorTensor.architectureJson();
     j["positive_tensor"] = positiveTensor.architectureJson();
     j["negative_tensor"] = negativeTensor.architectureJson();
@@ -118,7 +115,6 @@ void TripletLoss::deserialize(const json& j, Network* network) {
 
     TripletLoss tripletLoss;
     tripletLoss.lossShape = j.at("loss_shape").get<LossShape>();
-    tripletLoss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     tripletLoss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     tripletLoss.margin = j.at("margin").get<float>();

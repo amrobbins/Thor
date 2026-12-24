@@ -35,6 +35,14 @@ class LossShaper : public Layer {
         return std::nullopt;
     }
 
+    // BATCH and PER_OUTPUT reduce the batch axis away: their output has no batch-capacity axis (its physical batch
+    // dimension is 1 whatever the batch), so a layer after it (a converter in front of a NetworkOutput of another dtype)
+    // takes the batch's example count as cardinality, not as a bound on that axis. PER_EXAMPLE keeps the batch axis.
+    [[nodiscard]] bool outputTensorDimensionsIncludeBatch(const Tensor& outputTensor) const override {
+        THOR_THROW_IF_FALSE(outputTensor == lossOutput);
+        return outputLossType != ThorImplementation::LossShaper::OutputLossType::PER_EXAMPLE;
+    }
+
     [[nodiscard]] std::optional<std::string> getOutputPortName(const Tensor& outputTensor) const override {
         if (!lossOutput.isInitialized() || outputTensor != lossOutput) {
             return std::nullopt;

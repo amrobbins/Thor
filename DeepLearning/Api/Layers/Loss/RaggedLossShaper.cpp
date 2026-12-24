@@ -29,8 +29,8 @@ RaggedLossShaper RaggedLossShaper::Builder::build() {
         _lossInput->getOffsetsDimensions() != vector<uint64_t>{1} ||
         _lossInput->getValuesDimensions().front() != _lossInput->getMaxValuesPerRow())
         throw invalid_argument("RaggedLossShaper requires a logical rank-1 input with positive M.");
-    if (_lossInput->getValuesDataType() != DataType::FP16 && _lossInput->getValuesDataType() != DataType::FP32)
-        throw invalid_argument("RaggedLossShaper raw loss values must use FP16 or FP32.");
+    if (_lossInput->getValuesDataType() != DataType::FP32)
+        throw invalid_argument("RaggedLossShaper raw loss values must use FP32 (every loss stores its loss in FP32).");
     if (_outputLossType.value() != ThorImplementation::RaggedLossShaper::OutputLossType::BATCH &&
         _outputLossType.value() != ThorImplementation::RaggedLossShaper::OutputLossType::PER_EXAMPLE) {
         throw invalid_argument("RaggedLossShaper API supports only BATCH and PER_EXAMPLE materialized outputs.");

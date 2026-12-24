@@ -32,7 +32,7 @@ def _network(name, seed):
     hidden = thor.layers.FullyConnected(n, examples.get_feature_output(), 16, True).get_feature_output()
     hidden = thor.layers.DropOut(n, hidden, 0.5).get_feature_output()
     predictions = thor.layers.FullyConnected(n, hidden, 1, True, activation=None).get_feature_output()
-    loss = thor.losses.MSE(n, predictions, labels.get_feature_output(), thor.DataType.fp32)
+    loss = thor.losses.MSE(n, predictions, labels.get_feature_output())
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), thor.DataType.fp32)
     thor.layers.NetworkOutput(n, "predictions", predictions, thor.DataType.fp32)
     return n

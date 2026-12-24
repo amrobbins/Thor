@@ -323,7 +323,6 @@ def _build_linear_classifier(
         network,
         logits.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
     )
 
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
@@ -364,7 +363,6 @@ def _build_linear_regressor(
         network,
         predictions.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
     )
 
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
@@ -448,7 +446,6 @@ def _build_opposing_phase_regressor(
             daily_network,
             daily.get_feature_output(),
             daily_labels.get_feature_output(),
-            thor.DataType.fp32,
         )
         daily_loss_tensor = daily_loss.get_loss()
         if primary_loss_name == "daily_loss":
@@ -484,7 +481,6 @@ def _build_opposing_phase_regressor(
             aggregate_network,
             aggregate.get_output("feature_output"),
             aggregate_labels.get_feature_output(),
-            thor.DataType.fp32,
         )
         aggregate_loss_tensor = aggregate_loss.get_loss()
         if primary_loss_name == "aggregate_loss":
@@ -644,7 +640,6 @@ def _build_iris_two_layer_classifier(
         network,
         logits.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
     )
 
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
@@ -720,7 +715,6 @@ def _build_iris_deep_classifier(
         network,
         logits.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
     )
 
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
@@ -760,7 +754,6 @@ def _build_iris_two_input_multi_output_classifier(name: str, *, dtype=thor.DataT
         network,
         left_logits.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
     )
 
     right_hidden = thor.layers.FullyConnected(
@@ -781,7 +774,6 @@ def _build_iris_two_input_multi_output_classifier(name: str, *, dtype=thor.DataT
         network,
         right_logits.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
     )
 
     thor.layers.NetworkOutput(network, "loss", left_loss.get_loss(), thor.DataType.fp32)
@@ -822,7 +814,6 @@ def _build_iris_frozen_hidden_classifier(name: str, *, dtype=thor.DataType.fp32)
         network,
         logits.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
     )
 
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)

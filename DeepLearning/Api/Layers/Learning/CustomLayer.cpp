@@ -211,13 +211,8 @@ CustomLayer::CustomLayer(DynamicExpression expr,
       fixedBatchCapacity(fixedBatchCapacity) {
     if (batchValidityMaskEnabled && fullBatchRequired)
         throw runtime_error("CustomLayer cannot both use batch validity and require a full batch.");
-    if (inputNames.empty()) {
-        inputNames = this->expr.getExpectedInputNames();
-        if (batchValidityMaskEnabled) {
-            inputNames.erase(std::remove(inputNames.begin(), inputNames.end(), std::string(Thor::BATCH_VALIDITY_MASK_NAME)),
-                             inputNames.end());
-        }
-    }
+    if (inputNames.empty())
+        inputNames = featureInputNames(this->expr, this->parameters, batchValidityMaskEnabled);
     if (outputNames.empty())
         outputNames = this->expr.getExpectedOutputNames();
 
@@ -384,6 +379,18 @@ void CustomLayer::validateOutputInterfacesMatchExpression() const {
     if (outputNames.empty()) {
         throw runtime_error("CustomLayer must declare at least one output name.");
     }
+}
+
+std::vector<std::string> CustomLayer::featureInputNames(const ThorImplementation::DynamicExpression& expression,
+                                                        const std::vector<std::shared_ptr<ParameterSpecification>>& parameters,
+                                                        bool usesBatchValidity) {
+    std::vector<std::string> names = expression.getExpectedInputNames();
+    std::erase_if(names, [&](const std::string& name) {
+        return (usesBatchValidity && name == Thor::BATCH_VALIDITY_MASK_NAME) ||
+               std::any_of(parameters.begin(), parameters.end(),
+                           [&](const auto& parameter) { return parameter != nullptr && parameter->getName() == name; });
+    });
+    return names;
 }
 
 void CustomLayer::validateParameterNames() const {

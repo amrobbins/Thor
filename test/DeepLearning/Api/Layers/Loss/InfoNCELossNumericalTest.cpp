@@ -130,7 +130,6 @@ InfoNCERunResult runRawInfoNCELossNetwork(const vector<float>& predictions, cons
                                 .predictions(predictionsRivet.getFeatureOutput().value())
                                 .labels(labelsInput.getFeatureOutput().value())
                                 .temperature(temperature)
-                                .lossDataType(Api::DataType::FP32)
                                 .reportsRawLoss()
                                 .build();
     shared_ptr<Api::CustomLoss> rawCustomLoss = findRawCustomLoss(network);

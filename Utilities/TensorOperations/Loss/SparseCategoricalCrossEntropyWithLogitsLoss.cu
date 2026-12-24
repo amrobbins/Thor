@@ -278,7 +278,6 @@ void launchSparseCategoricalCrossEntropyWithLogits(const SparseCategoricalCrossE
     THOR_THROW_IF_FALSE(args.loss != nullptr);
     THOR_THROW_IF_FALSE(args.labelsDataType == DataType::UINT8 || args.labelsDataType == DataType::UINT16 ||
                         args.labelsDataType == DataType::UINT32);
-    THOR_THROW_IF_FALSE(args.lossDataType == DataType::FP16 || args.lossDataType == DataType::FP32);
     THOR_THROW_IF_FALSE(args.mask == nullptr || args.maskDataType == DataType::BOOLEAN || args.maskDataType == DataType::UINT8 ||
                         args.maskDataType == DataType::FP16 || args.maskDataType == DataType::FP32);
     THOR_THROW_IF_FALSE(args.activeRowCount == nullptr || args.activeRowCountDataType == DataType::UINT32 ||
@@ -321,7 +320,6 @@ void launchSparseCategoricalCrossEntropyWithLogits(const SparseCategoricalCrossE
         shortParams.maskKind = args.mask == nullptr
                                    ? kMaskNone
                                    : (args.maskDataType == DataType::FP16 ? kMaskHalf : (args.maskDataType == DataType::FP32 ? kMaskFloat : kMaskByte));
-        shortParams.lossIsHalf = args.lossDataType == DataType::FP16 ? 1 : 0;
         shortParams.hasIgnoreIndex = args.ignoreIndex.has_value() ? 1 : 0;
         shortParams.activeRowsIs64 = args.activeRowCountDataType == DataType::UINT64 ? 1 : 0;
         ScopedGpu scopedGpu(stream.getGpuNum());
@@ -349,7 +347,6 @@ void launchSparseCategoricalCrossEntropyWithLogits(const SparseCategoricalCrossE
     params.maskKind = args.mask == nullptr
                           ? kMaskNone
                           : (args.maskDataType == DataType::FP16 ? kMaskHalf : (args.maskDataType == DataType::FP32 ? kMaskFloat : kMaskByte));
-    params.lossIsHalf = args.lossDataType == DataType::FP16 ? 1 : 0;
     params.hasIgnoreIndex = args.ignoreIndex.has_value() ? 1 : 0;
     params.activeRowsIs64 = args.activeRowCountDataType == DataType::UINT64 ? 1 : 0;
     params.probabilities = args.probabilities;
@@ -427,7 +424,6 @@ void launchSoftmaxOfLogits(const SoftmaxOfLogitsArgs& args, Stream stream, const
         shortParams.labelOff = 0.0f;
         shortParams.labelBytes = 4;
         shortParams.maskKind = kMaskNone;
-        shortParams.lossIsHalf = 0;
         shortParams.hasIgnoreIndex = 0;
         shortParams.activeRowsIs64 = args.activeRowCountDataType == DataType::UINT64 ? 1 : 0;
         ScopedGpu scopedGpu(stream.getGpuNum());
@@ -453,7 +449,6 @@ void launchSoftmaxOfLogits(const SoftmaxOfLogitsArgs& args, Stream stream, const
     params.groups = launch.shape.rowsPerBlock;
     params.labelBytes = 4;
     params.maskKind = kMaskNone;
-    params.lossIsHalf = 0;
     params.hasIgnoreIndex = 0;
     params.activeRowsIs64 = args.activeRowCountDataType == DataType::UINT64 ? 1 : 0;
     params.probabilities = args.probabilities;

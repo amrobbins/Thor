@@ -28,6 +28,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -1527,7 +1528,8 @@ TEST(ExpressionReviewFixes, GemmOperandAndAlphaGradientsAgreeWithTheHostInEveryT
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// V3: ReLU'(0) = 0 (ReLU's max marks its tie as passing no gradient; any other max / min splits a tie)
+// V3: ReLU'(0) = 0 (ReLU's max marks its tie as passing no gradient, as ReLU6's and hard tanh's bounds do; any other max /
+// min splits a tie)
 // ---------------------------------------------------------------------------------------------------------------------
 
 namespace {
@@ -1547,16 +1549,128 @@ size_t countOpsInBackward(const Expression& y, ExprOp op) {
 }
 }  // namespace
 
-TEST(ExpressionReviewFixes, OnlyReluTakesNoGradientAtTheTie) {
+TEST(ExpressionReviewFixes, OnlyActivationBoundsTakeNoGradientAtTheTie) {
     const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
-    // relu (and relu6's lower kink) floor the tie-split mask; an explicit max(x, 0) does not.
+    // relu, and relu6 and hardTanh at both bounds, floor the tie-split mask; an explicit max(x, 0) does not.
     EXPECT_EQ(countOpsInBackward(x.relu(), ExprOp::FLOOR), 1u);
-    EXPECT_EQ(countOpsInBackward(x.relu6(), ExprOp::FLOOR), 1u);
+    EXPECT_EQ(countOpsInBackward(x.relu6(), ExprOp::FLOOR), 2u);
+    EXPECT_EQ(countOpsInBackward(x.hardTanh(), ExprOp::FLOOR), 2u);
     EXPECT_EQ(countOpsInBackward(x.max(Expression(0.0)), ExprOp::FLOOR), 0u);
     EXPECT_EQ(countOpsInBackward(x.softplus(), ExprOp::FLOOR), 0u);
     // The mark is part of the node: relu and max(x, 0) are different graphs.
     EXPECT_NE(canonicalize(Expression::outputs({{"y", x.relu()}}).physicalOutputs()),
               canonicalize(Expression::outputs({{"y", x.max(Expression(0.0))}}).physicalOutputs()));
+}
+
+// Where the caller has the forward's outputs (a layer's backward), the gradient of ReLU, ReLU6, hard tanh, ELU and SELU reads
+// the result and not the operand; a backward that has only the forward's inputs reads those, as before.
+TEST(ExpressionReviewFixes, GradientsAreTakenAtTheResultWhereItGivesThem) {
+    const Expression x = Expression::input("x"), b = Expression::input("b");
+    const auto resolved = [](const Expression& y, DataType dtype = DataType::FP32) {
+        PhysicalOutputs forward = Expression::outputs({{"y", y}}).physicalOutputs();
+        resolveOutputsDTypesInPlace(forward, std::vector<DataType>(forward.expr->inputs.size(), dtype));
+        return forward;
+    };
+    const std::unordered_map<std::string, std::vector<uint64_t>> dims = {{"x", {2, 3}}, {"b", {2, 3}}};
+    // The inputs that what computes the outputs reads.
+    const auto reads = [](const PhysicalOutputs& backward) {
+        std::set<std::string> names;
+        std::vector<uint32_t> stack;
+        for (const NamedOutput& output : backward.outputs) stack.push_back(output.node_idx);
+        while (!stack.empty()) {
+            const ExprNode& node = backward.expr->nodes.at(stack.back());
+            stack.pop_back();
+            if (node.op == ExprOp::INPUT) names.insert(backward.expr->inputs.at(node.input_slot).name);
+            for (const uint32_t operand : {node.lhs, node.rhs, node.aux})
+                if (operand != UINT32_MAX) stack.push_back(operand);
+        }
+        return names;
+    };
+    for (const Expression& y : {x.relu(), (x + b).relu(), (x + b).relu6(), (x + b).hardTanh(), (x + b).elu(), (x + b).elu(0.25), (x + b).selu()}) {
+        PhysicalOutputs forward = resolved(y);
+        const SavedForwardValueInputNames names = gradientAtResultInputNames(forward);
+        ASSERT_EQ(names.size(), 1u);
+        const std::string kept = names.at(forward.outputs.front().node_idx);
+        const BackwardBuildResult at_result = buildBackwardOutputsWithForwardValueRequirements(forward, {"x"}, std::string("dy"), dims, false, names);
+        ASSERT_EQ(at_result.forward_value_requirements.size(), 1u);
+        EXPECT_EQ(at_result.forward_value_requirements.front().forward_node_index, forward.outputs.front().node_idx);
+        EXPECT_EQ(reads(at_result.outputs), (std::set<std::string>{"dy", kept}));
+        const BackwardBuildResult alone = buildBackwardOutputsWithForwardValueRequirements(forward, {"x"}, std::string("dy"), dims);
+        EXPECT_TRUE(alone.forward_value_requirements.empty());
+        EXPECT_TRUE(reads(alone.outputs).contains("x"));
+        // An output the forward does not write is not there to read.
+        forward.forward_unwritten_outputs = {"y"};
+        EXPECT_TRUE(gradientAtResultInputNames(forward).empty());
+    }
+    // An explicit max(x, 0) splits its tie, which its result does not show; the others' results do not give their derivative.
+    for (const Expression& y : {x.max(Expression(0.0)), x.gelu(), x.swish(), x.softplus(), x.hardSwish(), x.elu(-1.0),
+                                x.max(Expression(0.0)) + b.min(Expression(0.0)).expm1()})
+        EXPECT_TRUE(gradientAtResultInputNames(resolved(y)).empty());
+
+    // The constants are as the result's dtype stores them: a value that is at a bound compares equal to it.
+    const auto ruleOf = [&](const Expression& y, DataType dtype) {
+        const PhysicalOutputs forward = resolved(y, dtype);
+        return gradientAtResult(*forward.expr, forward.outputs.front().node_idx, dtype);
+    };
+    for (const DataType dtype : {DataType::FP32, DataType::BF16, DataType::FP16}) {
+        const auto held = [&](double value) {
+            const float single = static_cast<float>(value);
+            return static_cast<double>(dtype == DataType::FP32   ? single
+                                       : dtype == DataType::BF16 ? __bfloat162float(__float2bfloat16(single))
+                                                                 : __half2float(__float2half(single)));
+        };
+        const std::optional<GradientAtResult> bounded = ruleOf(x.hardTanh(-0.3, 0.7), dtype), exponential = ruleOf(x.elu(0.7), dtype);
+        ASSERT_TRUE(bounded.has_value() && exponential.has_value());
+        EXPECT_EQ(std::get<GradientAtResult::Bounded>(bounded->derivative), (GradientAtResult::Bounded{held(-0.3), held(0.7)}));
+        EXPECT_EQ(std::get<GradientAtResult::Exponential>(exponential->derivative), (GradientAtResult::Exponential{1.0, held(0.7)}));
+        EXPECT_FALSE(ruleOf(x.hardTanh(0.5, 0.5), dtype).has_value());  // no value is between
+    }
+    EXPECT_TRUE(ruleOf(x.hardTanh(1.0, 1.0 + 1e-5), DataType::FP32).has_value());
+    EXPECT_FALSE(ruleOf(x.hardTanh(1.0, 1.0 + 1e-5), DataType::BF16).has_value());  // BF16 stores the two bounds alike
+}
+
+// The numbers: a stamped forward and its backward at the result, against the derivative at the operand.
+TEST(ExpressionReviewFixes, GradientsAtTheResultAreTheOperands) {
+    REQUIRE_CUDA_DEVICE_FOR_REVIEW_FIXES();
+    Stream stream(0);
+    const std::vector<float> x_values = {-9.0f, -1.0f, -0.75f, -0.0f, 0.0f, 0.5f, 1.0f, 3.0f, 5.75f, 6.0f, 6.5f, 100.0f};
+    const std::vector<float> dy_values = {1.0f, 2.0f, -1.0f, 1.0f, 3.0f, 1.0f, 4.0f, -2.0f, 1.0f, 5.0f, 1.0f, 1.0f};
+    struct Activation {
+        const char* name;
+        std::function<Expression(const Expression&)> apply;
+        std::function<double(double)> derivative;
+    };
+    const auto elu = [](double alpha) { return [alpha](double v) { return v > 0.0 ? 1.0 : alpha * std::exp(v); }; };
+    const std::vector<Activation> activations = {
+        {"relu", [](const Expression& v) { return v.relu(); }, [](double v) { return v > 0.0 ? 1.0 : 0.0; }},
+        {"relu6", [](const Expression& v) { return v.relu6(); }, [](double v) { return v > 0.0 && v < 6.0 ? 1.0 : 0.0; }},
+        {"hardTanh", [](const Expression& v) { return v.hardTanh(); }, [](double v) { return v > -1.0 && v < 1.0 ? 1.0 : 0.0; }},
+        {"hardTanh(-0.3, 0.7)", [](const Expression& v) { return v.hardTanh(-0.3, 0.7); }, [](double v) { return v > -0.3 && v < 0.7 ? 1.0 : 0.0; }},
+        {"elu", [](const Expression& v) { return v.elu(); }, elu(1.0)},
+        {"elu(0.25)", [](const Expression& v) { return v.elu(0.25); }, elu(0.25)},
+        {"selu", [](const Expression& v) { return v.selu(); }, [](double v) { return v > 0.0 ? 1.05070098 : 1.758099326 * std::exp(v); }},
+    };
+    const Tensor dy = makeGpuTensor({2, 6}, dy_values, stream);
+    for (const Activation& activation : activations) {
+        SCOPED_TRACE(activation.name);
+        const Tensor x = makeGpuTensor({2, 6}, x_values, stream);
+        FusedEquation equation = FusedEquation::compile(Expression::outputs({{"y", activation.apply(Expression::input("x"))}}).physicalOutputs(), 0);
+        StampedExecutionPlan forward = equation.stamp({{"x", x}}, stream);
+        forward.run();
+        PhysicalOutputs outputs = Expression::outputs({{"y", activation.apply(Expression::input("x"))}}).physicalOutputs();
+        resolveOutputsDTypesInPlace(outputs, {DataType::FP32});
+        SavedForwardValueInputNames names = gradientAtResultInputNames(outputs);
+        ASSERT_EQ(names.size(), 1u);
+        names.begin()->second = "kept";
+        const PhysicalOutputs gradient = buildBackwardOutputsWithForwardValueRequirements(
+            outputs, {"x"}, std::string("dy"), std::unordered_map<std::string, std::vector<uint64_t>>{{"x", {2, 6}}}, false, names).outputs;
+        StampedExecutionPlan backward =
+            FusedEquation::compile(gradient, 0).stamp({{"x", x}, {"dy", dy}, {"kept", forward.output("y")}}, stream);
+        backward.run();
+        const std::vector<float> got = copyToCpuValues(backward.output("x_grad"), stream);
+        ASSERT_EQ(got.size(), x_values.size());
+        for (size_t i = 0; i < got.size(); ++i) EXPECT_NEAR(got[i], dy_values[i] * activation.derivative(x_values[i]), 3.0e-6) << "at " << x_values[i];
+    }
 }
 
 TEST(ExpressionReviewFixes, ReluGradientIsZeroAtZeroAndSoftplusStaysExact) {

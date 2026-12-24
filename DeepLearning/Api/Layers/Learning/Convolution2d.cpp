@@ -1,5 +1,6 @@
 #include "DeepLearning/Api/Layers/Learning/Convolution2d.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
+#include "DeepLearning/Implementation/Layers/NeuralNetwork/BatchNormFold.h"
 #include <optional>
 #include <set>
 #include "DeepLearning/Implementation/ThorError.h"
@@ -41,6 +42,7 @@ ThorImplementation::DynamicExpression buildConvolution2dExpression(bool hasBias,
                                                                    uint32_t groups,
                                                                    ThorImplementation::ConvolutionSpatial2d spatial,
                                                                    ThorImplementation::DataType computeDataType,
+                                                                   ThorImplementation::Expression::Fp8MatmulRecipe fp8,
                                                                    ThorImplementation::TensorPlacement placement,
                                                                    std::shared_ptr<Thor::Activation> activation,
                                                                    std::optional<ThorImplementation::Expression> epilogue,
@@ -67,6 +69,7 @@ ThorImplementation::DynamicExpression buildConvolution2dExpression(bool hasBias,
                               groups,
                               spatial,
                               computeDataType,
+                              fp8,
                               placement,
                               activation = std::move(activation),
                               epilogue,
@@ -163,7 +166,7 @@ ThorImplementation::DynamicExpression buildConvolution2dExpression(bool hasBias,
             return built(directOutputs.value());
         }
 
-        Expression fout = Expression::conv2d(fin, w, spatial, computeDataType, featureOutputDType, groups);
+        Expression fout = Expression::fp8Conv2d(fin, w, spatial, computeDataType, featureOutputDType, groups, fp8);
         if (b.has_value()) {
             fout = fout + b->unsqueeze({0, 1, 2});
         }
@@ -208,7 +211,8 @@ ThorImplementation::DynamicExpression buildConvolution2dExpression(bool hasBias,
                 // configuration (an inference layer its forward, a training layer its backward too: ConvNdLayerContest.h).
                 const std::string configuration =
                     "compute=" + std::to_string(static_cast<int>(computeDataType)) + ",output=" +
-                    (featureOutputDType.has_value() ? std::to_string(static_cast<int>(featureOutputDType.value())) : std::string("-"));
+                    (featureOutputDType.has_value() ? std::to_string(static_cast<int>(featureOutputDType.value())) : std::string("-")) +
+                    ",fp8=" + (fp8.forward ? "1" : "0") + (fp8.lhs_gradient ? "1" : "0") + (fp8.rhs_gradient ? "1" : "0");
                 // The layer's backward is the gradient of its input, then of its parameters in their order.
                 std::vector<std::string> parameterOrder = {"weights"};
                 if (inputs.contains("biases")) parameterOrder.push_back("biases");
@@ -263,7 +267,31 @@ bool Convolution2d::contestsDirectKernel() const {
     return directKernelEpilogue(&choice).has_value() && choice == ThorImplementation::ConvNdLayerChoice::CONTEST;
 }
 
+bool Convolution2d::foldsNextLayerAtInference(const Layer& next) const {
+    const auto* const normalization = dynamic_cast<const BatchNormalization*>(&next);
+    if (normalization == nullptr || featureInputs.size() != 1 || featureOutputs.size() != 1) {
+        return false;
+    }
+    // An activation or an epilogue of this layer's would run between the sums and the normalization.
+    if (activation != nullptr || epilogue.has_value() || !epilogueInputBindings.empty()) {
+        return false;
+    }
+    const std::vector<Tensor> normalized = normalization->getFeatureInputs();
+    if (normalized.size() != 1 || normalized.front() != featureOutputs.front()) {
+        return false;
+    }
+    // The normalization's activation becomes this layer's.
+    const std::shared_ptr<Activation> after = normalization->getActivation();
+    return after == nullptr || after->supportsLearningLayerFusion();
+}
+
 std::optional<ThorImplementation::Expression> Convolution2d::directKernelEpilogue(ThorImplementation::ConvNdLayerChoice* choice) const {
+    return directKernelEpilogue(choice, activation, hasBias);
+}
+
+std::optional<ThorImplementation::Expression> Convolution2d::directKernelEpilogue(ThorImplementation::ConvNdLayerChoice* choice,
+                                                                                  const std::shared_ptr<Activation>& ofActivation,
+                                                                                  bool withBias) const {
     using ThorImplementation::ConvNdLayerChoice;
     using ThorImplementation::Expression;
     if (choice != nullptr) {
@@ -274,19 +302,19 @@ std::optional<ThorImplementation::Expression> Convolution2d::directKernelEpilogu
     if (featureInputs.size() != 1 || !epilogueInputBindings.empty()) {
         return std::nullopt;
     }
-    if (activation != nullptr && !activation->supportsLearningLayerFusion()) {
+    if (ofActivation != nullptr && !ofActivation->supportsLearningLayerFusion()) {
         return std::nullopt;  // the builder refuses it
     }
     const Tensor& input = featureInputs.front();
     const Expression z = Expression::input(ThorImplementation::kDirectConv1dEpilogueInput);
-    Expression result = activation != nullptr ? activation->toExpression(z) : z;
+    Expression result = ofActivation != nullptr ? ofActivation->toExpression(z) : z;
     if (epilogue.has_value()) {
         result = applyEpilogue(result, epilogue.value());
     }
     // Where the kernels cover it, by the layers' setting: by the rule a depthwise layer runs on them, and any other
     // on the faster of the two, a direction, when it is placed.
     const ConvNdLayerChoice chosen = ThorImplementation::directConvNdLayerChoice(
-        input.getDimensions(), {filterHeight, filterWidth}, spatial.asRank3(), groups, numOutputChannels, input.getDataType(), hasBias, result);
+        input.getDimensions(), {filterHeight, filterWidth}, spatial.asRank3(), groups, numOutputChannels, input.getDataType(), withBias, result);
     if (choice != nullptr) {
         *choice = chosen;
     }
@@ -407,15 +435,26 @@ std::shared_ptr<ThorImplementation::Layer> Convolution2d::stamp(ThorImplementati
         physicalParameters.push_back(parameter->stamp());
     }
 
+    // An inference-only stamp with the batch normalization after it folded in (the network says which:
+    // foldsNextLayerAtInference): the expression reads the fold's filter and bias, a bias whether or not the layer has
+    // one, and the normalization's activation is this layer's.
+    const std::shared_ptr<BatchNormalization> foldedNormalization =
+        inferenceOnly ? std::dynamic_pointer_cast<BatchNormalization>(stampFoldPartner_) : nullptr;
+    THOR_THROW_IF_FALSE(foldedNormalization == nullptr || foldsNextLayerAtInference(*foldedNormalization));
+    const bool stampedBias = hasBias || foldedNormalization != nullptr;
+    const std::shared_ptr<Activation> stampedActivation = foldedNormalization != nullptr ? foldedNormalization->getActivation() : activation;
+
     ThorImplementation::ConvNdLayerChoice directChoice = ThorImplementation::ConvNdLayerChoice::CUDNN;
-    std::optional<ThorImplementation::Expression> directEpilogue = directKernelEpilogue(&directChoice);
+    std::optional<ThorImplementation::Expression> directEpilogue = directKernelEpilogue(&directChoice, stampedActivation, stampedBias);
     std::shared_ptr<ThorImplementation::CustomLayer> physicalConvolution2d = std::make_shared<ThorImplementation::CustomLayer>(
-        buildConvolution2dExpression(hasBias,
+        buildConvolution2dExpression(stampedBias,
                                      groups,
                                      spatial,
                                      computeDataType,
+                                     fp8BlockScaling.value_or(ThorImplementation::Expression::Fp8MatmulRecipe{
+                                         .forward = false, .lhs_gradient = false, .rhs_gradient = false}),
                                      placement,
-                                     activation,
+                                     stampedActivation,
                                      epilogue,
                                      epilogueAuxInputNames(),
                                      std::move(directEpilogue),
@@ -434,6 +473,20 @@ std::shared_ptr<ThorImplementation::Layer> Convolution2d::stamp(ThorImplementati
         getId());
     physicalConvolution2d->setLayerName(getLayerType());
 
+    if (foldedNormalization != nullptr) {
+        std::shared_ptr<ThorImplementation::PhysicalParameter> filter;
+        std::shared_ptr<ThorImplementation::PhysicalParameter> bias;
+        for (const std::shared_ptr<ThorImplementation::PhysicalParameter>& parameter : physicalParameters) {
+            if (parameter->getName() == "weights") {
+                filter = parameter;
+            } else if (parameter->getName() == "biases") {
+                bias = parameter;
+            }
+        }
+        // The normalization's layer hands its parameters to the fold when it is stamped (BatchNormalization::stamp).
+        physicalConvolution2d->setDerivedInputs(std::make_shared<ThorImplementation::BatchNormFold>(filter, bias, "biases"));
+    }
+
     return physicalConvolution2d;
 }
 
@@ -449,6 +502,7 @@ void Convolution2d::buildSupportLayersAndAddToNetwork(Network* network) {
         .verticalDilation(static_cast<uint32_t>(spatial.dilation_h))
         .horizontalDilation(static_cast<uint32_t>(spatial.dilation_w))
         .hasBias(hasBias)
+        .computeDataType(computeDataType)
         .weightsInitializer(weightsInitializer)
         .biasInitializer(biasInitializer)
         .weightsOptimizer(weightsOptimizer)
@@ -467,7 +521,13 @@ void Convolution2d::buildSupportLayersAndAddToNetwork(Network* network) {
                                          static_cast<uint32_t>(spatial.post_padding_w));
             break;
     }
-    if (activation != nullptr) {
+    if (fp8BlockScaling.has_value()) {
+        convolution2dBuilder.fp8BlockScaling(fp8BlockScaling.value());
+    }
+    // With batch normalization: the convolution's sums, then the normalization with the activation in its kernels (a
+    // layer of its own after it when they cannot run it; the builder refused a bias and an epilogue). Without it the
+    // activation and epilogue are the convolution's own.
+    if (activation != nullptr && !useBatchNormalization) {
         convolution2dBuilder.activation(std::dynamic_pointer_cast<Activation>(activation->clone()));
     } else {
         convolution2dBuilder.noActivation();
@@ -479,50 +539,46 @@ void Convolution2d::buildSupportLayersAndAddToNetwork(Network* network) {
         convolution2dBuilder.epilogue(epilogue.value());
     }
 
-    vector<Tensor> currentFeatureInputs;
-
     for (uint32_t i = 0; i < featureInputs.size(); ++i)
-        currentFeatureInputs.push_back(featureInputs[i]);
-
-    if (useBatchNormalization) {
-        BatchNormalization::Builder batchNormBuilder;
-        for (uint32_t i = 0; i < featureInputs.size(); ++i) {
-            batchNormBuilder.featureInput(currentFeatureInputs[i]);
-        }
-        if (batchNormExponentialRunningAverageFactor.has_value())
-            batchNormBuilder.exponentialRunningAverageFactor(batchNormExponentialRunningAverageFactor.value());
-        if (batchNormEpsilon.has_value())
-            batchNormBuilder.epsilon(batchNormEpsilon.value());
-        BatchNormalization batchNormalization = batchNormBuilder.network(*network).build();
-        currentFeatureInputs = batchNormalization.getFeatureOutputs();
-    }
-
-    if (dropProportion > 0.0f) {
-        for (uint32_t i = 0; i < featureInputs.size(); ++i) {
-            DropOut dropOut =
-                DropOut::Builder().network(*network).dropProportion(dropProportion).featureInput(currentFeatureInputs[i]).build();
-            currentFeatureInputs[i] = dropOut.getFeatureOutput().value();
-        }
-    }
-
-    for (uint32_t i = 0; i < featureInputs.size(); ++i)
-        convolution2dBuilder.featureInput(currentFeatureInputs[i]);
+        convolution2dBuilder.featureInput(featureInputs[i]);
     Convolution2d convolution2d = convolution2dBuilder.build();
     this->id = convolution2d.getId();
 
     standaloneLayerFeatureInputs = convolution2d.featureInputs;
     standaloneLayerFeatureOutputs = convolution2d.getFeatureOutputs();
+    vector<Tensor> currentFeatureOutputs = standaloneLayerFeatureOutputs;
 
-    for (uint32_t i = 0; i < featureInputs.size(); ++i)
-        currentFeatureInputs[i] = standaloneLayerFeatureOutputs[i];
+    if (useBatchNormalization) {
+        BatchNormalization::Builder batchNormBuilder;
+        for (const Tensor& tensor : currentFeatureOutputs)
+            batchNormBuilder.featureInput(tensor);
+        if (batchNormExponentialRunningAverageFactor.has_value())
+            batchNormBuilder.exponentialRunningAverageFactor(batchNormExponentialRunningAverageFactor.value());
+        if (batchNormEpsilon.has_value())
+            batchNormBuilder.epsilon(batchNormEpsilon.value());
+        // The activation in the normalization's kernels where they run it; else a layer of its own after it.
+        const bool fused = activation != nullptr && BatchNormalization::takesActivation(activation);
+        if (fused)
+            batchNormBuilder.activation(dynamic_pointer_cast<Activation>(activation->clone()));
+        BatchNormalization batchNormalization = batchNormBuilder.network(*network).build();
+        currentFeatureOutputs = batchNormalization.getFeatureOutputs();
+        if (activation != nullptr && !fused) {
+            for (Tensor& tensor : currentFeatureOutputs)
+                tensor = activation->addToNetwork(tensor, network);
+        }
+    }
 
-    // Replace the outputs on the compound layer to be the outputs of the last stage
-    // i.e. tunnel the actual inputs to actual outputs of the compound layer,
-    // these are not necessarily the outputs of the stand-alone convolution layer.
-    // Network uses single layers, user uses compound layer.
+    if (dropProportion > 0.0f) {
+        for (Tensor& tensor : currentFeatureOutputs) {
+            DropOut dropOut = DropOut::Builder().network(*network).dropProportion(dropProportion).featureInput(tensor).build();
+            tensor = dropOut.getFeatureOutput().value();
+        }
+    }
+
+    // The compound layer's outputs are the last stage's: the user holds the compound layer, the network its single layers.
     outputTensorFromInputTensor.clear();
     inputTensorFromOutputTensor.clear();
-    featureOutputs = currentFeatureInputs;
+    featureOutputs = currentFeatureOutputs;
     for (uint32_t i = 0; i < featureInputs.size(); ++i) {
         outputTensorFromInputTensor[featureInputs[i]] = featureOutputs[i];
         inputTensorFromOutputTensor[featureOutputs[i]] = featureInputs[i];
@@ -551,6 +607,13 @@ json Convolution2d::architectureJson() const {
     j["groups"] = groups;
     j["has_bias"] = hasBias;
     j["compute_data_type"] = computeDataType;
+    if (fp8BlockScaling.has_value()) {
+        j["fp8_block_scaling"] = {{"forward", fp8BlockScaling->forward},
+                                  {"input_gradient", fp8BlockScaling->lhs_gradient},
+                                  {"weights_gradient", fp8BlockScaling->rhs_gradient}};
+    } else {
+        j["fp8_block_scaling"] = nullptr;
+    }
     if (activation != nullptr) {
         j["activation"] = activation->architectureJson();
     } else {
@@ -603,7 +666,7 @@ void Convolution2d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader,
         throw runtime_error("Unsupported version in Convolution2d::deserialize: " + j["version"].get<std::string>());
     if (j.at("layer_type").get<std::string>() != "convolution_2d")
         throw runtime_error("Layer type mismatch in Convolution2d::deserialize: " + j.at("layer_type").get<std::string>());
-    if (!j.is_object() || j.size() != 25 || j.at("factory") != Layer::Factory::Learning.value())
+    if (!j.is_object() || j.size() != 26 || j.at("factory") != Layer::Factory::Learning.value())
         throw runtime_error("Convolution2d record has unexpected or missing fields.");
 
     std::vector<std::pair<std::string, Tensor>> epilogueInputBindings;
@@ -668,6 +731,14 @@ void Convolution2d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader,
     convolution2d.computeDataType = j.at("compute_data_type").get<DataType>();
     if (convolution2d.computeDataType != DataType::FP32 && convolution2d.computeDataType != DataType::TF32)
         throw runtime_error("Convolution2d serialized compute_data_type must be fp32 or tf32.");
+    if (const json& recipe = j.at("fp8_block_scaling"); !recipe.is_null()) {
+        if (!recipe.is_object() || recipe.size() != 3)
+            throw runtime_error("Convolution2d serialized fp8_block_scaling is null or its three passes.");
+        convolution2d.fp8BlockScaling =
+            ThorImplementation::Expression::Fp8MatmulRecipe{.forward = recipe.at("forward").get<bool>(),
+                                                            .lhs_gradient = recipe.at("input_gradient").get<bool>(),
+                                                            .rhs_gradient = recipe.at("weights_gradient").get<bool>()};
+    }
 
     if (!j.at("activation").is_null()) {
         convolution2d.activation = Activation::deserializeTemplate(j.at("activation"));

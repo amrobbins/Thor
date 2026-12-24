@@ -386,6 +386,24 @@ DirectConv1d::Epilogue kernelEpilogue(const std::optional<PhysicalOutputs>& epil
         const auto isZero = [](const ExprNode& node) { return node.op == ExprOp::SCALAR_FP && node.scalar_fp == 0.0; };
         if ((a.op == ExprOp::INPUT && isZero(b)) || (b.op == ExprOp::INPUT && isZero(a))) {
             kernel_epilogue.result_derivative = "({y} > 0.0f ? 1.0f : 0.0f)";
+            return kernel_epilogue;
+        }
+    }
+    // Another activation whose result gives its derivative. The epilogue does not know the dtype y is stored in: only where
+    // that makes no difference.
+    const std::optional<GradientAtResult> at_result = gradientAtResult(expr, checked.output_node, DataType::FP32);
+    if (at_result.has_value() && expr.nodes[at_result->operand].op == ExprOp::INPUT &&
+        at_result == gradientAtResult(expr, checked.output_node, DataType::BF16) &&
+        at_result == gradientAtResult(expr, checked.output_node, DataType::FP16)) {
+        if (const auto* bounded = std::get_if<GradientAtResult::Bounded>(&at_result->derivative)) {
+            std::string within;
+            if (bounded->lower.has_value()) within += "{y} > " + floatLiteral(*bounded->lower);
+            if (bounded->upper.has_value()) within += (within.empty() ? "" : " && ") + ("{y} < " + floatLiteral(*bounded->upper));
+            kernel_epilogue.result_derivative = "(" + within + " ? 1.0f : 0.0f)";
+        } else {
+            const auto& exponential = std::get<GradientAtResult::Exponential>(at_result->derivative);
+            kernel_epilogue.result_derivative =
+                "({y} > 0.0f ? " + floatLiteral(exponential.slope) + " : {y} + " + floatLiteral(exponential.alpha) + ")";
         }
     }
     return kernel_epilogue;

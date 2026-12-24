@@ -3,6 +3,7 @@
 
 #include "Utilities/Common/CudnnFrontendInclude.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
@@ -18,6 +19,7 @@
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/EquationCompilerInternal.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
+#include "Utilities/Expression/Fp8ConvolutionStage.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
 #include "Utilities/TensorOperations/DeepLearning/CudnnTensorContract.h"
@@ -1930,6 +1932,8 @@ std::shared_ptr<StampedConvolutionBackward> FusedEquation::stampConvolutionBackw
         compiledStage, built, input, grad_output, output, stream, std::move(workspace));
 }
 
+static std::string fp8RivalKey(DataType compute_dtype) { return "compute=" + std::to_string(static_cast<int>(compute_dtype)); }
+
 void FusedEquation::StampContext::stampConvolutionStage(const CompiledExecutionStage& stage,
                                                         std::vector<RuntimeInputValue>& stageInputs,
                                                         std::vector<uint32_t>& dependency_stage_indices,
@@ -1951,7 +1955,39 @@ void FusedEquation::StampContext::stampConvolutionStage(const CompiledExecutionS
     // The destination a caller gave for this output, or for a final output that is a reshape of it (a rank-1
     // convolution's, of this stage's [N, W, 1, K]): the convolution writes it there, in the stage's dims, and nothing
     // is copied after the stages.
-    const std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
+    std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
+    if (stage.convolution->fp8 && !stage.convolution->is_3d) {
+        if (!preallocated.has_value()) {
+            preallocated = Tensor(inputTensor.getPlacement(), TensorDescriptor(stage.convolution->output_dtype, output_dims));
+        }
+        const std::optional<Fp8ConvolutionSpec> spec = fp8ConvolutionSpec(Fp8ConvolutionPass::FORWARD,
+                                                                          stage.convolution->spatial_2d,
+                                                                          stage.convolution->groups,
+                                                                          inputTensor.getDimensions(),
+                                                                          inputTensor.getDataType(),
+                                                                          filterTensor.getDimensions(),
+                                                                          filterTensor.getDataType(),
+                                                                          output_dims,
+                                                                          stage.convolution->output_dtype);
+        std::shared_ptr<StampedFp8Convolution> fp8;
+        if (spec.has_value()) {
+            fp8 = stampFp8Convolution(spec.value(),
+                                      fp8ConvolutionTensors(Fp8ConvolutionPass::FORWARD, inputTensor, filterTensor, preallocated.value()),
+                                      stream,
+                                      fp8RivalKey(stage.convolution->compute_dtype),
+                                      [&](Fp8ConvolutionTensors& tensors) -> std::function<void()> {
+                                          const std::shared_ptr<StampedConvolution> cudnn =
+                                              equation.stampConvolution(stage.convolution, tensors.x, tensors.filter, tensors.y, stream);
+                                          return [cudnn]() { cudnn->run(); };
+                                      });
+        }
+        if (fp8) {
+            values[stageOutput.value_id] = preallocated.value();
+            producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
+            stampedStages.emplace_back(fp8, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            return;
+        }
+    }
     std::shared_ptr<StampedConvolution> stampedConvolution =
         equation.stampConvolution(stage.convolution, inputTensor, filterTensor, preallocated, stream);
     Tensor outputTensor = stampedConvolution->getOutputTensor();
@@ -1993,7 +2029,53 @@ void FusedEquation::StampContext::stampConvolutionBackwardStage(const CompiledEx
     // is written into the tensor the caller gave for it. (Through patch 2238 both stages took a destination only by
     // their own output's name, so a reshaped one was copied into place after the stages, every run: a tenth of a dense
     // Convolution1d's backward on cuDNN, plans/Thor_Convolution_Performance_Log89 and Log90.)
-    const std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
+    std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
+    const CompiledConvolutionBackward& compiled = *stage.convolution_backward;
+    std::optional<Fp8ConvolutionSpec> fp8Spec;
+    if (compiled.fp8 && (compiled.op == ExprOp::CONV2D_BACKWARD_DATA || compiled.op == ExprOp::CONV2D_BACKWARD_FILTER)) {
+        if (!preallocated.has_value()) {
+            preallocated = Tensor(inputTensor.getPlacement(), TensorDescriptor(compiled.output_dtype, output_dims));
+        }
+        fp8Spec = fp8ConvolutionSpec(
+            compiled.op == ExprOp::CONV2D_BACKWARD_DATA ? Fp8ConvolutionPass::INPUT_GRADIENT : Fp8ConvolutionPass::FILTER_GRADIENT,
+            compiled.spatial_2d,
+            compiled.groups,
+            inputTensor.getDimensions(),
+            inputTensor.getDataType(),
+            gradOutputTensor.getDimensions(),
+            gradOutputTensor.getDataType(),
+            output_dims,
+            compiled.output_dtype);
+    }
+    if (fp8Spec.has_value()) {
+        const Fp8ConvolutionTensors tensors = fp8ConvolutionTensors(fp8Spec->pass, inputTensor, gradOutputTensor, preallocated.value());
+        const std::shared_ptr<StampedFp8Convolution> fp8 =
+            stampFp8Convolution(fp8Spec.value(),
+                                tensors,
+                                stream,
+                                fp8RivalKey(compiled.compute_dtype),
+                                [&](Fp8ConvolutionTensors& slot) -> std::function<void()> {
+                                    const bool writes_dx = fp8Spec->writesDx();
+                                    const std::shared_ptr<StampedConvolutionBackward> cudnn = equation.stampConvolutionBackward(
+                                        stage.convolution_backward, writes_dx ? slot.filter : slot.x, slot.y, writes_dx ? slot.dx : slot.dw, stream);
+                                    return [cudnn]() { cudnn->run(); };
+                                });
+        const Fp8GradientStage gradient{.stage_index = static_cast<uint32_t>(stampedStages.size()),
+                                        .compiled = stage.convolution_backward,
+                                        .spec = fp8Spec.value(),
+                                        .tensors = tensors,
+                                        .output_value_id = stageOutput.value_id};
+        if (joinFp8Gradients(gradient, dependency_stage_indices, stage_flops, logical_stage_bytes)) {
+            return;
+        }
+        last_fp8_gradient = gradient;
+        if (fp8) {
+            values[stageOutput.value_id] = preallocated.value();
+            producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
+            stampedStages.emplace_back(fp8, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            return;
+        }
+    }
     std::shared_ptr<StampedConvolutionBackward> stampedConvolutionBackward =
         equation.stampConvolutionBackward(stage.convolution_backward, inputTensor, gradOutputTensor, preallocated, stream);
     Tensor outputTensor = stampedConvolutionBackward->getOutputTensor();
@@ -2004,6 +2086,70 @@ void FusedEquation::StampContext::stampConvolutionBackwardStage(const CompiledEx
     values[stageOutput.value_id] = outputTensor;
     producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
     stampedStages.emplace_back(stampedConvolutionBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+}
+
+// The gradient about to be stamped together with the other one of its convolution, where that is the stage before it and
+// the two as one FP8 pass are what should run: that stage is taken back and one that writes both is put in its place.
+bool FusedEquation::StampContext::joinFp8Gradients(const Fp8GradientStage& gradient,
+                                                   const std::vector<uint32_t>& dependency_stage_indices,
+                                                   uint64_t stage_flops,
+                                                   uint64_t logical_stage_bytes) {
+    if (!last_fp8_gradient.has_value()) {
+        return false;
+    }
+    const Fp8GradientStage other = last_fp8_gradient.value();
+    // Where a caller's output is an input of the plan, the order of reads and writes is recorded by stage: left alone.
+    if (other.stage_index + 1 != gradient.stage_index || !aliased_preallocated_tensor_ids.empty() ||
+        std::find(dependency_stage_indices.begin(), dependency_stage_indices.end(), other.stage_index) != dependency_stage_indices.end()) {
+        return false;
+    }
+    const Fp8GradientStage& dx = gradient.spec.writesDx() ? gradient : other;
+    const Fp8GradientStage& dw = gradient.spec.writesDx() ? other : gradient;
+    if (!fp8GradientsSpec(dx.spec, dw.spec).has_value() || dx.compiled->compute_dtype != dw.compiled->compute_dtype ||
+        dx.tensors.y.getMemPtr<void>() != dw.tensors.y.getMemPtr<void>()) {
+        return false;
+    }
+    Fp8ConvolutionTensors tensors = dx.tensors;
+    tensors.x = dw.tensors.x;
+    tensors.dw = dw.tensors.dw;
+    const std::shared_ptr<StampedFp8Convolution> both =
+        stampFp8Gradients(dx.spec,
+                          dw.spec,
+                          tensors,
+                          stream,
+                          fp8RivalKey(dx.compiled->compute_dtype),
+                          [&](Fp8ConvolutionTensors& slot) -> std::function<void()> {
+                              const std::shared_ptr<StampedConvolutionBackward> cudnn_dx =
+                                  equation.stampConvolutionBackward(dx.compiled, slot.filter, slot.y, slot.dx, stream);
+                              const std::shared_ptr<StampedConvolutionBackward> cudnn_dw =
+                                  equation.stampConvolutionBackward(dw.compiled, slot.x, slot.y, slot.dw, stream);
+                              return [cudnn_dx, cudnn_dw]() {
+                                  cudnn_dx->run();
+                                  cudnn_dw->run();
+                              };
+                          });
+    if (!both) {
+        return false;
+    }
+    const StampedExecutionStage& before = stampedStages.back();
+    std::vector<uint32_t> dependencies = before.dependency_stage_indices;
+    dependencies.insert(dependencies.end(), dependency_stage_indices.begin(), dependency_stage_indices.end());
+    std::sort(dependencies.begin(), dependencies.end());
+    dependencies.erase(std::unique(dependencies.begin(), dependencies.end()), dependencies.end());
+    const uint64_t flops = before.flop_count + stage_flops, bytes = before.logical_byte_count + logical_stage_bytes;
+#ifdef THOR_DEBUG
+    const ExpressionExecutionProvenance provenance = before.execution_provenance;
+#endif
+    stampedStages.pop_back();
+    stampedStages.emplace_back(both, std::move(dependencies), flops, bytes);
+#ifdef THOR_DEBUG
+    // stampCompiledStage marks the stages it finds added, and this stage takes another's place.
+    stampedStages.back().execution_provenance = provenance;
+#endif
+    values[gradient.output_value_id] = gradient.spec.writesDx() ? tensors.dx : tensors.dw;
+    producer_stage_by_value_id[gradient.output_value_id] = other.stage_index;
+    last_fp8_gradient.reset();
+    return true;
 }
 
 void CompiledConvolutionBackward::stampStage(StageStampRequest& request) const {
@@ -2125,7 +2271,7 @@ shared_ptr<CompiledConvolution> EquationCompiler::compileConvolution(const Physi
 
     if (node.op == ExprOp::CONV2D) {
         return make_shared<CompiledConvolution>(
-            node.conv_spatial_2d, supported_input_dtype, supported_filter_dtype, output_dtype, compute_dtype, node.conv_groups);
+            node.conv_spatial_2d, supported_input_dtype, supported_filter_dtype, output_dtype, compute_dtype, node.conv_groups, node.conv_fp8);
     }
     return make_shared<CompiledConvolution>(
         node.conv_spatial_3d, supported_input_dtype, supported_filter_dtype, output_dtype, compute_dtype, node.conv_groups);
@@ -2201,7 +2347,8 @@ shared_ptr<CompiledConvolutionBackward> EquationCompiler::compileConvolutionBack
                                                         output_dtype,
                                                         compute_dtype,
                                                         node.fill_dims,
-                                                        node.conv_groups);
+                                                        node.conv_groups,
+                                                        node.conv_fp8);
     }
     return make_shared<CompiledConvolutionBackward>(node.op,
                                                     node.conv_spatial_3d,

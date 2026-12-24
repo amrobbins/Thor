@@ -113,7 +113,7 @@ struct ShortRowsParams {
     const void* mask;    // sparse; null with kMaskNone
     void* gradient;      // null: no gradient
     void* probabilities; // kProbabilities kernels
-    void* loss;          // labeled kernels
+    float* loss;          // labeled kernels
     const void* activeRows;  // device scalar; null: every row
     uint64_t rows;
     uint32_t classes;
@@ -127,7 +127,6 @@ struct ShortRowsParams {
     float labelOff;
     uint8_t labelBytes;
     uint8_t maskKind;
-    uint8_t lossIsHalf;
     uint8_t hasIgnoreIndex;
     uint8_t activeRowsIs64;
 };
@@ -372,7 +371,7 @@ __global__ void __launch_bounds__(kShortRowsThreads) shortRowsCrossEntropy(const
         if (!live) continue;
 
         if constexpr (kDense) {
-            if (g == 0) storeLoss(p.loss, row, (Y * logf(S) - D) * p.lossScale, p.lossIsHalf);
+            if (g == 0) storeLoss(p.loss, row, (Y * logf(S) - D) * p.lossScale);
         } else if constexpr (kLabeled) {
             if (valid) {
                 if (label % G == g) {
@@ -382,10 +381,10 @@ __global__ void __launch_bounds__(kShortRowsThreads) shortRowsCrossEntropy(const
                     } else {
                         value = logf(S) + M - labelLogit;
                     }
-                    storeLoss(p.loss, row, value * p.lossScale, p.lossIsHalf);
+                    storeLoss(p.loss, row, value * p.lossScale);
                 }
             } else if (g == 0) {
-                storeLoss(p.loss, row, 0.0f, p.lossIsHalf);
+                storeLoss(p.loss, row, 0.0f);
             }
         }
     }

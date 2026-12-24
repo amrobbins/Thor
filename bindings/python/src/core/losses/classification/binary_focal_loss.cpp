@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 #include <optional>
 #include <vector>
@@ -42,7 +43,7 @@ void setReportedLossShape(BinaryFocalLoss::Builder &builder, LossShape reported_
 
 bool isBinaryLabelDType(DataType dtype) {
     return dtype == DataType::BOOLEAN || dtype == DataType::UINT8 || dtype == DataType::UINT16 || dtype == DataType::UINT32 ||
-           dtype == DataType::FP16 || dtype == DataType::FP32;
+           ThorImplementation::LossDType::isFloatingDType(dtype);
 }
 
 void validateBinaryFocalLossArguments(const string &loss_name,
@@ -50,7 +51,6 @@ void validateBinaryFocalLossArguments(const string &loss_name,
                                       Tensor labels,
                                       float gamma,
                                       float alpha,
-                                      optional<DataType> loss_data_type,
                                       LossShape reported_loss_shape) {
     const vector<uint64_t> prediction_dimensions = predictions.getDimensions();
     const vector<uint64_t> label_dimensions = labels.getDimensions();
@@ -65,12 +65,12 @@ void validateBinaryFocalLossArguments(const string &loss_name,
                                predictions.getDescriptorString() + " and labels tensor is " + labels.getDescriptorString();
         throw nb::value_error(error_message.c_str());
     }
-    if (predictions.getDataType() != DataType::FP16 && predictions.getDataType() != DataType::FP32) {
-        string error_message = loss_name + ": predictions must use fp16 or fp32 dtype";
+    if (!ThorImplementation::LossDType::isFloatingDType(predictions.getDataType())) {
+        string error_message = loss_name + ": predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
     if (!isBinaryLabelDType(labels.getDataType())) {
-        string error_message = loss_name + ": labels must use bool, uint8, uint16, uint32, fp16, or fp32 dtype";
+        string error_message = loss_name + ": labels must use bool, uint8, uint16, uint32, fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
     if (gamma < 0.0f) {
@@ -79,11 +79,6 @@ void validateBinaryFocalLossArguments(const string &loss_name,
     }
     if (alpha < 0.0f || alpha > 1.0f) {
         string error_message = loss_name + ": alpha must be in the range [0, 1]";
-        throw nb::value_error(error_message.c_str());
-    }
-    DataType effectiveLossDataType = loss_data_type.value_or(predictions.getDataType());
-    if (effectiveLossDataType != DataType::FP16 && effectiveLossDataType != DataType::FP32) {
-        string error_message = loss_name + ": loss_data_type must be fp16 or fp32";
         throw nb::value_error(error_message.c_str());
     }
     validateReportedLossShape(reported_loss_shape, loss_name);
@@ -102,7 +97,6 @@ void bind_binary_focal_loss(nb::module_ &losses) {
            nb::object labelsObject,
            float gamma,
            float alpha,
-           std::optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            std::optional<float> loss_weight) {
             const string loss_name = "BinaryFocalLoss instance";
@@ -115,24 +109,20 @@ void bind_binary_focal_loss(nb::module_ &losses) {
             if (nb::isinstance<Tensor>(predictionsObject) && nb::isinstance<Tensor>(labelsObject)) {
                 Tensor predictions = nb::cast<Tensor>(predictionsObject);
                 Tensor labels = nb::cast<Tensor>(labelsObject);
-                validateBinaryFocalLossArguments(loss_name, predictions, labels, gamma, alpha, loss_data_type, reported_loss_shape);
+                validateBinaryFocalLossArguments(loss_name, predictions, labels, gamma, alpha, reported_loss_shape);
                 builder.predictions(predictions).labels(labels);
-                if (loss_data_type.has_value()) builder.lossDataType(loss_data_type.value());
             } else if (nb::isinstance<RaggedTensor>(predictionsObject) && nb::isinstance<RaggedTensor>(labelsObject)) {
                 RaggedTensor predictions = nb::cast<RaggedTensor>(predictionsObject);
                 RaggedTensor labels = nb::cast<RaggedTensor>(labelsObject);
-                if (predictions.getValuesDataType() != DataType::FP16 && predictions.getValuesDataType() != DataType::FP32)
-                    throw nb::value_error((loss_name + ": predictions must use fp16 or fp32 dtype").c_str());
+                if (!ThorImplementation::LossDType::isFloatingDType(predictions.getValuesDataType()))
+                    throw nb::value_error((loss_name + ": predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype").c_str());
                 if (!isBinaryLabelDType(labels.getValuesDataType()))
-                    throw nb::value_error((loss_name + ": labels must use bool, uint8, uint16, uint32, fp16, or fp32 dtype").c_str());
+                    throw nb::value_error((loss_name + ": labels must use bool, uint8, uint16, uint32, fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype").c_str());
                 if (!predictions.sharesPartitionWith(labels))
                     throw nb::value_error((loss_name + ": ragged predictions and labels must use the exact same row partition.").c_str());
                 if (predictions.getValuesDimensions() != labels.getValuesDimensions())
                     throw nb::value_error((loss_name + ": ragged predictions and labels must have identical value geometry.").c_str());
-                DataType effectiveLossDataType = loss_data_type.value_or(predictions.getValuesDataType());
-                if (effectiveLossDataType != DataType::FP16 && effectiveLossDataType != DataType::FP32)
-                    throw nb::value_error((loss_name + ": loss_data_type must be fp16 or fp32").c_str());
-                builder.predictions(predictions).labels(labels).lossDataType(effectiveLossDataType);
+                builder.predictions(predictions).labels(labels);
             } else {
                 throw nb::type_error("BinaryFocalLoss predictions and labels must both be thor.Tensor or both be thor.RaggedTensor.");
             }
@@ -146,7 +136,6 @@ void bind_binary_focal_loss(nb::module_ &losses) {
         "labels"_a,
         "gamma"_a = 2.0f,
         "alpha"_a = 0.25f,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),

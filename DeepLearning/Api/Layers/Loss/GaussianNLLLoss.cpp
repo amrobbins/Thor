@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/GaussianNLLLoss.h"
 #include "DeepLearning/Api/Layers/Loss/RaggedCustomLoss.h"
@@ -27,7 +28,7 @@ constexpr const char* kVarianceGradientName = "variance_grad";
 constexpr double kLogTwoPi = 1.837877066409345483560659472811;
 
 void validateFloatingDType(const char* tensorName, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error(string("Unsupported GaussianNLLLoss ") + tensorName + " dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
@@ -83,14 +84,11 @@ ThorImplementation::Expression gaussianLoss(const ThorImplementation::Expression
     return loss;
 }
 
-ThorImplementation::DynamicExpression makeGaussianNLLLossExpression(DataType lossDataType,
-                                                                    bool logVariance,
+ThorImplementation::DynamicExpression makeGaussianNLLLossExpression(bool logVariance,
                                                                     bool full,
                                                                     float eps,
                                                                     bool weighted,
                                                                     optional<vector<uint64_t>> raggedMeanValueDimensions = nullopt) {
-    validateFloatingDType("loss", lossDataType);
-
     ThorImplementation::Expression mean = ThorImplementation::Expression::input(kMeanName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression target = ThorImplementation::Expression::input(kTargetName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression variance = ThorImplementation::Expression::input(kVarianceName, DataType::FP32, DataType::FP32);
@@ -102,7 +100,7 @@ ThorImplementation::DynamicExpression makeGaussianNLLLossExpression(DataType los
             exampleWeights = exampleWeights.reshape(raggedPackedScalarWeightBroadcastDimensions(raggedMeanValueDimensions.value()));
         loss = loss * exampleWeights;
     }
-    loss = loss.withOutputDType(lossDataType);
+    loss = loss.withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
@@ -191,8 +189,7 @@ void GaussianNLLLoss::buildSupportLayersAndAddToNetwork() {
             .predictions(raggedPredictionsTensor.value())
             .labels(raggedLabelsTensor.value())
             .secondaryInput(raggedVarianceTensor.value(), kVarianceName)
-            .lossExpression(makeGaussianNLLLossExpression(lossDataType,
-                                                          logVariance,
+            .lossExpression(makeGaussianNLLLossExpression(logVariance,
                                                           full,
                                                           eps,
                                                           broadcastWeights.has_value(),
@@ -210,7 +207,6 @@ void GaussianNLLLoss::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kMeanName)
             .labelsName(kTargetName)
             .lossName(kLossName)
-            .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
         if (broadcastWeights.has_value())
             builder.exampleWeights(broadcastWeights.value()).exampleWeightsName(kExampleWeightsName);
@@ -245,7 +241,7 @@ void GaussianNLLLoss::buildSupportLayersAndAddToNetwork() {
 
     MultiInputCustomLoss::Builder builder;
     builder.network(*network)
-        .lossExpression(makeGaussianNLLLossExpression(lossDataType, logVariance, full, eps, exampleWeightsTensor.has_value()))
+        .lossExpression(makeGaussianNLLLossExpression(logVariance, full, eps, exampleWeightsTensor.has_value()))
         .gradientExpression(makeGaussianNLLGradientExpression(predictionsTensor.getDataType(),
                                                               varianceTensor.getDataType(),
                                                               logVariance,
@@ -255,7 +251,6 @@ void GaussianNLLLoss::buildSupportLayersAndAddToNetwork() {
         .auxiliaryInput(kTargetName, labelsTensor)
         .input(kVarianceName, varianceTensor)
         .lossName(kLossName)
-        .lossDataType(lossDataType)
         .lossWeight(lossWeight.value_or(1.0f))
         .reportsRawLoss();
     if (exampleWeightsTensor.has_value())
@@ -299,7 +294,6 @@ void GaussianNLLLoss::deserialize(const json& j, Network* network) {
             .logVariance(j.at("log_variance").get<bool>())
             .full(j.at("full").get<bool>())
             .eps(j.at("eps").get<float>())
-            .lossDataType(j.at("loss_data_type").get<DataType>())
             .lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         if (j.contains("example_weights_tensor"))
             builder.exampleWeights(network->getApiTensorByOriginalId(j["example_weights_tensor"].at("id").get<uint64_t>()));
@@ -323,7 +317,6 @@ void GaussianNLLLoss::deserialize(const json& j, Network* network) {
 
     GaussianNLLLoss loss;
     loss.lossShape = j.at("loss_shape").get<LossShape>();
-    loss.lossDataType = j.at("loss_data_type").get<DataType>();
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     loss.logVariance = j.at("log_variance").get<bool>();
     loss.full = j.at("full").get<bool>();

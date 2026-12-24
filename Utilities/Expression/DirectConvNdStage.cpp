@@ -6,11 +6,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 #include "Utilities/Expression/FusedEquationInternal.h"
+#include "Utilities/Expression/StageFusion.h"
 
 namespace ThorImplementation {
 namespace {
@@ -751,7 +753,7 @@ StampedDirectConvNdBackward::StampedDirectConvNdBackward(std::shared_ptr<const C
     }
 }
 
-void StampedDirectConvNdBackward::runOn(Stream& run_stream) const {
+void StampedDirectConvNdBackward::launchOn(Stream& run_stream, bool with_input_gradient) const {
     const CompiledDirectConvNdBackward& c = *compiled_stage;
     const uint64_t rows = input.getDimensions()[0];
     Tensor floats;  // the sums' sets and the partial sums of a filter taken in parts, one after another
@@ -794,7 +796,7 @@ void StampedDirectConvNdBackward::runOn(Stream& run_stream) const {
         }
         gradient->run(input, filter, operands, grad_output, dz, dw, dbias, floats, rows, run_stream, result.has_value() ? &result.value() : nullptr);
     }
-    if (input_gradient) {
+    if (input_gradient && with_input_gradient) {
         // dZ where the gradient kernel stored it; dY is dZ where the epilogue has no derivative.
         Tensor dx = input_grad.value();
         input_gradient->run(dz_bytes != 0 ? dz : grad_output, filter, dx, rows, run_stream, float_elements != 0 ? &floats : nullptr);
@@ -846,6 +848,21 @@ uint64_t CompiledDirectConvNd::stageLogicalBytes(StageLogicalByteTally& tally) c
     }
     tally.addAllOutputs();
     return tally.total;
+}
+
+StageFusion CompiledDirectConvNd::stageFusion(const CompiledExecutionStage& stage,
+                                              const std::vector<StageFusionTensor>& inputs,
+                                              const std::vector<StageFusionTensor>& outputs) const {
+    checkStageArity(stage);
+    if (inputs.size() != stage.input_value_ids.size() || outputs.size() != 1) {
+        throw std::invalid_argument("A DirectConvNd stage's fusion takes a tensor for each of its inputs and its output.");
+    }
+    if (keep_preactivation) return StageFusion::no("it stores its pre-activation beside its output");
+    const DirectConvNd::ForwardSpec spec = forwardSpec(inputs[0].dims, inputs[1].dims);
+    if (!DirectConvNd::isFusableForward(spec)) return StageFusion::no("its filter takes several kernels");
+    std::map<std::string, std::string> tensors = {{"x", inputs[0].tensor}, {"filter", inputs[1].tensor}, {"y", outputs[0].tensor}};
+    if (hasBiasTensor()) tensors.emplace("e0", inputs[2].tensor);
+    return {{DirectConvNdForward::fusable(spec, inputs[0].dims[0], tensors)}, {}};
 }
 
 // The initializer fans of a filter [K, taps..., C / groups]: its taps times a group's input channels in, and times a
@@ -1038,6 +1055,27 @@ void FusedEquation::StampContext::stampDirectConvNdBackwardStage(const CompiledE
         producer_stage_by_value_id[output.value_id] = static_cast<uint32_t>(stampedStages.size());
     }
     stampedStages.emplace_back(stampedBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+}
+
+std::optional<size_t> CompiledDirectConvNdBackward::onlyFusedOutput(const CompiledExecutionStage& stage) const {
+    for (size_t output = 0; output < stage.outputs.size() && stage.outputs.size() > 1; ++output)
+        if (stage.expr.nodes.at(stage.outputs[output].local_node_idx).op == ExprOp::DIRECT_CONVND_BACKWARD_X) return output;
+    return std::nullopt;
+}
+
+StageFusion CompiledDirectConvNdBackward::stageFusion(const CompiledExecutionStage& stage,
+                                                      const std::vector<StageFusionTensor>& inputs,
+                                                      const std::vector<StageFusionTensor>& outputs) const {
+    checkStageArity(stage);
+    if (inputs.size() != stage.input_value_ids.size() || outputs.size() != stage.outputs.size()) {
+        throw std::invalid_argument("A DirectConvNdBackward stage's fusion takes a tensor for each of its inputs and outputs.");
+    }
+    if (!input_gradient) return StageFusion::no("it has no gradient of x");
+    if (hasDerivative()) return StageFusion::no("its activation's gradient is an intermediate of the stage");
+    const std::vector<DirectConvNd::ForwardSpec> specs = DirectConvNd::inputGradientSpecs(forward.forwardSpec(inputs[0].dims, inputs[1].dims));
+    if (specs.size() != 1 || !DirectConvNd::isFusableForward(specs.front())) return StageFusion::no("its gradient of x takes several kernels");
+    const std::string& dx = outputs[onlyFusedOutput(stage).value_or(0)].tensor;
+    return {{DirectConvNdForward::fusable(specs.front(), inputs[0].dims[0], {{"x", inputs[2].tensor}, {"filter", inputs[1].tensor}, {"y", dx}})}, {}};
 }
 
 void CompiledDirectConvNdBackward::stampStage(StageStampRequest& request) const {

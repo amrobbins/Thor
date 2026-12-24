@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 #include <optional>
 
@@ -30,13 +31,13 @@ void setReportedLossShape(MAPE::Builder& builder, LossShape shape) {
 }
 
 void validatePredictionDType(DataType dtype, const string& name) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32)
-        throw nb::value_error((name + ": predictions must use fp16 or fp32").c_str());
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype))
+        throw nb::value_error((name + ": predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32").c_str());
 }
 
 void validateLabelDType(DataType dtype, const string& name) {
     if (dtype != DataType::BOOLEAN && dtype != DataType::UINT8 && dtype != DataType::UINT16 && dtype != DataType::UINT32 &&
-        dtype != DataType::FP16 && dtype != DataType::FP32)
+        !ThorImplementation::LossDType::isFloatingDType(dtype))
         throw nb::value_error((name + ": unsupported labels dtype").c_str());
 }
 }  // namespace
@@ -51,7 +52,6 @@ void bind_mean_absolute_percentage_error(nb::module_ &losses) {
            Network &network,
            nb::object predictionsObject,
            nb::object labelsObject,
-           std::optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            std::optional<float> loss_weight) {
             const string loss_name = "MAPE instance";
@@ -68,10 +68,7 @@ void bind_mean_absolute_percentage_error(nb::module_ &losses) {
                     throw nb::value_error((loss_name + ": predictions and labels dimensions must match").c_str());
                 validatePredictionDType(predictions.getDataType(), loss_name);
                 validateLabelDType(labels.getDataType(), loss_name);
-                DataType effective = loss_data_type.value_or(predictions.getDataType());
-                if (effective != DataType::FP16 && effective != DataType::FP32)
-                    throw nb::value_error((loss_name + ": loss_data_type must be fp16 or fp32").c_str());
-                builder.predictions(predictions).labels(labels).lossDataType(effective);
+                builder.predictions(predictions).labels(labels);
             } else if (nb::isinstance<RaggedTensor>(predictionsObject) && nb::isinstance<RaggedTensor>(labelsObject)) {
                 RaggedTensor predictions = nb::cast<RaggedTensor>(predictionsObject);
                 RaggedTensor labels = nb::cast<RaggedTensor>(labelsObject);
@@ -83,10 +80,7 @@ void bind_mean_absolute_percentage_error(nb::module_ &losses) {
                     throw nb::value_error((loss_name + ": ragged predictions and labels must use the exact same row partition").c_str());
                 if (predictions.getValuesDimensions() != labels.getValuesDimensions())
                     throw nb::value_error((loss_name + ": ragged predictions and labels must have identical value geometry").c_str());
-                DataType effective = loss_data_type.value_or(predictions.getValuesDataType());
-                if (effective != DataType::FP16 && effective != DataType::FP32)
-                    throw nb::value_error((loss_name + ": loss_data_type must be fp16 or fp32").c_str());
-                builder.predictions(predictions).labels(labels).lossDataType(effective);
+                builder.predictions(predictions).labels(labels);
             } else {
                 throw nb::type_error("MAPE predictions and labels must both be thor.Tensor or both be thor.RaggedTensor.");
             }
@@ -99,7 +93,6 @@ void bind_mean_absolute_percentage_error(nb::module_ &losses) {
         "network"_a,
         "predictions"_a,
         "labels"_a,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),

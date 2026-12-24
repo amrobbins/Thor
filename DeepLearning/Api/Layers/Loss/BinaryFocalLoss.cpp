@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
 #include "DeepLearning/Api/Layers/Utility/Stub.h"
@@ -26,7 +27,10 @@ void validateLabelsDType(DataType dtype) {
         case DataType::UINT8:
         case DataType::UINT16:
         case DataType::UINT32:
+        case DataType::FP8_E4M3:
+        case DataType::FP8_E5M2:
         case DataType::FP16:
+        case DataType::BF16:
         case DataType::FP32:
             return;
         default:
@@ -35,7 +39,7 @@ void validateLabelsDType(DataType dtype) {
 }
 
 void validatePredictionsDType(DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error("Unsupported BinaryFocalLoss predictions dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
@@ -55,9 +59,7 @@ ThorImplementation::Expression binaryAlphaFactor(const ThorImplementation::Expre
     return labels * alphaExpr + (one - labels) * (one - alphaExpr);
 }
 
-ThorImplementation::DynamicExpression makeBinaryFocalLossExpression(DataType lossDataType, float gamma, float alpha) {
-    validatePredictionsDType(lossDataType);
-
+ThorImplementation::DynamicExpression makeBinaryFocalLossExpression(float gamma, float alpha) {
     ThorImplementation::Expression logits = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression one(1.0);
@@ -73,7 +75,7 @@ ThorImplementation::DynamicExpression makeBinaryFocalLossExpression(DataType los
         loss = loss * focalWeight;
     }
 
-    loss = loss.withOutputDType(lossDataType);
+    loss = loss.withOutputDType(DataType::FP32);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
@@ -90,13 +92,12 @@ void BinaryFocalLoss::buildSupportLayersAndAddToNetwork() {
     if (isRagged()) {
         RaggedCustomLoss rawBinaryFocalLoss = RaggedCustomLoss::Builder()
                                                   .network(*network)
-                                                  .lossExpression(makeBinaryFocalLossExpression(lossDataType, gamma, alpha))
+                                                  .lossExpression(makeBinaryFocalLossExpression(gamma, alpha))
                                                   .predictions(raggedPredictionsTensor.value())
                                                   .labels(raggedLabelsTensor.value())
                                                   .predictionsName(kPredictionsName)
                                                   .labelsName(kLabelsName)
                                                   .lossName(kLossName)
-                                                  .lossDataType(lossDataType)
                                                   .lossWeight(lossWeight.value_or(1.0f))
                                                   .build();
         raggedRawLossTensor = rawBinaryFocalLoss.getRaggedRawLoss();
@@ -128,13 +129,12 @@ void BinaryFocalLoss::buildSupportLayersAndAddToNetwork() {
 
     CustomLoss rawBinaryFocalLoss = CustomLoss::Builder()
                                         .network(*network)
-                                        .lossExpression(makeBinaryFocalLossExpression(lossDataType, gamma, alpha))
+                                        .lossExpression(makeBinaryFocalLossExpression(gamma, alpha))
                                         .predictions(predictionsTensor)
                                         .labels(labelsTensor)
                                         .predictionsName(kPredictionsName)
                                         .labelsName(kLabelsName)
                                         .lossName(kLossName)
-                                        .lossDataType(lossDataType)
                                         .lossWeight(lossWeight.value_or(1.0f))
                                         .reportsRawLoss()
                                         .build();
@@ -169,7 +169,6 @@ void BinaryFocalLoss::deserialize(const json& j, Network* network) {
             .labels(labels)
             .focusingParameter(j.at("gamma").get<float>())
             .alpha(j.at("alpha").get<float>())
-            .lossDataType(j.at("loss_data_type").get<DataType>())
             .lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         switch (j.at("loss_shape").get<LossShape>()) {
             case LossShape::NONE: builder.reportsNoLoss(); break;
@@ -190,7 +189,6 @@ void BinaryFocalLoss::deserialize(const json& j, Network* network) {
 
     BinaryFocalLoss binaryFocalLoss;
     binaryFocalLoss.lossShape = j.at("loss_shape").get<LossShape>();
-    binaryFocalLoss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     binaryFocalLoss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     binaryFocalLoss.gamma = j.at("gamma").get<float>();

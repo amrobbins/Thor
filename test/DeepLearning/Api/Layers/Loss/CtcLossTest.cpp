@@ -128,7 +128,7 @@ TEST(CtcLossApiLayer, BuildsRawCudnnCtcLossWithCanonicalRaggedLabels) {
     const json& ctcJson = findOnlyLayerOfType(architecture, "ctc_loss");
     EXPECT_EQ(ctcJson.at("version").get<string>(), "1.0.0");
     EXPECT_EQ(ctcJson.at("loss_shape").get<Api::Loss::LossShape>(), Api::Loss::LossShape::RAW);
-    EXPECT_EQ(ctcJson.at("loss_data_type").get<Api::DataType>(), Api::DataType::FP32);
+    EXPECT_FALSE(ctcJson.contains("loss_data_type"));
     EXPECT_FALSE(ctcJson.contains("max_label_length"));
     EXPECT_EQ(ctcJson.at("oob_gradient_mode").get<string>(), "zero");
     // The ragged labels: their values in labels_tensor and their row partition once.
@@ -323,9 +323,10 @@ TEST(CtcLossApiLayer, SavedLabelsLoadAndPlaceAtTwoBatchSizes) {
 
 TEST(CtcLossApiLayer, RejectsUnsupportedPublicApiContracts) {
     {
+        // Any floating logits (FP8-FP32: the public loss widens them to FP32 for cuDNN); not integer ones.
         Api::Network network("ctc_reject_logits_dtype");
-        CtcApiInputs tensors = makeInputs(network, Api::DataType::FP16);
-        EXPECT_THROW(Api::CtcLoss::Builder().network(network).logits(tensors.logits.getFeatureOutput().value()), std::logic_error);
+        CtcApiInputs tensors = makeInputs(network, Api::DataType::INT32);
+        EXPECT_THROW(Api::CtcLoss::Builder().network(network).logits(tensors.logits.getFeatureOutput().value()), std::runtime_error);
     }
     {
         Api::Network network("ctc_reject_label_dtype");

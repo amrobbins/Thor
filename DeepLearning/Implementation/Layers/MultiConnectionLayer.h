@@ -279,6 +279,7 @@ class MultiConnectionLayer : public Layer {
     virtual std::vector<std::optional<Tensor>> getErrorInputs() { return errorInputs; }
     virtual std::vector<std::optional<Tensor>> getErrorOutputs() { return errorOutputs; }
     virtual std::vector<std::optional<Layer *>> getNextLayers() { return nextLayers; }
+    std::vector<std::optional<Layer *>> getPreviousLayers() const { return previousLayers; }
     virtual std::vector<Stream> getStreams() { return streams; }
     std::vector<Stream> getProcessingStreams() override { return streams; }
 

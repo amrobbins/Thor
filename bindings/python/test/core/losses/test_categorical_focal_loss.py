@@ -72,7 +72,6 @@ def _run_categorical_focal_loss_network(
         labels_input.get_feature_output(),
         gamma,
         alpha,
-        dtype,
         reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -110,7 +109,6 @@ def test_categorical_focal_loss_constructs_custom_values():
         labels,
         1.5,
         0.75,
-        thor.DataType.fp32,
         thor.losses.LossShape.per_example,
     )
     assert isinstance(loss, thor.losses.classification.CategoricalFocalLoss)
@@ -124,7 +122,7 @@ def test_categorical_focal_loss_reported_loss_shape_variants_construct(shape):
     preds = _tensor_1d(3)
     labels = _tensor_1d(3)
 
-    loss = thor.losses.classification.CategoricalFocalLoss(n, preds, labels, 2.0, 1.0, None, getattr(thor.losses.LossShape, shape))
+    loss = thor.losses.classification.CategoricalFocalLoss(n, preds, labels, 2.0, 1.0, getattr(thor.losses.LossShape, shape))
     assert isinstance(loss, thor.losses.classification.CategoricalFocalLoss)
 
 
@@ -146,8 +144,6 @@ def test_categorical_focal_loss_rejects_invalid_gamma_alpha_and_dtype():
         thor.losses.classification.CategoricalFocalLoss(n, preds, labels, -1.0)
     with pytest.raises(ValueError, match=r"alpha must be non-negative"):
         thor.losses.classification.CategoricalFocalLoss(n, preds, labels, 2.0, -0.1)
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.classification.CategoricalFocalLoss(n, preds, labels, 2.0, 1.0, thor.DataType.int32)
 
 
 def test_categorical_focal_loss_rejects_bad_shapes_and_dtypes():
@@ -158,7 +154,7 @@ def test_categorical_focal_loss_rejects_bad_shapes_and_dtypes():
     with pytest.raises(ValueError, match=r"predictions must be a 1 dimensional logits tensor"):
         thor.losses.classification.CategoricalFocalLoss(n, preds, labels)
 
-    with pytest.raises(ValueError, match=r"labels must use fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"labels must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.classification.CategoricalFocalLoss(n, _tensor_1d(3), _tensor_1d(3, thor.DataType.uint16))
 
 

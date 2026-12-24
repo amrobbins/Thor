@@ -2347,6 +2347,14 @@ Args:
             "trusted_cuda_kernel_public_key"_a = "",
             "trusted_cuda_kernel_source_decryption_key"_a = "")
         .def("output_names", &Outputs::outputNames)
+        .def("without_kernel_fusion",
+             &Outputs::withoutKernelFusion,
+             R"nbdoc(
+Return the same outputs, opted out of kernel fusion: the kernels Thor emits for them, and for their gradients, are never
+made one with another layer's when a network is placed. The operations of these outputs are still fused with each other.
+Every expression has opted in unless it says this. Saved with the layer. Network.set_kernel_fusion_enabled turns fusion off
+for a whole network.
+)nbdoc")
         .def_static(
             "conditional",
             &Outputs::conditional,

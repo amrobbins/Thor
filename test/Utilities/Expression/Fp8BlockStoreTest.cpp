@@ -336,8 +336,19 @@ TEST(Fp8BlockStore, TheSourcePutsABlockTogetherFromItsLanesParts) {
     EXPECT_EQ(count(bf16, "__shared__ float column_reciprocals[256];"), 1u);
     EXPECT_EQ(count(bf16, "__syncwarp();"), 2u);
     EXPECT_EQ(count(bf16, "thor::rounding::ue8m0ScaleOf("), 2u);  // a lane owns one row's block and one column's
-    EXPECT_EQ(count(bf16, "yr_scales[thor::rounding::ue8m0ScaleOffset(r0 + lane, tile_column, 12ull)] = sr;"), 1u);
-    EXPECT_EQ(count(bf16, "yc_scales[thor::rounding::ue8m0ScaleOffset(c0 + lane, tile_row, thor::rounding::ue8m0PaddedBlocks(rows))] = sc;"), 1u);
+    // The scales of the block's 2 by 4 tiles, by one warp a tensor after a barrier: 4 blocks of K at once along rows, 2
+    // along columns; no scale by itself.
+    EXPECT_EQ(count(bf16, "__syncthreads();"), 1u);
+    EXPECT_EQ(count(bf16, "yr_scales + thor::rounding::ue8m0ScaleOffset(block_row * 32ull + lane, block_column, 12ull);"), 1u);
+    EXPECT_EQ(count(bf16, "yc_scales + thor::rounding::ue8m0ScaleOffset(block_column * 32ull + lane, block_row, thor::rounding::ue8m0PaddedBlocks(rows));"), 1u);
+    EXPECT_EQ(count(bf16, "*reinterpret_cast<unsigned long long*>(at) = "), 1u);
+    EXPECT_EQ(count(bf16, "*reinterpret_cast<unsigned short*>(at + "), 4u);
+    EXPECT_EQ(count(bf16, "_scales[thor::rounding"), 0u);
+    Spec columns_only = bothWays(DataType::BF16, 272);
+    columns_only.along_rows.reset();
+    const std::string tall = Fp8BlockStore::emit(columns_only).source;  // 4 tiles of rows by 2 of columns: 4 blocks of K at once
+    EXPECT_EQ(count(tall, "*reinterpret_cast<unsigned long long*>(at) = "), 1u);
+    EXPECT_EQ(count(tall, "*reinterpret_cast<unsigned short*>(at + "), 0u);
     EXPECT_EQ(count(bf16, "*reinterpret_cast<unsigned long long*>(yr + first + "), 4u);  // 8 bytes a step of each tensor
     EXPECT_EQ(count(bf16, "*reinterpret_cast<unsigned long long*>(yc + first + "), 4u);
     EXPECT_EQ(count(bf16, " y,"), 0u);  // no values beside: no argument for them

@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/PoissonNLLLoss.h"
 #include "DeepLearning/Api/Layers/Loss/MultiInputCustomLoss.h"
@@ -30,7 +31,10 @@ void validateLabelsDType(DataType dtype) {
         case DataType::UINT8:
         case DataType::UINT16:
         case DataType::UINT32:
+        case DataType::FP8_E4M3:
+        case DataType::FP8_E5M2:
         case DataType::FP16:
+        case DataType::BF16:
         case DataType::FP32:
             return;
         default:
@@ -39,7 +43,7 @@ void validateLabelsDType(DataType dtype) {
 }
 
 void validatePredictionsDType(DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error("Unsupported PoissonNLLLoss predictions dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
@@ -51,7 +55,7 @@ void validateExampleWeights(Tensor predictions, Tensor labels, std::optional<Ten
     if (exampleWeights.value() == predictions || exampleWeights.value() == labels)
         throw runtime_error("PoissonNLLLoss example_weights tensor must be distinct from predictions and labels.");
     const DataType dtype = exampleWeights.value().getDataType();
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error("Unsupported PoissonNLLLoss example_weights dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
@@ -79,7 +83,7 @@ ThorImplementation::Expression poissonStirlingTerm(const ThorImplementation::Exp
     return ThorImplementation::Expression::where(labels > one, stirling, zero);
 }
 
-ThorImplementation::DynamicExpression makePoissonNLLLossExpression(DataType lossDataType, bool logInput, bool full, float eps) {
+ThorImplementation::DynamicExpression makePoissonNLLLossExpression(bool logInput, bool full, float eps) {
     ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
 
@@ -87,7 +91,7 @@ ThorImplementation::DynamicExpression makePoissonNLLLossExpression(DataType loss
                                                    : (predictions - labels * (predictions + ThorImplementation::Expression(eps)).ln());
     if (full)
         loss = loss + poissonStirlingTerm(labels);
-    loss = loss.withOutputDType(lossDataType);
+    loss = loss.withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
@@ -95,7 +99,7 @@ ThorImplementation::DynamicExpression makePoissonNLLLossExpression(DataType loss
 }
 
 ThorImplementation::DynamicExpression makeWeightedPoissonNLLLossExpression(
-    DataType lossDataType, bool logInput, bool full, float eps, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
+    bool logInput, bool full, float eps, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
     ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression exampleWeights =
@@ -107,7 +111,7 @@ ThorImplementation::DynamicExpression makeWeightedPoissonNLLLossExpression(
                                                    : (predictions - labels * (predictions + ThorImplementation::Expression(eps)).ln());
     if (full)
         loss = loss + poissonStirlingTerm(labels);
-    loss = (loss * exampleWeights).withOutputDType(lossDataType);
+    loss = (loss * exampleWeights).withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
@@ -132,7 +136,6 @@ void PoissonNLLLoss::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
         if (exampleWeightsTensor.has_value()) {
             if (exampleWeightsTensor->getDimensions() != vector<uint64_t>{1})
@@ -140,11 +143,11 @@ void PoissonNLLLoss::buildSupportLayersAndAddToNetwork() {
             TypeConverter weightConverter = TypeConverter::Builder().network(*network).featureInput(exampleWeightsTensor.value()).newDataType(DataType::FP32).build();
             SegmentedBroadcast weightBroadcast = SegmentedBroadcast::Builder().network(*network).featureInput(weightConverter.getFeatureOutput().value()).partitionInput(raggedPredictionsTensor.value()).build();
             const vector<uint64_t> dims = raggedPredictionsTensor->getValuesDimensions();
-            rawBuilder.lossExpression(makeWeightedPoissonNLLLossExpression(lossDataType, logInput, full, eps, dims))
+            rawBuilder.lossExpression(makeWeightedPoissonNLLLossExpression(logInput, full, eps, dims))
                 .exampleWeights(weightBroadcast.getRaggedFeatureOutput())
                 .exampleWeightsName(kExampleWeightsName);
         } else {
-            rawBuilder.lossExpression(makePoissonNLLLossExpression(lossDataType, logInput, full, eps))
+            rawBuilder.lossExpression(makePoissonNLLLossExpression(logInput, full, eps))
                 ;
         }
         RaggedCustomLoss rawLoss = rawBuilder.build();
@@ -169,12 +172,11 @@ void PoissonNLLLoss::buildSupportLayersAndAddToNetwork() {
         MultiInputCustomLoss rawPoissonNLLLoss = MultiInputCustomLoss::Builder()
                                                        .network(*network)
                                                        .lossExpression(
-                                                           makeWeightedPoissonNLLLossExpression(lossDataType, logInput, full, eps))
+                                                           makeWeightedPoissonNLLLossExpression(logInput, full, eps))
                                                        .input(kPredictionsName, predictionsTensor)
                                                        .auxiliaryInput(kLabelsName, labelsTensor)
                                                        .auxiliaryInput(kExampleWeightsName, exampleWeightsTensor.value())
                                                        .lossName(kLossName)
-                                                       .lossDataType(lossDataType)
                                                        .lossWeight(lossWeight.value_or(1.0f))
                                                        .reportsRawLoss()
                                                        .build();
@@ -182,13 +184,12 @@ void PoissonNLLLoss::buildSupportLayersAndAddToNetwork() {
     } else {
         CustomLoss rawPoissonNLLLoss = CustomLoss::Builder()
                                            .network(*network)
-                                           .lossExpression(makePoissonNLLLossExpression(lossDataType, logInput, full, eps))
+                                           .lossExpression(makePoissonNLLLossExpression(logInput, full, eps))
                                            .predictions(predictionsTensor)
                                            .labels(labelsTensor)
                                            .predictionsName(kPredictionsName)
                                            .labelsName(kLabelsName)
                                            .lossName(kLossName)
-                                           .lossDataType(lossDataType)
                                            .lossWeight(lossWeight.value_or(1.0f))
                                            .reportsRawLoss()
                                            .build();
@@ -224,7 +225,7 @@ void PoissonNLLLoss::deserialize(const json& j, Network* network) {
         Builder builder;
         builder.network(*network).predictions(predictions).labels(labels)
             .logInput(j.at("log_input").get<bool>()).full(j.at("full").get<bool>()).eps(j.at("eps").get<float>())
-            .lossDataType(j.at("loss_data_type").get<DataType>()).lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
+            .lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         if (j.contains("example_weights_tensor")) builder.exampleWeights(network->getApiTensorByOriginalId(j["example_weights_tensor"].at("id").get<uint64_t>()));
         switch (j.at("loss_shape").get<LossShape>()) {
             case LossShape::NONE: builder.reportsNoLoss(); break;
@@ -244,7 +245,6 @@ void PoissonNLLLoss::deserialize(const json& j, Network* network) {
 
     PoissonNLLLoss loss;
     loss.lossShape = j.at("loss_shape").get<LossShape>();
-    loss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     loss.logInput = j.at("log_input").get<bool>();

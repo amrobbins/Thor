@@ -16,7 +16,7 @@ def _make_fc_loss_phase(step_name: str, network_name: str, *, input_name: str = 
     x = thor.layers.NetworkInput(n, input_name, [3], thor.DataType.fp32)
     labels = thor.layers.NetworkInput(n, "labels", [1], thor.DataType.fp32)
     fc = thor.layers.FullyConnected(n, x.get_feature_output(), 1, True, activation=None)
-    loss = thor.losses.MSE(n, fc.get_feature_output(), labels.get_feature_output(), thor.DataType.fp32)
+    loss = thor.losses.MSE(n, fc.get_feature_output(), labels.get_feature_output())
     thor.layers.NetworkOutput(n, "scores", fc.get_feature_output(), thor.DataType.fp32)
     thor.layers.NetworkOutput(n, "mse_loss", loss.get_loss(), thor.DataType.fp32)
     phase = thor.training.TrainingPhase(f"{step_name}_phase", network=n)
@@ -48,7 +48,6 @@ def _make_phase_network(
             network,
             prediction,
             labels.get_feature_output(),
-            thor.DataType.fp32,
         )
         loss_root = loss.get_loss()
         thor.layers.NetworkOutput(network, f"{output_name}_loss", loss_root, thor.DataType.fp32)
@@ -451,7 +450,6 @@ def test_training_input_bindings_are_serialized_and_validated():
         network,
         real_images.get_feature_output(),
         z.get_feature_output(),
-        thor.DataType.fp32,
     )
     thor.layers.NetworkOutput(
         network,
@@ -511,7 +509,7 @@ def test_training_program_compile_plans_step_executables_and_resolves_update_par
         weights_optimizer=optimizer,
         biases_optimizer=optimizer,
     )
-    loss = thor.losses.MSE(n, fc.get_feature_output(), labels.get_feature_output(), thor.DataType.fp32)
+    loss = thor.losses.MSE(n, fc.get_feature_output(), labels.get_feature_output())
     thor.layers.NetworkOutput(n, "scores", fc.get_feature_output(), thor.DataType.fp32)
     thor.layers.NetworkOutput(n, "mse_loss", loss.get_loss(), thor.DataType.fp32)
     phase = thor.training.TrainingPhase("generator_phase", network=n)
@@ -616,7 +614,7 @@ def test_training_program_compile_skips_disabled_network_backed_step_even_if_not
     )
     prediction = fc.get_feature_output()
     labels = thor.layers.NetworkInput(n, "labels", [1], thor.DataType.fp32)
-    loss = thor.losses.MSE(n, prediction, labels.get_feature_output(), thor.DataType.fp32)
+    loss = thor.losses.MSE(n, prediction, labels.get_feature_output())
     thor.layers.NetworkOutput(n, "scores", prediction, thor.DataType.fp32)
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), thor.DataType.fp32)
     placed = n.place(2, inference_only=False)
@@ -624,7 +622,7 @@ def test_training_program_compile_skips_disabled_network_backed_step_even_if_not
     bad_phase_network = thor.Network("aggregate_prediction_missing_compile_phase_network")
     missing_input = thor.layers.NetworkInput(bad_phase_network, "missing_daily", [1], thor.DataType.fp32, external=False)
     labels = thor.layers.NetworkInput(bad_phase_network, "labels", [1], thor.DataType.fp32)
-    bad_loss = thor.losses.MSE(bad_phase_network, missing_input.get_feature_output(), labels.get_feature_output(), thor.DataType.fp32)
+    bad_loss = thor.losses.MSE(bad_phase_network, missing_input.get_feature_output(), labels.get_feature_output())
     thor.layers.NetworkOutput(bad_phase_network, "aggregate_prediction", bad_loss.get_loss(), thor.DataType.fp32)
     bad_phase = thor.training.TrainingPhase("aggregate_prediction", network=bad_phase_network)
     skipped_step = thor.training.TrainingStep(

@@ -1,5 +1,6 @@
 #pragma once
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 
 #include "DeepLearning/Api/Layers/Loss/CustomLoss.h"
 #include "DeepLearning/Api/Layers/Loss/Loss.h"
@@ -123,7 +124,6 @@ class BinaryFocalLoss::Builder {
             THOR_THROW_IF_FALSE(!predictionDimensions.empty());
             THOR_THROW_IF_FALSE(predictionDimensions[0] > 0);
             THOR_THROW_IF_FALSE(predictionDimensions == labelDimensions);
-            if (!_lossDataType.has_value()) _lossDataType = _predictions->getDataType();
             binaryFocalLoss.predictionsTensor = _predictions.value();
             binaryFocalLoss.labelsTensor = _labels.value();
         } else {
@@ -131,23 +131,20 @@ class BinaryFocalLoss::Builder {
             const RaggedTensor& labels = _raggedLabels.value();
             THOR_THROW_IF_FALSE(predictions.isInitialized() && labels.isInitialized());
             THOR_THROW_IF_FALSE(predictions.getValues() != labels.getValues());
-            THOR_THROW_IF_FALSE(predictions.getValuesDataType() == DataType::FP16 || predictions.getValuesDataType() == DataType::FP32);
+            THOR_THROW_IF_FALSE(ThorImplementation::LossDType::isFloatingDType(predictions.getValuesDataType()));
             const DataType labelDType = labels.getValuesDataType();
             THOR_THROW_IF_FALSE(labelDType == DataType::BOOLEAN || labelDType == DataType::UINT8 || labelDType == DataType::UINT16 ||
-                                labelDType == DataType::UINT32 || labelDType == DataType::FP16 || labelDType == DataType::FP32);
+                                labelDType == DataType::UINT32 || ThorImplementation::LossDType::isFloatingDType(labelDType));
             if (!predictions.sharesPartitionWith(labels))
                 throw std::invalid_argument("BinaryFocalLoss ragged predictions and labels must use the exact same row partition.");
             if (predictions.getValuesDimensions() != labels.getValuesDimensions())
                 throw std::invalid_argument("BinaryFocalLoss ragged predictions and labels must have identical value geometry.");
-            if (!_lossDataType.has_value()) _lossDataType = predictions.getValuesDataType();
             binaryFocalLoss.predictionsTensor = predictions.getValues();
             binaryFocalLoss.labelsTensor = labels.getValues();
             binaryFocalLoss.raggedPredictionsTensor = predictions;
             binaryFocalLoss.raggedLabelsTensor = labels;
         }
 
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
-        binaryFocalLoss.lossDataType = _lossDataType.value();
         binaryFocalLoss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         binaryFocalLoss.lossShape = _lossShape.value();
         binaryFocalLoss.gamma = gamma;
@@ -239,13 +236,6 @@ class BinaryFocalLoss::Builder {
         return *this;
     }
 
-    virtual BinaryFocalLoss::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP16 || _lossDataType == DataType::FP32);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _predictions;
@@ -253,7 +243,6 @@ class BinaryFocalLoss::Builder {
     std::optional<RaggedTensor> _raggedPredictions;
     std::optional<RaggedTensor> _raggedLabels;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
     std::optional<float> _gamma;
     std::optional<float> _alpha;

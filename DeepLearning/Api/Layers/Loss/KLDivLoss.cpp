@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/KLDivLoss.h"
 
@@ -17,23 +18,23 @@ constexpr const char* kLossName = "loss";
 constexpr double kTargetLogEpsilon = 1.0e-36;
 
 void validateLabelsDType(DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error("Unsupported KLDivLoss label dtype: " + ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
 }
 
 void validatePredictionsDType(DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error("Unsupported KLDivLoss predictions dtype: " + ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
 }
 
-ThorImplementation::DynamicExpression makeKLDivLossExpression(DataType lossDataType) {
+ThorImplementation::DynamicExpression makeKLDivLossExpression() {
     ThorImplementation::Expression logits = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression logProbabilities = logits.logSoftmax();
     ThorImplementation::Expression safeLabels = labels.max(ThorImplementation::Expression(kTargetLogEpsilon));
-    ThorImplementation::Expression loss = (labels * (safeLabels.ln() - logProbabilities)).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = (labels * (safeLabels.ln() - logProbabilities)).withOutputDType(DataType::FP32);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
@@ -47,13 +48,12 @@ void KLDivLoss::buildSupportLayersAndAddToNetwork() {
 
     CustomLoss rawKLDivLoss = CustomLoss::Builder()
                                   .network(*network)
-                                  .lossExpression(makeKLDivLossExpression(lossDataType))
+                                  .lossExpression(makeKLDivLossExpression())
                                   .predictions(predictionsTensor)
                                   .labels(labelsTensor)
                                   .predictionsName(kPredictionsName)
                                   .labelsName(kLabelsName)
                                   .lossName(kLossName)
-                                  .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
                                   .reportsRawLoss()
                                   .build();
@@ -83,7 +83,6 @@ void KLDivLoss::deserialize(const json& j, Network* network) {
 
     KLDivLoss klDivLoss;
     klDivLoss.lossShape = j.at("loss_shape").get<LossShape>();
-    klDivLoss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     klDivLoss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     klDivLoss.predictionsTensor = predictions;

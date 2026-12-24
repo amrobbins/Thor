@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 #include <optional>
 
@@ -43,7 +44,6 @@ void setReportedLossShape(KLDivLoss::Builder &builder, LossShape reported_loss_s
 void validateDistributionLossArguments(const string &loss_name,
                                        Tensor predictions,
                                        Tensor labels,
-                                       optional<DataType> loss_data_type,
                                        LossShape reported_loss_shape) {
     if (predictions.getDimensions().size() != 1) {
         string error_message = loss_name + ": predictions must be a 1 dimensional logits tensor but predictions is " +
@@ -55,17 +55,12 @@ void validateDistributionLossArguments(const string &loss_name,
                                " must match predictions dimensions " + predictions.getDescriptorString();
         throw nb::value_error(error_message.c_str());
     }
-    if (predictions.getDataType() != DataType::FP16 && predictions.getDataType() != DataType::FP32) {
-        string error_message = loss_name + ": predictions must use fp16 or fp32 dtype";
+    if (!ThorImplementation::LossDType::isFloatingDType(predictions.getDataType())) {
+        string error_message = loss_name + ": predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
-    if (labels.getDataType() != DataType::FP16 && labels.getDataType() != DataType::FP32) {
-        string error_message = loss_name + ": labels must use fp16 or fp32 dtype";
-        throw nb::value_error(error_message.c_str());
-    }
-    DataType effectiveLossDataType = loss_data_type.value_or(predictions.getDataType());
-    if (effectiveLossDataType != DataType::FP16 && effectiveLossDataType != DataType::FP32) {
-        string error_message = loss_name + ": loss_data_type must be fp16 or fp32";
+    if (!ThorImplementation::LossDType::isFloatingDType(labels.getDataType())) {
+        string error_message = loss_name + ": labels must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
     validateReportedLossShape(reported_loss_shape, loss_name);
@@ -82,15 +77,13 @@ void bind_kl_div_loss(nb::module_ &losses) {
            Network &network,
            Tensor predictions,
            Tensor labels,
-           std::optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            std::optional<float> loss_weight) {
             const string loss_name = "KLDivLoss instance";
-            validateDistributionLossArguments(loss_name, predictions, labels, loss_data_type, reported_loss_shape);
+            validateDistributionLossArguments(loss_name, predictions, labels, reported_loss_shape);
 
-            DataType effectiveLossDataType = loss_data_type.value_or(predictions.getDataType());
             KLDivLoss::Builder builder;
-            builder.network(network).predictions(predictions).labels(labels).lossDataType(effectiveLossDataType)
+            builder.network(network).predictions(predictions).labels(labels)
                 .lossWeight(loss_weight.value_or(1.0f));
             setReportedLossShape(builder, reported_loss_shape);
             KLDivLoss built = builder.build();
@@ -100,7 +93,6 @@ void bind_kl_div_loss(nb::module_ &losses) {
         "network"_a,
         "predictions"_a,
         "labels"_a,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),

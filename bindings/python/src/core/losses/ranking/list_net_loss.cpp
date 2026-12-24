@@ -28,7 +28,6 @@ void bind_list_net_loss(nb::module_ &ranking) {
            Tensor labels,
            float score_temperature,
            float label_temperature,
-           std::optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            std::optional<Tensor> mask,
            std::optional<float> loss_weight) {
@@ -36,20 +35,17 @@ void bind_list_net_loss(nb::module_ &ranking) {
             ThorPython::Ranking::ListwiseCommon::validateFixedSizeListwiseTensorArguments(loss_name,
                                                                                          predictions,
                                                                                          labels,
-                                                                                         loss_data_type,
                                                                                          reported_loss_shape,
                                                                                          mask);
             ThorPython::Ranking::ListwiseCommon::validatePositiveTemperature(loss_name, "score_temperature", score_temperature);
             ThorPython::Ranking::ListwiseCommon::validatePositiveTemperature(loss_name, "label_temperature", label_temperature);
 
-            DataType effectiveLossDataType = loss_data_type.value_or(predictions.getDataType());
             ListNetLoss::Builder builder;
             builder.network(network)
                 .predictions(predictions)
                 .labels(labels)
                 .scoreTemperature(score_temperature)
                 .labelTemperature(label_temperature)
-                .lossDataType(effectiveLossDataType)
                 .lossWeight(loss_weight.value_or(1.0f));
             if (mask.has_value())
                 builder.mask(mask.value());
@@ -63,7 +59,6 @@ void bind_list_net_loss(nb::module_ &ranking) {
         "labels"_a,
         "score_temperature"_a = 1.0f,
         "label_temperature"_a = 1.0f,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         "mask"_a.none() = nb::none(),
         nb::kw_only(),

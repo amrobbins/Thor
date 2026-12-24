@@ -9,7 +9,6 @@
 #include "DeepLearning/Api/Parameter/ParameterSpecification.h"
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Expression/Expression.h"
-#include "Utilities/TensorOperations/DeepLearning/CudnnRmsNorm.h"
 
 #include <memory>
 #include <optional>

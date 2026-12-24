@@ -32,7 +32,9 @@ using DirectConv1dBias = std::variant<DataType, double>;
 // and result, written by the fused-kernel emitter. A bias tensor is channel operand 0 and the epilogue's bias operand.
 // For the backward kernels, the derivative d result / d z comes from AutoDiff of the epilogue, written the same way
 // (empty without an epilogue: the derivative is 1). result_derivative, the same from the stored result, is set where
-// that derivative reads the result and not z (tanh), and for max(z, 0), which then takes 0 at z == 0 (AutoDiff: 0.5).
+// that derivative reads the result and not z (tanh), for max(z, 0), which then takes 0 at z == 0 (AutoDiff: 0.5), and for
+// the activations whose result gives it (AutoDiff.h, GradientAtResult: ReLU6, hard tanh, ELU) where every dtype the result
+// may be stored in holds their constants exactly (6, 1; not a hard tanh's 0.3).
 [[nodiscard]] DirectConv1d::Epilogue directConv1dKernelEpilogue(const std::string& epilogue_json, const DirectConv1dBias& bias);
 // The same from the epilogue expression itself.
 [[nodiscard]] DirectConv1d::Epilogue directConv1dKernelEpilogue(const Expression& epilogue, const DirectConv1dBias& bias);

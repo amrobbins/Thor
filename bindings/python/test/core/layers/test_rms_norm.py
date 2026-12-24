@@ -44,7 +44,7 @@ def _rms_norm_reference(x: np.ndarray, normalized_shape, epsilon: float) -> np.n
 def _rms_norm_reference_for_dtype(values: np.ndarray, normalized_shape, epsilon: float, dtype: thor.DataType) -> np.ndarray:
     # Match the values actually provided to Thor: _cpu_tensor stores the input
     # in the requested dtype before device execution.  For fp16/bf16 this can
-    # slightly change the normalized values before cuDNN's fp32 accumulation.
+    # slightly change the normalized values before the fp32 accumulation.
     quantized_values = np.asarray(values, dtype=thor.physical.numpy_dtypes.from_thor(dtype))
     return _rms_norm_reference(quantized_values, normalized_shape, epsilon).astype(thor.physical.numpy_dtypes.from_thor(dtype))
 

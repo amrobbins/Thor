@@ -1,6 +1,6 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
-#include "DeepLearning/Implementation/Layers/Loss/RegressionLossDType.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Api/Layers/Loss/QuantileLoss.h"
 
 #include "DeepLearning/Api/Layers/Loss/MultiInputCustomLoss.h"
@@ -26,11 +26,11 @@ constexpr const char* kExampleWeightsName = "example_weights";
 constexpr const char* kLossName = "loss";
 
 void validateLabelsDType(DataType dtype) {
-    ThorImplementation::RegressionLossDType::validateLabelsDType("QuantileLoss", dtype);
+    ThorImplementation::LossDType::validateLabelsDType("QuantileLoss", dtype);
 }
 
 void validatePredictionsDType(DataType dtype) {
-    ThorImplementation::RegressionLossDType::validatePredictionsDType("QuantileLoss", dtype);
+    ThorImplementation::LossDType::validatePredictionsDType("QuantileLoss", dtype);
 }
 
 void validateExampleWeights(Tensor predictions, Tensor labels, std::optional<Tensor> exampleWeights) {
@@ -39,7 +39,7 @@ void validateExampleWeights(Tensor predictions, Tensor labels, std::optional<Ten
     if (exampleWeights.value() == predictions || exampleWeights.value() == labels)
         throw runtime_error("QuantileLoss example_weights tensor must be distinct from predictions and labels.");
     const DataType dtype = exampleWeights.value().getDataType();
-    ThorImplementation::RegressionLossDType::validateExampleWeightDType("QuantileLoss", dtype);
+    ThorImplementation::LossDType::validateExampleWeightDType("QuantileLoss", dtype);
     const vector<uint64_t>& dims = exampleWeights.value().getDimensions();
     if (dims != vector<uint64_t>{1} && dims != predictions.getDimensions()) {
         throw runtime_error("QuantileLoss example_weights dimensions must be [1] for per-example weights or match predictions dimensions.");
@@ -63,7 +63,7 @@ ThorImplementation::Expression pinball(const ThorImplementation::Expression& err
         error > zero, underPredictionLoss, ThorImplementation::Expression::where(error < zero, overPredictionLoss, zero));
 }
 
-ThorImplementation::DynamicExpression makeQuantileLossExpression(DataType lossDataType, float quantile) {
+ThorImplementation::DynamicExpression makeQuantileLossExpression(float quantile) {
     ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression q(quantile);
@@ -72,14 +72,14 @@ ThorImplementation::DynamicExpression makeQuantileLossExpression(DataType lossDa
     ThorImplementation::Expression overPredictionLoss = qMinusOne * error;
     ThorImplementation::Expression underPredictionLoss = q * error;
     ThorImplementation::Expression loss =
-        pinball(error, underPredictionLoss, overPredictionLoss).withOutputDType(lossDataType);
+        pinball(error, underPredictionLoss, overPredictionLoss).withOutputDType(DataType::FP32);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
 ThorImplementation::DynamicExpression makeWeightedQuantileLossExpression(
-    DataType lossDataType, float quantile, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
+    float quantile, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
     ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression exampleWeights =
@@ -95,7 +95,7 @@ ThorImplementation::DynamicExpression makeWeightedQuantileLossExpression(
     ThorImplementation::Expression underPredictionLoss = q * error;
     ThorImplementation::Expression loss =
         (pinball(error, underPredictionLoss, overPredictionLoss) * exampleWeights)
-            .withOutputDType(lossDataType);
+            .withOutputDType(DataType::FP32);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
@@ -104,7 +104,6 @@ ThorImplementation::DynamicExpression makeWeightedQuantileLossExpression(
 }  // namespace
 
 void QuantileLoss::buildSupportLayersAndAddToNetwork() {
-    ThorImplementation::RegressionLossDType::validateLossDType("QuantileLoss", lossDataType);
     THOR_THROW_IF_FALSE(quantile > 0.0f && quantile < 1.0f);
     validatePredictionsDType(predictionsTensor.getDataType());
     validateLabelsDType(labelsTensor.getDataType());
@@ -120,7 +119,6 @@ void QuantileLoss::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
 
         if (exampleWeightsTensor.has_value()) {
@@ -138,11 +136,11 @@ void QuantileLoss::buildSupportLayersAndAddToNetwork() {
                                                      .partitionInput(raggedPredictionsTensor.value())
                                                      .build();
             const vector<uint64_t> predictionValueDimensions = raggedPredictionsTensor->getValuesDimensions();
-            rawBuilder.lossExpression(makeWeightedQuantileLossExpression(lossDataType, quantile, predictionValueDimensions))
+            rawBuilder.lossExpression(makeWeightedQuantileLossExpression(quantile, predictionValueDimensions))
                 .exampleWeights(weightBroadcast.getRaggedFeatureOutput())
                 .exampleWeightsName(kExampleWeightsName);
         } else {
-            rawBuilder.lossExpression(makeQuantileLossExpression(lossDataType, quantile))
+            rawBuilder.lossExpression(makeQuantileLossExpression(quantile))
                 ;
         }
 
@@ -179,12 +177,11 @@ void QuantileLoss::buildSupportLayersAndAddToNetwork() {
     if (exampleWeightsTensor.has_value()) {
         MultiInputCustomLoss rawQuantileLoss = MultiInputCustomLoss::Builder()
             .network(*network)
-            .lossExpression(makeWeightedQuantileLossExpression(lossDataType, quantile))
+            .lossExpression(makeWeightedQuantileLossExpression(quantile))
             .input(kPredictionsName, predictionsTensor)
             .auxiliaryInput(kLabelsName, labelsTensor)
             .auxiliaryInput(kExampleWeightsName, exampleWeightsTensor.value())
             .lossName(kLossName)
-            .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f))
             .reportsRawLoss()
             .build();
@@ -192,13 +189,12 @@ void QuantileLoss::buildSupportLayersAndAddToNetwork() {
     } else {
         CustomLoss rawQuantileLoss = CustomLoss::Builder()
             .network(*network)
-            .lossExpression(makeQuantileLossExpression(lossDataType, quantile))
+            .lossExpression(makeQuantileLossExpression(quantile))
             .predictions(predictionsTensor)
             .labels(labelsTensor)
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f))
             .reportsRawLoss()
             .build();
@@ -239,7 +235,6 @@ void QuantileLoss::deserialize(const json& j, Network* network) {
             const uint64_t weightsId = j.at("example_weights_tensor").at("id").get<uint64_t>();
             builder.exampleWeights(network->getApiTensorByOriginalId(weightsId));
         }
-        builder.lossDataType(j.at("loss_data_type").get<DataType>());
         builder.lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         switch (j.at("loss_shape").get<LossShape>()) {
             case LossShape::NONE: builder.reportsNoLoss(); break;
@@ -260,7 +255,6 @@ void QuantileLoss::deserialize(const json& j, Network* network) {
 
     QuantileLoss loss;
     loss.lossShape = j.at("loss_shape").get<LossShape>();
-    loss.lossDataType = j.at("loss_data_type").get<DataType>();
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     loss.quantile = j.at("quantile").get<float>();
     THOR_THROW_IF_FALSE(loss.quantile > 0.0f && loss.quantile < 1.0f);

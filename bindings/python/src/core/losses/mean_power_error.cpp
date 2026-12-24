@@ -9,7 +9,7 @@
 #include "DeepLearning/Api/Tensor/Tensor.h"
 #include "DeepLearning/Api/Tensor/RaggedTensor.h"
 
-#include "bindings/python/src/core/losses/regression_loss_dtype.h"
+#include "bindings/python/src/core/losses/loss_dtype.h"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -55,7 +55,7 @@ void maybeSetExampleWeights(MeanPowerError::Builder& builder,
         return;
     if (example_weights.value() == predictions || example_weights.value() == labels)
         throw nb::value_error("MeanPowerError instance: example_weights must be distinct from predictions and labels.");
-    ThorPython::RegressionLossDType::validateExampleWeights("MeanPowerError instance", example_weights.value());
+    ThorPython::LossDType::validateExampleWeights("MeanPowerError instance", example_weights.value());
     const std::vector<uint64_t>& dims = example_weights.value().getDimensions();
     if (dims != std::vector<uint64_t>{1} && dims != predictions.getDimensions()) {
         string error_message = "MeanPowerError instance: example_weights dimensions must be [1] for per-example weights or match predictions. "
@@ -80,7 +80,6 @@ void bind_mean_power_error(nb::module_ &losses) {
            nb::object predictionsObject,
            nb::object labelsObject,
            float exponent,
-           std::optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            std::optional<float> loss_weight,
            std::optional<Tensor> example_weights) {
@@ -97,11 +96,9 @@ void bind_mean_power_error(nb::module_ &losses) {
             if (nb::isinstance<Tensor>(predictionsObject) && nb::isinstance<Tensor>(labelsObject)) {
                 Tensor predictions = nb::cast<Tensor>(predictionsObject);
                 Tensor labels = nb::cast<Tensor>(labelsObject);
-                ThorPython::RegressionLossDType::validatePredictions(loss_name, predictions);
-                ThorPython::RegressionLossDType::validateLabels(loss_name, labels);
-                const DataType effectiveLossDataType =
-                    ThorPython::RegressionLossDType::effectiveLossDType(loss_name, predictions.getDataType(), loss_data_type);
-                builder.predictions(predictions).labels(labels).lossDataType(effectiveLossDataType);
+                ThorPython::LossDType::validatePredictions(loss_name, predictions);
+                ThorPython::LossDType::validateLabels(loss_name, labels);
+                builder.predictions(predictions).labels(labels);
                 maybeSetExampleWeights(builder, predictions, labels, example_weights);
 
                 if (predictions.getDimensions() != labels.getDimensions()) {
@@ -112,14 +109,12 @@ void bind_mean_power_error(nb::module_ &losses) {
             } else if (nb::isinstance<RaggedTensor>(predictionsObject) && nb::isinstance<RaggedTensor>(labelsObject)) {
                 RaggedTensor predictions = nb::cast<RaggedTensor>(predictionsObject);
                 RaggedTensor labels = nb::cast<RaggedTensor>(labelsObject);
-                ThorPython::RegressionLossDType::validatePredictions(loss_name, predictions.getValues());
-                ThorPython::RegressionLossDType::validateLabels(loss_name, labels.getValues());
-                const DataType effectiveLossDataType = ThorPython::RegressionLossDType::effectiveLossDType(
-                    loss_name, predictions.getValuesDataType(), loss_data_type);
+                ThorPython::LossDType::validatePredictions(loss_name, predictions.getValues());
+                ThorPython::LossDType::validateLabels(loss_name, labels.getValues());
                 if (example_weights.has_value()) {
                     if (example_weights.value() == predictions.getValues() || example_weights.value() == labels.getValues())
                         throw nb::value_error("MeanPowerError instance: ragged example_weights must be distinct from predictions and labels values.");
-                    ThorPython::RegressionLossDType::validateExampleWeights("MeanPowerError instance", example_weights.value());
+                    ThorPython::LossDType::validateExampleWeights("MeanPowerError instance", example_weights.value());
                     if (example_weights->getDimensions() != std::vector<uint64_t>{1})
                         throw nb::value_error("MeanPowerError instance: ragged example_weights dimensions must be [1] for one scalar weight per logical row.");
                 }
@@ -132,7 +127,7 @@ void bind_mean_power_error(nb::module_ &losses) {
                 if (predictions.getValuesDimensions() != labels.getValuesDimensions()) {
                     throw nb::value_error("MeanPowerError instance: ragged predictions and labels must have identical value geometry.");
                 }
-                builder.predictions(predictions).labels(labels).lossDataType(effectiveLossDataType);
+                builder.predictions(predictions).labels(labels);
                 if (example_weights.has_value())
                     builder.exampleWeights(example_weights.value());
             } else {
@@ -148,7 +143,6 @@ void bind_mean_power_error(nb::module_ &losses) {
         "predictions"_a,
         "labels"_a,
         "exponent"_a = 1.5f,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),

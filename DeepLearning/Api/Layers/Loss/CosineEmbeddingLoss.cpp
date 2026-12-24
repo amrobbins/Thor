@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/CosineEmbeddingLoss.h"
 
@@ -17,7 +18,7 @@ constexpr const char* kTargetName = "target";
 constexpr const char* kLossName = "loss";
 
 void validateEmbeddingDType(const char* tensorName, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error(string("Unsupported CosineEmbeddingLoss ") + tensorName + " dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
@@ -29,7 +30,10 @@ void validateTargetDType(DataType dtype) {
         case DataType::INT16:
         case DataType::INT32:
         case DataType::INT64:
+        case DataType::FP8_E4M3:
+        case DataType::FP8_E5M2:
         case DataType::FP16:
+        case DataType::BF16:
         case DataType::FP32:
             return;
         default:
@@ -66,9 +70,7 @@ CosineTerms cosineTerms(const ThorImplementation::Expression& input1,
     return CosineTerms{cosine, input1Sq, input2Sq, denom};
 }
 
-ThorImplementation::DynamicExpression makeCosineEmbeddingLossExpression(DataType lossDataType, float margin, float eps) {
-    validateEmbeddingDType("loss", lossDataType);
-
+ThorImplementation::DynamicExpression makeCosineEmbeddingLossExpression(float margin, float eps) {
     ThorImplementation::Expression input1 = ThorImplementation::Expression::input(kInput1Name, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression input2 = ThorImplementation::Expression::input(kInput2Name, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression target = ThorImplementation::Expression::input(kTargetName, DataType::FP32, DataType::FP32);
@@ -81,7 +83,7 @@ ThorImplementation::DynamicExpression makeCosineEmbeddingLossExpression(DataType
     ThorImplementation::Expression excess = terms.cosine - ThorImplementation::Expression(margin);
     ThorImplementation::Expression negativeLoss = ThorImplementation::Expression::where(excess > zero, excess, zero);
     ThorImplementation::Expression loss = ThorImplementation::Expression::where(target > zero, positiveLoss, negativeLoss)
-                                          .withOutputDType(lossDataType);
+                                          .withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
@@ -102,12 +104,11 @@ void CosineEmbeddingLoss::buildSupportLayersAndAddToNetwork() {
 
     MultiInputCustomLoss rawCosineEmbeddingLoss = MultiInputCustomLoss::Builder()
                                                       .network(*network)
-                                                      .lossExpression(makeCosineEmbeddingLossExpression(lossDataType, margin, eps))
+                                                      .lossExpression(makeCosineEmbeddingLossExpression(margin, eps))
                                                       .input(kInput1Name, input1Tensor)
                                                       .input(kInput2Name, input2Tensor)
                                                       .auxiliaryInput(kTargetName, targetTensor)
                                                       .lossName(kLossName)
-                                                      .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
                                                       .reportsRawLoss()
                                                       .build();
@@ -124,7 +125,6 @@ json CosineEmbeddingLoss::architectureJson() const {
     j["layer_type"] = "cosine_embedding_loss";
     j["layer_name"] = string("layer") + to_string(getId());
     j["loss_shape"] = lossShape;
-    j["loss_data_type"] = lossDataType;
     j["input1_tensor"] = input1Tensor.architectureJson();
     j["input2_tensor"] = input2Tensor.architectureJson();
     j["target_tensor"] = targetTensor.architectureJson();
@@ -151,7 +151,6 @@ void CosineEmbeddingLoss::deserialize(const json& j, Network* network) {
 
     CosineEmbeddingLoss cosineEmbeddingLoss;
     cosineEmbeddingLoss.lossShape = j.at("loss_shape").get<LossShape>();
-    cosineEmbeddingLoss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     cosineEmbeddingLoss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     cosineEmbeddingLoss.margin = j.at("margin").get<float>();

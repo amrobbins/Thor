@@ -392,6 +392,28 @@ class Convolution1d::Builder {
         return *this;
     }
 
+    // Convolution, then BatchNormalization, then the layer's activation (conv -> BN -> activation, as Convolution2d's and
+    // Convolution3d's). The convolution has no bias (the normalization's shift is the bias) and no epilogue. A dense
+    // input only. exponentialRunningAverageFactor and epsilon take good defaults when not specified.
+    // The activation runs in the normalization's kernels (BatchNormalization::activation) where they can run it, which is any
+    // pointwise one; another (Softmax) is a layer of its own after the normalization.
+    Builder &batchNormalization(std::optional<double> exponentialRunningAverageFactor = std::nullopt,
+                                std::optional<double> epsilon = std::nullopt) {
+        THOR_THROW_IF_FALSE(!_useBatchNormalization.has_value());
+        _useBatchNormalization = true;
+        _batchNormExponentialRunningAverageFactor = exponentialRunningAverageFactor;
+        _batchNormEpsilon = epsilon;
+        return *this;
+    }
+
+    // Adds a DropOut layer after this layer's output: after the activation (and the BatchNormalization before it). A
+    // dense input only.
+    Builder &dropOut(float dropProportion) {
+        THOR_THROW_IF_FALSE(!_dropProportion.has_value());
+        _dropProportion = dropProportion;
+        return *this;
+    }
+
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _featureInput;
@@ -414,6 +436,13 @@ class Convolution1d::Builder {
     std::shared_ptr<Optimizer> _biasesOptimizer;
     std::optional<ThorImplementation::Expression> _epilogue;
     std::vector<std::pair<std::string, Tensor>> _epilogueInputBindings;
+    std::optional<bool> _useBatchNormalization;
+    std::optional<double> _batchNormExponentialRunningAverageFactor;
+    std::optional<double> _batchNormEpsilon;
+    std::optional<float> _dropProportion;
+
+    // The convolution, then batch normalization, the activation and dropout as layers of their own after it.
+    Convolution1d buildWithSupportLayers();
 
     std::vector<std::string> epilogueAuxInputNames() const {
         std::vector<std::string> names;

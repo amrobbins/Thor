@@ -36,6 +36,7 @@ struct CompiledConvolution : public CompiledStagePayload {
     const DataType filter_dtype;
     const DataType output_dtype;
     const DataType compute_dtype;
+    const bool fp8 = false;  // ExprNode::conv_fp8: Fp8ConvolutionStage.h has a say in what runs it
 
     bool operator==(const CompiledConvolution& other) const = default;
 
@@ -44,7 +45,8 @@ struct CompiledConvolution : public CompiledStagePayload {
                         DataType filter_dtype,
                         DataType output_dtype,
                         std::optional<DataType> compute_dtype,
-                        uint64_t groups = 1)
+                        uint64_t groups = 1,
+                        bool fp8 = false)
         : is_3d(false),
           spatial_2d(spatial_2d),
           spatial_3d(),
@@ -52,7 +54,8 @@ struct CompiledConvolution : public CompiledStagePayload {
           input_dtype(input_dtype),
           filter_dtype(filter_dtype),
           output_dtype(output_dtype),
-          compute_dtype(compute_dtype.has_value() ? compute_dtype.value() : DataType::FP32) {}
+          compute_dtype(compute_dtype.has_value() ? compute_dtype.value() : DataType::FP32),
+          fp8(fp8) {}
 
     CompiledConvolution(ConvolutionSpatial3d spatial_3d,
                         DataType input_dtype,
@@ -90,6 +93,7 @@ struct CompiledConvolutionBackward : public CompiledStagePayload {
     const DataType output_dtype;
     const DataType compute_dtype;
     const std::vector<uint64_t> explicit_output_dims;
+    const bool fp8 = false;  // as CompiledConvolution's
 
     bool operator==(const CompiledConvolutionBackward& other) const = default;
 
@@ -100,7 +104,8 @@ struct CompiledConvolutionBackward : public CompiledStagePayload {
                                 DataType output_dtype,
                                 std::optional<DataType> compute_dtype,
                                 std::vector<uint64_t> explicit_output_dims = {},
-                                uint64_t groups = 1)
+                                uint64_t groups = 1,
+                                bool fp8 = false)
         : op(op),
           spatial_2d(spatial_2d),
           spatial_3d(),
@@ -109,7 +114,8 @@ struct CompiledConvolutionBackward : public CompiledStagePayload {
           grad_output_dtype(grad_output_dtype),
           output_dtype(output_dtype),
           compute_dtype(compute_dtype.has_value() ? compute_dtype.value() : DataType::FP32),
-          explicit_output_dims(std::move(explicit_output_dims)) {}
+          explicit_output_dims(std::move(explicit_output_dims)),
+          fp8(fp8) {}
 
     CompiledConvolutionBackward(ExprOp op,
                                 ConvolutionSpatial3d spatial_3d,

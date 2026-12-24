@@ -162,7 +162,6 @@ Built build(const std::string& name, const std::optional<Recipe>& recipe, bool w
                              .network(network)
                              .predictions(head.getFeatureOutput().value())
                              .labels(labels.getFeatureOutput().value())
-                             .lossDataType(Impl::DataType::FP32)
                              .build();
         Thor::NetworkOutput::Builder().network(network).name("loss").inputTensor(loss.getLoss()).dataType(Impl::DataType::FP32).build();
         (void)Thor::Sgd::Builder().network(network).initialLearningRate(1.0e-2f).decay(0.0f).momentum(0.0f).build();

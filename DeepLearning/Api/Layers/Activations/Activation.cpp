@@ -488,6 +488,21 @@ std::shared_ptr<Activation> Activation::deserializeTemplate(const json& j) {
     return activation;
 }
 
+// Each application of a template is a layer of its own: the network's copy takes a fresh id (a clone keeps its
+// original's id, and the network adds a layer of an id once), and the template keeps its id, which names it where it is
+// also a standalone layer.
+void Activation::addTemplateApplicationToNetwork(Network* network) {
+    const uint64_t templateId = id;
+    id = getUnusedId();
+    try {
+        Layer::addToNetwork(network);
+    } catch (...) {
+        id = templateId;
+        throw;
+    }
+    id = templateId;
+}
+
 Tensor Activation::addToNetwork(Tensor inputTensor, Network* network) { return addToNetwork(inputTensor, network, std::nullopt, {}); }
 
 RaggedTensor Activation::addToNetwork(RaggedTensor inputTensor, Network* network) { return addToNetwork(inputTensor, network, std::nullopt, {}); }
@@ -521,7 +536,7 @@ Tensor Activation::addToNetwork(Tensor inputTensor,
 
     initializeStandaloneActivation(inputTensor, std::move(epilogueExpression), std::move(epilogueInputBindingsValue));
     Tensor activationOutput = featureOutput.value();
-    Layer::addToNetwork(network);
+    addTemplateApplicationToNetwork(network);
 
     featureInput = maybeExistingFeatureInput;
     featureOutput = maybeExistingFeatureOutput;
@@ -551,7 +566,7 @@ RaggedTensor Activation::addToNetwork(RaggedTensor inputTensor,
 
     initializeStandaloneActivation(inputTensor, std::move(epilogueExpression), std::move(epilogueInputBindingsValue));
     RaggedTensor activationOutput = raggedFeatureOutput.value();
-    Layer::addToNetwork(network);
+    addTemplateApplicationToNetwork(network);
 
     featureInput = maybeExistingFeatureInput;
     featureOutput = maybeExistingFeatureOutput;

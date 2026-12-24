@@ -198,7 +198,6 @@ DiscriminatorRunResult runRawDiscriminatorLossNetwork(const vector<float>& realS
                                                          .network(network)
                                                          .realScores(realScoresRivet.getFeatureOutput().value())
                                                          .fakeScores(fakeScoresRivet.getFeatureOutput().value())
-                                                         .lossDataType(Api::DataType::FP32)
                                                          .realTarget(realTarget)
                                                          .fakeTarget(fakeTarget)
                                                          .reportsRawLoss();
@@ -273,7 +272,6 @@ GeneratorRunResult runRawGeneratorLossNetwork(const vector<float>& fakeScores, f
     Api::LSGANGeneratorLoss::Builder lossBuilder = Api::LSGANGeneratorLoss::Builder()
                                                     .network(network)
                                                     .fakeScores(fakeScoresRivet.getFeatureOutput().value())
-                                                    .lossDataType(Api::DataType::FP32)
                                                     .target(target)
                                                     .reportsRawLoss();
     if (lossWeight.has_value())

@@ -205,8 +205,8 @@ void bind_rms_norm(nb::module_& m) {
             Data type for scale weights. None chooses fp32.
         epilogue : thor.physical.Expression or None, default None
             Optional expression applied after RMSNorm. Build it from ``RMSNorm.epilogue_input()``.
-            A Swish/SiLU epilogue can use the cuDNN Frontend RMSNorm + SiLU inference fusion when the
-            feature input, output, and scale weights are bf16.
+            With a Swish/SiLU epilogue, an inference RMSNorm may take bf16 scale weights (with bf16
+            feature inputs); they are widened to fp32 for the normalization.
         epilogue_inputs : dict[str, thor.Tensor | thor.RaggedTensor] or None, default None
             Named auxiliary tensors referenced by ``RMSNorm.epilogue_aux_input()``. With a ragged
             feature input, every auxiliary must be a RaggedTensor sharing its exact row partition.

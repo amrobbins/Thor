@@ -642,10 +642,11 @@ TEST(RaggedCapacityPerformance, PackedConsumerSanitationAccountingTracksSelected
                              uint64_t expected_sanitized_bytes_per_consumer,
                              uint64_t expected_full_tail_bytes_per_consumer) {
         row_partition.setHostOffsets({0, active_rows, active_rows});
+        // The matmul reads its selected bucket, whose tail the plan prepares; RMSNorm reads its active rows only and
+        // reports nothing.
         const std::vector<PackedRowConsumerDiagnostic> diagnostics = plan.packedRowConsumerDiagnostics();
-        ASSERT_EQ(diagnostics.size(), 2u);
+        ASSERT_EQ(diagnostics.size(), 1u);
         ASSERT_EQ(diagnostics[0].kind, PackedRowConsumerKind::Matmul);
-        ASSERT_EQ(diagnostics[1].kind, PackedRowConsumerKind::RmsNorm);
         for (const PackedRowConsumerDiagnostic& diagnostic : diagnostics) {
             EXPECT_EQ(diagnostic.active_rows, active_rows);
             EXPECT_EQ(diagnostic.selected_rows, selected_rows);
@@ -677,7 +678,9 @@ TEST(RaggedCapacityPerformance, PackedConsumerSanitationAccountingTracksSelected
                   /*expected_full_tail_bytes_per_consumer=*/36 * bytes_per_row);
 }
 
-TEST(RaggedCapacityPerformance, PackedTailSanitizationIsExplicitAndSharedAcrossIndependentConsumers) {
+// The matmul reads its selected bucket and depends on the plan's tail preparation; RMSNorm reads the active rows only and
+// does not.
+TEST(RaggedCapacityPerformance, PackedTailSanitizationIsExplicitAndOnlyForTheConsumersThatReadTheTail) {
     REQUIRE_CUDA_DEVICE();
     constexpr uint64_t capacity = 100;
     constexpr uint64_t width = 4;
@@ -733,7 +736,7 @@ TEST(RaggedCapacityPerformance, PackedTailSanitizationIsExplicitAndSharedAcrossI
     const uint32_t rms_norm_idx = static_cast<uint32_t>(std::distance(kinds.begin(), rms_norm_it));
     EXPECT_NE(std::find(dependencies[matmul_idx].begin(), dependencies[matmul_idx].end(), sanitize_idx),
               dependencies[matmul_idx].end());
-    EXPECT_NE(std::find(dependencies[rms_norm_idx].begin(), dependencies[rms_norm_idx].end(), sanitize_idx),
+    EXPECT_EQ(std::find(dependencies[rms_norm_idx].begin(), dependencies[rms_norm_idx].end(), sanitize_idx),
               dependencies[rms_norm_idx].end());
 }
 

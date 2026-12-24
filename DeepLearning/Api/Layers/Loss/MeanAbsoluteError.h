@@ -1,6 +1,6 @@
 #pragma once
 #include "DeepLearning/Implementation/ThorError.h"
-#include "DeepLearning/Implementation/Layers/Loss/RegressionLossDType.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 
 #include "DeepLearning/Api/Layers/Loss/CustomLoss.h"
 #include "DeepLearning/Api/Layers/Loss/Loss.h"
@@ -104,8 +104,6 @@ class MAE::Builder {
             THOR_THROW_IF_FALSE(_predictions.value() != _labels.value());
             THOR_THROW_IF_FALSE(!_predictions.value().getDimensions().empty());
             THOR_THROW_IF_FALSE(_predictions.value().getDimensions() == _labels.value().getDimensions());
-            if (!_lossDataType.has_value())
-                _lossDataType = ThorImplementation::RegressionLossDType::defaultLossDType(_predictions.value().getDataType());
             meanAbsoluteError.predictionsTensor = _predictions.value();
             meanAbsoluteError.labelsTensor = _labels.value();
             meanAbsoluteError.exampleWeightsTensor = _exampleWeights;
@@ -114,8 +112,8 @@ class MAE::Builder {
             const RaggedTensor& labels = _raggedLabels.value();
             THOR_THROW_IF_FALSE(predictions.isInitialized() && labels.isInitialized());
             THOR_THROW_IF_FALSE(predictions.getValues() != labels.getValues());
-            ThorImplementation::RegressionLossDType::validatePredictionsDType("MAE", predictions.getValuesDataType());
-            ThorImplementation::RegressionLossDType::validateLabelsDType("MAE", labels.getValuesDataType());
+            ThorImplementation::LossDType::validatePredictionsDType("MAE", predictions.getValuesDataType());
+            ThorImplementation::LossDType::validateLabelsDType("MAE", labels.getValuesDataType());
             if (!predictions.sharesPartitionWith(labels))
                 throw std::invalid_argument("MAE ragged predictions and labels must use the exact same row partition.");
             if (predictions.getValuesDimensions() != labels.getValuesDimensions())
@@ -123,15 +121,13 @@ class MAE::Builder {
             if (_exampleWeights.has_value()) {
                 if (_exampleWeights.value() == predictions.getValues() || _exampleWeights.value() == labels.getValues())
                     throw std::invalid_argument("MAE ragged example_weights must be distinct from predictions and labels values.");
-                ThorImplementation::RegressionLossDType::validateExampleWeightDType(
+                ThorImplementation::LossDType::validateExampleWeightDType(
                     "MAE", _exampleWeights->getDataType());
                 if (_exampleWeights->getDimensions() != std::vector<uint64_t>{1})
                     throw std::invalid_argument("MAE ragged example_weights must have dimensions [1] for one scalar weight per logical row.");
             }
             if (_lossShape.value() == LossShape::PER_OUTPUT)
                 throw std::invalid_argument("MAE LossShape::PER_OUTPUT is undefined for ragged sequences.");
-            if (!_lossDataType.has_value())
-                _lossDataType = ThorImplementation::RegressionLossDType::defaultLossDType(predictions.getValuesDataType());
             meanAbsoluteError.predictionsTensor = predictions.getValues();
             meanAbsoluteError.labelsTensor = labels.getValues();
             meanAbsoluteError.raggedPredictionsTensor = predictions;
@@ -139,8 +135,6 @@ class MAE::Builder {
             meanAbsoluteError.exampleWeightsTensor = _exampleWeights;
         }
 
-        ThorImplementation::RegressionLossDType::validateLossDType("MAE", _lossDataType.value());
-        meanAbsoluteError.lossDataType = _lossDataType.value();
         meanAbsoluteError.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         meanAbsoluteError.lossShape = _lossShape.value();
         meanAbsoluteError.network = _network.value();
@@ -227,13 +221,6 @@ class MAE::Builder {
         return *this;
     }
 
-    virtual MAE::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        ThorImplementation::RegressionLossDType::validateLossDType("MAE", _lossDataType);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _predictions;
@@ -242,7 +229,6 @@ class MAE::Builder {
     std::optional<RaggedTensor> _raggedLabels;
     std::optional<Tensor> _exampleWeights;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
 };
 

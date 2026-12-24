@@ -49,12 +49,11 @@ std::filesystem::path makeUniqueCustomLossArchiveDir(const std::string& testName
 
 Impl::DynamicExpression makeSerializableSquaredErrorLossExpression(const std::string& predictionsName = "predictions",
                                                                    const std::string& labelsName = "labels",
-                                                                   const std::string& lossName = "loss",
-                                                                   DataType lossDataType = DataType::FP32) {
+                                                                   const std::string& lossName = "loss") {
     Impl::Expression predictions = Impl::Expression::input(predictionsName, DataType::FP32, DataType::FP32);
     Impl::Expression labels = Impl::Expression::input(labelsName, DataType::FP32, DataType::FP32);
     Impl::Expression diff = predictions - labels;
-    Impl::Expression loss = (diff * diff).withOutputDType(lossDataType);
+    Impl::Expression loss = diff * diff;
     Impl::ExpressionDefinition definition = Impl::ExpressionDefinition::fromOutputs(Impl::Expression::outputs({{lossName, loss}}));
     return Impl::DynamicExpression::fromExpressionDefinition(definition);
 }
@@ -857,7 +856,6 @@ TEST(BinaryCrossEntropyApi, PublicBuilderBacksRawLossWithCustomLoss) {
                                  .predictions(predictions)
                                  .labels(labels)
                                  .reportsRawLoss()
-                                 .lossDataType(DataType::FP32)
                                  .build();
 
     ASSERT_TRUE(bce.isInitialized());
@@ -880,7 +878,7 @@ TEST(MAEApi, PublicBuilderBacksRawLossWithCustomLoss) {
     Tensor predictions(DataType::FP32, {100});
     Tensor labels(DataType::FP32, {100});
 
-    MAE mae = MAE::Builder().network(network).predictions(predictions).labels(labels).reportsRawLoss().lossDataType(DataType::FP32).build();
+    MAE mae = MAE::Builder().network(network).predictions(predictions).labels(labels).reportsRawLoss().build();
 
     ASSERT_TRUE(mae.isInitialized());
     ASSERT_EQ(mae.getLoss().getDataType(), DataType::FP32);
@@ -902,7 +900,7 @@ TEST(MSEApi, PublicBuilderBacksRawLossWithCustomLoss) {
     Tensor predictions(DataType::FP32, {100});
     Tensor labels(DataType::FP32, {100});
 
-    MSE mse = MSE::Builder().network(network).predictions(predictions).labels(labels).reportsRawLoss().lossDataType(DataType::FP32).build();
+    MSE mse = MSE::Builder().network(network).predictions(predictions).labels(labels).reportsRawLoss().build();
 
     ASSERT_TRUE(mse.isInitialized());
     ASSERT_EQ(mse.getLoss().getDataType(), DataType::FP32);
@@ -959,7 +957,6 @@ TEST(MultiInputCustomLossApi, WeightedMseKeepsTrainingGradientWhenPredictionIsRe
                   .predictions(prediction.getFeatureOutput().value())
                   .labels(labels.getFeatureOutput().value())
                   .exampleWeights(weights.getFeatureOutput().value())
-                  .lossDataType(DataType::FP32)
                   .reportsRawLoss()
                   .build();
     NetworkOutput::Builder().network(network).name("loss").inputTensor(mse.getLoss()).dataType(DataType::FP32).build();
@@ -1010,7 +1007,6 @@ TEST(CustomLossApi, PartialBatchMasksFusedGradientAndNormalizesUpdateByValidExam
                   .network(network)
                   .predictions(fc.getFeatureOutput().value())
                   .labels(labels.getFeatureOutput().value())
-                  .lossDataType(DataType::FP32)
                   .reportsBatchLoss()
                   .build();
     NetworkOutput lossOutput =
@@ -1108,7 +1104,6 @@ TEST(CustomLossApi, Rank3PrefixPreservingFusedGradientUsesReshapeCompatibleValid
                   .network(network)
                   .predictions(fc.getFeatureOutput().value())
                   .labels(labels.getFeatureOutput().value())
-                  .lossDataType(DataType::FP32)
                   .reportsBatchLoss()
                   .build();
     NetworkOutput::Builder()
@@ -1222,7 +1217,6 @@ TEST(CustomLossApi, FullBatchRequirementIsSerializedAndPropagatedToPhysicalLoss)
                               "predictions",
                               "labels",
                               "loss",
-                              DataType::FP32,
                               std::nullopt,
                               /*usesBatchValidity=*/false,
                               /*requiresFullBatch=*/true);
@@ -1249,7 +1243,6 @@ TEST(MultiInputCustomLossApi, FullBatchRequirementIsSerializedAndPropagatedToPhy
                                         {"predictions", "labels"},
                                         {true, false},
                                         "loss",
-                                        DataType::FP32,
                                         std::nullopt,
                                         /*usesBatchValidity=*/false,
                                         /*requiresFullBatch=*/true);

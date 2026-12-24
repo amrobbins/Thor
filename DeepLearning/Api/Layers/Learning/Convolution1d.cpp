@@ -1,4 +1,6 @@
 #include "DeepLearning/Api/Layers/Learning/Convolution1d.h"
+#include "DeepLearning/Api/Layers/Utility/BatchNormalization.h"
+#include "DeepLearning/Api/Layers/Utility/DropOut.h"
 
 #include "DeepLearning/Implementation/Layers/CustomLayer.h"
 #include "DeepLearning/Implementation/Layers/RaggedCustomLayer.h"
@@ -329,6 +331,8 @@ Convolution1d Convolution1d::Builder::build() {
         throw invalid_argument("Convolution1d requires filterWidth.");
     if (!_epilogue.has_value() && !_epilogueInputBindings.empty())
         throw invalid_argument("Convolution1d epilogue_inputs were provided without an epilogue expression.");
+    if (_useBatchNormalization.value_or(false) || _dropProportion.value_or(0.0f) > 0.0f)
+        return buildWithSupportLayers();
 
     Convolution1d convolution1d(_epilogue, _epilogueInputBindings);
     convolution1d.featureInputs = {_featureInput.value()};
@@ -400,6 +404,64 @@ Convolution1d Convolution1d::Builder::build() {
     convolution1d.connectFeatureOutput(Tensor(dataType, outputDimensions));
     convolution1d.initialized = true;
     convolution1d.addToNetwork(_network.value());
+    return convolution1d;
+}
+
+Convolution1d Convolution1d::Builder::buildWithSupportLayers() {
+    const bool batchNormalization = _useBatchNormalization.value_or(false);
+    if (_raggedFeatureInput.has_value())
+        throw invalid_argument("Convolution1d batchNormalization() and dropOut() take a dense input.");
+    if (batchNormalization) {
+        // The normalization subtracts each channel's mean, so a bias in front of it changes nothing: its shift (beta) is
+        // the bias. And it sits between the sums and the activation, where an epilogue would have to run.
+        if (_hasBias.value_or(false))
+            throw invalid_argument("Convolution1d with batchNormalization() has no bias: the normalization removes it, and its shift is the bias.");
+        if (_epilogue.has_value() || !_epilogueInputBindings.empty())
+            throw invalid_argument(
+                "Convolution1d with batchNormalization() takes no epilogue: the normalization runs between the convolution and its "
+                "activation. Apply the epilogue in a layer after it.");
+    }
+    // The layer's activation: the one given, Swish by default, or none.
+    const shared_ptr<Activation> activation =
+        _activation != nullptr ? _activation : (_activationExplicitlyRemoved ? nullptr : Swish::Builder().build());
+
+    // The convolution itself, from the same settings: with batch normalization its sums alone (no activation).
+    Builder inner = *this;
+    inner._useBatchNormalization.reset();
+    inner._dropProportion.reset();
+    if (batchNormalization) {
+        inner._activation = nullptr;
+        inner._activationExplicitlyRemoved = true;
+    }
+    Convolution1d convolution1d = inner.build();
+    const Tensor input = convolution1d.featureInputs.front();
+    Network *network = _network.value();
+    Tensor output = convolution1d.getFeatureOutput().value();
+
+    if (batchNormalization) {
+        BatchNormalization::Builder batchNormBuilder;
+        batchNormBuilder.network(*network).featureInput(output);
+        if (_batchNormExponentialRunningAverageFactor.has_value())
+            batchNormBuilder.exponentialRunningAverageFactor(_batchNormExponentialRunningAverageFactor.value());
+        if (_batchNormEpsilon.has_value())
+            batchNormBuilder.epsilon(_batchNormEpsilon.value());
+        // The activation in the normalization's kernels where they run it; else a layer of its own after it.
+        const bool fused = activation != nullptr && BatchNormalization::takesActivation(activation);
+        if (fused)
+            batchNormBuilder.activation(dynamic_pointer_cast<Activation>(activation->clone()));
+        output = batchNormBuilder.build().getFeatureOutput().value();
+        if (activation != nullptr && !fused)
+            output = activation->addToNetwork(output, network);
+    }
+    if (_dropProportion.value_or(0.0f) > 0.0f)
+        output = DropOut::Builder().network(*network).dropProportion(_dropProportion.value()).featureInput(output).build().getFeatureOutput().value();
+
+    // The layer the user holds: the convolution's id, the last stage's output (the network holds the single layers).
+    convolution1d.featureOutputs = {output};
+    convolution1d.outputTensorFromInputTensor.clear();
+    convolution1d.inputTensorFromOutputTensor.clear();
+    convolution1d.outputTensorFromInputTensor[input] = output;
+    convolution1d.inputTensorFromOutputTensor[output] = input;
     return convolution1d;
 }
 

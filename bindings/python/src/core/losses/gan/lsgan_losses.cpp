@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 #include <optional>
 
@@ -57,16 +58,8 @@ void setReportedLossShape(LSGANGeneratorLoss::Builder& builder, LossShape report
 }
 
 void validateFloatingDType(const string& loss_name, const string& tensor_name, Tensor tensor) {
-    if (tensor.getDataType() != DataType::FP16 && tensor.getDataType() != DataType::FP32) {
-        string error_message = loss_name + ": " + tensor_name + " must use fp16 or fp32 dtype";
-        throw nb::value_error(error_message.c_str());
-    }
-}
-
-void validateLossDataType(const string& loss_name, optional<DataType> loss_data_type, DataType default_dtype) {
-    DataType effectiveLossDataType = loss_data_type.value_or(default_dtype);
-    if (effectiveLossDataType != DataType::FP16 && effectiveLossDataType != DataType::FP32) {
-        string error_message = loss_name + ": loss_data_type must be fp16 or fp32";
+    if (!ThorImplementation::LossDType::isFloatingDType(tensor.getDataType())) {
+        string error_message = loss_name + ": " + tensor_name + " must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
 }
@@ -74,7 +67,6 @@ void validateLossDataType(const string& loss_name, optional<DataType> loss_data_
 void validateLSGANDiscriminatorLossArguments(const string& loss_name,
                                              Tensor real_scores,
                                              Tensor fake_scores,
-                                             optional<DataType> loss_data_type,
                                              LossShape reported_loss_shape) {
     if (real_scores.getDimensions().empty()) {
         string error_message = loss_name + ": real_scores must have at least one non-batch dimension";
@@ -91,23 +83,20 @@ void validateLSGANDiscriminatorLossArguments(const string& loss_name,
     }
     validateFloatingDType(loss_name, "real_scores", real_scores);
     if (fake_scores.getDataType() != real_scores.getDataType()) {
-        string error_message = loss_name + ": real_scores and fake_scores must use the same fp16 or fp32 dtype";
+        string error_message = loss_name + ": real_scores and fake_scores must use the same fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
-    validateLossDataType(loss_name, loss_data_type, real_scores.getDataType());
     validateReportedLossShape(reported_loss_shape, loss_name);
 }
 
 void validateLSGANGeneratorLossArguments(const string& loss_name,
                                          Tensor fake_scores,
-                                         optional<DataType> loss_data_type,
                                          LossShape reported_loss_shape) {
     if (fake_scores.getDimensions().empty()) {
         string error_message = loss_name + ": fake_scores must have at least one non-batch dimension";
         throw nb::value_error(error_message.c_str());
     }
     validateFloatingDType(loss_name, "fake_scores", fake_scores);
-    validateLossDataType(loss_name, loss_data_type, fake_scores.getDataType());
     validateReportedLossShape(reported_loss_shape, loss_name);
 }
 }  // namespace
@@ -122,22 +111,19 @@ void bind_lsgan_losses(nb::module_& losses) {
            Network& network,
            Tensor real_scores,
            Tensor fake_scores,
-           std::optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            float real_target,
            float fake_target,
            std::optional<float> loss_weight) {
             const string loss_name = "LSGANDiscriminatorLoss instance";
-            validateLSGANDiscriminatorLossArguments(loss_name, real_scores, fake_scores, loss_data_type, reported_loss_shape);
+            validateLSGANDiscriminatorLossArguments(loss_name, real_scores, fake_scores, reported_loss_shape);
 
-            DataType effectiveLossDataType = loss_data_type.value_or(real_scores.getDataType());
             LSGANDiscriminatorLoss::Builder builder;
             builder.network(network)
                 .realScores(real_scores)
                 .fakeScores(fake_scores)
                 .realTarget(real_target)
                 .fakeTarget(fake_target)
-                .lossDataType(effectiveLossDataType)
                 .lossWeight(loss_weight.value_or(1.0f));
             setReportedLossShape(builder, reported_loss_shape);
             LSGANDiscriminatorLoss built = builder.build();
@@ -147,7 +133,6 @@ void bind_lsgan_losses(nb::module_& losses) {
         "network"_a,
         "real_scores"_a,
         "fake_scores"_a,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         "real_target"_a = 1.0f,
         "fake_target"_a = 0.0f,
@@ -180,16 +165,14 @@ backpropagate into the generator.
         [](LSGANGeneratorLoss* self,
            Network& network,
            Tensor fake_scores,
-           std::optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            float target,
            std::optional<float> loss_weight) {
             const string loss_name = "LSGANGeneratorLoss instance";
-            validateLSGANGeneratorLossArguments(loss_name, fake_scores, loss_data_type, reported_loss_shape);
+            validateLSGANGeneratorLossArguments(loss_name, fake_scores, reported_loss_shape);
 
-            DataType effectiveLossDataType = loss_data_type.value_or(fake_scores.getDataType());
             LSGANGeneratorLoss::Builder builder;
-            builder.network(network).fakeScores(fake_scores).target(target).lossDataType(effectiveLossDataType)
+            builder.network(network).fakeScores(fake_scores).target(target)
                 .lossWeight(loss_weight.value_or(1.0f));
             setReportedLossShape(builder, reported_loss_shape);
             LSGANGeneratorLoss built = builder.build();
@@ -198,7 +181,6 @@ backpropagate into the generator.
         },
         "network"_a,
         "fake_scores"_a,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         "target"_a = 1.0f,
         nb::kw_only(),

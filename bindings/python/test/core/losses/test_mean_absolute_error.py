@@ -31,21 +31,6 @@ def test_mae_constructs_vector_width_100():
     assert isinstance(loss, thor.losses.MAE)
 
 
-def test_mae_constructs_with_loss_data_type():
-    n = _net()
-    preds = _tensor_1d(1, thor.DataType.fp16)
-    labels = _tensor_1d(1, thor.DataType.fp16)
-
-    loss = thor.losses.MAE(
-        n,
-        preds,
-        labels,
-        thor.DataType.fp32,  # explicitly override builder.lossDataType(...)
-        thor.losses.LossShape.batch,
-    )
-    assert isinstance(loss, thor.losses.MAE)
-
-
 def test_mae_constructs_reports_per_example():
     n = _net()
     preds = _tensor_1d(1, thor.DataType.fp32)
@@ -55,7 +40,6 @@ def test_mae_constructs_reports_per_example():
         n,
         preds,
         labels,
-        None,
         thor.losses.LossShape.per_example,
     )
     assert isinstance(loss, thor.losses.MAE)
@@ -116,7 +100,7 @@ def test_mae_rejects_wrong_arity():
         thor.losses.MAE(n, preds)  # missing labels
 
     with pytest.raises(TypeError):
-        thor.losses.MAE(n, preds, labels, None, thor.losses.LossShape.batch, 123, 456)  # extra arg
+        thor.losses.MAE(n, preds, labels, thor.losses.LossShape.batch, 123, 456)  # extra arg
 
 
 def test_mae_constructs_with_scalar_example_weights():
@@ -194,7 +178,7 @@ def test_mae_constructs_ragged_dense_reporting_shapes():
     for shape in (thor.losses.LossShape.per_example, thor.losses.LossShape.batch):
         n = _net()
         predictions, labels = _ragged_pair(n, thor.DataType.fp16)
-        loss = thor.losses.MAE(n, predictions, labels, thor.DataType.fp32, shape)
+        loss = thor.losses.MAE(n, predictions, labels, shape)
         reported = loss.get_loss()
         assert isinstance(reported, thor.Tensor)
         assert reported.get_dimensions() == [1]
@@ -252,7 +236,7 @@ def test_mae_ragged_rejects_non_per_row_or_non_floating_example_weights():
     [
         (thor.DataType.fp8_e4m3, thor.DataType.fp32),
         (thor.DataType.fp8_e5m2, thor.DataType.fp32),
-        (thor.DataType.fp16, thor.DataType.fp16),
+        (thor.DataType.fp16, thor.DataType.fp32),
         (thor.DataType.bf16, thor.DataType.fp32),
         (thor.DataType.fp32, thor.DataType.fp32),
     ],
@@ -299,4 +283,4 @@ def test_mae_ragged_matches_dense_label_dtype_contract(label_dtype):
         [2],
         partition=predictions,
     )
-    thor.losses.MAE(n, predictions, labels, thor.DataType.fp32, thor.losses.LossShape.raw)
+    thor.losses.MAE(n, predictions, labels, thor.losses.LossShape.raw)

@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/unordered_map.h>
@@ -111,6 +112,26 @@ void applyPythonEpilogue(Convolution2d::Builder &builder, const nb::object &epil
 }
 
 
+// fp8_block_scaling: None or False, no FP8; True, all three passes; or a thor.physical.Fp8MatmulRecipe. A recipe naming no
+// pass is the same as None.
+std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8RecipeFromPython(const nb::object &setting) {
+    using Recipe = ThorImplementation::Expression::Fp8MatmulRecipe;
+    if (setting.is_none()) {
+        return std::nullopt;
+    }
+    if (nb::isinstance<nb::bool_>(setting)) {
+        return nb::cast<bool>(setting) ? std::optional<Recipe>(Recipe{}) : std::nullopt;
+    }
+    if (nb::isinstance<Recipe>(setting)) {
+        const Recipe recipe = nb::cast<Recipe>(setting);
+        if (!recipe.forward && !recipe.lhs_gradient && !recipe.rhs_gradient) {
+            return std::nullopt;
+        }
+        return recipe;
+    }
+    throw nb::type_error("Convolution2d fp8_block_scaling must be a bool, a thor.physical.Fp8MatmulRecipe, or None.");
+}
+
 struct PythonPaddingSpec {
     ConvolutionPaddingMode mode = ConvolutionPaddingMode::VALID;
     std::array<uint32_t, 4> explicitPadding = {0, 0, 0, 0};
@@ -203,7 +224,9 @@ void bind_convolution_2d(nb::module_ &m) {
            nb::object epilogue_inputs,
            nb::object dilation,
            uint32_t groups,
-           DataType computeDataType) {
+           DataType computeDataType,
+           nb::object fp8_block_scaling) {
+            const std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8Recipe = fp8RecipeFromPython(fp8_block_scaling);
             const auto &dims = featureInput.getDimensions();
             if (dims.size() != 3) {
                 string msg = "Convolution2d instance: feature_input must be a 3D HWC tensor (no batch) but tensor format is " +
@@ -300,6 +323,9 @@ void bind_convolution_2d(nb::module_ &m) {
                     break;
             }
 
+            if (fp8Recipe.has_value())
+                builder.fp8BlockScaling(fp8Recipe.value());
+
             applyPythonActivation(builder, activation);
             applyPythonEpilogueInputs(builder, epilogue_inputs);
             applyPythonEpilogue(builder, epilogue);
@@ -329,7 +355,8 @@ void bind_convolution_2d(nb::module_ &m) {
         "epilogue_inputs"_a.none() = nb::none(),
         "dilation"_a = nb::int_(1),
         "groups"_a = 1,
-        "compute_data_type"_a = DataType::FP32);
+        "compute_data_type"_a = DataType::FP32,
+        "fp8_block_scaling"_a.none() = nb::none());
 
     convolution_2d.def_static(
         "epilogue_input",
@@ -367,6 +394,12 @@ void bind_convolution_2d(nb::module_ &m) {
             )nbdoc");
 
     convolution_2d.def("get_compute_data_type", &Convolution2d::getComputeDataType);
+    convolution_2d.def("get_fp8_block_scaling",
+                       &Convolution2d::getFp8BlockScaling,
+                       R"nbdoc(
+            Return which of the layer's passes may run block-scaled FP8, as a
+            ``thor.physical.Fp8MatmulRecipe``, or None when none may.
+            )nbdoc");
     convolution_2d.def("get_uses_direct_kernel", &Convolution2d::usesDirectKernel);
     convolution_2d.def("get_contests_direct_kernel", &Convolution2d::contestsDirectKernel);
 
@@ -388,7 +421,9 @@ void bind_convolution_2d(nb::module_ &m) {
         them) run each direction on whichever of the kernels and cuDNN is the
         faster on the layer's own shapes, timed once when the layer is placed
         (``get_contests_direct_kernel()``): a training layer may run cuDNN's forward
-        with the kernels' backward. Every other convolution runs on cuDNN.
+        with the kernels' backward. Every other convolution runs on cuDNN, or where
+        ``fp8_block_scaling`` asks for it each pass on the faster of cuDNN and
+        Thor's FP8 GEMMs.
 
         Parameters
         ----------
@@ -444,5 +479,21 @@ void bind_convolution_2d(nb::module_ &m) {
         compute_data_type : thor.DataType, default thor.DataType.fp32
             ``fp32`` requests strict FP32 convolution math. ``tf32`` explicitly
             permits TensorFloat-32 execution for FP32 input, weight, and output storage.
+        fp8_block_scaling : bool, thor.physical.Fp8MatmulRecipe, or None, default None
+            Which of the layer's passes may run block-scaled FP8 (E4M3 by blocks of 32, each with its
+            own power-of-2 scale; compute capability 10 or later). ``True`` names all three: the
+            forward, the input gradient (the recipe's ``lhs_gradient``) and the weight gradient
+            (``rhs_gradient``). Thor's FP8 GEMMs hold a pass of a convolution with dilation 1, one
+            group, a filter of at most 25 taps, input and output channels in multiples of 16 (as
+            FullyConnected's features; a count that is no multiple of 32 costs a filter of more than
+            one tap 16 zero columns a tap in its GEMM), and
+            FP32, BF16 or FP16 tensors: all three passes at stride 1 with an odd filter and ``"same"``
+            padding, and the forward and the weight gradient at other strides and paddings whose
+            output is no larger than the input (a filter narrower than its stride has one tap along
+            that axis), where the input gradient is cuDNN's. A pass they hold is timed against
+            cuDNN's when the layer is placed, on the layer's own shapes, and runs on the faster of
+            the two; every other pass is cuDNN's. An FP8 pass computes in FP32 and its
+            output is in the layer's dtype. In an inference-only placement the weights are quantized
+            once, and again only after they change. None or False: no FP8.
         )nbdoc";
 }

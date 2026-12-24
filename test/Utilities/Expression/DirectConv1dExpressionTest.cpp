@@ -1602,8 +1602,17 @@ TEST(DirectConv1dExpression, AnEpilogueGivesItsDerivativeFromItsResultWhereItCan
     EXPECT_EQ(sigmoid_from_result.find("thor::math::sigmoid("), std::string::npos);
     EXPECT_EQ(sigmoid_from_result.find("{acc}"), std::string::npos);
     EXPECT_EQ(sigmoid_from_result.find("dc1dz"), std::string::npos);
-    // A derivative that reads z, or a value on the way to the result: not from the result.
-    for (const Expression& epilogue : {z.gelu(), z.swish(), z.max(Expression(1.0)), z.max(Expression(0.0)) * Expression(2.0)}) {
+    // Bounds without a gradient of their own, and ELU.
+    EXPECT_EQ(directConv1dKernelEpilogue(z.relu6(), DataType::BF16).result_derivative,
+              "({y} > 0.000000000e+00f && {y} < 6.000000000e+00f ? 1.0f : 0.0f)");
+    EXPECT_EQ(directConv1dKernelEpilogue(z.hardTanh(), DataType::BF16).result_derivative,
+              "({y} > -1.000000000e+00f && {y} < 1.000000000e+00f ? 1.0f : 0.0f)");
+    EXPECT_EQ(directConv1dKernelEpilogue(z.elu(0.25), DataType::BF16).result_derivative,
+              "({y} > 0.0f ? 1.000000000e+00f : {y} + 2.500000000e-01f)");
+    // A derivative that reads z, or a value on the way to the result: not from the result. Nor where a dtype y may be stored
+    // in does not hold a constant (0.7, SELU's), or there is none to hold.
+    for (const Expression& epilogue : {z.gelu(), z.swish(), z.max(Expression(1.0)), z.max(Expression(0.0)) * Expression(2.0), z.hardTanh(-0.3, 0.7),
+                                       z.elu(0.7), z.selu(), z.hardTanh(0.0, std::numeric_limits<double>::infinity())}) {
         EXPECT_TRUE(directConv1dKernelEpilogue(epilogue, DataType::FP32).result_derivative.empty());
     }
     // No epilogue: the derivative is 1 and nothing is read.
@@ -1835,7 +1844,7 @@ TEST(DirectConv1dExpression, AFoldKeepsItsPreActivationOnlyWhereItsBackwardNeeds
     const Expression z = Expression::input(kDirectConv1dEpilogueInput);
     const DirectConv1dBias tensor_bias = DataType::FP32;
     EXPECT_FALSE(directConv1dFoldBackwardNeedsPreactivation("", tensor_bias));
-    for (const Expression& epilogue : {z.max(Expression(0.0)), z.relu(), z.tanh(), z.sigmoid()}) {
+    for (const Expression& epilogue : {z.max(Expression(0.0)), z.relu(), z.tanh(), z.sigmoid(), z.relu6(), z.hardTanh(), z.elu()}) {
         EXPECT_FALSE(directConv1dFoldBackwardNeedsPreactivation(directConv1dEpilogueJson(epilogue), tensor_bias));
     }
     for (const Expression& epilogue : {z.gelu(), z.swish(), z.softplus(), z.max(Expression(1.0))}) {

@@ -93,8 +93,7 @@ DynamicExpression boxIouLossExpression(BoxIouExpressionKind kind,
                                        float eps,
                                        std::string predictionsName,
                                        std::string labelsName,
-                                       std::string lossName,
-                                       DataType lossDataType) {
+                                       std::string lossName) {
     if (!(eps > 0.0f))
         throw std::invalid_argument("BoxIouLoss eps must be positive.");
     std::vector<std::string> inputNames{predictionsName, labelsName};
@@ -102,7 +101,7 @@ DynamicExpression boxIouLossExpression(BoxIouExpressionKind kind,
     return DynamicExpression(
         std::move(inputNames),
         std::move(outputNames),
-        [kind, eps, predictionsName, labelsName, lossName, lossDataType](
+        [kind, eps, predictionsName, labelsName, lossName](
             const DynamicExpression::TensorMap& inputs, const DynamicExpression::TensorMap& outputs, Stream& stream) {
             const Tensor& predictions = inputs.at(predictionsName);
             const Tensor& labels = inputs.at(labelsName);
@@ -119,7 +118,7 @@ DynamicExpression boxIouLossExpression(BoxIouExpressionKind kind,
             // eps is a float in the kernel: the same value here.
             const Expression loss = boxIouLoss(kind, columns(p, boxDims), columns(t, boxDims), static_cast<double>(eps))
                                         .withComputeDType(DataType::FP32)
-                                        .withOutputDType(lossDataType);
+                                        .withOutputDType(DataType::FP32);
             const PhysicalOutputs physical = Expression::outputs({{lossName, loss}}).physicalOutputs();
             return DynamicExpressionBuild{
                 .equation = std::make_shared<FusedEquation>(FusedEquation::compile(physical, stream.getGpuNum())),

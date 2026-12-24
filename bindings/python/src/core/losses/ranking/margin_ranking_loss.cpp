@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 #include <optional>
 
@@ -42,7 +43,7 @@ void setReportedLossShape(MarginRankingLoss::Builder& builder, LossShape reporte
 
 bool isTargetDType(DataType dtype) {
     return dtype == DataType::INT8 || dtype == DataType::INT16 || dtype == DataType::INT32 || dtype == DataType::INT64 ||
-           dtype == DataType::FP16 || dtype == DataType::FP32;
+           ThorImplementation::LossDType::isFloatingDType(dtype);
 }
 
 void validateMarginRankingLossArguments(const string& loss_name,
@@ -50,7 +51,6 @@ void validateMarginRankingLossArguments(const string& loss_name,
                                         Tensor input2,
                                         Tensor target,
                                         float margin,
-                                        optional<DataType> loss_data_type,
                                         LossShape reported_loss_shape) {
     if (input1.getDimensions().empty()) {
         string error_message = loss_name + ": input1 must have at least one dimension but input1 is " + input1.getDescriptorString();
@@ -70,25 +70,20 @@ void validateMarginRankingLossArguments(const string& loss_name,
         string error_message = loss_name + ": input1, input2, and target must be distinct tensors";
         throw nb::value_error(error_message.c_str());
     }
-    if (input1.getDataType() != DataType::FP16 && input1.getDataType() != DataType::FP32) {
-        string error_message = loss_name + ": input1 must use fp16 or fp32 dtype";
+    if (!ThorImplementation::LossDType::isFloatingDType(input1.getDataType())) {
+        string error_message = loss_name + ": input1 must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
     if (input2.getDataType() != input1.getDataType()) {
-        string error_message = loss_name + ": input1 and input2 must use the same fp16 or fp32 dtype";
+        string error_message = loss_name + ": input1 and input2 must use the same fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
     if (!isTargetDType(target.getDataType())) {
-        string error_message = loss_name + ": target must use int8, int16, int32, int64, fp16, or fp32 dtype";
+        string error_message = loss_name + ": target must use int8, int16, int32, int64, fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
     if (margin < 0.0f) {
         string error_message = loss_name + ": margin must be non-negative";
-        throw nb::value_error(error_message.c_str());
-    }
-    DataType effectiveLossDataType = loss_data_type.value_or(input1.getDataType());
-    if (effectiveLossDataType != DataType::FP16 && effectiveLossDataType != DataType::FP32) {
-        string error_message = loss_name + ": loss_data_type must be fp16 or fp32";
         throw nb::value_error(error_message.c_str());
     }
     validateReportedLossShape(reported_loss_shape, loss_name);
@@ -107,15 +102,13 @@ void bind_margin_ranking_loss(nb::module_& losses) {
            Tensor input2,
            Tensor target,
            float margin,
-           std::optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            std::optional<float> loss_weight) {
             const string loss_name = "MarginRankingLoss instance";
-            validateMarginRankingLossArguments(loss_name, input1, input2, target, margin, loss_data_type, reported_loss_shape);
+            validateMarginRankingLossArguments(loss_name, input1, input2, target, margin, reported_loss_shape);
 
-            DataType effectiveLossDataType = loss_data_type.value_or(input1.getDataType());
             MarginRankingLoss::Builder builder;
-            builder.network(network).input1(input1).input2(input2).target(target).margin(margin).lossDataType(effectiveLossDataType)
+            builder.network(network).input1(input1).input2(input2).target(target).margin(margin)
                 .lossWeight(loss_weight.value_or(1.0f));
             setReportedLossShape(builder, reported_loss_shape);
             MarginRankingLoss built = builder.build();
@@ -127,7 +120,6 @@ void bind_margin_ranking_loss(nb::module_& losses) {
         "input2"_a,
         "target"_a,
         "margin"_a = 0.0f,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),

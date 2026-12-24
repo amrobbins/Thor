@@ -25,7 +25,6 @@ class MultiInputCustomLoss : public Loss {
                          std::vector<std::string> inputNames,
                          std::vector<bool> differentiable,
                          std::string lossName = "loss",
-                         DataType lossDataType = DataType::FP32,
                          std::optional<float> lossWeight = std::nullopt,
                          bool usesBatchValidity = false,
                          bool requiresFullBatch = false);

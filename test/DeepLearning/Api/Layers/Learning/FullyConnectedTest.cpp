@@ -3299,7 +3299,6 @@ TEST(FullyConnectedApi, RaggedFirstClassResidualOutputDropoutWithDownstreamLossP
                         .network(network)
                         .predictions(mean.getFeatureOutput().value())
                         .labels(labels.getFeatureOutput().value())
-                        .lossDataType(DataType::FP32)
                         .reportsBatchLoss()
                         .build();
     (void)Api::NetworkOutput::Builder()

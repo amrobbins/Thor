@@ -2,7 +2,6 @@
 
 #include "Utilities/Common/ScopedGpu.h"
 #include "Utilities/Expression/CudaHelpers.h"
-#include "Utilities/Expression/DirectConvSourceText.h"
 
 #include <algorithm>
 #include <limits>
@@ -146,6 +145,30 @@ DirectConvNdForward::Launch DirectConvNdForward::launchFor(uint64_t active_rows)
     return launchOf(source_.layout, spec_.output_size[0], kernel_.resident_blocks, steps_per_lane_, active_rows);
 }
 
+FusableKernel DirectConvNdForward::fusable(const DirectConvNd::ForwardSpec& spec, uint64_t rows, const std::map<std::string, std::string>& tensors) {
+    if (rows == 0 || rows >= std::numeric_limits<uint32_t>::max()) throw std::invalid_argument("Direct convNd: too many batch items, or none.");
+    DirectConvNd::FusableForward forward = DirectConvNd::emitFusableForward(spec, rows);
+    for (std::vector<KernelStitcher::KernelPort>* ports : {&forward.kernel.inputs, &forward.kernel.outputs}) {
+        for (KernelStitcher::KernelPort& port : *ports) {
+            const auto tensor = tensors.find(port.name);
+            if (tensor == tensors.end()) throw std::invalid_argument("Direct convNd: a fusable forward has no tensor for " + port.name + ".");
+            port.tensor = tensor->second;
+        }
+    }
+    FusableKernel fusable;
+    fusable.source = std::move(forward.kernel);
+    const uint64_t walk_steps = spec.output_size[0];
+    fusable.launch = [layout = forward.layout, walk_steps, rows](const DirectConv1dKernel& compiled) {
+        const uint64_t resident_blocks = compiled.resident_blocks;
+        const Launch launch = launchOf(layout, walk_steps, resident_blocks, 0, rows);
+        FusableLaunch out;
+        out.blocks = launch.grid_blocks;
+        out.scalars = {static_cast<unsigned int>(rows), launch.steps_per_lane};
+        return out;
+    };
+    return fusable;
+}
+
 void DirectConvNdForward::run(const Tensor& x,
                               const Tensor& filter,
                               const std::vector<Tensor>& channel_operands,
@@ -153,13 +176,12 @@ void DirectConvNdForward::run(const Tensor& x,
                               uint64_t active_rows,
                               Stream& stream,
                               Tensor* partial,
-                              Tensor* kept_sums,
-                              const DirectConvFp8Store* fp8_store) const {
+                              Tensor* kept_sums) const {
     if (spec_.ragged.has_value()) throw std::invalid_argument("Direct convNd: a spec of ragged rows runs on its offsets (runRagged).");
     if (spec_.kept_sums.has_value() != (kept_sums != nullptr))
         throw std::invalid_argument("Direct convNd: the kept sums' tensor is given exactly where the spec keeps them.");
     if (active_rows >= std::numeric_limits<uint32_t>::max()) throw std::invalid_argument("Direct convNd: too many batch items.");
-    launchAll(x, nullptr, filter, channel_operands, y, active_rows, 0, stream, partial, kept_sums, fp8_store);
+    launchAll(x, nullptr, filter, channel_operands, y, active_rows, 0, stream, partial, kept_sums);
 }
 
 void DirectConvNdForward::runRagged(const Tensor& x,
@@ -171,8 +193,7 @@ void DirectConvNdForward::runRagged(const Tensor& x,
                                     uint64_t num_rows,
                                     Stream& stream,
                                     Tensor* partial,
-                                    Tensor* kept_sums,
-                                    const DirectConvFp8Store* fp8_store) const {
+                                    Tensor* kept_sums) const {
     if (!spec_.ragged.has_value()) throw std::invalid_argument("Direct convNd: runRagged is of a spec of ragged rows.");
     if (spec_.kept_sums.has_value() != (kept_sums != nullptr))
         throw std::invalid_argument("Direct convNd: the kept sums' tensor is given exactly where the spec keeps them.");
@@ -182,7 +203,7 @@ void DirectConvNdForward::runRagged(const Tensor& x,
     if (active_values > (1ULL << 62) / std::max(spec_.channels, DirectConvNd::inputChannels(spec_)))
         throw std::invalid_argument("Direct convNd: too many active elements.");
     requireDirectKernelTensor(offsets, device_num_, spec_.ragged->offsets_dtype, num_rows + 1, "offsets");
-    launchAll(x, &offsets, filter, channel_operands, y, active_values, num_rows, stream, partial, kept_sums, fp8_store);
+    launchAll(x, &offsets, filter, channel_operands, y, active_values, num_rows, stream, partial, kept_sums);
 }
 
 void DirectConvNdForward::launchAll(const Tensor& x,
@@ -194,20 +215,7 @@ void DirectConvNdForward::launchAll(const Tensor& x,
                                     uint64_t num_rows,
                                     Stream& stream,
                                     Tensor* partial,
-                                    Tensor* kept_sums,
-                                    const DirectConvFp8Store* fp8_store) const {
-    // Before the launch with nothing to do returns: the tensors are the spec's whatever the launch.
-    if (DirectConvText::isFp8DType(spec_.output_dtype) != (fp8_store != nullptr))
-        throw std::invalid_argument("Direct convNd: an FP8 output's scale and amax are given exactly where the output is FP8.");
-    Tensor amax;  // the FP8 output's, a handle this launch writes through
-    if (fp8_store != nullptr) {
-        requireDirectKernelTensor(fp8_store->scale, device_num_, DataType::FP32, 1, "the FP8 output's scale");
-        requireDirectKernelTensor(fp8_store->amax, device_num_, DataType::FP32, 1, "the FP8 output's amax");
-        // The amax of what this launch stores: zero before it, on its stream (nothing stored: zero).
-        if (stream.getGpuNum() != device_num_) throw std::invalid_argument("Direct convNd: the stream is on another GPU.");
-        amax = fp8_store->amax;
-        amax.memsetAsync(stream, 0, 1);
-    }
+                                    Tensor* kept_sums) const {
     if (active_rows == 0) return;
     if (channel_operands.size() != spec_.epilogue.channel_operands.size())
         throw std::invalid_argument("Direct convNd: wrong number of epilogue channel operands.");
@@ -250,14 +258,12 @@ void DirectConvNdForward::launchAll(const Tensor& x,
     std::vector<const void*> operand_pointers;
     for (const Tensor& operand : channel_operands) operand_pointers.push_back(operand.getMemPtr<void>());
     const void* offsets_pointer = offsets != nullptr ? offsets->getMemPtr<void>() : nullptr;
-    const void* const scale_pointer = fp8_store != nullptr ? fp8_store->scale.getMemPtr<void>() : nullptr;
-    void* const amax_pointer = fp8_store != nullptr ? amax.getMemPtr<void>() : nullptr;
     // The earlier parts store neither y nor the kept sums.
     for (const std::unique_ptr<DirectConvNdForward>& part : earlier_parts_)
         part->launchKernel(x.getMemPtr<void>(), offsets_pointer, filter.getMemPtr<void>(), operand_pointers, y.getMemPtr<void>(), partial_pointer,
-                           nullptr, nullptr, nullptr, active_rows, num_rows, stream);
+                           nullptr, active_rows, num_rows, stream);
     launchKernel(x.getMemPtr<void>(), offsets_pointer, filter.getMemPtr<void>(), operand_pointers, y.getMemPtr<void>(), partial_pointer, kept_pointer,
-                 scale_pointer, amax_pointer, active_rows, num_rows, stream);
+                 active_rows, num_rows, stream);
 }
 
 void DirectConvNdForward::launchKernel(const void* x,
@@ -267,8 +273,6 @@ void DirectConvNdForward::launchKernel(const void* x,
                                        void* y,
                                        void* partial,
                                        void* kept_sums,
-                                       const void* y_scale,
-                                       void* y_amax,
                                        uint64_t active_rows,
                                        uint64_t num_rows,
                                        Stream& stream) const {
@@ -280,8 +284,6 @@ void DirectConvNdForward::launchKernel(const void* x,
     void* y_pointer = y;
     void* partial_pointer = partial;
     void* kept_pointer = kept_sums;
-    const void* scale_pointer = y_scale;
-    void* amax_pointer = y_amax;
     const void* operand_pointers[kMaxForwardOperands];
     // Dense: the active batch items. Ragged: the active values, then the rows.
     unsigned long long values_argument = active_rows;
@@ -289,7 +291,7 @@ void DirectConvNdForward::launchKernel(const void* x,
     unsigned int steps_argument = launch.steps_per_lane;
     unsigned int first_part_tap_argument = source_.first_part_tap;
 
-    void* arguments[12 + kMaxForwardOperands];
+    void* arguments[10 + kMaxForwardOperands];
     size_t count = 0;
     arguments[count++] = &x_pointer;
     if (ragged) arguments[count++] = &offsets_pointer;
@@ -305,13 +307,6 @@ void DirectConvNdForward::launchKernel(const void* x,
     if (source_.keeps_sums) {
         if (kept_pointer == nullptr) throw std::invalid_argument("Direct convNd: the kernel that keeps the sums has no tensor for them.");
         arguments[count++] = &kept_pointer;
-    }
-    // And an FP8 y's scale and amax after those.
-    if (source_.stores_fp8) {
-        if (scale_pointer == nullptr || amax_pointer == nullptr)
-            throw std::invalid_argument("Direct convNd: the kernel that stores FP8 has no scale or amax.");
-        arguments[count++] = &scale_pointer;
-        arguments[count++] = &amax_pointer;
     }
     if (ragged) arguments[count++] = &values_argument;
     arguments[count++] = &rows_argument;

@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 #include <cmath>
 #include <optional>
@@ -29,7 +30,7 @@ void validateReportedLossShape(LossShape reported_loss_shape, const string &loss
     }
 }
 
-bool isFloatingDType(DataType dtype) { return dtype == DataType::FP16 || dtype == DataType::FP32; }
+bool isFloatingDType(DataType dtype) { return ThorImplementation::LossDType::isFloatingDType(dtype); }
 
 void setReportedLossShape(GammaNLLLoss::Builder &builder, LossShape reported_loss_shape) {
     if (reported_loss_shape == LossShape::NONE)
@@ -64,7 +65,6 @@ void setReportedLossShape(TweedieLoss::Builder &builder, LossShape reported_loss
 void validateMeanTargetLossArguments(const string &loss_name,
                                      Tensor predictions,
                                      Tensor labels,
-                                     optional<DataType> loss_data_type,
                                      LossShape reported_loss_shape,
                                      float eps) {
     if (predictions.getDimensions().empty()) {
@@ -77,16 +77,11 @@ void validateMeanTargetLossArguments(const string &loss_name,
         throw nb::value_error(error_message.c_str());
     }
     if (!isFloatingDType(predictions.getDataType())) {
-        string error_message = loss_name + ": predictions must use fp16 or fp32 dtype";
+        string error_message = loss_name + ": predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
     if (!isFloatingDType(labels.getDataType())) {
-        string error_message = loss_name + ": labels must use fp16 or fp32 dtype";
-        throw nb::value_error(error_message.c_str());
-    }
-    DataType effectiveLossDataType = loss_data_type.value_or(predictions.getDataType());
-    if (!isFloatingDType(effectiveLossDataType)) {
-        string error_message = loss_name + ": loss_data_type must be fp16 or fp32";
+        string error_message = loss_name + ": labels must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
     if (eps <= 0.0f) {
@@ -100,10 +95,9 @@ void validateTweedieArguments(const string &loss_name,
                               Tensor predictions,
                               Tensor labels,
                               float power,
-                              optional<DataType> loss_data_type,
                               LossShape reported_loss_shape,
                               float eps) {
-    validateMeanTargetLossArguments(loss_name, predictions, labels, loss_data_type, reported_loss_shape, eps);
+    validateMeanTargetLossArguments(loss_name, predictions, labels, reported_loss_shape, eps);
     if (!std::isfinite(power)) {
         string error_message = loss_name + ": power must be finite";
         throw nb::value_error(error_message.c_str());
@@ -128,7 +122,7 @@ void maybeSetGammaDispersion(GammaNLLLoss::Builder &builder,
         throw nb::value_error(error_message.c_str());
     }
     if (!isFloatingDType(dispersion.value().getDataType()))
-        throw nb::value_error("GammaNLLLoss instance: dispersion must use fp16 or fp32 dtype.");
+        throw nb::value_error("GammaNLLLoss instance: dispersion must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     builder.dispersion(dispersion.value()).logDispersion(log_dispersion);
 }
 
@@ -143,7 +137,7 @@ void maybeSetGammaExampleWeights(GammaNLLLoss::Builder &builder,
         (dispersion.has_value() && example_weights.value() == dispersion.value()))
         throw nb::value_error("GammaNLLLoss instance: example_weights must be distinct from predictions, labels, and dispersion.");
     if (!isFloatingDType(example_weights.value().getDataType()))
-        throw nb::value_error("GammaNLLLoss instance: example_weights must use fp16 or fp32 dtype.");
+        throw nb::value_error("GammaNLLLoss instance: example_weights must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     const vector<uint64_t>& dims = example_weights.value().getDimensions();
     if (dims != vector<uint64_t>{1} && dims != predictions.getDimensions()) {
         string error_message =
@@ -164,7 +158,7 @@ void maybeSetTweedieExampleWeights(TweedieLoss::Builder &builder,
     if (example_weights.value() == predictions || example_weights.value() == labels)
         throw nb::value_error("TweedieLoss instance: example_weights must be distinct from predictions and labels.");
     if (!isFloatingDType(example_weights.value().getDataType()))
-        throw nb::value_error("TweedieLoss instance: example_weights must use fp16 or fp32 dtype.");
+        throw nb::value_error("TweedieLoss instance: example_weights must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     const vector<uint64_t>& dims = example_weights.value().getDimensions();
     if (dims != vector<uint64_t>{1} && dims != predictions.getDimensions()) {
         string error_message =
@@ -176,15 +170,13 @@ void maybeSetTweedieExampleWeights(TweedieLoss::Builder &builder,
     builder.exampleWeights(example_weights.value());
 }
 void validateRaggedMeanTarget(const string& loss_name, const RaggedTensor& predictions, const RaggedTensor& labels,
-                              optional<DataType> loss_data_type, LossShape reported_loss_shape, float eps) {
-    if (!isFloatingDType(predictions.getValuesDataType())) throw nb::value_error((loss_name + ": predictions must use fp16 or fp32 dtype").c_str());
-    if (!isFloatingDType(labels.getValuesDataType())) throw nb::value_error((loss_name + ": labels must use fp16 or fp32 dtype").c_str());
+                              LossShape reported_loss_shape, float eps) {
+    if (!isFloatingDType(predictions.getValuesDataType())) throw nb::value_error((loss_name + ": predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype").c_str());
+    if (!isFloatingDType(labels.getValuesDataType())) throw nb::value_error((loss_name + ": labels must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype").c_str());
     if (!predictions.sharesPartitionWith(labels)) throw nb::value_error((loss_name + ": ragged predictions and labels must use the exact same row partition.").c_str());
     if (predictions.getValuesDimensions() != labels.getValuesDimensions())
         throw nb::value_error((loss_name + ": ragged predictions and labels must have identical value geometry.").c_str());
     if (reported_loss_shape == LossShape::PER_OUTPUT) throw nb::value_error((loss_name + ": per_output reporting is undefined for ragged predictions.").c_str());
-    DataType effective = loss_data_type.value_or(predictions.getValuesDataType());
-    if (!isFloatingDType(effective)) throw nb::value_error((loss_name + ": loss_data_type must be fp16 or fp32").c_str());
     if (eps <= 0.0f) throw nb::value_error((loss_name + ": eps must be greater than zero").c_str());
     validateReportedLossShape(reported_loss_shape, loss_name);
 }
@@ -196,7 +188,7 @@ void maybeSetRaggedDistributionWeights(const string& loss_name, optional<Tensor>
     if (example_weights.value() == predictions.getValues() || example_weights.value() == labels.getValues() ||
         (third.has_value() && example_weights.value() == third->getValues()))
         throw nb::value_error((loss_name + ": example_weights must be distinct from ragged value inputs.").c_str());
-    if (!isFloatingDType(example_weights->getDataType())) throw nb::value_error((loss_name + ": example_weights must use fp16 or fp32 dtype.").c_str());
+    if (!isFloatingDType(example_weights->getDataType())) throw nb::value_error((loss_name + ": example_weights must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.").c_str());
     if (example_weights->getDimensions() != vector<uint64_t>{1}) throw nb::value_error((loss_name + ": ragged example_weights dimensions must be [1] for one scalar weight per logical row.").c_str());
     builder.exampleWeights(example_weights.value());
 }
@@ -214,7 +206,6 @@ void bind_gamma_tweedie_losses(nb::module_ &losses) {
            nb::object predictionsObject,
            nb::object labelsObject,
            float eps,
-           optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            optional<float> loss_weight,
            nb::object dispersionObject,
@@ -228,8 +219,8 @@ void bind_gamma_tweedie_losses(nb::module_ &losses) {
             if (nb::isinstance<Tensor>(predictionsObject) && nb::isinstance<Tensor>(labelsObject)) {
                 Tensor predictions = nb::cast<Tensor>(predictionsObject);
                 Tensor labels = nb::cast<Tensor>(labelsObject);
-                validateMeanTargetLossArguments(loss_name, predictions, labels, loss_data_type, reported_loss_shape, eps);
-                builder.predictions(predictions).labels(labels).lossDataType(loss_data_type.value_or(predictions.getDataType()));
+                validateMeanTargetLossArguments(loss_name, predictions, labels, reported_loss_shape, eps);
+                builder.predictions(predictions).labels(labels);
                 optional<Tensor> dispersion;
                 if (!dispersionObject.is_none()) {
                     if (!nb::isinstance<Tensor>(dispersionObject)) throw nb::type_error("GammaNLLLoss dense predictions require dense dispersion.");
@@ -240,13 +231,13 @@ void bind_gamma_tweedie_losses(nb::module_ &losses) {
             } else if (nb::isinstance<RaggedTensor>(predictionsObject) && nb::isinstance<RaggedTensor>(labelsObject)) {
                 RaggedTensor predictions = nb::cast<RaggedTensor>(predictionsObject);
                 RaggedTensor labels = nb::cast<RaggedTensor>(labelsObject);
-                validateRaggedMeanTarget(loss_name, predictions, labels, loss_data_type, reported_loss_shape, eps);
-                builder.predictions(predictions).labels(labels).lossDataType(loss_data_type.value_or(predictions.getValuesDataType()));
+                validateRaggedMeanTarget(loss_name, predictions, labels, reported_loss_shape, eps);
+                builder.predictions(predictions).labels(labels);
                 optional<RaggedTensor> dispersion;
                 if (!dispersionObject.is_none()) {
                     if (!nb::isinstance<RaggedTensor>(dispersionObject)) throw nb::type_error("GammaNLLLoss ragged predictions require ragged dispersion.");
                     dispersion = nb::cast<RaggedTensor>(dispersionObject);
-                    if (!isFloatingDType(dispersion->getValuesDataType())) throw nb::value_error("GammaNLLLoss instance: dispersion must use fp16 or fp32 dtype.");
+                    if (!isFloatingDType(dispersion->getValuesDataType())) throw nb::value_error("GammaNLLLoss instance: dispersion must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
                     if (!dispersion->sharesPartitionWith(predictions)) throw nb::value_error("GammaNLLLoss instance: ragged dispersion must use the exact same row partition as predictions.");
                     if (dispersion->getValuesDimensions() != predictions.getValuesDimensions())
                         throw nb::value_error("GammaNLLLoss instance: ragged dispersion must have identical value geometry to predictions.");
@@ -264,7 +255,7 @@ void bind_gamma_tweedie_losses(nb::module_ &losses) {
             new (self) GammaNLLLoss(std::move(built));
         },
         "network"_a, "predictions"_a, "labels"_a, "eps"_a = 1.0e-6f,
-        "loss_data_type"_a.none() = nb::none(), "reported_loss_shape"_a = LossShape::BATCH, nb::kw_only(),
+        "reported_loss_shape"_a = LossShape::BATCH, nb::kw_only(),
         "loss_weight"_a.none() = nb::none(), "dispersion"_a = nb::none(), "log_mean"_a = false,
         "log_dispersion"_a = false, "example_weights"_a.none() = nb::none(),
         R"nbdoc(Construct a dense or rank-1 ragged Gamma negative log-likelihood loss.)nbdoc");
@@ -320,7 +311,6 @@ gradients before loss-shape reduction.
            nb::object labelsObject,
            float power,
            float eps,
-           optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            optional<float> loss_weight,
            optional<Tensor> example_weights) {
@@ -331,13 +321,13 @@ gradients before loss-shape reduction.
             builder.network(network).power(power).eps(eps).lossWeight(loss_weight.value_or(1.0f));
             if (nb::isinstance<Tensor>(predictionsObject) && nb::isinstance<Tensor>(labelsObject)) {
                 Tensor predictions = nb::cast<Tensor>(predictionsObject); Tensor labels = nb::cast<Tensor>(labelsObject);
-                validateTweedieArguments(loss_name, predictions, labels, power, loss_data_type, reported_loss_shape, eps);
-                builder.predictions(predictions).labels(labels).lossDataType(loss_data_type.value_or(predictions.getDataType()));
+                validateTweedieArguments(loss_name, predictions, labels, power, reported_loss_shape, eps);
+                builder.predictions(predictions).labels(labels);
                 maybeSetTweedieExampleWeights(builder, predictions, labels, example_weights);
             } else if (nb::isinstance<RaggedTensor>(predictionsObject) && nb::isinstance<RaggedTensor>(labelsObject)) {
                 RaggedTensor predictions = nb::cast<RaggedTensor>(predictionsObject); RaggedTensor labels = nb::cast<RaggedTensor>(labelsObject);
-                validateRaggedMeanTarget(loss_name, predictions, labels, loss_data_type, reported_loss_shape, eps);
-                builder.predictions(predictions).labels(labels).lossDataType(loss_data_type.value_or(predictions.getValuesDataType()));
+                validateRaggedMeanTarget(loss_name, predictions, labels, reported_loss_shape, eps);
+                builder.predictions(predictions).labels(labels);
                 optional<RaggedTensor> noThird;
                 maybeSetRaggedDistributionWeights(loss_name, example_weights, predictions, labels, noThird, builder);
             } else {
@@ -348,7 +338,7 @@ gradients before loss-shape reduction.
             new (self) TweedieLoss(std::move(built));
         },
         "network"_a, "predictions"_a, "labels"_a, "power"_a = 1.5f, "eps"_a = 1.0e-6f,
-        "loss_data_type"_a.none() = nb::none(), "reported_loss_shape"_a = LossShape::BATCH, nb::kw_only(),
+        "reported_loss_shape"_a = LossShape::BATCH, nb::kw_only(),
         "loss_weight"_a.none() = nb::none(), "example_weights"_a.none() = nb::none(),
         R"nbdoc(Construct a dense or rank-1 ragged Tweedie unit-deviance loss.)nbdoc");
 

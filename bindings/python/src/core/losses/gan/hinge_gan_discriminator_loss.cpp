@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 #include <optional>
 
@@ -43,7 +44,6 @@ void setReportedLossShape(HingeGANDiscriminatorLoss::Builder& builder, LossShape
 void validateHingeGANDiscriminatorLossArguments(const string& loss_name,
                                                 Tensor real_scores,
                                                 Tensor fake_scores,
-                                                optional<DataType> loss_data_type,
                                                 LossShape reported_loss_shape) {
     if (real_scores.getDimensions().empty()) {
         string error_message = loss_name + ": real_scores must have at least one non-batch dimension";
@@ -58,17 +58,12 @@ void validateHingeGANDiscriminatorLossArguments(const string& loss_name,
         string error_message = loss_name + ": real_scores and fake_scores must be distinct tensors";
         throw nb::value_error(error_message.c_str());
     }
-    if (real_scores.getDataType() != DataType::FP16 && real_scores.getDataType() != DataType::FP32) {
-        string error_message = loss_name + ": real_scores must use fp16 or fp32 dtype";
+    if (!ThorImplementation::LossDType::isFloatingDType(real_scores.getDataType())) {
+        string error_message = loss_name + ": real_scores must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
     if (fake_scores.getDataType() != real_scores.getDataType()) {
-        string error_message = loss_name + ": real_scores and fake_scores must use the same fp16 or fp32 dtype";
-        throw nb::value_error(error_message.c_str());
-    }
-    DataType effectiveLossDataType = loss_data_type.value_or(real_scores.getDataType());
-    if (effectiveLossDataType != DataType::FP16 && effectiveLossDataType != DataType::FP32) {
-        string error_message = loss_name + ": loss_data_type must be fp16 or fp32";
+        string error_message = loss_name + ": real_scores and fake_scores must use the same fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
     validateReportedLossShape(reported_loss_shape, loss_name);
@@ -85,15 +80,13 @@ void bind_hinge_gan_discriminator_loss(nb::module_& losses) {
            Network& network,
            Tensor real_scores,
            Tensor fake_scores,
-           std::optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            std::optional<float> loss_weight) {
             const string loss_name = "HingeGANDiscriminatorLoss instance";
-            validateHingeGANDiscriminatorLossArguments(loss_name, real_scores, fake_scores, loss_data_type, reported_loss_shape);
+            validateHingeGANDiscriminatorLossArguments(loss_name, real_scores, fake_scores, reported_loss_shape);
 
-            DataType effectiveLossDataType = loss_data_type.value_or(real_scores.getDataType());
             HingeGANDiscriminatorLoss::Builder builder;
-            builder.network(network).realScores(real_scores).fakeScores(fake_scores).lossDataType(effectiveLossDataType)
+            builder.network(network).realScores(real_scores).fakeScores(fake_scores)
                 .lossWeight(loss_weight.value_or(1.0f));
             setReportedLossShape(builder, reported_loss_shape);
             HingeGANDiscriminatorLoss built = builder.build();
@@ -103,7 +96,6 @@ void bind_hinge_gan_discriminator_loss(nb::module_& losses) {
         "network"_a,
         "real_scores"_a,
         "fake_scores"_a,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),

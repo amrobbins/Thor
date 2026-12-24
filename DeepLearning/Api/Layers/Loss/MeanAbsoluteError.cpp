@@ -1,6 +1,6 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
-#include "DeepLearning/Implementation/Layers/Loss/RegressionLossDType.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Api/Layers/Loss/MeanAbsoluteError.h"
 
 #include "DeepLearning/Api/Layers/Loss/MultiInputCustomLoss.h"
@@ -26,11 +26,11 @@ constexpr const char* kExampleWeightsName = "example_weights";
 constexpr const char* kLossName = "loss";
 
 void validateLabelsDType(DataType dtype) {
-    ThorImplementation::RegressionLossDType::validateLabelsDType("MAE", dtype);
+    ThorImplementation::LossDType::validateLabelsDType("MAE", dtype);
 }
 
 void validatePredictionsDType(DataType dtype) {
-    ThorImplementation::RegressionLossDType::validatePredictionsDType("MAE", dtype);
+    ThorImplementation::LossDType::validatePredictionsDType("MAE", dtype);
 }
 
 void validateExampleWeights(Tensor predictions, Tensor labels, std::optional<Tensor> exampleWeights) {
@@ -39,17 +39,17 @@ void validateExampleWeights(Tensor predictions, Tensor labels, std::optional<Ten
     if (exampleWeights.value() == predictions || exampleWeights.value() == labels)
         throw runtime_error("MAE example_weights tensor must be distinct from predictions and labels.");
     const DataType dtype = exampleWeights.value().getDataType();
-    ThorImplementation::RegressionLossDType::validateExampleWeightDType("MAE", dtype);
+    ThorImplementation::LossDType::validateExampleWeightDType("MAE", dtype);
     const vector<uint64_t>& dims = exampleWeights.value().getDimensions();
     if (dims != vector<uint64_t>{1} && dims != predictions.getDimensions()) {
         throw runtime_error("MAE example_weights dimensions must be [1] for per-example weights or match predictions dimensions.");
     }
 }
 
-ThorImplementation::DynamicExpression makeMAELossExpression(DataType lossDataType) {
+ThorImplementation::DynamicExpression makeMAELossExpression() {
     ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression loss = (predictions - labels).abs().withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = (predictions - labels).abs().withOutputDType(DataType::FP32);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
@@ -64,7 +64,7 @@ vector<uint64_t> raggedPackedScalarWeightBroadcastDimensions(const vector<uint64
 }
 
 ThorImplementation::DynamicExpression makeWeightedMAELossExpression(
-    DataType lossDataType, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
+    optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
     ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression exampleWeights =
@@ -77,7 +77,7 @@ ThorImplementation::DynamicExpression makeWeightedMAELossExpression(
         exampleWeights = exampleWeights.reshape(
             raggedPackedScalarWeightBroadcastDimensions(raggedPredictionValueDimensions.value()));
     }
-    ThorImplementation::Expression loss = ((predictions - labels).abs() * exampleWeights).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = ((predictions - labels).abs() * exampleWeights).withOutputDType(DataType::FP32);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
@@ -86,7 +86,6 @@ ThorImplementation::DynamicExpression makeWeightedMAELossExpression(
 }  // namespace
 
 void MAE::buildSupportLayersAndAddToNetwork() {
-    ThorImplementation::RegressionLossDType::validateLossDType("MAE", lossDataType);
     validatePredictionsDType(predictionsTensor.getDataType());
     validateLabelsDType(labelsTensor.getDataType());
 
@@ -101,7 +100,6 @@ void MAE::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
 
         if (exampleWeightsTensor.has_value()) {
@@ -119,11 +117,11 @@ void MAE::buildSupportLayersAndAddToNetwork() {
                                                      .partitionInput(raggedPredictionsTensor.value())
                                                      .build();
             const vector<uint64_t> predictionValueDimensions = raggedPredictionsTensor->getValuesDimensions();
-            rawBuilder.lossExpression(makeWeightedMAELossExpression(lossDataType, predictionValueDimensions))
+            rawBuilder.lossExpression(makeWeightedMAELossExpression(predictionValueDimensions))
                 .exampleWeights(weightBroadcast.getRaggedFeatureOutput())
                 .exampleWeightsName(kExampleWeightsName);
         } else {
-            rawBuilder.lossExpression(makeMAELossExpression(lossDataType))
+            rawBuilder.lossExpression(makeMAELossExpression())
                 ;
         }
 
@@ -160,12 +158,11 @@ void MAE::buildSupportLayersAndAddToNetwork() {
     if (exampleWeightsTensor.has_value()) {
         MultiInputCustomLoss rawMAE = MultiInputCustomLoss::Builder()
                                           .network(*network)
-                                          .lossExpression(makeWeightedMAELossExpression(lossDataType))
+                                          .lossExpression(makeWeightedMAELossExpression())
                                           .input(kPredictionsName, predictionsTensor)
                                           .auxiliaryInput(kLabelsName, labelsTensor)
                                           .auxiliaryInput(kExampleWeightsName, exampleWeightsTensor.value())
                                           .lossName(kLossName)
-                                          .lossDataType(lossDataType)
                                           .lossWeight(lossWeight.value_or(1.0f))
                                           .reportsRawLoss()
                                           .build();
@@ -173,13 +170,12 @@ void MAE::buildSupportLayersAndAddToNetwork() {
     } else {
         CustomLoss rawMAE = CustomLoss::Builder()
                                 .network(*network)
-                                .lossExpression(makeMAELossExpression(lossDataType))
+                                .lossExpression(makeMAELossExpression())
                                 .predictions(predictionsTensor)
                                 .labels(labelsTensor)
                                 .predictionsName(kPredictionsName)
                                 .labelsName(kLabelsName)
                                 .lossName(kLossName)
-                                .lossDataType(lossDataType)
                                 .lossWeight(lossWeight.value_or(1.0f))
                                 .reportsRawLoss()
                                 .build();
@@ -219,7 +215,6 @@ void MAE::deserialize(const json& j, Network* network) {
             const uint64_t weightsId = j.at("example_weights_tensor").at("id").get<uint64_t>();
             builder.exampleWeights(network->getApiTensorByOriginalId(weightsId));
         }
-        builder.lossDataType(j.at("loss_data_type").get<DataType>());
         builder.lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         switch (j.at("loss_shape").get<LossShape>()) {
             case LossShape::NONE: builder.reportsNoLoss(); break;
@@ -240,7 +235,6 @@ void MAE::deserialize(const json& j, Network* network) {
 
     MAE meanAbsoluteError;
     meanAbsoluteError.lossShape = j.at("loss_shape").get<LossShape>();
-    meanAbsoluteError.lossDataType = j.at("loss_data_type").get<DataType>();
 
     meanAbsoluteError.lossWeight = ThorImplementation::lossWeightFromJson(j);
     meanAbsoluteError.predictionsTensor = predictions;

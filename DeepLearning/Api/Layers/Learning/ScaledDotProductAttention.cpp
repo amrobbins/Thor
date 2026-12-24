@@ -32,14 +32,6 @@ constexpr const char* kQueryRaggedOffsetsInputName = "query_ragged_offsets";
 constexpr const char* kKeyValueRaggedOffsetsInputName = "key_value_ragged_offsets";
 constexpr const char* kDropoutSeedInputName = "__sdpa_dropout_seed";
 constexpr const char* kDropoutOffsetInputName = "__sdpa_dropout_offset";
-constexpr const char* kFp8DescaleQInputName = "fp8_descale_q";
-constexpr const char* kFp8DescaleKInputName = "fp8_descale_k";
-constexpr const char* kFp8DescaleVInputName = "fp8_descale_v";
-constexpr const char* kFp8DescaleSInputName = "fp8_descale_s";
-constexpr const char* kFp8ScaleSInputName = "fp8_scale_s";
-constexpr const char* kFp8ScaleOInputName = "fp8_scale_o";
-constexpr const char* kFp8AmaxSInputName = "fp8_amax_s";
-constexpr const char* kFp8AmaxOInputName = "fp8_amax_o";
 constexpr const char* kOutputName = "output";
 
 std::string dtypeName(DataType dtype) {
@@ -54,7 +46,6 @@ std::string dtypeName(DataType dtype) {
 }
 
 bool isAttentionStorageDType(DataType dtype) { return dtype == DataType::FP16 || dtype == DataType::BF16; }
-bool isFp8DType(DataType dtype) { return dtype == DataType::FP8_E4M3 || dtype == DataType::FP8_E5M2; }
 bool isAttentionComputeDType(DataType dtype) { return dtype == DataType::FP32; }
 
 std::string attentionTensorLayoutToString(ThorImplementation::AttentionTensorLayout value) {
@@ -151,18 +142,6 @@ void requireRaggedOffsetsInput(const Thor::Tensor& tensor, const std::string& wh
     }
 }
 
-void requireFp8ScaleInput(const Thor::Tensor& tensor, const std::string& what) {
-    if (!tensor.isInitialized()) {
-        throw std::invalid_argument("ScaledDotProductAttention " + what + " tensor is not initialized.");
-    }
-    if (tensor.getDataType() != DataType::FP32) {
-        throw std::invalid_argument("ScaledDotProductAttention " + what + " must have dtype fp32.");
-    }
-    if (tensor.getDimensions() != std::vector<uint64_t>{1, 1, 1, 1}) {
-        throw std::invalid_argument("ScaledDotProductAttention " + what + " must have shape [1,1,1,1].");
-    }
-}
-
 struct LogicalAttentionDims {
     uint64_t heads;
     uint64_t sequence;
@@ -221,8 +200,7 @@ std::vector<uint64_t> outputDims(uint64_t query_heads,
 std::vector<std::string> attentionInputNames(bool useBias,
                                                    bool useSequenceLengths,
                                                    bool queryRagged,
-                                                   bool keyValueRagged,
-                                                   bool useFp8ForwardScaling) {
+                                                   bool keyValueRagged) {
     std::vector<std::string> names = {kQueryInputName, kKeyInputName, kValueInputName};
     if (useBias) {
         names.push_back(kBiasInputName);
@@ -237,16 +215,6 @@ std::vector<std::string> attentionInputNames(bool useBias,
     if (keyValueRagged) {
         names.push_back(kKeyValueRaggedOffsetsInputName);
     }
-    if (useFp8ForwardScaling) {
-        names.push_back(kFp8DescaleQInputName);
-        names.push_back(kFp8DescaleKInputName);
-        names.push_back(kFp8DescaleVInputName);
-        names.push_back(kFp8DescaleSInputName);
-        names.push_back(kFp8ScaleSInputName);
-        names.push_back(kFp8ScaleOInputName);
-        names.push_back(kFp8AmaxSInputName);
-        names.push_back(kFp8AmaxOInputName);
-    }
     return names;
 }
 
@@ -257,15 +225,7 @@ Thor::CustomLayer::TensorMap attentionInputInterface(const Thor::Tensor& queryIn
                                                      const std::optional<Thor::Tensor>& querySequenceLengthsInput,
                                                      const std::optional<Thor::Tensor>& keyValueSequenceLengthsInput,
                                                      const std::optional<Thor::Tensor>& queryRaggedOffsetsInput,
-                                                     const std::optional<Thor::Tensor>& keyValueRaggedOffsetsInput,
-                                                     const std::optional<Thor::Tensor>& fp8DescaleQInput,
-                                                     const std::optional<Thor::Tensor>& fp8DescaleKInput,
-                                                     const std::optional<Thor::Tensor>& fp8DescaleVInput,
-                                                     const std::optional<Thor::Tensor>& fp8DescaleSInput,
-                                                     const std::optional<Thor::Tensor>& fp8ScaleSInput,
-                                                     const std::optional<Thor::Tensor>& fp8ScaleOInput,
-                                                     const std::optional<Thor::Tensor>& fp8AmaxSInput,
-                                                     const std::optional<Thor::Tensor>& fp8AmaxOInput) {
+                                                     const std::optional<Thor::Tensor>& keyValueRaggedOffsetsInput) {
     Thor::CustomLayer::TensorMap interface{{kQueryInputName, queryInput}, {kKeyInputName, keyInput}, {kValueInputName, valueInput}};
     if (biasInput.has_value()) {
         interface.emplace(kBiasInputName, biasInput.value());
@@ -279,16 +239,6 @@ Thor::CustomLayer::TensorMap attentionInputInterface(const Thor::Tensor& queryIn
     }
     if (keyValueRaggedOffsetsInput.has_value()) {
         interface.emplace(kKeyValueRaggedOffsetsInputName, keyValueRaggedOffsetsInput.value());
-    }
-    if (fp8DescaleQInput.has_value()) {
-        interface.emplace(kFp8DescaleQInputName, fp8DescaleQInput.value());
-        interface.emplace(kFp8DescaleKInputName, fp8DescaleKInput.value());
-        interface.emplace(kFp8DescaleVInputName, fp8DescaleVInput.value());
-        interface.emplace(kFp8DescaleSInputName, fp8DescaleSInput.value());
-        interface.emplace(kFp8ScaleSInputName, fp8ScaleSInput.value());
-        interface.emplace(kFp8ScaleOInputName, fp8ScaleOInput.value());
-        interface.emplace(kFp8AmaxSInputName, fp8AmaxSInput.value());
-        interface.emplace(kFp8AmaxOInputName, fp8AmaxOInput.value());
     }
     return interface;
 }
@@ -310,7 +260,6 @@ ThorImplementation::Expression makeAttentionOutputExpression(bool useBias,
                                                               bool keyValueRagged,
                                                               uint64_t queryMaxSequenceLength,
                                                               uint64_t keyValueMaxSequenceLength,
-                                                              bool useFp8ForwardScaling,
                                                               ThorImplementation::AttentionTensorLayout tensorLayout,
                                                               ThorImplementation::AttentionMaskKind maskKind,
                                                               int64_t diagonalLeftBound,
@@ -351,58 +300,7 @@ ThorImplementation::Expression makeAttentionOutputExpression(bool useBias,
     if (useBias) {
         bias = Expression::input(kBiasInputName, biasDType, biasDType);
     }
-    std::optional<Expression> descaleQ;
-    std::optional<Expression> descaleK;
-    std::optional<Expression> descaleV;
-    std::optional<Expression> descaleS;
-    std::optional<Expression> scaleS;
-    std::optional<Expression> scaleO;
-    std::optional<Expression> amaxS;
-    std::optional<Expression> amaxO;
-    if (useFp8ForwardScaling) {
-        descaleQ = Expression::input(kFp8DescaleQInputName, DataType::FP32, DataType::FP32);
-        descaleK = Expression::input(kFp8DescaleKInputName, DataType::FP32, DataType::FP32);
-        descaleV = Expression::input(kFp8DescaleVInputName, DataType::FP32, DataType::FP32);
-        descaleS = Expression::input(kFp8DescaleSInputName, DataType::FP32, DataType::FP32);
-        scaleS = Expression::input(kFp8ScaleSInputName, DataType::FP32, DataType::FP32);
-        scaleO = Expression::input(kFp8ScaleOInputName, DataType::FP32, DataType::FP32);
-        amaxS = Expression::input(kFp8AmaxSInputName, DataType::FP32, DataType::FP32);
-        amaxO = Expression::input(kFp8AmaxOInputName, DataType::FP32, DataType::FP32);
-    }
-
     Expression out = [&]() {
-        if (useFp8ForwardScaling) {
-            if (useSequenceLengths) {
-                Expression qSeq = Expression::input(kQuerySequenceLengthsInputName, DataType::INT32, DataType::INT32);
-                Expression kvSeq = Expression::input(kKeyValueSequenceLengthsInputName, DataType::INT32, DataType::INT32);
-                return Expression::scaledDotProductAttentionFp8Forward(q,
-                                                                        k,
-                                                                        v,
-                                                                        qSeq,
-                                                                        kvSeq,
-                                                                        descaleQ.value(),
-                                                                        descaleK.value(),
-                                                                        descaleV.value(),
-                                                                        descaleS.value(),
-                                                                        scaleS.value(),
-                                                                        scaleO.value(),
-                                                                        amaxS.value(),
-                                                                        amaxO.value(),
-                                                                        options);
-            }
-            return Expression::scaledDotProductAttentionFp8Forward(q,
-                                                                    k,
-                                                                    v,
-                                                                    descaleQ.value(),
-                                                                    descaleK.value(),
-                                                                    descaleV.value(),
-                                                                    descaleS.value(),
-                                                                    scaleS.value(),
-                                                                    scaleO.value(),
-                                                                    amaxS.value(),
-                                                                    amaxO.value(),
-                                                                    options);
-        }
         Thor::AttentionCore::Operands operands;
         if (queryRagged || keyValueRagged) {
             if (!raggedShapes.has_value()) {
@@ -457,7 +355,6 @@ ThorImplementation::DynamicExpression makeAttentionExpression(bool useBias,
                                                               bool keyValueRagged,
                                                               uint64_t queryMaxSequenceLength,
                                                               uint64_t keyValueMaxSequenceLength,
-                                                              bool useFp8ForwardScaling,
                                                               ThorImplementation::AttentionTensorLayout tensorLayout,
                                                               ThorImplementation::AttentionMaskKind maskKind,
                                                               int64_t diagonalLeftBound,
@@ -487,7 +384,6 @@ ThorImplementation::DynamicExpression makeAttentionExpression(bool useBias,
                                              keyValueRagged,
                                              queryMaxSequenceLength,
                                              keyValueMaxSequenceLength,
-                                             useFp8ForwardScaling,
                                              tensorLayout,
                                              maskKind,
                                              diagonalLeftBound,
@@ -511,7 +407,7 @@ ThorImplementation::DynamicExpression makeAttentionExpression(bool useBias,
                                ThorImplementation::ExpressionDefinition::fromOutputs(
                                    ThorImplementation::Expression::outputs({{kOutputName, buildOutput(std::nullopt)}})));
     std::vector<std::string> expectedInputs =
-        attentionInputNames(useBias, useSequenceLengths, queryRagged, keyValueRagged, useFp8ForwardScaling);
+        attentionInputNames(useBias, useSequenceLengths, queryRagged, keyValueRagged);
 
     return DynamicExpression(
         expectedInputs,
@@ -692,22 +588,9 @@ void ScaledDotProductAttention::Builder::verifyConfig() const {
     if (_queryInput->getDataType() != _keyInput->getDataType() || _queryInput->getDataType() != _valueInput->getDataType()) {
         throw std::invalid_argument("ScaledDotProductAttention query/key/value tensors must have the same dtype.");
     }
-    const bool useFp8ForwardScaling = _fp8DescaleQInput.has_value() || _fp8DescaleKInput.has_value() || _fp8DescaleVInput.has_value() ||
-                                      _fp8DescaleSInput.has_value() || _fp8ScaleSInput.has_value() || _fp8ScaleOInput.has_value() ||
-                                      _fp8AmaxSInput.has_value() || _fp8AmaxOInput.has_value();
-    const bool allFp8ScalarsProvided = _fp8DescaleQInput.has_value() && _fp8DescaleKInput.has_value() && _fp8DescaleVInput.has_value() &&
-                                       _fp8DescaleSInput.has_value() && _fp8ScaleSInput.has_value() && _fp8ScaleOInput.has_value() &&
-                                       _fp8AmaxSInput.has_value() && _fp8AmaxOInput.has_value();
-    if (useFp8ForwardScaling != allFp8ScalarsProvided) {
-        throw std::invalid_argument("ScaledDotProductAttention experimental FP8 forward requires all descale/scale/amax tensors.");
-    }
-    if (useFp8ForwardScaling) {
-        if (!isFp8DType(_queryInput->getDataType())) {
-            throw std::invalid_argument("ScaledDotProductAttention experimental FP8 forward requires fp8_e4m3 or fp8_e5m2 query/key/value tensors. Got " +
-                                        dtypeName(_queryInput->getDataType()) + ".");
-        }
-    } else if (!isAttentionStorageDType(_queryInput->getDataType())) {
-        throw std::invalid_argument("ScaledDotProductAttention query/key/value dtype must be fp16 or bf16 for training, or fp8 with fp8ForwardScalingInputs() for experimental forward-only SDPA. Got " +
+    // No FP8: cuDNN's FP8 attention scales tensor-wide, and Thor's scaled FP8 is block-scaled only.
+    if (!isAttentionStorageDType(_queryInput->getDataType())) {
+        throw std::invalid_argument("ScaledDotProductAttention query/key/value dtype must be fp16 or bf16. Got " +
                                     dtypeName(_queryInput->getDataType()) + ".");
     }
 
@@ -769,21 +652,15 @@ void ScaledDotProductAttention::Builder::verifyConfig() const {
     }
 
     const DataType outputDType = _outputDataType.value_or(_queryInput->getDataType());
-    if (useFp8ForwardScaling) {
-        if (outputDType != _queryInput->getDataType()) {
-            throw std::invalid_argument("ScaledDotProductAttention experimental FP8 forward outputDataType must match the fp8 query/key/value dtype.");
-        }
-    } else {
-        if (!isAttentionStorageDType(outputDType)) {
-            throw std::invalid_argument("ScaledDotProductAttention outputDataType must be fp16 or bf16 for the current cuDNN training path. Got " +
-                                        dtypeName(outputDType) + ".");
-        }
-        if (outputDType != _queryInput->getDataType()) {
-            throw std::invalid_argument(
-                "ScaledDotProductAttention query/key/value and output tensors must use the same FP16 or BF16 dtype. "
-                "Thor will not insert hidden attention-stage conversions. input=" +
-                dtypeName(_queryInput->getDataType()) + ", output=" + dtypeName(outputDType) + ".");
-        }
+    if (!isAttentionStorageDType(outputDType)) {
+        throw std::invalid_argument("ScaledDotProductAttention outputDataType must be fp16 or bf16 for the current cuDNN training path. Got " +
+                                    dtypeName(outputDType) + ".");
+    }
+    if (outputDType != _queryInput->getDataType()) {
+        throw std::invalid_argument(
+            "ScaledDotProductAttention query/key/value and output tensors must use the same FP16 or BF16 dtype. "
+            "Thor will not insert hidden attention-stage conversions. input=" +
+            dtypeName(_queryInput->getDataType()) + ", output=" + dtypeName(outputDType) + ".");
     }
 
     const auto maskKind = _maskKind.value_or(ThorImplementation::AttentionMaskKind::None);
@@ -820,32 +697,6 @@ void ScaledDotProductAttention::Builder::verifyConfig() const {
     if (dropoutProbability > 0.0f && _dropoutOffset.value_or(0) < 0) {
         throw std::invalid_argument("ScaledDotProductAttention dropoutOffset must be non-negative when dropout is enabled.");
     }
-    if (useFp8ForwardScaling) {
-        requireFp8ScaleInput(_fp8DescaleQInput.value(), "fp8DescaleQInput");
-        requireFp8ScaleInput(_fp8DescaleKInput.value(), "fp8DescaleKInput");
-        requireFp8ScaleInput(_fp8DescaleVInput.value(), "fp8DescaleVInput");
-        requireFp8ScaleInput(_fp8DescaleSInput.value(), "fp8DescaleSInput");
-        requireFp8ScaleInput(_fp8ScaleSInput.value(), "fp8ScaleSInput");
-        requireFp8ScaleInput(_fp8ScaleOInput.value(), "fp8ScaleOInput");
-        requireFp8ScaleInput(_fp8AmaxSInput.value(), "fp8AmaxSInput");
-        requireFp8ScaleInput(_fp8AmaxOInput.value(), "fp8AmaxOInput");
-        if (_biasInput.has_value()) {
-            throw std::invalid_argument("ScaledDotProductAttention experimental FP8 forward does not support additive score bias on the validated cuDNN surface.");
-        }
-        if (dropoutProbability > 0.0f) {
-            throw std::invalid_argument("ScaledDotProductAttention experimental FP8 forward does not support dropout on the validated cuDNN surface.");
-        }
-        if (useRaggedOffsets) {
-            throw std::invalid_argument("ScaledDotProductAttention experimental FP8 forward does not support canonical RaggedTensor inputs on the validated cuDNN surface.");
-        }
-        if (qDims.head_dim > 128 || vDims.head_dim > 128 || qDims.head_dim % 16 != 0 || vDims.head_dim % 16 != 0) {
-            throw std::invalid_argument("ScaledDotProductAttention experimental FP8 forward requires query/key and value head_dim to be multiples of 16 and <= 128.");
-        }
-        if (qDims.sequence == 1 && kDims.sequence > 1) {
-            throw std::invalid_argument("ScaledDotProductAttention experimental FP8 forward does not support decode-style Sq=1, Skv>1 shapes on the validated cuDNN surface.");
-        }
-    }
-
     if (_biasInput.has_value()) {
         requireRank3(_biasInput.value(), "bias");
         const auto biasDims = _biasInput->getDimensions();
@@ -989,7 +840,6 @@ ScaledDotProductAttention ScaledDotProductAttention::Builder::build() {
     verifyConfig();
 
     const bool useSequenceLengths = _querySequenceLengthsInput.has_value();
-    const bool useFp8ForwardScaling = _fp8DescaleQInput.has_value();
     const auto qDims = logicalDims(_queryInput->getDimensions(), _tensorLayout.value());
     const auto kDims = logicalDims(_keyInput->getDimensions(), _tensorLayout.value());
     const auto vDims = logicalDims(_valueInput->getDimensions(), _tensorLayout.value());
@@ -1000,7 +850,7 @@ ScaledDotProductAttention ScaledDotProductAttention::Builder::build() {
     Tensor output(_outputDataType.value(), outputDims(qDims.heads, qDims.sequence, vDims.head_dim, _tensorLayout.value()));
 
     std::vector<std::string> inputNames =
-        attentionInputNames(_biasInput.has_value(), useSequenceLengths, queryRagged, keyValueRagged, useFp8ForwardScaling);
+        attentionInputNames(_biasInput.has_value(), useSequenceLengths, queryRagged, keyValueRagged);
     CustomLayer::TensorMap inputInterface = attentionInputInterface(_queryInput.value(),
                                                                     _keyInput.value(),
                                                                     _valueInput.value(),
@@ -1008,15 +858,7 @@ ScaledDotProductAttention ScaledDotProductAttention::Builder::build() {
                                                                     _querySequenceLengthsInput,
                                                                     _keyValueSequenceLengthsInput,
                                                                     _queryRaggedOffsetsInput,
-                                                                    _keyValueRaggedOffsetsInput,
-                                                                    _fp8DescaleQInput,
-                                                                    _fp8DescaleKInput,
-                                                                    _fp8DescaleVInput,
-                                                                    _fp8DescaleSInput,
-                                                                    _fp8ScaleSInput,
-                                                                    _fp8ScaleOInput,
-                                                                    _fp8AmaxSInput,
-                                                                    _fp8AmaxOInput);
+                                                                    _keyValueRaggedOffsetsInput);
 
     auto dropoutStampSeeds = std::make_shared<ThorImplementation::StampSeedsByDevice>();
     ScaledDotProductAttention attention(makeAttentionExpression(_biasInput.has_value(),
@@ -1025,7 +867,6 @@ ScaledDotProductAttention ScaledDotProductAttention::Builder::build() {
                                                                 keyValueRagged,
                                                                 queryMaxSequenceLength,
                                                                 keyValueMaxSequenceLength,
-                                                                useFp8ForwardScaling,
                                                                 _tensorLayout.value(),
                                                                 _maskKind.value(),
                                                                 _diagonalLeftBound.value(),
@@ -1065,14 +906,6 @@ ScaledDotProductAttention ScaledDotProductAttention::Builder::build() {
                                                 _valueRaggedInput,
                                                 _queryRaggedOffsetsInput,
                                                 _keyValueRaggedOffsetsInput,
-                                                _fp8DescaleQInput,
-                                                _fp8DescaleKInput,
-                                                _fp8DescaleVInput,
-                                                _fp8DescaleSInput,
-                                                _fp8ScaleSInput,
-                                                _fp8ScaleOInput,
-                                                _fp8AmaxSInput,
-                                                _fp8AmaxOInput,
                                                 _computeDataType.value(),
                                                 _outputDataType.value());
 
@@ -1102,7 +935,6 @@ json ScaledDotProductAttention::architectureJson() const {
     j["use_ragged"] = queryRaggedInput.has_value() || keyRaggedInput.has_value();
     j["query_ragged"] = queryRaggedInput.has_value();
     j["key_value_ragged"] = keyRaggedInput.has_value();
-    j["use_fp8_forward_scaling"] = fp8DescaleQInput.has_value();
     j["compute_data_type"] = computeDataType;
     j["output_data_type"] = outputDataType;
     j["parameters"] = json::object();
@@ -1123,16 +955,6 @@ json ScaledDotProductAttention::architectureJson() const {
     if (keyRaggedInput.has_value()) THOR_THROW_IF_FALSE(valueRaggedInput->sharesPartitionWith(keyRaggedInput.value()));
     Thor::SegmentedPrimitiveDetail::writeSideRowPartitions(
         j, {{"query_row_partition", queryRaggedInput}, {"key_value_row_partition", keyRaggedInput}});
-    if (fp8DescaleQInput.has_value()) {
-        j["fp8_descale_q_input"] = fp8DescaleQInput.value().architectureJson();
-        j["fp8_descale_k_input"] = fp8DescaleKInput.value().architectureJson();
-        j["fp8_descale_v_input"] = fp8DescaleVInput.value().architectureJson();
-        j["fp8_descale_s_input"] = fp8DescaleSInput.value().architectureJson();
-        j["fp8_scale_s_input"] = fp8ScaleSInput.value().architectureJson();
-        j["fp8_scale_o_input"] = fp8ScaleOInput.value().architectureJson();
-        j["fp8_amax_s_input"] = fp8AmaxSInput.value().architectureJson();
-        j["fp8_amax_o_input"] = fp8AmaxOInput.value().architectureJson();
-    }
     j["output"] = getOutput(kOutputName).architectureJson();
     return j;
 }
@@ -1162,13 +984,12 @@ void ScaledDotProductAttention::deserialize(std::shared_ptr<thor_file::TarReader
     const bool useSequenceLengths = j.at("use_sequence_lengths").get<bool>();
     const bool queryRagged = j.at("query_ragged").get<bool>();
     const bool keyValueRagged = j.at("key_value_ragged").get<bool>();
-    const bool useFp8 = j.at("use_fp8_forward_scaling").get<bool>();
     if (j.at("use_ragged").get<bool>() != (queryRagged || keyValueRagged)) {
         throw std::runtime_error("ScaledDotProductAttention use_ragged must equal query_ragged || key_value_ragged.");
     }
     // A ragged side adds its row partition index; either adds the row_partitions table.
-    const size_t expectedKeys = 26 + (useBias ? 1 : 0) + (useSequenceLengths ? 2 : 0) + (queryRagged ? 1 : 0) +
-                                (keyValueRagged ? 1 : 0) + (queryRagged || keyValueRagged ? 1 : 0) + (useFp8 ? 8 : 0);
+    const size_t expectedKeys = 25 + (useBias ? 1 : 0) + (useSequenceLengths ? 2 : 0) + (queryRagged ? 1 : 0) +
+                                (keyValueRagged ? 1 : 0) + (queryRagged || keyValueRagged ? 1 : 0);
     if (!j.is_object() || j.size() != expectedKeys || j.at("factory") != Layer::Factory::Learning.value()) {
         throw std::runtime_error("ScaledDotProductAttention record has unexpected or missing fields.");
     }
@@ -1217,15 +1038,6 @@ void ScaledDotProductAttention::deserialize(std::shared_ptr<thor_file::TarReader
         }
         keyValueRaggedOffsetsInput = keyValueToken;
     }
-    std::optional<Tensor> fp8DescaleQInput = optionalTensor(useFp8, "fp8_descale_q_input");
-    std::optional<Tensor> fp8DescaleKInput = optionalTensor(useFp8, "fp8_descale_k_input");
-    std::optional<Tensor> fp8DescaleVInput = optionalTensor(useFp8, "fp8_descale_v_input");
-    std::optional<Tensor> fp8DescaleSInput = optionalTensor(useFp8, "fp8_descale_s_input");
-    std::optional<Tensor> fp8ScaleSInput = optionalTensor(useFp8, "fp8_scale_s_input");
-    std::optional<Tensor> fp8ScaleOInput = optionalTensor(useFp8, "fp8_scale_o_input");
-    std::optional<Tensor> fp8AmaxSInput = optionalTensor(useFp8, "fp8_amax_s_input");
-    std::optional<Tensor> fp8AmaxOInput = optionalTensor(useFp8, "fp8_amax_o_input");
-
     // The layer owns its output. A ragged query's output is [M, heads, value dim], with the query's M.
     Tensor output = Tensor::deserialize(j.at("output"), archiveReader.get());
     if (queryRagged) {
@@ -1270,16 +1082,11 @@ void ScaledDotProductAttention::deserialize(std::shared_ptr<thor_file::TarReader
         queryRagged && queryRaggedInput->hasMaxValuesPerRow() ? queryRaggedInput->getMaxValuesPerRow() : qDims.sequence;
     const uint64_t keyValueMaxSequenceLength =
         keyValueRagged && keyRaggedInput->hasMaxValuesPerRow() ? keyRaggedInput->getMaxValuesPerRow() : kDims.sequence;
-    const bool useFp8ForwardScaling = fp8DescaleQInput.has_value();
     if (queryInput.getDataType() != keyInput.getDataType() || queryInput.getDataType() != valueInput.getDataType()) {
         throw std::runtime_error("ScaledDotProductAttention deserialize query/key/value tensors must have the same dtype.");
     }
-    if (useFp8ForwardScaling) {
-        if (!isFp8DType(queryInput.getDataType())) {
-            throw std::runtime_error("ScaledDotProductAttention deserialize FP8 forward requires fp8_e4m3 or fp8_e5m2 query/key/value dtype.");
-        }
-    } else if (!isAttentionStorageDType(queryInput.getDataType())) {
-        throw std::runtime_error("ScaledDotProductAttention deserialize query/key/value dtype must be fp16 or bf16, or fp8 with FP8 scale inputs.");
+    if (!isAttentionStorageDType(queryInput.getDataType())) {
+        throw std::runtime_error("ScaledDotProductAttention deserialize query/key/value dtype must be fp16 or bf16.");
     }
     if (qDims.head_dim != kDims.head_dim || kDims.heads != vDims.heads || kDims.sequence != vDims.sequence) {
         throw std::runtime_error("ScaledDotProductAttention deserialize found inconsistent query/key/value dimensions.");
@@ -1287,8 +1094,7 @@ void ScaledDotProductAttention::deserialize(std::shared_ptr<thor_file::TarReader
     if (kDims.heads == 0 || qDims.heads % kDims.heads != 0) {
         throw std::runtime_error("ScaledDotProductAttention deserialize query head count must be a multiple of key/value head count.");
     }
-    if (!isAttentionComputeDType(computeDataType) || (!useFp8ForwardScaling && !isAttentionStorageDType(outputDataType)) ||
-        (useFp8ForwardScaling && outputDataType != queryInput.getDataType())) {
+    if (!isAttentionComputeDType(computeDataType) || !isAttentionStorageDType(outputDataType)) {
         throw std::runtime_error("ScaledDotProductAttention deserialize found unsupported compute/output dtype.");
     }
     if (attentionScale.has_value() && (!std::isfinite(attentionScale.value()) || attentionScale.value() <= 0.0)) {
@@ -1350,29 +1156,12 @@ void ScaledDotProductAttention::deserialize(std::shared_ptr<thor_file::TarReader
         requireRaggedOffsetsInput(
             keyValueRaggedOffsetsInput.value(), "keyValueRaggedOffsetsInput", keyRaggedInput.value());
     }
-    if (useFp8ForwardScaling) {
-        requireFp8ScaleInput(fp8DescaleQInput.value(), "fp8DescaleQInput");
-        requireFp8ScaleInput(fp8DescaleKInput.value(), "fp8DescaleKInput");
-        requireFp8ScaleInput(fp8DescaleVInput.value(), "fp8DescaleVInput");
-        requireFp8ScaleInput(fp8DescaleSInput.value(), "fp8DescaleSInput");
-        requireFp8ScaleInput(fp8ScaleSInput.value(), "fp8ScaleSInput");
-        requireFp8ScaleInput(fp8ScaleOInput.value(), "fp8ScaleOInput");
-        requireFp8ScaleInput(fp8AmaxSInput.value(), "fp8AmaxSInput");
-        requireFp8ScaleInput(fp8AmaxOInput.value(), "fp8AmaxOInput");
-        if (biasInput.has_value() || dropoutProbability > 0.0f || queryRagged || keyValueRagged || useAlibiMask ||
-            maskKind == ThorImplementation::AttentionMaskKind::CausalBottomRight ||
-            maskKind == ThorImplementation::AttentionMaskKind::SlidingWindowTopLeft ||
-            maskKind == ThorImplementation::AttentionMaskKind::SlidingWindowBottomRight || qDims.head_dim > 128 || vDims.head_dim > 128 ||
-            qDims.head_dim % 16 != 0 || vDims.head_dim % 16 != 0 || (qDims.sequence == 1 && kDims.sequence > 1)) {
-            throw std::runtime_error("ScaledDotProductAttention deserialize found unsupported experimental FP8 forward configuration.");
-        }
-    }
     if (output.getDataType() != outputDataType || output.getDimensions() != outputDims(qDims.heads, qDims.sequence, vDims.head_dim, tensorLayout)) {
         throw std::runtime_error("ScaledDotProductAttention deserialize output tensor does not match configured output dtype/dimensions.");
     }
 
     std::vector<std::string> inputNames =
-        attentionInputNames(biasInput.has_value(), useSequenceLengths, queryRagged, keyValueRagged, useFp8ForwardScaling);
+        attentionInputNames(biasInput.has_value(), useSequenceLengths, queryRagged, keyValueRagged);
     CustomLayer::TensorMap inputInterface = attentionInputInterface(queryInput,
                                                                     keyInput,
                                                                     valueInput,
@@ -1380,15 +1169,7 @@ void ScaledDotProductAttention::deserialize(std::shared_ptr<thor_file::TarReader
                                                                     querySequenceLengthsInput,
                                                                     keyValueSequenceLengthsInput,
                                                                     queryRaggedOffsetsInput,
-                                                                    keyValueRaggedOffsetsInput,
-                                                                    fp8DescaleQInput,
-                                                                    fp8DescaleKInput,
-                                                                    fp8DescaleVInput,
-                                                                    fp8DescaleSInput,
-                                                                    fp8ScaleSInput,
-                                                                    fp8ScaleOInput,
-                                                                    fp8AmaxSInput,
-                                                                    fp8AmaxOInput);
+                                                                    keyValueRaggedOffsetsInput);
 
     ScaledDotProductAttention layer(makeAttentionExpression(biasInput.has_value(),
                                                             useSequenceLengths,
@@ -1396,7 +1177,6 @@ void ScaledDotProductAttention::deserialize(std::shared_ptr<thor_file::TarReader
                                                             keyValueRagged,
                                                             queryMaxSequenceLength,
                                                             keyValueMaxSequenceLength,
-                                                            useFp8ForwardScaling,
                                                             tensorLayout,
                                                             maskKind,
                                                             diagonalLeftBound,
@@ -1436,14 +1216,6 @@ void ScaledDotProductAttention::deserialize(std::shared_ptr<thor_file::TarReader
                                     valueRaggedInput,
                                     queryRaggedOffsetsInput,
                                     keyValueRaggedOffsetsInput,
-                                    fp8DescaleQInput,
-                                    fp8DescaleKInput,
-                                    fp8DescaleVInput,
-                                    fp8DescaleSInput,
-                                    fp8ScaleSInput,
-                                    fp8ScaleOInput,
-                                    fp8AmaxSInput,
-                                    fp8AmaxOInput,
                                     computeDataType,
                                     outputDataType);
     layer.addToNetwork(network);

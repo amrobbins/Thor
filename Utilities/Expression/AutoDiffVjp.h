@@ -182,6 +182,9 @@ struct VjpContext {
 
 // The VJP families (AutoDiffVjp.cpp). Each refuses, with std::logic_error, an op outside its family.
 
+// The gradient of an activation, for its operand, at its result, which the caller has at hand (AutoDiff.h, GradientAtResult).
+void gradientAtResultVjp(VjpContext& ctx, int64_t node_idx, const GradientAtResult& at_result, uint32_t grad, const std::vector<uint64_t>& node_dims);
+
 // The elementwise ops' gradients: arithmetic (ADD, SUB, MUL, DIV, NEG, ABS, POW, MIN, MAX), WHERE, DROPOUT, and CAST and
 // the STOCHASTIC_ROUND_* conversions (straight through).
 // Rounding, comparison and logical ops, and the MIN/MAX gradient masks, have no gradient and are refused.

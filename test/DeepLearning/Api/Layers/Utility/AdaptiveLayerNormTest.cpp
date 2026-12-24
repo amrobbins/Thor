@@ -108,14 +108,14 @@ TEST(UtilityApiLayers, AdaptiveLayerNormRejectsBadNormalizedShape) {
                  std::invalid_argument);
 }
 
-TEST(UtilityApiLayers, AdaptiveLayerNormRejectsFp32NormalizedFeatureCountsUnsupportedByCudnnPrimaryEngines) {
-    Network network("adaptive_layer_norm_bad_cudnn_contract");
+// Thor's kernels take any width (cuDNN's FP32 engines needed a multiple of 32 features).
+TEST(UtilityApiLayers, AdaptiveLayerNormAcceptsAnyFp32NormalizedFeatureCount) {
+    Network network("adaptive_layer_norm_any_width");
     Tensor input(DataType::FP32, {3, 16});
     Tensor scale(DataType::FP32, {16});
     Tensor bias(DataType::FP32, {16});
 
-    EXPECT_THROW(AdaptiveLayerNorm::Builder().network(network).featureInput(input).scaleInput(scale).biasInput(bias).build(),
-                 std::invalid_argument);
+    EXPECT_NO_THROW(AdaptiveLayerNorm::Builder().network(network).featureInput(input).scaleInput(scale).biasInput(bias).build());
 }
 
 TEST(UtilityApiLayers, AdaptiveLayerNormRejectsUnsupportedDtypesOrShapes) {

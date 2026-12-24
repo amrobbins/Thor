@@ -82,7 +82,6 @@ RepresentationalLossNetworkParts addRepresentationalLosses(Network& network) {
                                           .labels(contrastiveLabels.getFeatureOutput().value())
                                           .margin(1.75f)
                                           .reportsPerExampleLoss()
-                                          .lossDataType(DataType::FP32)
                                           .build();
     consumeLoss(network, "contrastive_loss", contrastiveLoss.getLoss());
 
@@ -94,7 +93,6 @@ RepresentationalLossNetworkParts addRepresentationalLosses(Network& network) {
                                   .labels(infoNCELabels.getFeatureOutput().value())
                                   .temperature(0.375f)
                                   .reportsPerOutputLoss()
-                                  .lossDataType(DataType::FP32)
                                   .build();
     consumeLoss(network, "info_nce_loss", infoNCELoss.getLoss());
 
@@ -109,7 +107,6 @@ RepresentationalLossNetworkParts addRepresentationalLosses(Network& network) {
                                   .margin(0.625f)
                                   .eps(1.0e-5f)
                                   .reportsBatchLoss()
-                                  .lossDataType(DataType::FP32)
                                   .build();
     consumeLoss(network, "triplet_loss", tripletLoss.getLoss());
 
@@ -124,7 +121,6 @@ RepresentationalLossNetworkParts addRepresentationalLosses(Network& network) {
                                                   .margin(0.25f)
                                                   .eps(1.0e-6f)
                                                   .reportsRawLoss()
-                                                  .lossDataType(DataType::FP32)
                                                   .build();
     consumeLoss(network, "cosine_embedding_loss", cosineEmbeddingLoss.getLoss());
 
@@ -138,7 +134,6 @@ RepresentationalLossNetworkParts addRepresentationalLosses(Network& network) {
                                               .target(rankingTarget.getFeatureOutput().value())
                                               .margin(0.5f)
                                               .reportsPerExampleLoss()
-                                              .lossDataType(DataType::FP32)
                                               .build();
     consumeLoss(network, "margin_ranking_loss", marginRankingLoss.getLoss());
 
@@ -161,7 +156,7 @@ TEST(RepresentationalLossSerialization, PublicArchitectureJsonIncludesRoundTripF
     EXPECT_EQ(contrastiveJson.at("factory").get<string>(), Layer::Factory::Loss.value());
     EXPECT_EQ(contrastiveJson.at("layer_type").get<string>(), "contrastive_loss");
     EXPECT_EQ(contrastiveJson.at("loss_shape").get<Loss::LossShape>(), Loss::LossShape::PER_EXAMPLE);
-    EXPECT_EQ(contrastiveJson.at("loss_data_type").get<DataType>(), DataType::FP32);
+    EXPECT_FALSE(contrastiveJson.contains("loss_data_type"));
     EXPECT_FLOAT_EQ(contrastiveJson.at("margin").get<float>(), 1.75f);
     expectTensorJsonMatches(contrastiveJson.at("predictions_tensor"), losses.contrastiveLoss.getPredictions());
     expectTensorJsonMatches(contrastiveJson.at("labels_tensor"), losses.contrastiveLoss.getLabels());
@@ -171,7 +166,7 @@ TEST(RepresentationalLossSerialization, PublicArchitectureJsonIncludesRoundTripF
     EXPECT_EQ(infoNCEJson.at("factory").get<string>(), Layer::Factory::Loss.value());
     EXPECT_EQ(infoNCEJson.at("layer_type").get<string>(), "info_nce_loss");
     EXPECT_EQ(infoNCEJson.at("loss_shape").get<Loss::LossShape>(), Loss::LossShape::PER_OUTPUT);
-    EXPECT_EQ(infoNCEJson.at("loss_data_type").get<DataType>(), DataType::FP32);
+    EXPECT_FALSE(infoNCEJson.contains("loss_data_type"));
     EXPECT_FLOAT_EQ(infoNCEJson.at("temperature").get<float>(), 0.375f);
     expectTensorJsonMatches(infoNCEJson.at("predictions_tensor"), losses.infoNCELoss.getPredictions());
     expectTensorJsonMatches(infoNCEJson.at("labels_tensor"), losses.infoNCELoss.getLabels());
@@ -181,7 +176,7 @@ TEST(RepresentationalLossSerialization, PublicArchitectureJsonIncludesRoundTripF
     EXPECT_EQ(tripletJson.at("factory").get<string>(), Layer::Factory::Loss.value());
     EXPECT_EQ(tripletJson.at("layer_type").get<string>(), "triplet_loss");
     EXPECT_EQ(tripletJson.at("loss_shape").get<Loss::LossShape>(), Loss::LossShape::BATCH);
-    EXPECT_EQ(tripletJson.at("loss_data_type").get<DataType>(), DataType::FP32);
+    EXPECT_FALSE(tripletJson.contains("loss_data_type"));
     EXPECT_FLOAT_EQ(tripletJson.at("margin").get<float>(), 0.625f);
     EXPECT_FLOAT_EQ(tripletJson.at("eps").get<float>(), 1.0e-5f);
     expectTensorJsonMatches(tripletJson.at("anchor_tensor"), losses.tripletLoss.getAnchor());
@@ -193,7 +188,7 @@ TEST(RepresentationalLossSerialization, PublicArchitectureJsonIncludesRoundTripF
     EXPECT_EQ(cosineJson.at("factory").get<string>(), Layer::Factory::Loss.value());
     EXPECT_EQ(cosineJson.at("layer_type").get<string>(), "cosine_embedding_loss");
     EXPECT_EQ(cosineJson.at("loss_shape").get<Loss::LossShape>(), Loss::LossShape::RAW);
-    EXPECT_EQ(cosineJson.at("loss_data_type").get<DataType>(), DataType::FP32);
+    EXPECT_FALSE(cosineJson.contains("loss_data_type"));
     EXPECT_FLOAT_EQ(cosineJson.at("margin").get<float>(), 0.25f);
     EXPECT_FLOAT_EQ(cosineJson.at("eps").get<float>(), 1.0e-6f);
     expectTensorJsonMatches(cosineJson.at("input1_tensor"), losses.cosineEmbeddingLoss.getInput1());
@@ -205,7 +200,7 @@ TEST(RepresentationalLossSerialization, PublicArchitectureJsonIncludesRoundTripF
     EXPECT_EQ(rankingJson.at("factory").get<string>(), Layer::Factory::Loss.value());
     EXPECT_EQ(rankingJson.at("layer_type").get<string>(), "margin_ranking_loss");
     EXPECT_EQ(rankingJson.at("loss_shape").get<Loss::LossShape>(), Loss::LossShape::PER_EXAMPLE);
-    EXPECT_EQ(rankingJson.at("loss_data_type").get<DataType>(), DataType::FP32);
+    EXPECT_FALSE(rankingJson.contains("loss_data_type"));
     EXPECT_FLOAT_EQ(rankingJson.at("margin").get<float>(), 0.5f);
     expectTensorJsonMatches(rankingJson.at("input1_tensor"), losses.marginRankingLoss.getInput1());
     expectTensorJsonMatches(rankingJson.at("input2_tensor"), losses.marginRankingLoss.getInput2());

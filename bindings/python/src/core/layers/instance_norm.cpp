@@ -82,6 +82,6 @@ void bind_instance_norm(nb::module_& m) {
         epsilon : float, default 1e-5
             Positive numerical-stability epsilon.
         parameter_data_type : thor.DataType, default thor.DataType.fp32
-            Data type for scale and bias. Thor currently requires fp32 for cuDNN Frontend InstanceNorm.
+            Data type for scale and bias. Thor requires fp32.
         )nbdoc";
 }

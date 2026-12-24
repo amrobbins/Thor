@@ -162,7 +162,6 @@ ListNetRunResult runRawListNetLossNetwork(const vector<float>& predictions,
                                 .labels(labelsInput.getFeatureOutput().value())
                                 .scoreTemperature(scoreTemperature)
                                 .labelTemperature(labelTemperature)
-                                .lossDataType(Api::DataType::FP32)
                                 .reportsRawLoss()
                                 .build();
     shared_ptr<Api::CustomLoss> rawCustomLoss = findRawCustomLoss(network);
@@ -399,7 +398,6 @@ ListNetRunResult runRawMaskedListNetLossNetwork(const vector<float>& predictions
                                 .mask(maskInput.getFeatureOutput().value())
                                 .scoreTemperature(scoreTemperature)
                                 .labelTemperature(labelTemperature)
-                                .lossDataType(Api::DataType::FP32)
                                 .reportsRawLoss()
                                 .build();
     shared_ptr<Api::MultiInputCustomLoss> rawCustomLoss = findRawMultiInputCustomLoss(network);

@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/LaplaceNLLLoss.h"
 #include "DeepLearning/Api/Layers/Loss/RaggedCustomLoss.h"
@@ -27,7 +28,7 @@ constexpr const char* kScaleGradientName = "scale_grad";
 constexpr double kLogTwo = 0.693147180559945309417232121458;
 
 void validateFloatingDType(const char* tensorName, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error(string("Unsupported LaplaceNLLLoss ") + tensorName + " dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
@@ -78,12 +79,10 @@ ThorImplementation::Expression laplaceLoss(const ThorImplementation::Expression&
     return ThorImplementation::Expression(kLogTwo) + scale.ln() + absDiff / scale;
 }
 
-ThorImplementation::DynamicExpression makeLaplaceNLLLossExpression(DataType lossDataType,
-                                                                   bool logScale,
+ThorImplementation::DynamicExpression makeLaplaceNLLLossExpression(bool logScale,
                                                                    float eps,
                                                                    bool weighted,
                                                                    optional<vector<uint64_t>> raggedLocationValueDimensions = nullopt) {
-    validateFloatingDType("loss", lossDataType);
     ThorImplementation::Expression location = ThorImplementation::Expression::input(kLocationName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression scale = ThorImplementation::Expression::input(kScaleName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression target = ThorImplementation::Expression::input(kTargetName, DataType::FP32, DataType::FP32);
@@ -95,7 +94,7 @@ ThorImplementation::DynamicExpression makeLaplaceNLLLossExpression(DataType loss
             exampleWeights = exampleWeights.reshape(raggedPackedScalarWeightBroadcastDimensions(raggedLocationValueDimensions.value()));
         loss = loss * exampleWeights;
     }
-    loss = loss.withOutputDType(lossDataType);
+    loss = loss.withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
@@ -190,8 +189,7 @@ void LaplaceNLLLoss::buildSupportLayersAndAddToNetwork() {
             .predictions(raggedPredictionsTensor.value())
             .labels(raggedLabelsTensor.value())
             .secondaryInput(raggedScaleTensor.value(), kScaleName)
-            .lossExpression(makeLaplaceNLLLossExpression(lossDataType,
-                                                         logScale,
+            .lossExpression(makeLaplaceNLLLossExpression(logScale,
                                                          eps,
                                                          broadcastWeights.has_value(),
                                                          broadcastWeights.has_value()
@@ -208,7 +206,6 @@ void LaplaceNLLLoss::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kLocationName)
             .labelsName(kTargetName)
             .lossName(kLossName)
-            .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
         if (broadcastWeights.has_value())
             builder.exampleWeights(broadcastWeights.value()).exampleWeightsName(kExampleWeightsName);
@@ -243,7 +240,7 @@ void LaplaceNLLLoss::buildSupportLayersAndAddToNetwork() {
 
     MultiInputCustomLoss::Builder builder;
     builder.network(*network)
-        .lossExpression(makeLaplaceNLLLossExpression(lossDataType, logScale, eps, exampleWeightsTensor.has_value()))
+        .lossExpression(makeLaplaceNLLLossExpression(logScale, eps, exampleWeightsTensor.has_value()))
         .gradientExpression(makeLaplaceNLLGradientExpression(predictionsTensor.getDataType(),
                                                              scaleTensor.getDataType(),
                                                              logScale,
@@ -253,7 +250,6 @@ void LaplaceNLLLoss::buildSupportLayersAndAddToNetwork() {
         .auxiliaryInput(kTargetName, labelsTensor)
         .input(kScaleName, scaleTensor)
         .lossName(kLossName)
-        .lossDataType(lossDataType)
         .lossWeight(lossWeight.value_or(1.0f))
         .reportsRawLoss();
     if (exampleWeightsTensor.has_value())
@@ -295,7 +291,6 @@ void LaplaceNLLLoss::deserialize(const json& j, Network* network) {
             .target(target)
             .logScale(j.at("log_scale").get<bool>())
             .eps(j.at("eps").get<float>())
-            .lossDataType(j.at("loss_data_type").get<DataType>())
             .lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         if (j.contains("example_weights_tensor"))
             builder.exampleWeights(network->getApiTensorByOriginalId(j["example_weights_tensor"].at("id").get<uint64_t>()));
@@ -319,7 +314,6 @@ void LaplaceNLLLoss::deserialize(const json& j, Network* network) {
 
     LaplaceNLLLoss loss;
     loss.lossShape = j.at("loss_shape").get<LossShape>();
-    loss.lossDataType = j.at("loss_data_type").get<DataType>();
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     loss.logScale = j.at("log_scale").get<bool>();
     loss.eps = j.at("eps").get<float>();

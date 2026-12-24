@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 #include <optional>
 #include <vector>
@@ -17,7 +18,7 @@ using DataType = ThorImplementation::DataType;
 using LossShape = Loss::LossShape;
 
 namespace {
-bool isFloatingDType(DataType dtype) { return dtype == DataType::FP16 || dtype == DataType::FP32; }
+bool isFloatingDType(DataType dtype) { return ThorImplementation::LossDType::isFloatingDType(dtype); }
 
 void validateReportedLossShape(LossShape shape, const string& lossName) {
     if (shape != LossShape::NONE && shape != LossShape::BATCH && shape != LossShape::PER_OUTPUT && shape != LossShape::PER_EXAMPLE &&
@@ -45,7 +46,6 @@ void setReportedLossShape(LaplaceNLLLoss::Builder& builder, LossShape shape) {
 void validateArguments(Tensor location,
                        Tensor scale,
                        Tensor labels,
-                       optional<DataType> lossDataType,
                        LossShape reportedLossShape,
                        float eps) {
     const string lossName = "LaplaceNLLLoss instance";
@@ -62,14 +62,11 @@ void validateArguments(Tensor location,
         throw nb::value_error(message.c_str());
     }
     if (!isFloatingDType(location.getDataType()))
-        throw nb::value_error("LaplaceNLLLoss instance: location must use fp16 or fp32 dtype.");
+        throw nb::value_error("LaplaceNLLLoss instance: location must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (!isFloatingDType(scale.getDataType()))
-        throw nb::value_error("LaplaceNLLLoss instance: scale must use fp16 or fp32 dtype.");
+        throw nb::value_error("LaplaceNLLLoss instance: scale must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (!isFloatingDType(labels.getDataType()))
-        throw nb::value_error("LaplaceNLLLoss instance: labels must use fp16 or fp32 dtype.");
-    DataType effectiveLossDataType = lossDataType.value_or(location.getDataType());
-    if (!isFloatingDType(effectiveLossDataType))
-        throw nb::value_error("LaplaceNLLLoss instance: loss_data_type must be fp16 or fp32.");
+        throw nb::value_error("LaplaceNLLLoss instance: labels must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (eps <= 0.0f)
         throw nb::value_error("LaplaceNLLLoss instance: eps must be greater than zero.");
     validateReportedLossShape(reportedLossShape, lossName);
@@ -85,7 +82,7 @@ void maybeSetExampleWeights(LaplaceNLLLoss::Builder& builder,
     if (exampleWeights.value() == location || exampleWeights.value() == scale || exampleWeights.value() == labels)
         throw nb::value_error("LaplaceNLLLoss instance: example_weights must be distinct from location, scale, and labels.");
     if (!isFloatingDType(exampleWeights.value().getDataType()))
-        throw nb::value_error("LaplaceNLLLoss instance: example_weights must use fp16 or fp32 dtype.");
+        throw nb::value_error("LaplaceNLLLoss instance: example_weights must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     const vector<uint64_t>& dims = exampleWeights.value().getDimensions();
     if (dims != vector<uint64_t>{1} && dims != location.getDimensions()) {
         string message =
@@ -100,24 +97,20 @@ void maybeSetExampleWeights(LaplaceNLLLoss::Builder& builder,
 void validateRaggedArguments(const RaggedTensor& location,
                             const RaggedTensor& scale,
                             const RaggedTensor& labels,
-                            optional<DataType> lossDataType,
                             LossShape reportedLossShape,
                             float eps) {
     const string lossName = "LaplaceNLLLoss instance";
     if (!isFloatingDType(location.getValuesDataType()))
-        throw nb::value_error("LaplaceNLLLoss instance: location must use fp16 or fp32 dtype.");
+        throw nb::value_error("LaplaceNLLLoss instance: location must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (!isFloatingDType(scale.getValuesDataType()))
-        throw nb::value_error("LaplaceNLLLoss instance: scale must use fp16 or fp32 dtype.");
+        throw nb::value_error("LaplaceNLLLoss instance: scale must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (!isFloatingDType(labels.getValuesDataType()))
-        throw nb::value_error("LaplaceNLLLoss instance: labels must use fp16 or fp32 dtype.");
+        throw nb::value_error("LaplaceNLLLoss instance: labels must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (!location.sharesPartitionWith(scale) || !location.sharesPartitionWith(labels))
         throw nb::value_error("LaplaceNLLLoss instance: ragged location, scale, and labels must use the exact same row partition.");
     if (location.getValuesDimensions() != scale.getValuesDimensions() ||
         location.getValuesDimensions() != labels.getValuesDimensions())
         throw nb::value_error("LaplaceNLLLoss instance: ragged location, scale, and labels must have identical value geometry.");
-    const DataType effectiveLossDataType = lossDataType.value_or(location.getValuesDataType());
-    if (!isFloatingDType(effectiveLossDataType))
-        throw nb::value_error("LaplaceNLLLoss instance: loss_data_type must be fp16 or fp32.");
     if (eps <= 0.0f) throw nb::value_error("LaplaceNLLLoss instance: eps must be greater than zero.");
     validateReportedLossShape(reportedLossShape, lossName);
     if (reportedLossShape == LossShape::PER_OUTPUT)
@@ -134,7 +127,7 @@ void maybeSetRaggedExampleWeights(LaplaceNLLLoss::Builder& builder,
         exampleWeights.value() == labels.getValues())
         throw nb::value_error("LaplaceNLLLoss instance: example_weights must be distinct from location, scale, and labels values.");
     if (!isFloatingDType(exampleWeights->getDataType()))
-        throw nb::value_error("LaplaceNLLLoss instance: example_weights must use fp16 or fp32 dtype.");
+        throw nb::value_error("LaplaceNLLLoss instance: example_weights must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (exampleWeights->getDimensions() != vector<uint64_t>{1})
         throw nb::value_error("LaplaceNLLLoss instance: ragged example_weights dimensions must be [1] for one scalar weight per logical row.");
     builder.exampleWeights(exampleWeights.value());
@@ -154,7 +147,6 @@ void bind_laplace_nll_loss(nb::module_& losses) {
            nb::object labelsObject,
            bool log_scale,
            float eps,
-           optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            optional<float> loss_weight,
            optional<Tensor> example_weights) {
@@ -167,22 +159,20 @@ void bind_laplace_nll_loss(nb::module_& losses) {
                 Tensor location = nb::cast<Tensor>(locationObject);
                 Tensor scale = nb::cast<Tensor>(scaleObject);
                 Tensor labels = nb::cast<Tensor>(labelsObject);
-                validateArguments(location, scale, labels, loss_data_type, reported_loss_shape, eps);
+                validateArguments(location, scale, labels, reported_loss_shape, eps);
                 builder.location(location)
                     .scale(scale)
-                    .labels(labels)
-                    .lossDataType(loss_data_type.value_or(location.getDataType()));
+                    .labels(labels);
                 maybeSetExampleWeights(builder, location, scale, labels, example_weights);
             } else if (nb::isinstance<RaggedTensor>(locationObject) && nb::isinstance<RaggedTensor>(scaleObject) &&
                        nb::isinstance<RaggedTensor>(labelsObject)) {
                 RaggedTensor location = nb::cast<RaggedTensor>(locationObject);
                 RaggedTensor scale = nb::cast<RaggedTensor>(scaleObject);
                 RaggedTensor labels = nb::cast<RaggedTensor>(labelsObject);
-                validateRaggedArguments(location, scale, labels, loss_data_type, reported_loss_shape, eps);
+                validateRaggedArguments(location, scale, labels, reported_loss_shape, eps);
                 builder.location(location)
                     .scale(scale)
-                    .labels(labels)
-                    .lossDataType(loss_data_type.value_or(location.getValuesDataType()));
+                    .labels(labels);
                 maybeSetRaggedExampleWeights(builder, location, scale, labels, example_weights);
             } else {
                 throw nb::type_error(
@@ -198,7 +188,6 @@ void bind_laplace_nll_loss(nb::module_& losses) {
         "labels"_a,
         "log_scale"_a = true,
         "eps"_a = 1.0e-8f,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),

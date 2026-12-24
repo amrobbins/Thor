@@ -39,6 +39,18 @@ class Fp8BlockStoreKernel {
              uint64_t rows,
              Stream& stream) const;
 
+    // The launch of a kernel with no epilogue operands on addresses, for a caller whose tensors lie in one allocation:
+    // each as large as run asks, null exactly where the spec stores nothing.
+    struct Addresses {
+        const void* z = nullptr;
+        void* values = nullptr;
+        void* along_rows = nullptr;
+        void* along_rows_scales = nullptr;
+        void* along_columns = nullptr;
+        void* along_columns_scales = nullptr;
+    };
+    void launch(const Addresses& addresses, uint64_t rows, Stream& stream) const;
+
     [[nodiscard]] const Fp8BlockStore::Spec& spec() const { return spec_; }
     [[nodiscard]] const std::string& source() const { return source_.source; }
     [[nodiscard]] uint32_t registersPerThread() const { return kernel_.registers_per_thread; }
@@ -46,6 +58,9 @@ class Fp8BlockStoreKernel {
     [[nodiscard]] double compileMilliseconds() const { return kernel_.compile_ms; }
 
    private:
+    // arguments: the kernel's, all but the rows, whose place is after them.
+    void launchOn(void** arguments, size_t count, uint64_t rows, Stream& stream) const;
+
     Fp8BlockStore::Spec spec_;
     Fp8BlockStore::Source source_;
     int device_num_;

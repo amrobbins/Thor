@@ -81,14 +81,10 @@ class LSGANGeneratorLoss::Builder {
 
         if (!_lossShape.has_value())
             _lossShape = LossShape::BATCH;
-        if (!_lossDataType.has_value())
-            _lossDataType = _fakeScores.value().getDataType();
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
 
         LSGANGeneratorLoss loss;
         loss.fakeScoresTensor = _fakeScores.value();
         loss.target = _target;
-        loss.lossDataType = _lossDataType.value();
 
         loss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         loss.lossShape = _lossShape.value();
@@ -155,19 +151,11 @@ class LSGANGeneratorLoss::Builder {
         return *this;
     }
 
-    virtual LSGANGeneratorLoss::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP16 || _lossDataType == DataType::FP32);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _fakeScores;
     float _target = 1.0f;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
 };
 

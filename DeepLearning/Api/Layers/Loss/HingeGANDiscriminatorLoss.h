@@ -84,14 +84,10 @@ class HingeGANDiscriminatorLoss::Builder {
 
         if (!_lossShape.has_value())
             _lossShape = LossShape::BATCH;
-        if (!_lossDataType.has_value())
-            _lossDataType = _realScores.value().getDataType();
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
 
         HingeGANDiscriminatorLoss hingeGANDiscriminatorLoss;
         hingeGANDiscriminatorLoss.realScoresTensor = _realScores.value();
         hingeGANDiscriminatorLoss.fakeScoresTensor = _fakeScores.value();
-        hingeGANDiscriminatorLoss.lossDataType = _lossDataType.value();
 
         hingeGANDiscriminatorLoss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         hingeGANDiscriminatorLoss.lossShape = _lossShape.value();
@@ -160,19 +156,11 @@ class HingeGANDiscriminatorLoss::Builder {
         return *this;
     }
 
-    virtual HingeGANDiscriminatorLoss::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP16 || _lossDataType == DataType::FP32);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _realScores;
     std::optional<Tensor> _fakeScores;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
 };
 

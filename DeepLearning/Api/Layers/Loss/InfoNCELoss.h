@@ -76,9 +76,6 @@ class InfoNCELoss::Builder {
 
         if (!_lossShape.has_value())
             _lossShape = LossShape::BATCH;
-        if (!_lossDataType.has_value())
-            _lossDataType = _predictions.value().getDataType();
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
 
         float temperature = _temperature.value_or(1.0f);
         THOR_THROW_IF_FALSE(temperature > 0.0f);
@@ -86,7 +83,6 @@ class InfoNCELoss::Builder {
         InfoNCELoss infoNCELoss;
         infoNCELoss.predictionsTensor = _predictions.value();
         infoNCELoss.labelsTensor = _labels.value();
-        infoNCELoss.lossDataType = _lossDataType.value();
 
         infoNCELoss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         infoNCELoss.lossShape = _lossShape.value();
@@ -163,19 +159,11 @@ class InfoNCELoss::Builder {
         return *this;
     }
 
-    virtual InfoNCELoss::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP16 || _lossDataType == DataType::FP32);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _predictions;
     std::optional<Tensor> _labels;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
     std::optional<float> _temperature;
 };

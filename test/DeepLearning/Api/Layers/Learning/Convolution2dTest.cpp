@@ -1,8 +1,12 @@
 #include "DeepLearning/Api/Layers/Learning/Convolution2d.h"
 #include "DeepLearning/Api/Layers/Activations/Gelu.h"
 #include "DeepLearning/Api/Layers/Activations/Relu.h"
+#include "DeepLearning/Api/Layers/Activations/Softmax.h"
+#include "DeepLearning/Api/Layers/Utility/BatchNormalization.h"
+#include "DeepLearning/Api/Layers/Utility/DropOut.h"
 #include "Utilities/Expression/ConvNdLayerContest.h"
 #include "Utilities/Expression/DirectConvNdStage.h"
+#include "Utilities/Expression/Fp8ConvolutionStage.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
@@ -28,6 +32,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -646,6 +651,101 @@ TEST(Convolution2dApi, DefaultsToNoPaddingSwishActivationAndCanDisableActivation
     EXPECT_EQ(explicitJson.at("padding_bottom").get<uint32_t>(), 2u);
     EXPECT_EQ(explicitJson.at("padding_left").get<uint32_t>(), 3u);
     EXPECT_EQ(explicitJson.at("padding_right").get<uint32_t>(), 0u);
+}
+
+// batchNormalization(): the convolution (no bias, no activation), then BatchNormalization with the layer's activation in
+// its kernels, then DropOut; the compound layer's output is the last of them. An activation the normalization's kernels
+// cannot run (Softmax) is a layer of its own after it.
+TEST(Convolution2dApi, BatchNormalizationFollowsTheConvolutionAndTakesTheActivation) {
+    Api::Network network("conv2dBatchNorm");
+    Api::NetworkInput input =
+        Api::NetworkInput::Builder().network(network).name("input").dimensions({8, 10, 3}).dataType(DataType::BF16).build();
+    const uint32_t layersBefore = network.getNumLayers();
+    Api::Convolution2d conv = Api::Convolution2d::Builder()
+                                  .network(network)
+                                  .featureInput(input.getFeatureOutput().value())
+                                  .numOutputChannels(4)
+                                  .filterHeight(3)
+                                  .filterWidth(3)
+                                  .samePadding()
+                                  .activation(Api::Relu::Builder().build())
+                                  .batchNormalization()
+                                  .dropOut(0.25f)
+                                  .build();
+
+    ASSERT_EQ(network.getNumLayers(), layersBefore + 3);
+    const shared_ptr<Api::Layer> innerLayer = network.getLayer(layersBefore);
+    const shared_ptr<Api::Layer> batchNormLayer = network.getLayer(layersBefore + 1);
+    const shared_ptr<Api::Layer> dropOutLayer = network.getLayer(layersBefore + 2);
+
+    const auto inner = dynamic_pointer_cast<Api::Convolution2d>(innerLayer);
+    ASSERT_NE(inner, nullptr);
+    const json innerJson = inner->architectureJson();
+    EXPECT_TRUE(innerJson.at("activation").is_null());
+    EXPECT_FALSE(innerJson.at("has_bias").get<bool>());
+    EXPECT_EQ(inner->getFeatureInputs().front(), input.getFeatureOutput().value());
+    EXPECT_EQ(conv.getId(), inner->getId());
+
+    const auto batchNorm = dynamic_pointer_cast<Api::BatchNormalization>(batchNormLayer);
+    ASSERT_NE(batchNorm, nullptr);
+    EXPECT_EQ(batchNorm->getFeatureInput().value(), inner->getFeatureOutput().value());
+    ASSERT_NE(dynamic_pointer_cast<Api::Relu>(batchNorm->getActivation()), nullptr);
+    EXPECT_EQ(batchNorm->architectureJson().at("activation").at("layer_type").get<string>(), "relu");
+
+    const auto dropOut = dynamic_pointer_cast<Api::DropOut>(dropOutLayer);
+    ASSERT_NE(dropOut, nullptr);
+    EXPECT_EQ(dropOut->getFeatureInput().value(), batchNorm->getFeatureOutput().value());
+    EXPECT_EQ(conv.getFeatureOutput().value(), dropOut->getFeatureOutput().value());
+    EXPECT_EQ(conv.getFeatureOutput().value().getDimensions(), (vector<uint64_t>{8, 10, 4}));
+
+    // Softmax is not pointwise: the normalization takes none, and the Softmax follows it as a layer.
+    const uint32_t softmaxLayersBefore = network.getNumLayers();
+    Api::Convolution2d softmaxConv = Api::Convolution2d::Builder()
+                                         .network(network)
+                                         .featureInput(input.getFeatureOutput().value())
+                                         .numOutputChannels(4)
+                                         .filterHeight(3)
+                                         .filterWidth(3)
+                                         .samePadding()
+                                         .activation(Api::Softmax::Builder().build())
+                                         .batchNormalization()
+                                         .build();
+    ASSERT_EQ(network.getNumLayers(), softmaxLayersBefore + 3);
+    const auto softmaxBatchNorm = dynamic_pointer_cast<Api::BatchNormalization>(network.getLayer(softmaxLayersBefore + 1));
+    const auto softmax = dynamic_pointer_cast<Api::Softmax>(network.getLayer(softmaxLayersBefore + 2));
+    ASSERT_NE(softmaxBatchNorm, nullptr);
+    ASSERT_NE(softmax, nullptr);
+    EXPECT_EQ(softmaxBatchNorm->getActivation(), nullptr);
+    EXPECT_TRUE(softmaxBatchNorm->architectureJson().at("activation").is_null());
+    EXPECT_EQ(softmax->getFeatureInput().value(), softmaxBatchNorm->getFeatureOutput().value());
+    EXPECT_EQ(softmaxConv.getFeatureOutput().value(), softmax->getFeatureOutput().value());
+}
+
+TEST(Convolution2dApi, BatchNormalizationRefusesABiasAndAnEpilogue) {
+    Api::Network network("conv2dBatchNormRefusals");
+    Api::NetworkInput input =
+        Api::NetworkInput::Builder().network(network).name("input").dimensions({8, 10, 3}).dataType(DataType::BF16).build();
+    EXPECT_THROW(Api::Convolution2d::Builder()
+                     .network(network)
+                     .featureInput(input.getFeatureOutput().value())
+                     .numOutputChannels(4)
+                     .filterHeight(3)
+                     .filterWidth(3)
+                     .hasBias(true)
+                     .batchNormalization()
+                     .build(),
+                 std::invalid_argument);
+    EXPECT_THROW(Api::Convolution2d::Builder()
+                     .network(network)
+                     .featureInput(input.getFeatureOutput().value())
+                     .numOutputChannels(4)
+                     .filterHeight(3)
+                     .filterWidth(3)
+                     .noActivation()
+                     .epilogue(Api::Convolution2d::epilogueInput().relu())
+                     .batchNormalization()
+                     .build(),
+                 std::invalid_argument);
 }
 
 TEST(Convolution2dApi, ExplicitTf32ComputeIsUserSelectableAndRequiresFp32Storage) {
@@ -1610,8 +1710,25 @@ TEST(Convolution2dApi, DepthwiseConvolutionsTakeTheDirectKernel) {
     EXPECT_FALSE(direct(DataType::BF16, 8, 8, 4, 3, same));    // 2 in, 2 out a group
     EXPECT_FALSE(direct(DataType::BF16, 8, 16, 8, 3, same));   // a depth multiplier: 1 in, 2 out
     EXPECT_FALSE(direct(DataType::BF16, 8, 8, 1, 3, same));    // channel mixing
-    // Batch normalization before it: the layer stamped is an inner convolution of the same configuration.
-    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 8, 3, [](auto& b) { b.samePadding().batchNormalization(); }));
+    // Batch normalization after it: the layer stamped is an inner convolution of the same geometry, with no bias and no
+    // activation (the normalization follows it, with the activation in its kernels).
+    {
+        Api::Network network("conv2d_direct_rule_batch_norm");
+        Api::NetworkInput input =
+            Api::NetworkInput::Builder().network(network).name("input").dimensions({16, 17, 8}).dataType(DataType::BF16).build();
+        Api::Convolution2d conv = Api::Convolution2d::Builder()
+                                      .network(network)
+                                      .featureInput(input.getFeatureOutput().value())
+                                      .numOutputChannels(8)
+                                      .filterHeight(3)
+                                      .filterWidth(3)
+                                      .groups(8)
+                                      .samePadding()
+                                      .noActivation()
+                                      .batchNormalization()
+                                      .build();
+        EXPECT_TRUE(conv.usesDirectKernel());
+    }
 
     // Not depthwise and covered: the faster of the two when the layer is placed. Groups of up to 16 input channels (a
     // dense convolution of that few among them) and of up to 16 output channels, at any stride: past that the input's
@@ -1916,4 +2033,624 @@ TEST(Convolution2dApi, GroupsOfTwoTrainOnCudnnsForwardAndTheDirectBackward) {
 // 8 a group: the backward takes ReLU's derivative at the layer's output, which here cuDNN wrote.
 TEST(Convolution2dApi, GroupsOfEightTrainOnCudnnsForwardAndTheDirectBackwardAtItsResult) {
     trainsOnTheDirectKernel(9, 10, 3, 1, 1, 16, 16, 2, /*contested=*/false, /*mixed=*/true);
+}
+
+// fp8BlockScaling is the layer's, in its record and through a save and load; unset it is null.
+TEST(Convolution2dApi, Fp8BlockScalingIsTheLayersAndSerializes) {
+    const auto layer = [](Api::Network& network, std::optional<Impl::Expression::Fp8MatmulRecipe> recipe, bool batchNormalization) {
+        Api::NetworkInput input =
+            Api::NetworkInput::Builder().network(network).name("input").dimensions({7, 7, 32}).dataType(DataType::BF16).build();
+        Api::Convolution2d::Builder builder;
+        builder.network(network).featureInput(input.getFeatureOutput().value()).numOutputChannels(64).filterHeight(3).filterWidth(3).samePadding();
+        if (recipe.has_value()) builder.fp8BlockScaling(recipe.value());
+        if (batchNormalization) builder.batchNormalization();
+        Api::Convolution2d conv = builder.build();
+        Api::NetworkOutput::Builder().network(network).name("output").inputTensor(conv.getFeatureOutput().value()).dataType(DataType::BF16).build();
+        return conv;
+    };
+    Api::Network plain("conv2dFp8Unset");
+    EXPECT_FALSE(layer(plain, std::nullopt, false).getFp8BlockScaling().has_value());
+    EXPECT_TRUE(findOnlyLayerOfType<Api::Convolution2d>(plain)->architectureJson().at("fp8_block_scaling").is_null());
+
+    const Impl::Expression::Fp8MatmulRecipe recipe{.forward = true, .lhs_gradient = false, .rhs_gradient = true};
+    for (const bool batchNormalization : {false, true}) {
+        SCOPED_TRACE(batchNormalization);
+        Api::Network network(batchNormalization ? "conv2dFp8Normalized" : "conv2dFp8");
+        (void)layer(network, recipe, batchNormalization);
+        // Of a compound layer the convolution in the network has it.
+        const auto inNetwork = findOnlyLayerOfType<Api::Convolution2d>(network);
+        ASSERT_NE(inNetwork, nullptr);
+        ASSERT_TRUE(inNetwork->getFp8BlockScaling().has_value());
+        const json record = inNetwork->architectureJson().at("fp8_block_scaling");
+        EXPECT_EQ(record, (json{{"forward", true}, {"input_gradient", false}, {"weights_gradient", true}}));
+        const string networkName = network.getNetworkName();
+        const filesystem::path archiveDir = makeUniqueTestArchiveDir(networkName);
+        try {
+            network.save(archiveDir.string(), true);
+            Api::Network loaded(networkName);
+            loaded.load(archiveDir.string());
+            const auto loadedConv = findOnlyLayerOfType<Api::Convolution2d>(loaded);
+            ASSERT_NE(loadedConv, nullptr);
+            EXPECT_EQ(loadedConv->architectureJson().at("fp8_block_scaling"), record);
+        } catch (...) {
+            filesystem::remove_all(archiveDir);
+            throw;
+        }
+        filesystem::remove_all(archiveDir);
+    }
+}
+
+// A layer with a bias and ReLU whose passes run on FP8, all three at stride 1 and the forward and the weight gradient at
+// a stride of 2 (a zero all around, as ResNet's; its input gradient is cuDNN's): its output, its error output and its
+// updated weights are the definition's. The operands hold eighths, which FP8's blocks hold exactly.
+void trainsOnFp8(uint32_t stride, uint32_t C = 64, uint32_t K = 32) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0 || !Impl::deviceRunsFp8BlockScales(0))
+        GTEST_SKIP() << "FP8 block scales need compute capability 10.";
+    const Impl::ScopedFp8ConvolutionEnginesForTests engines(Impl::Fp8ConvolutionEngines::FP8);
+    constexpr uint32_t batchSize = 3, H = 6, W = 5, R = 3;
+    constexpr float learningRate = 0.1f;
+    const DataType dataType = DataType::FP32;
+    const auto eighths = [](uint64_t count, uint64_t seed) {
+        vector<float> values(count);
+        std::mt19937 gen(static_cast<uint32_t>(seed));
+        std::uniform_int_distribution<int> eighth(-7, 7);
+        for (float& value : values) value = static_cast<float>(eighth(gen)) / 8.0f;
+        return values;
+    };
+    const vector<float> weights = eighths(K * R * R * C, 1), biases = irregularValues(K, 2.0);
+
+    Api::Network network(std::string(stride == 1 ? "conv2dFp8Trains" : "conv2dFp8TrainsStrided") + std::to_string(C) + "to" + std::to_string(K));
+    Api::NetworkInput input = Api::NetworkInput::Builder().network(network).name("input").dimensions({H, W, C}).dataType(dataType).build();
+    Api::GradientRivet inputRivet = Api::GradientRivet::Builder().network(network).tensor(input.getFeatureOutput().value()).build();
+    const auto sgd = [&]() { return Api::Sgd::Builder().initialLearningRate(learningRate).decay(0.0f).momentum(0.0f).build(); };
+    shared_ptr<Api::Sgd> weightsSgd = sgd(), biasesSgd = sgd();
+    Api::Convolution2d::Builder builder;
+    builder.network(network)
+        .featureInput(inputRivet.getFeatureOutput().value())
+        .numOutputChannels(K)
+        .filterHeight(R)
+        .filterWidth(R)
+        .verticalStride(stride)
+        .horizontalStride(stride)
+        .hasBias(true)
+        .weightsOptimizer(weightsSgd)
+        .biasesOptimizer(biasesSgd)
+        .activation(Api::Relu::Builder().build())
+        .fp8BlockScaling({});
+    if (stride == 1)
+        builder.samePadding();
+    else
+        builder.padding(R / 2, R / 2, R / 2, R / 2);
+    Api::Convolution2d conv = builder.build();
+    const uint32_t OH = (H + 2 * (R / 2) - R) / stride + 1, OW = (W + 2 * (R / 2) - R) / stride + 1;
+    Api::GradientRivet outputRivet = Api::GradientRivet::Builder().network(network).tensor(conv.getFeatureOutput().value()).build();
+    Api::NetworkOutput output =
+        Api::NetworkOutput::Builder().network(network).name("output").inputTensor(outputRivet.getFeatureOutput().value()).dataType(dataType).build();
+    PlacedConvolution2dFixture fixture = placeSingleConvolution2dNetwork(network, input, output, conv, batchSize, false);
+    const Impl::CustomLayer::StampedPlansForDiagnostics stamped = fixture.physicalConvolution->stampedPlansForDiagnostics();
+    ASSERT_NE(stamped.forward, nullptr);
+    ASSERT_NE(stamped.backward, nullptr);
+    const auto countOf = [](const std::vector<std::string>& kinds, const char* kind) { return std::count(kinds.begin(), kinds.end(), kind); };
+    EXPECT_EQ(countOf(stamped.forward->stageKindNames(), "Fp8Convolution"), 1);
+    // Its two gradients: in one stage where they are stamped one after the other. At a stride the weight gradient alone.
+    EXPECT_GE(countOf(stamped.backward->stageKindNames(), "Fp8Convolution"), 1);
+    EXPECT_EQ(countOf(stamped.backward->stageKindNames(), "ConvolutionBackward"), stride == 1 ? 0 : 1);
+
+    Stream stream = fixture.physicalConvolution->getStreams()[0];
+    ASSERT_TRUE(fixture.physicalConvolution->getGradientUpdateStream().has_value());
+    Stream gradientStream = fixture.physicalConvolution->getGradientUpdateStream().value();
+    setParameterTensor(fixture.physicalConvolution->getParameter("weights"), weights, stream);
+    setParameterTensor(fixture.physicalConvolution->getParameter("biases"), biases, stream);
+    stream.synchronize();
+
+    const vector<float> x = eighths(batchSize * H * W * C, 3), dy = eighths(batchSize * OH * OW * K, 4);
+    const Grouped2dReference expected = grouped2dReference(x, weights, biases, dy, batchSize, H, W, C, K, 1, R, R, stride, R / 2);
+    Impl::Tensor featureInHost(cpuPlacement, Impl::TensorDescriptor(dataType, {batchSize, H, W, C}));
+    writeCpuTensor(featureInHost, x);
+    const vector<float> actualForward = runForward(*fixture.physicalInput, *fixture.physicalOutput, featureInHost, batchSize);
+    expectAllClose(actualForward, expected.y, 5e-3f, 1e-3f, "feature out");
+
+    Impl::Tensor errorInput = fixture.physicalConvolution->getErrorInputs()[0].value();
+    Impl::Tensor errorInputHost = errorInput.clone(cpuPlacement);
+    writeCpuTensor(errorInputHost, dy);
+    errorInput.copyFromAsync(errorInputHost, stream);
+    fixture.physicalConvolution->backward(errorInput, batchSize);
+    Impl::Tensor errorOutputHost = copyTensorToCpu(fixture.physicalConvolution->getErrorOutputs()[0].value(), stream);
+    Impl::Tensor weightsAfterHost = copyTensorToCpu(fixture.physicalConvolution->getParameter("weights")->getStorage().value(), gradientStream);
+    Impl::Tensor biasesAfterHost = copyTensorToCpu(fixture.physicalConvolution->getParameter("biases")->getStorage().value(), gradientStream);
+    stream.synchronize();
+    gradientStream.synchronize();
+    expectAllClose(readCpuTensor(errorOutputHost), expected.dx, 5e-3f, 1e-3f, "error out");
+    expectAllClose(readCpuTensor(weightsAfterHost), sgdUpdatedReference(weights, expected.dw, batchSize, learningRate), 1e-3f, 1e-3f, "weights after");
+    expectAllClose(readCpuTensor(biasesAfterHost), sgdUpdatedReference(biases, expected.db, batchSize, learningRate), 1e-3f, 1e-3f, "biases after");
+}
+
+TEST(Convolution2dApi, TrainsOnFp8) { trainsOnFp8(1); }
+TEST(Convolution2dApi, TrainsOnFp8AtAStride) { trainsOnFp8(2); }
+// Channels in sixteens: 48 in, 80 out.
+TEST(Convolution2dApi, TrainsOnFp8WithChannelsInSixteens) { trainsOnFp8(1, 48, 80); }
+TEST(Convolution2dApi, TrainsOnFp8AtAStrideWithChannelsInSixteens) { trainsOnFp8(2, 80, 48); }
+
+// An inference-only layer on FP8 quantizes its filter once, and again when the weights change; what it computes is the
+// definition's before and after.
+TEST(Convolution2dApi, AnInferenceOnlyLayerQuantizesItsFilterOnce) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0 || !Impl::deviceRunsFp8BlockScales(0))
+        GTEST_SKIP() << "FP8 block scales need compute capability 10.";
+    const Impl::ScopedFp8ConvolutionEnginesForTests engines(Impl::Fp8ConvolutionEngines::FP8);
+    constexpr uint32_t batchSize = 2, H = 5, W = 6, R = 3, C = 32, K = 64;
+    const DataType dataType = DataType::FP32;
+    const auto eighths = [](uint64_t count, uint32_t seed) {
+        vector<float> values(count);
+        std::mt19937 gen(seed);
+        std::uniform_int_distribution<int> eighth(-7, 7);
+        for (float& value : values) value = static_cast<float>(eighth(gen)) / 8.0f;
+        return values;
+    };
+    Api::Network network("conv2dFp8Infers");
+    Api::NetworkInput input = Api::NetworkInput::Builder().network(network).name("input").dimensions({H, W, C}).dataType(dataType).build();
+    Api::Convolution2d conv = Api::Convolution2d::Builder()
+                                  .network(network)
+                                  .featureInput(input.getFeatureOutput().value())
+                                  .numOutputChannels(K)
+                                  .filterHeight(R)
+                                  .filterWidth(R)
+                                  .samePadding()
+                                  .hasBias(true)
+                                  .activation(Api::Relu::Builder().build())
+                                  .fp8BlockScaling({})
+                                  .build();
+    Api::NetworkOutput output =
+        Api::NetworkOutput::Builder().network(network).name("output").inputTensor(conv.getFeatureOutput().value()).dataType(dataType).build();
+    PlacedConvolution2dFixture fixture = placeSingleConvolution2dNetwork(network, input, output, conv, batchSize, true);
+    const vector<const Impl::StampedFp8Convolution*> stages =
+        fixture.physicalConvolution->stampedPlansForDiagnostics(/*evaluation=*/true).forward->fp8Convolutions();
+    ASSERT_EQ(stages.size(), 1u);
+    EXPECT_TRUE(stages.front()->keepsFilter());
+
+    Stream stream = fixture.physicalConvolution->getStreams()[0];
+    const vector<float> biases = irregularValues(K, 2.0), dy(batchSize * H * W * K, 0.0f);
+    setParameterTensor(fixture.physicalConvolution->getParameter("biases"), biases, stream);
+    const uint64_t before = fixture.physicalConvolution->fp8WeightQuantizationsForDiagnostics();
+    Impl::Tensor featureInHost(cpuPlacement, Impl::TensorDescriptor(dataType, {batchSize, H, W, C}));
+    for (uint32_t round = 0; round < 2; ++round) {
+        const vector<float> weights = eighths(K * R * R * C, 10 + round);
+        setParameterTensor(fixture.physicalConvolution->getParameter("weights"), weights, stream);
+        stream.synchronize();
+        fixture.physicalConvolution->getParameter("weights")->noteValuesChanged();
+        for (uint32_t batch = 0; batch < 2; ++batch) {
+            const vector<float> x = eighths(batchSize * H * W * C, 20 + 2 * round + batch);
+            writeCpuTensor(featureInHost, x);
+            const vector<float> actual = runForward(*fixture.physicalInput, *fixture.physicalOutput, featureInHost, batchSize);
+            expectAllClose(actual, grouped2dReference(x, weights, biases, dy, batchSize, H, W, C, K, 1, R, R, 1, 1).y, 5e-3f, 1e-3f,
+                           "round " + to_string(round) + " batch " + to_string(batch));
+        }
+        EXPECT_EQ(fixture.physicalConvolution->fp8WeightQuantizationsForDiagnostics(), before + round + 1);
+    }
+}
+
+namespace {
+
+// input -> Convolution2d (no activation) -> BatchNormalization (with ReLU or none) -> "output", in the input's type
+// throughout (an output of another type would put a TypeConverter between the pair and the output).
+struct NormalizedConvolutionShape {
+    DataType dataType = DataType::FP32;
+    uint32_t H = 6, W = 5, C = 8, K = 16, R = 3, groups = 1, stride = 1;
+    bool bias = false;  // the convolution's own
+    bool relu = true;   // the normalization's activation
+    // ReLU as a layer of its own behind the normalization (which then has no activation): an expression layer reads
+    // what the folded convolution wrote, and the network's kernel fusion may join the two layers' kernels.
+    bool reluLayer = false;
+    bool fp8 = false;   // the convolution's forward on block-scaled FP8
+    // Values that FP8's blocks hold exactly, before the fold and after: eighths, and scales that are powers of two.
+    bool dyadic = false;
+    double epsilon = 1.0e-3;
+};
+
+struct NormalizedConvolutionNetwork {
+    shared_ptr<Api::Network> network;
+    uint64_t inputId = 0, convolutionId = 0, normalizationId = 0, outputId = 0;
+};
+
+NormalizedConvolutionNetwork buildNormalizedConvolution(const NormalizedConvolutionShape& shape, const string& name) {
+    NormalizedConvolutionNetwork built;
+    built.network = make_shared<Api::Network>(name);
+    Api::NetworkInput input =
+        Api::NetworkInput::Builder().network(*built.network).name("input").dimensions({shape.H, shape.W, shape.C}).dataType(shape.dataType).build();
+    Api::Convolution2d::Builder builder;
+    builder.network(*built.network)
+        .featureInput(input.getFeatureOutput().value())
+        .numOutputChannels(shape.K)
+        .filterHeight(shape.R)
+        .filterWidth(shape.R)
+        .groups(shape.groups)
+        .verticalStride(shape.stride)
+        .horizontalStride(shape.stride)
+        .padding(shape.R / 2, shape.R / 2, shape.R / 2, shape.R / 2)
+        .hasBias(shape.bias)
+        .noActivation();
+    if (shape.fp8) builder.fp8BlockScaling({});
+    Api::Convolution2d conv = builder.build();
+    Api::BatchNormalization::Builder normalizationBuilder;
+    normalizationBuilder.network(*built.network).featureInput(conv.getFeatureOutput().value()).epsilon(shape.epsilon);
+    if (shape.relu && !shape.reluLayer) normalizationBuilder.activation(Api::Relu::Builder().build());
+    Api::BatchNormalization normalization = normalizationBuilder.build();
+    Api::Tensor result = normalization.getFeatureOutput().value();
+    if (shape.reluLayer) result = Api::Relu::Builder().network(*built.network).featureInput(result).build()->getFeatureOutput().value();
+    Api::NetworkOutput output =
+        Api::NetworkOutput::Builder().network(*built.network).name("output").inputTensor(result).dataType(shape.dataType).build();
+    built.inputId = input.getId();
+    built.convolutionId = conv.getId();
+    built.normalizationId = normalization.getId();
+    built.outputId = output.getId();
+    return built;
+}
+
+struct PlacedNormalizedConvolution {
+    shared_ptr<Api::PlacedNetwork> placedNetwork;
+    shared_ptr<Impl::NetworkInput> input;
+    shared_ptr<Impl::NetworkOutput> output;
+    shared_ptr<Impl::CustomLayer> convolution;
+    shared_ptr<Impl::BatchNormalization> normalization;
+};
+
+// Placed for inference: folded, as a placement is, or with THOR_BATCHNORM_FOLD=0, the two layers as they are built.
+PlacedNormalizedConvolution placeNormalizedConvolution(const NormalizedConvolutionNetwork& built, uint32_t batchSize, bool fold) {
+    PlacedNormalizedConvolution placed;
+    if (!fold) setenv("THOR_BATCHNORM_FOLD", "0", 1);
+    try {
+        placed.placedNetwork = built.network->place(batchSize, /*inferenceOnly=*/true);
+    } catch (...) {
+        unsetenv("THOR_BATCHNORM_FOLD");
+        throw;
+    }
+    unsetenv("THOR_BATCHNORM_FOLD");
+    EXPECT_NE(placed.placedNetwork, nullptr);
+    Impl::StampedNetwork& stamped = placed.placedNetwork->getStampedNetwork(0);
+    placed.input = dynamic_pointer_cast<Impl::NetworkInput>(stamped.getPhysicalLayerFromApiLayer(built.inputId));
+    placed.output = dynamic_pointer_cast<Impl::NetworkOutput>(stamped.getPhysicalLayerFromApiLayer(built.outputId));
+    placed.convolution = dynamic_pointer_cast<Impl::CustomLayer>(stamped.getPhysicalLayerFromApiLayer(built.convolutionId));
+    placed.normalization = dynamic_pointer_cast<Impl::BatchNormalization>(stamped.getPhysicalLayerFromApiLayer(built.normalizationId));
+    EXPECT_NE(placed.input, nullptr);
+    EXPECT_NE(placed.output, nullptr);
+    EXPECT_NE(placed.convolution, nullptr);
+    EXPECT_NE(placed.normalization, nullptr);
+    return placed;
+}
+
+// `values` as a tensor of `dataType` holds them.
+vector<float> heldAs(DataType dataType, vector<float> values) {
+    for (float& value : values) {
+        if (dataType == DataType::BF16) value = __bfloat162float(__float2bfloat16(value));
+        if (dataType == DataType::FP16) value = __half2float(__float2half(value));
+    }
+    return values;
+}
+
+// The six parameters of the pair (the bias empty where the convolution has none).
+struct NormalizedConvolutionValues {
+    vector<float> weights, biases, scale, shift, mean, variance;
+};
+
+NormalizedConvolutionValues normalizedConvolutionValues(const NormalizedConvolutionShape& shape, uint32_t round) {
+    const uint64_t filter = static_cast<uint64_t>(shape.K) * shape.R * shape.R * (shape.C / shape.groups);
+    NormalizedConvolutionValues values;
+    values.scale.resize(shape.K);
+    values.variance.resize(shape.K);
+    if (shape.dyadic) {
+        std::mt19937 gen(100 + round);
+        std::uniform_int_distribution<int> eighth(-7, 7), power(0, 2);
+        const auto eighths = [&](uint64_t count) {
+            vector<float> made(count);
+            for (float& value : made) value = static_cast<float>(eighth(gen)) / 8.0f;
+            return made;
+        };
+        values.weights = eighths(filter);
+        if (shape.bias) values.biases = eighths(shape.K);
+        values.shift = eighths(shape.K);
+        values.mean = eighths(shape.K);
+        // sqrt(variance + epsilon) is 1/2, 1 or 2 exactly, and the scale 1/2, 1 or 2 of either sign: s is a power of two.
+        for (uint32_t k = 0; k < shape.K; ++k) {
+            const float root = std::ldexp(1.0f, power(gen) - 1);
+            values.variance[k] = root * root - static_cast<float>(shape.epsilon);
+            values.scale[k] = (k % 3 == 1 ? -1.0f : 1.0f) * std::ldexp(1.0f, power(gen) - 1);
+        }
+        return values;
+    }
+    values.weights = heldAs(shape.dataType, irregularValues(filter, 1.0 + round));
+    if (shape.bias) values.biases = heldAs(shape.dataType, irregularValues(shape.K, 2.0 + round));
+    values.shift = irregularValues(shape.K, 3.0 + round);
+    values.mean = irregularValues(shape.K, 4.0 + round);
+    const vector<float> wobble = irregularValues(shape.K, 5.0 + round), spread = irregularValues(shape.K, 6.0 + round);
+    for (uint32_t k = 0; k < shape.K; ++k) {
+        // Scales of both signs, 0.5 to 1.5 in size; variances 0.5 to 1.5.
+        values.scale[k] = (k % 5 == 2 ? -1.0f : 1.0f) * (1.0f + wobble[k]);
+        values.variance[k] = 1.0f + spread[k];
+    }
+    return values;
+}
+
+void setNormalizedConvolutionValues(const PlacedNormalizedConvolution& placed, const NormalizedConvolutionValues& values) {
+    Stream stream = placed.convolution->getStreams()[0];
+    const auto set = [&](const shared_ptr<Impl::PhysicalParameter>& parameter, const vector<float>& of) {
+        setParameterTensor(parameter, of, stream);
+        stream.synchronize();
+        parameter->noteValuesChanged();
+    };
+    set(placed.convolution->getParameter("weights"), values.weights);
+    if (!values.biases.empty()) set(placed.convolution->getParameter("biases"), values.biases);
+    set(placed.normalization->getParameter("weights"), values.scale);
+    set(placed.normalization->getParameter("biases"), values.shift);
+    set(placed.normalization->getParameter("running_mean"), values.mean);
+    set(placed.normalization->getParameter("running_variance"), values.variance);
+}
+
+// The definition, in double: the convolution's sums and its bias, each channel normalized by its running statistics,
+// then ReLU where the normalization has it. Nothing of it is the fold's arithmetic.
+vector<float> normalizedConvolutionReference(const NormalizedConvolutionShape& shape,
+                                             const NormalizedConvolutionValues& values,
+                                             const vector<float>& x,
+                                             uint64_t N) {
+    const uint64_t H = shape.H, W = shape.W, C = shape.C, K = shape.K, R = shape.R, stride = shape.stride, pad = shape.R / 2;
+    const uint64_t OH = (H + 2 * pad - R) / stride + 1, OW = (W + 2 * pad - R) / stride + 1;
+    const uint64_t groupInputs = C / shape.groups, groupOutputs = K / shape.groups;
+    vector<float> y(N * OH * OW * K);
+    for (uint64_t n = 0; n < N; ++n)
+        for (uint64_t oh = 0; oh < OH; ++oh)
+            for (uint64_t ow = 0; ow < OW; ++ow)
+                for (uint64_t k = 0; k < K; ++k) {
+                    const uint64_t firstInput = (k / groupOutputs) * groupInputs;
+                    double z = values.biases.empty() ? 0.0 : static_cast<double>(values.biases[k]);
+                    for (uint64_t r = 0; r < R; ++r)
+                        for (uint64_t s = 0; s < R; ++s) {
+                            const int64_t ih = static_cast<int64_t>(oh * stride + r) - static_cast<int64_t>(pad);
+                            const int64_t iw = static_cast<int64_t>(ow * stride + s) - static_cast<int64_t>(pad);
+                            if (ih < 0 || iw < 0 || ih >= static_cast<int64_t>(H) || iw >= static_cast<int64_t>(W)) continue;
+                            for (uint64_t i = 0; i < groupInputs; ++i)
+                                z += static_cast<double>(x[((n * H + ih) * W + iw) * C + firstInput + i]) *
+                                     values.weights[((k * R + r) * R + s) * groupInputs + i];
+                        }
+                    const double normalized =
+                        values.scale[k] * (z - values.mean[k]) / std::sqrt(static_cast<double>(values.variance[k]) + shape.epsilon) +
+                        values.shift[k];
+                    y[((n * OH + oh) * OW + ow) * K + k] =
+                        static_cast<float>(shape.relu || shape.reluLayer ? std::max(normalized, 0.0) : normalized);
+                }
+    return y;
+}
+
+// The pair placed for inference computes the definition, folded and not: before any parameter changes and after each
+// change of them. Folded, the normalization's layer hands its input on, the convolution reads the fold's tensors (written
+// once a change, not a batch), and the six parameters are what was written to them. Returns the folded placement.
+PlacedNormalizedConvolution foldedPairComputesTheDefinition(const NormalizedConvolutionShape& shape, const string& name, float atol, float rtol) {
+    constexpr uint32_t batchSize = 2;
+    const NormalizedConvolutionNetwork built = buildNormalizedConvolution(shape, name);
+    PlacedNormalizedConvolution folded = placeNormalizedConvolution(built, batchSize, true);
+    PlacedNormalizedConvolution apart = placeNormalizedConvolution(built, batchSize, false);
+    for (const PlacedNormalizedConvolution* placed : {&folded, &apart}) {
+        if (placed->input == nullptr || placed->output == nullptr || placed->convolution == nullptr || placed->normalization == nullptr) {
+            ADD_FAILURE() << "the network's layers were not all found in the placement";
+            return PlacedNormalizedConvolution{};
+        }
+    }
+
+    // Folded: the convolution reads derived tensors, and the normalization's output is its input's tensor.
+    EXPECT_NE(folded.convolution->getDerivedInputs(), nullptr);
+    EXPECT_TRUE(folded.normalization->isFolded());
+    EXPECT_FALSE(folded.normalization->getKernelPlan().has_value());
+    EXPECT_EQ(folded.normalization->getFeatureInputs()[0]->getTensorId(), folded.normalization->getFeatureOutputs()[0]->getTensorId());
+    EXPECT_EQ(folded.convolution->derivedInputRefreshesForDiagnostics(), 0u) << "nothing runs before the first batch";
+    // Apart: neither.
+    EXPECT_EQ(apart.convolution->getDerivedInputs(), nullptr);
+    EXPECT_FALSE(apart.normalization->isFolded());
+    EXPECT_TRUE(apart.normalization->getKernelPlan().has_value());
+    EXPECT_NE(apart.normalization->getFeatureInputs()[0]->getTensorId(), apart.normalization->getFeatureOutputs()[0]->getTensorId());
+
+    Impl::Tensor featureInHost(cpuPlacement, Impl::TensorDescriptor(shape.dataType, {batchSize, shape.H, shape.W, shape.C}));
+    vector<float> previous;
+    for (uint32_t round = 0; round < 2; ++round) {
+        const NormalizedConvolutionValues values = normalizedConvolutionValues(shape, round);
+        setNormalizedConvolutionValues(folded, values);
+        setNormalizedConvolutionValues(apart, values);
+        for (uint32_t batch = 0; batch < 2; ++batch) {
+            const string what = "round " + to_string(round) + " batch " + to_string(batch);
+            vector<float> x = irregularValues(static_cast<uint64_t>(batchSize) * shape.H * shape.W * shape.C, 7.0 + 2 * round + batch);
+            if (shape.dyadic)
+                for (float& value : x) value = std::round(value * 14.0f) / 8.0f;
+            x = heldAs(shape.dataType, x);
+            writeCpuTensor(featureInHost, x);
+            const vector<float> expected = normalizedConvolutionReference(shape, values, x, batchSize);
+            expectAllClose(runForward(*folded.input, *folded.output, featureInHost, batchSize), expected, atol, rtol, "folded, " + what);
+            expectAllClose(runForward(*apart.input, *apart.output, featureInHost, batchSize), expected, atol, rtol, "apart, " + what);
+            if (batch == 0 && round == 0) previous = expected;
+            if (batch == 0 && round == 1) {
+                // The second round's parameters give other values: the fold ran again, or the check above would not hold.
+                double moved = 0.0;
+                const vector<float> before = normalizedConvolutionReference(shape, normalizedConvolutionValues(shape, 0), x, batchSize);
+                for (size_t i = 0; i < expected.size(); ++i) moved = std::max(moved, static_cast<double>(std::fabs(expected[i] - before[i])));
+                EXPECT_GT(moved, 10.0 * atol);
+            }
+        }
+        EXPECT_EQ(folded.convolution->derivedInputRefreshesForDiagnostics(), round + 1) << "once a change of the parameters";
+        EXPECT_EQ(apart.convolution->derivedInputRefreshesForDiagnostics(), 0u);
+
+        // The parameters are what was written to them: the fold's tensors are its own.
+        Stream stream = folded.convolution->getStreams()[0];
+        EXPECT_EQ(readCpuTensor(copyTensorToCpu(folded.convolution->getParameter("weights")->getStorage().value(), stream)), values.weights);
+        EXPECT_EQ(readCpuTensor(copyTensorToCpu(folded.normalization->getParameter("weights")->getStorage().value(), stream)), values.scale);
+        EXPECT_EQ(readCpuTensor(copyTensorToCpu(folded.normalization->getParameter("running_variance")->getStorage().value(), stream)),
+                  values.variance);
+        EXPECT_EQ(folded.convolution->hasParameter("biases"), shape.bias) << "the folded bias is no parameter of the layer";
+    }
+    EXPECT_FALSE(previous.empty());
+    return folded;
+}
+
+}  // namespace
+
+// A dense convolution with a normalization and its ReLU behind it, FP32: whichever engine the layer is placed on.
+TEST(Convolution2dApi, AnInferencePlacementFoldsTheBatchNormalizationIntoTheConvolution) {
+    (void)foldedPairComputesTheDefinition({}, "conv2dFoldsBatchNorm", 5e-4f, 5e-4f);
+}
+
+// A convolution with a bias of its own, at a stride, and a normalization without an activation: b' = s (b - mean) + shift.
+TEST(Convolution2dApi, TheFoldTakesTheConvolutionsBiasAndNoActivation) {
+    NormalizedConvolutionShape shape;
+    shape.stride = 2;
+    shape.bias = true;
+    shape.relu = false;
+    shape.H = 7;
+    (void)foldedPairComputesTheDefinition(shape, "conv2dFoldsBatchNormWithABias", 5e-4f, 5e-4f);
+}
+
+// A depthwise convolution runs on Thor's direct kernels, which take the folded bias and the normalization's ReLU into
+// the convolution's launch: folded, the pair is one stage.
+TEST(Convolution2dApi, AFoldedDepthwiseConvolutionIsOneKernel) {
+    NormalizedConvolutionShape shape;
+    shape.H = 10;
+    shape.W = 9;
+    shape.C = 8;
+    shape.K = 8;
+    shape.groups = 8;
+    const PlacedNormalizedConvolution folded = foldedPairComputesTheDefinition(shape, "conv2dFoldsBatchNormDepthwise", 5e-4f, 5e-4f);
+    ASSERT_NE(folded.convolution, nullptr);
+    const Impl::CustomLayer::StampedPlansForDiagnostics stamped = folded.convolution->stampedPlansForDiagnostics(/*evaluation=*/true);
+    ASSERT_NE(stamped.forward, nullptr);
+    EXPECT_EQ(stamped.forward->stageKindNames(), (vector<string>{"DirectConvNd"}));
+}
+
+// A layer behind the folded normalization reads the tensor the convolution wrote (the normalization only hands it on):
+// ReLU as a layer of its own, behind a dense convolution and behind a depthwise one. With the network's kernel fusion
+// the two layers' kernels may run as one; the values are the definition's either way.
+TEST(Convolution2dApi, TheLayerBehindAFoldedNormalizationReadsWhatTheConvolutionWrote) {
+    NormalizedConvolutionShape shape;
+    shape.relu = false;
+    shape.reluLayer = true;
+    (void)foldedPairComputesTheDefinition(shape, "conv2dFoldsBatchNormThenRelu", 5e-4f, 5e-4f);
+    shape.H = 10;
+    shape.W = 9;
+    shape.C = 8;
+    shape.K = 8;
+    shape.groups = 8;
+    (void)foldedPairComputesTheDefinition(shape, "conv2dFoldsBatchNormDepthwiseThenRelu", 5e-4f, 5e-4f);
+}
+
+// BF16: the folded filter is rounded to BF16 once, from the FP32 fold.
+TEST(Convolution2dApi, TheFoldRoundsABf16FilterOnce) {
+    NormalizedConvolutionShape shape;
+    shape.dataType = DataType::BF16;
+    (void)foldedPairComputesTheDefinition(shape, "conv2dFoldsBatchNormBf16", 5e-2f, 2e-2f);
+}
+
+// On FP8 the convolution quantizes the folded filter, and keeps it: once a change of the six parameters, as an unfolded
+// layer keeps its own filter. The values are ones FP8's blocks hold exactly, before the fold and after.
+TEST(Convolution2dApi, AnFp8ConvolutionQuantizesTheFoldedFilterOnce) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0 || !Impl::deviceRunsFp8BlockScales(0))
+        GTEST_SKIP() << "FP8 block scales need compute capability 10.";
+    const Impl::ScopedFp8ConvolutionEnginesForTests engines(Impl::Fp8ConvolutionEngines::FP8);
+    NormalizedConvolutionShape shape;
+    shape.C = 32;
+    shape.K = 64;
+    shape.fp8 = true;
+    shape.dyadic = true;
+    shape.epsilon = 1.0 / 1024.0;
+    const PlacedNormalizedConvolution folded = foldedPairComputesTheDefinition(shape, "conv2dFoldsBatchNormFp8", 5e-3f, 1e-3f);
+    ASSERT_NE(folded.convolution, nullptr);
+    const vector<const Impl::StampedFp8Convolution*> stages =
+        folded.convolution->stampedPlansForDiagnostics(/*evaluation=*/true).forward->fp8Convolutions();
+    ASSERT_EQ(stages.size(), 1u);
+    EXPECT_TRUE(stages.front()->keepsFilter());
+    // Two rounds of parameters, four batches.
+    EXPECT_EQ(folded.convolution->fp8WeightQuantizationsForDiagnostics(), 2u);
+}
+
+// What a placement does not fold: a convolution with an activation of its own (it would run before the normalization), a
+// convolution whose output something else reads too, and anything but a normalization behind a convolution.
+TEST(Convolution2dApi, WhatDoesNotFoldIsPlacedAsBuilt) {
+    constexpr uint32_t batchSize = 2;
+    const auto placedPair = [&](Api::Network& network, const Api::Convolution2d& conv, const Api::BatchNormalization& normalization) {
+        shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
+        Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
+        const auto convolution = dynamic_pointer_cast<Impl::CustomLayer>(stamped.getPhysicalLayerFromApiLayer(conv.getId()));
+        const auto physicalNormalization = dynamic_pointer_cast<Impl::BatchNormalization>(stamped.getPhysicalLayerFromApiLayer(normalization.getId()));
+        EXPECT_NE(convolution, nullptr);
+        EXPECT_NE(physicalNormalization, nullptr);
+        return convolution != nullptr && physicalNormalization != nullptr &&
+               (convolution->getDerivedInputs() != nullptr || physicalNormalization->isFolded());
+    };
+    const auto convolution = [](Api::Network& network, const Api::Tensor& from, bool activation) {
+        Api::Convolution2d::Builder builder;
+        builder.network(network).featureInput(from).numOutputChannels(16).filterHeight(3).filterWidth(3).samePadding();
+        if (activation)
+            builder.activation(Api::Relu::Builder().build());
+        else
+            builder.noActivation();
+        return builder.build();
+    };
+    const auto findLayer = [](Api::Network& network, uint64_t id) {
+        for (uint32_t i = 0; i < network.getNumLayers(); ++i)
+            if (network.getLayer(i)->getId() == id) return network.getLayer(i);
+        return shared_ptr<Api::Layer>();
+    };
+
+    {
+        SCOPED_TRACE("the convolution has an activation of its own");
+        Api::Network network("conv2dDoesNotFoldItsOwnActivation");
+        Api::NetworkInput input = Api::NetworkInput::Builder().network(network).name("input").dimensions({6, 5, 8}).dataType(DataType::FP32).build();
+        Api::Convolution2d conv = convolution(network, input.getFeatureOutput().value(), true);
+        Api::BatchNormalization normalization =
+            Api::BatchNormalization::Builder().network(network).featureInput(conv.getFeatureOutput().value()).build();
+        Api::NetworkOutput::Builder().network(network).name("output").inputTensor(normalization.getFeatureOutput().value()).dataType(DataType::FP32).build();
+        EXPECT_FALSE(findLayer(network, conv.getId())->foldsNextLayerAtInference(*findLayer(network, normalization.getId())));
+        EXPECT_FALSE(placedPair(network, conv, normalization));
+    }
+    {
+        SCOPED_TRACE("a network output reads the convolution's output too");
+        Api::Network network("conv2dDoesNotFoldWithTwoReaders");
+        Api::NetworkInput input = Api::NetworkInput::Builder().network(network).name("input").dimensions({6, 5, 8}).dataType(DataType::FP32).build();
+        Api::Convolution2d conv = convolution(network, input.getFeatureOutput().value(), false);
+        Api::BatchNormalization normalization =
+            Api::BatchNormalization::Builder().network(network).featureInput(conv.getFeatureOutput().value()).build();
+        Api::NetworkOutput::Builder().network(network).name("output").inputTensor(normalization.getFeatureOutput().value()).dataType(DataType::FP32).build();
+        Api::NetworkOutput::Builder().network(network).name("sums").inputTensor(conv.getFeatureOutput().value()).dataType(DataType::FP32).build();
+        // The two layers would fold: it is the second reader that keeps them apart.
+        EXPECT_TRUE(findLayer(network, conv.getId())->foldsNextLayerAtInference(*findLayer(network, normalization.getId())));
+        EXPECT_FALSE(placedPair(network, conv, normalization));
+    }
+    {
+        SCOPED_TRACE("the normalization is in front of the convolution");
+        Api::Network network("conv2dDoesNotFoldANormalizationInFront");
+        Api::NetworkInput input = Api::NetworkInput::Builder().network(network).name("input").dimensions({6, 5, 8}).dataType(DataType::FP32).build();
+        Api::BatchNormalization normalization =
+            Api::BatchNormalization::Builder().network(network).featureInput(input.getFeatureOutput().value()).build();
+        Api::Convolution2d conv = convolution(network, normalization.getFeatureOutput().value(), false);
+        Api::NetworkOutput::Builder().network(network).name("output").inputTensor(conv.getFeatureOutput().value()).dataType(DataType::FP32).build();
+        EXPECT_FALSE(findLayer(network, normalization.getId())->foldsNextLayerAtInference(*findLayer(network, conv.getId())));
+        EXPECT_FALSE(findLayer(network, conv.getId())->foldsNextLayerAtInference(*findLayer(network, normalization.getId())));
+        EXPECT_FALSE(placedPair(network, conv, normalization));
+    }
+    {
+        SCOPED_TRACE("batchNormalization() builds a pair that folds");
+        Api::Network network("conv2dFoldsItsOwnBatchNormalization");
+        Api::NetworkInput input = Api::NetworkInput::Builder().network(network).name("input").dimensions({6, 5, 8}).dataType(DataType::FP32).build();
+        Api::Convolution2d conv = Api::Convolution2d::Builder()
+                                      .network(network)
+                                      .featureInput(input.getFeatureOutput().value())
+                                      .numOutputChannels(16)
+                                      .filterHeight(3)
+                                      .filterWidth(3)
+                                      .samePadding()
+                                      .activation(Api::Relu::Builder().build())
+                                      .batchNormalization()
+                                      .build();
+        Api::NetworkOutput::Builder().network(network).name("output").inputTensor(conv.getFeatureOutput().value()).dataType(DataType::FP32).build();
+        const auto inner = findOnlyLayerOfType<Api::Convolution2d>(network);
+        const auto normalization = findOnlyLayerOfType<Api::BatchNormalization>(network);
+        ASSERT_NE(inner, nullptr);
+        ASSERT_NE(normalization, nullptr);
+        EXPECT_TRUE(inner->foldsNextLayerAtInference(*normalization));
+        EXPECT_TRUE(placedPair(network, *inner, *normalization));
+    }
 }

@@ -77,7 +77,6 @@ BoxLossNetworkParts addBoxLosses(Network& network) {
                            .labels(iouLabels.getFeatureOutput().value())
                            .eps(1.0e-6f)
                            .reportsBatchLoss()
-                           .lossDataType(DataType::FP32)
                            .build();
     consumeLoss(network, "iou_loss", iouLoss.getLoss());
 
@@ -89,7 +88,6 @@ BoxLossNetworkParts addBoxLosses(Network& network) {
                             .labels(giouLabels.getFeatureOutput().value())
                             .eps(2.0e-6f)
                             .reportsPerExampleLoss()
-                            .lossDataType(DataType::FP32)
                             .build();
     consumeLoss(network, "giou_loss", giouLoss.getLoss());
 
@@ -101,7 +99,6 @@ BoxLossNetworkParts addBoxLosses(Network& network) {
                             .labels(diouLabels.getFeatureOutput().value())
                             .eps(3.0e-6f)
                             .reportsPerOutputLoss()
-                            .lossDataType(DataType::FP32)
                             .build();
     consumeLoss(network, "diou_loss", diouLoss.getLoss());
 
@@ -113,7 +110,6 @@ BoxLossNetworkParts addBoxLosses(Network& network) {
                             .labels(ciouLabels.getFeatureOutput().value())
                             .eps(4.0e-6f)
                             .reportsRawLoss()
-                            .lossDataType(DataType::FP32)
                             .build();
     consumeLoss(network, "ciou_loss", ciouLoss.getLoss());
 
@@ -130,7 +126,7 @@ void expectBoxLossJson(const json& lossJson,
     EXPECT_EQ(lossJson.at("factory").get<string>(), Layer::Factory::Loss.value());
     EXPECT_EQ(lossJson.at("layer_type").get<string>(), layerType);
     EXPECT_EQ(lossJson.at("loss_shape").get<Loss::LossShape>(), lossShape);
-    EXPECT_EQ(lossJson.at("loss_data_type").get<DataType>(), DataType::FP32);
+    EXPECT_FALSE(lossJson.contains("loss_data_type"));
     EXPECT_EQ(lossJson.at("box_format").get<string>(), "xyxy");
     EXPECT_FLOAT_EQ(lossJson.at("eps").get<float>(), eps);
     expectTensorJsonMatches(lossJson.at("predictions_tensor"), predictions);

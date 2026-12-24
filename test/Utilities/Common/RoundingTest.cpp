@@ -372,7 +372,15 @@ TEST(Rounding, ArchitecturesWithTheStochasticRoundingInstruction) {
     EXPECT_FALSE(architectureHasStochasticRounding(12, 1));
 }
 
-// The text NVRTC compiles is the header's current text (CMake rewrites it when the header changes).
+// A block's amax is the largest magnitude of its values; a NaN is not counted, and -0 counts as 0.
+TEST(Rounding, AnAmaxIsTheLargestMagnitudeANanNotCounted) {
+    float running = 0.0f;
+    for (const float value : {0.5f, -3.0f, 2.0f, std::numeric_limits<float>::quiet_NaN(), -0.0f}) running = amaxWith(running, value);
+    EXPECT_EQ(running, 3.0f);
+    EXPECT_EQ(amaxWith(0.0f, -0.0f), 0.0f);
+    EXPECT_EQ(amaxWith(1.0f, -std::numeric_limits<float>::infinity()), std::numeric_limits<float>::infinity());
+}
+
 // A block's scale is the least power of 2 its amax fits under, for both formats, at every binade and on both sides of
 // the format's own significand (1.75); its value and its reciprocal are exact.
 TEST(Rounding, ABlockScaleIsTheLeastPowerOfTwoItsAmaxFitsUnder) {
@@ -447,6 +455,7 @@ TEST(Rounding, BlockScalesLieInTheGemmsTiles) {
     }
 }
 
+// The text NVRTC compiles is the header's current text (CMake rewrites it when the header changes).
 TEST(Rounding, EmbeddedHeaderIsTheHeader) {
     std::string path = __FILE__;
     const std::string suffix = "test/Utilities/Common/RoundingTest.cpp";

@@ -166,7 +166,7 @@ def test_categorical_cross_entropy_reported_loss_shape_variants_construct(loss_c
         preds = _tensor_1d(5, thor.DataType.fp32)
         loss_shape = getattr(thor.losses.LossShape, shape)
 
-        loss = loss_cls(n, preds, labels, *args, thor.DataType.fp32, loss_shape)
+        loss = loss_cls(n, preds, labels, *args, loss_shape)
         assert isinstance(loss, thor.losses.CategoricalCrossEntropy)
 
 
@@ -181,7 +181,7 @@ def test_categorical_cross_entropy_rejects_invalid_reported_loss_shape():
         bogus = 123456
 
     with pytest.raises((ValueError, TypeError), match=r"(Invalid value|reported_loss_shape)"):
-        thor.losses.CategoricalCrossEntropy(n, preds, labels, thor.DataType.fp32, bogus)
+        thor.losses.CategoricalCrossEntropy(n, preds, labels, bogus)
 
 
 def test_sparse_categorical_cross_entropy_rejects_invalid_reported_loss_shape():
@@ -195,7 +195,7 @@ def test_sparse_categorical_cross_entropy_rejects_invalid_reported_loss_shape():
         bogus = 123456
 
     with pytest.raises((ValueError, TypeError), match=r"(Invalid value|reported_loss_shape)"):
-        thor.losses.SparseCategoricalCrossEntropy(n, preds, labels, 5, thor.DataType.fp32, bogus)
+        thor.losses.SparseCategoricalCrossEntropy(n, preds, labels, 5, bogus)
 
 
 def test_categorical_cross_entropy_rejects_wrong_types():
@@ -234,14 +234,14 @@ def test_categorical_cross_entropy_rejects_wrong_arity():
     labels = _tensor_1d(5)
 
     with pytest.raises(TypeError):
-        thor.losses.CategoricalCrossEntropy(n, preds, labels, thor.DataType.fp32, thor.losses.LossShape.batch, 123)
+        thor.losses.CategoricalCrossEntropy(n, preds, labels, thor.losses.LossShape.batch, 123)
 
     sparse_labels = _tensor_1d(1, thor.DataType.uint16)
     with pytest.raises(TypeError):
         thor.losses.SparseCategoricalCrossEntropy(n, preds, sparse_labels)  # missing num_classes
 
     with pytest.raises(TypeError):
-        thor.losses.SparseCategoricalCrossEntropy(n, preds, sparse_labels, 5, thor.DataType.fp32, thor.losses.LossShape.batch, 123)
+        thor.losses.SparseCategoricalCrossEntropy(n, preds, sparse_labels, 5, thor.losses.LossShape.batch, 123)
 
 
 def test_sparse_categorical_cross_entropy_raw_loss_is_prediction_prefix_shape():
@@ -254,7 +254,6 @@ def test_sparse_categorical_cross_entropy_raw_loss_is_prediction_prefix_shape():
         preds,
         labels,
         257,
-        thor.DataType.fp32,
         thor.losses.LossShape.raw,
     )
 

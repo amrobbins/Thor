@@ -375,7 +375,7 @@ TEST(RaggedPoissonGammaTweedie, ReportingContractsAndExactPartition) {
                 raw = loss.getRaggedLoss();
             }
             EXPECT_EQ(raw.getRowPartitionToken(), inputs.predictions.getRowPartitionToken());
-            EXPECT_EQ(raw.getValuesDataType(), DataType::FP16);
+            EXPECT_EQ(raw.getValuesDataType(), DataType::FP32);
             EXPECT_EQ(countLayerType(rawNetwork, "RaggedCustomLoss"), 1u);
 
             Network perExampleNetwork("poisson_gamma_per_example");

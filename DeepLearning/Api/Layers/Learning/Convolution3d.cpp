@@ -1,5 +1,7 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Api/Layers/Learning/Convolution3d.h"
+#include "DeepLearning/Api/Layers/Utility/BatchNormalization.h"
+#include "DeepLearning/Api/Layers/Utility/DropOut.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
 #include "Utilities/Expression/ConvNdLayerContest.h"
 #include "Utilities/Expression/DirectConv1dEpilogue.h"
@@ -514,7 +516,10 @@ void Convolution3d::buildSupportLayersAndAddToNetwork(Network* network) {
                                          static_cast<uint32_t>(spatial.post_padding_w));
             break;
     }
-    if (activation != nullptr) {
+    // With batch normalization: the convolution's sums, then the normalization with the activation in its kernels (a
+    // layer of its own after it when they cannot run it; the builder refused a bias and an epilogue). Without it the
+    // activation and epilogue are the convolution's own.
+    if (activation != nullptr && !useBatchNormalization) {
         convolution3dBuilder.activation(dynamic_pointer_cast<Activation>(activation->clone()));
     } else {
         convolution3dBuilder.noActivation();
@@ -535,6 +540,34 @@ void Convolution3d::buildSupportLayersAndAddToNetwork(Network* network) {
     standaloneLayerFeatureOutputs = convolution3d.getFeatureOutputs();
     currentFeatureInputs = standaloneLayerFeatureOutputs;
 
+    if (useBatchNormalization) {
+        BatchNormalization::Builder batchNormBuilder;
+        for (const Tensor& tensor : currentFeatureInputs)
+            batchNormBuilder.featureInput(tensor);
+        if (batchNormExponentialRunningAverageFactor.has_value())
+            batchNormBuilder.exponentialRunningAverageFactor(batchNormExponentialRunningAverageFactor.value());
+        if (batchNormEpsilon.has_value())
+            batchNormBuilder.epsilon(batchNormEpsilon.value());
+        // The activation in the normalization's kernels where they run it; else a layer of its own after it.
+        const bool fused = activation != nullptr && BatchNormalization::takesActivation(activation);
+        if (fused)
+            batchNormBuilder.activation(dynamic_pointer_cast<Activation>(activation->clone()));
+        BatchNormalization batchNormalization = batchNormBuilder.network(*network).build();
+        currentFeatureInputs = batchNormalization.getFeatureOutputs();
+        if (activation != nullptr && !fused) {
+            for (Tensor& tensor : currentFeatureInputs)
+                tensor = activation->addToNetwork(tensor, network);
+        }
+    }
+
+    if (dropProportion > 0.0f) {
+        for (Tensor& tensor : currentFeatureInputs) {
+            DropOut dropOut = DropOut::Builder().network(*network).dropProportion(dropProportion).featureInput(tensor).build();
+            tensor = dropOut.getFeatureOutput().value();
+        }
+    }
+
+    // The compound layer's outputs are the last stage's: the user holds the compound layer, the network its single layers.
     outputTensorFromInputTensor.clear();
     inputTensorFromOutputTensor.clear();
     featureOutputs = currentFeatureInputs;

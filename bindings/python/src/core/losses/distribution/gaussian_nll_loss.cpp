@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 #include <optional>
 #include <vector>
@@ -42,13 +43,12 @@ void setReportedLossShape(GaussianNLLLoss::Builder &builder, LossShape reported_
     }
 }
 
-bool isFloatingDType(DataType dtype) { return dtype == DataType::FP16 || dtype == DataType::FP32; }
+bool isFloatingDType(DataType dtype) { return ThorImplementation::LossDType::isFloatingDType(dtype); }
 
 void validateGaussianNLLLossArguments(const string &loss_name,
                                       Tensor predictions,
                                       Tensor labels,
                                       Tensor variance,
-                                      optional<DataType> loss_data_type,
                                       LossShape reported_loss_shape,
                                       float eps) {
     if (predictions.getDimensions().empty()) {
@@ -66,14 +66,11 @@ void validateGaussianNLLLossArguments(const string &loss_name,
         throw nb::value_error(error_message.c_str());
     }
     if (!isFloatingDType(predictions.getDataType()))
-        throw nb::value_error("GaussianNLLLoss instance: predictions must use fp16 or fp32 dtype");
+        throw nb::value_error("GaussianNLLLoss instance: predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype");
     if (!isFloatingDType(labels.getDataType()))
-        throw nb::value_error("GaussianNLLLoss instance: labels must use fp16 or fp32 dtype");
+        throw nb::value_error("GaussianNLLLoss instance: labels must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype");
     if (!isFloatingDType(variance.getDataType()))
-        throw nb::value_error("GaussianNLLLoss instance: variance must use fp16 or fp32 dtype");
-    DataType effectiveLossDataType = loss_data_type.value_or(predictions.getDataType());
-    if (!isFloatingDType(effectiveLossDataType))
-        throw nb::value_error("GaussianNLLLoss instance: loss_data_type must be fp16 or fp32");
+        throw nb::value_error("GaussianNLLLoss instance: variance must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype");
     if (eps <= 0.0f)
         throw nb::value_error("GaussianNLLLoss instance: eps must be greater than zero");
     validateReportedLossShape(reported_loss_shape, loss_name);
@@ -89,7 +86,7 @@ void maybeSetExampleWeights(GaussianNLLLoss::Builder &builder,
     if (example_weights.value() == predictions || example_weights.value() == labels || example_weights.value() == variance)
         throw nb::value_error("GaussianNLLLoss instance: example_weights must be distinct from predictions, labels, and variance.");
     if (!isFloatingDType(example_weights.value().getDataType()))
-        throw nb::value_error("GaussianNLLLoss instance: example_weights must use fp16 or fp32 dtype.");
+        throw nb::value_error("GaussianNLLLoss instance: example_weights must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     const vector<uint64_t>& dims = example_weights.value().getDimensions();
     if (dims != vector<uint64_t>{1} && dims != predictions.getDimensions()) {
         string error_message =
@@ -105,23 +102,19 @@ void validateRaggedGaussianNLLLossArguments(const string& lossName,
                                             const RaggedTensor& predictions,
                                             const RaggedTensor& labels,
                                             const RaggedTensor& variance,
-                                            optional<DataType> lossDataType,
                                             LossShape reportedLossShape,
                                             float eps) {
     if (!isFloatingDType(predictions.getValuesDataType()))
-        throw nb::value_error("GaussianNLLLoss instance: predictions must use fp16 or fp32 dtype");
+        throw nb::value_error("GaussianNLLLoss instance: predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype");
     if (!isFloatingDType(labels.getValuesDataType()))
-        throw nb::value_error("GaussianNLLLoss instance: labels must use fp16 or fp32 dtype");
+        throw nb::value_error("GaussianNLLLoss instance: labels must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype");
     if (!isFloatingDType(variance.getValuesDataType()))
-        throw nb::value_error("GaussianNLLLoss instance: variance must use fp16 or fp32 dtype");
+        throw nb::value_error("GaussianNLLLoss instance: variance must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype");
     if (!predictions.sharesPartitionWith(labels) || !predictions.sharesPartitionWith(variance))
         throw nb::value_error("GaussianNLLLoss instance: ragged predictions, labels, and variance must use the exact same row partition.");
     if (predictions.getValuesDimensions() != labels.getValuesDimensions() ||
         predictions.getValuesDimensions() != variance.getValuesDimensions())
         throw nb::value_error("GaussianNLLLoss instance: ragged predictions, labels, and variance must have identical value geometry.");
-    const DataType effectiveLossDataType = lossDataType.value_or(predictions.getValuesDataType());
-    if (!isFloatingDType(effectiveLossDataType))
-        throw nb::value_error("GaussianNLLLoss instance: loss_data_type must be fp16 or fp32");
     if (eps <= 0.0f) throw nb::value_error("GaussianNLLLoss instance: eps must be greater than zero");
     validateReportedLossShape(reportedLossShape, lossName);
     if (reportedLossShape == LossShape::PER_OUTPUT)
@@ -138,7 +131,7 @@ void maybeSetRaggedExampleWeights(GaussianNLLLoss::Builder& builder,
         exampleWeights.value() == variance.getValues())
         throw nb::value_error("GaussianNLLLoss instance: example_weights must be distinct from predictions, labels, and variance values.");
     if (!isFloatingDType(exampleWeights->getDataType()))
-        throw nb::value_error("GaussianNLLLoss instance: example_weights must use fp16 or fp32 dtype.");
+        throw nb::value_error("GaussianNLLLoss instance: example_weights must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (exampleWeights->getDimensions() != vector<uint64_t>{1})
         throw nb::value_error("GaussianNLLLoss instance: ragged example_weights dimensions must be [1] for one scalar weight per logical row.");
     builder.exampleWeights(exampleWeights.value());
@@ -158,7 +151,6 @@ void bind_gaussian_nll_loss(nb::module_ &losses) {
            nb::object varianceObject,
            bool full,
            float eps,
-           optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            optional<float> loss_weight,
            bool log_variance,
@@ -177,11 +169,10 @@ void bind_gaussian_nll_loss(nb::module_ &losses) {
                 Tensor predictions = nb::cast<Tensor>(predictionsObject);
                 Tensor labels = nb::cast<Tensor>(labelsObject);
                 Tensor variance = nb::cast<Tensor>(varianceObject);
-                validateGaussianNLLLossArguments(loss_name, predictions, labels, variance, loss_data_type, reported_loss_shape, eps);
+                validateGaussianNLLLossArguments(loss_name, predictions, labels, variance, reported_loss_shape, eps);
                 builder.predictions(predictions)
                     .labels(labels)
-                    .variance(variance)
-                    .lossDataType(loss_data_type.value_or(predictions.getDataType()));
+                    .variance(variance);
                 maybeSetExampleWeights(builder, predictions, labels, variance, example_weights);
             } else if (nb::isinstance<RaggedTensor>(predictionsObject) && nb::isinstance<RaggedTensor>(labelsObject) &&
                        nb::isinstance<RaggedTensor>(varianceObject)) {
@@ -189,11 +180,10 @@ void bind_gaussian_nll_loss(nb::module_ &losses) {
                 RaggedTensor labels = nb::cast<RaggedTensor>(labelsObject);
                 RaggedTensor variance = nb::cast<RaggedTensor>(varianceObject);
                 validateRaggedGaussianNLLLossArguments(
-                    loss_name, predictions, labels, variance, loss_data_type, reported_loss_shape, eps);
+                    loss_name, predictions, labels, variance, reported_loss_shape, eps);
                 builder.predictions(predictions)
                     .labels(labels)
-                    .variance(variance)
-                    .lossDataType(loss_data_type.value_or(predictions.getValuesDataType()));
+                    .variance(variance);
                 maybeSetRaggedExampleWeights(builder, predictions, labels, variance, example_weights);
             } else {
                 throw nb::type_error(
@@ -209,7 +199,6 @@ void bind_gaussian_nll_loss(nb::module_ &losses) {
         "variance"_a,
         "full"_a = false,
         "eps"_a = 1.0e-6f,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),

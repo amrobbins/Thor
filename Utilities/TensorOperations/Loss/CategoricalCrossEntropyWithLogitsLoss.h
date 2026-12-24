@@ -45,8 +45,7 @@ struct CategoricalCrossEntropyWithLogitsArgs {
     DataType labelsDataType = DataType::FP32;  // the logits' type or FP32
     void* gradient = nullptr;  // [rows, classes] of the logits' type; null: the loss alone
     void* probabilities = nullptr;  // [rows, classes] of the logits' type; null: not written
-    void* loss = nullptr;  // [rows]
-    DataType lossDataType = DataType::FP32;  // FP16, FP32
+    float* loss = nullptr;  // [rows], FP32
     uint64_t rows = 0;
     uint64_t classes = 0;
     float gradientScale = 1.0f;  // the layer: lossScalingFactor x lossWeight

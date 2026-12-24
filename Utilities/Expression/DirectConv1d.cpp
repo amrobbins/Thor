@@ -174,6 +174,7 @@ std::shared_ptr<const DirectConv1dModule> loadModule(const std::string& source,
                                                      int device_num,
                                                      uint32_t threads_per_block,
                                                      bool register_trim,
+                                                     uint32_t max_registers,
                                                      bool& compiled) {
     // The register trim is part of what a module is: a kernel compiled with it does not get the module of one compiled
     // without, and a process that changes the setting does not get the other's.
@@ -181,6 +182,7 @@ std::shared_ptr<const DirectConv1dModule> loadModule(const std::string& source,
     std::string key = std::to_string(device_num) + '/' + std::to_string(tensor_inputs) + '/' + std::to_string(threads_per_block) +
                       '/' + kernel_name + '/';
     if (trim != 0) key += "trim " + std::to_string(trim) + '/';
+    if (max_registers != 0) key += "most " + std::to_string(max_registers) + " registers/";
     key += source;
     compiled = false;
     {
@@ -198,7 +200,7 @@ std::shared_ptr<const DirectConv1dModule> loadModule(const std::string& source,
     // No fast math: the taps are summed in the order the source writes them.
     const EquationSignature sig = FusedEquation::buildSignature(tensor_inputs, device_num, /*use_fast_math=*/false);
     const std::vector<char> ltoir = EquationCompiler::compileToLtoIr(source, kernel_name, sig);
-    const std::vector<char> cubin = EquationCompiler::linkToCubin(ltoir, sig);
+    const std::vector<char> cubin = EquationCompiler::linkToCubin(ltoir, sig, max_registers);
     dumpKernel(kernel_name, key, source, cubin);
     int blocks_per_sm = 0;
     std::shared_ptr<DirectConv1dModule> loaded = loadedModule(cubin, kernel_name, device_num, threads_per_block, blocks_per_sm);
@@ -284,11 +286,12 @@ DirectConv1dKernel compileKernel(const std::string& source,
                                  uint32_t tensor_inputs,
                                  int device_num,
                                  uint32_t threads_per_block = RaggedDirectConv1dForward::kThreadsPerBlock,
-                                 bool register_trim = false) {
+                                 bool register_trim = false,
+                                 uint32_t max_registers = 0) {
     const auto start = std::chrono::steady_clock::now();
     DirectConv1dKernel kernel;
     kernel.threads_per_block = threads_per_block;
-    kernel.module = loadModule(source, kernel_name, tensor_inputs, device_num, threads_per_block, register_trim, kernel.compiled);
+    kernel.module = loadModule(source, kernel_name, tensor_inputs, device_num, threads_per_block, register_trim, max_registers, kernel.compiled);
     kernel.function = kernel.module->function;
     kernel.registers_per_thread = kernel.module->registers_per_thread;
     kernel.untrimmed_registers_per_thread = kernel.module->untrimmed_registers_per_thread;
@@ -563,8 +566,10 @@ DirectConv1dKernel compileDirectKernel(const std::string& source,
                                        uint32_t tensor_inputs,
                                        int device_num,
                                        uint32_t threads_per_block,
-                                       bool register_trim) {
-    return compileKernel(source, kernel_name, tensor_inputs, device_num, threads_per_block, register_trim);
+                                       bool register_trim,
+                                       uint32_t max_registers) {
+    if (register_trim && max_registers != 0) throw std::invalid_argument("Direct conv1d: a kernel is trimmed or held to a number of registers, not both.");
+    return compileKernel(source, kernel_name, tensor_inputs, device_num, threads_per_block, register_trim, max_registers);
 }
 
 void releaseDirectKernel(DirectConv1dKernel& kernel) { unloadKernel(kernel); }

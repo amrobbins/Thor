@@ -64,7 +64,7 @@ void bind_ctc_loss(nb::module_& losses) {
            std::optional<float> loss_weight,
            std::string out_of_bounds_gradients) {
             CtcLoss::Builder builder;
-            builder.network(network).logits(logits).labels(labels).inputLengths(input_lengths).lossDataType(ThorImplementation::DataType::FP32);
+            builder.network(network).logits(logits).labels(labels).inputLengths(input_lengths);
             builder.lossWeight(loss_weight.value_or(1.0f));
             setReportedLossShape(builder, reported_loss_shape);
 

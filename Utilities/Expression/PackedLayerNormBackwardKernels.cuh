@@ -1,7 +1,13 @@
-#pragma once
-
-// Device code and layout arithmetic of the packed LayerNorm backward (PackedLayerNormBackwardKernel.cu includes this;
-// nothing else in the library does). Kept apart so the kernels can also be compiled for a host emulation.
+// Thor's row norm backward kernels: LayerNorm, RMSNorm and AdaptiveLayerNorm (PackedLayerNormBackwardKernel.h plans and
+// launches them).
+//
+// CUDA text for NVRTC, not compiled with the library: CMake embeds this file (PackedLayerNormBackwardText.h), and a kernel of
+// it is taken by its name and template arguments (AnnotatedKernels.h). The lines that start with //@stitch say where the main
+// kernel loads dY and stores dX, and so where the kernels fused with it run (KernelStitcher.h, "Annotations"). They are
+// comments: alone, a kernel is this text without them. Until 2439 it was compiled with the library
+// (PackedLayerNormBackwardKernel.cu); through NVRTC and nvJitLink its 95 instances came out the same machine code.
+//
+// The includer brings thor/Rounding.h first, with the formats the kernel uses. NVRTC has no standard library.
 //
 // Per active row r of x, dY [rows, H] (FP32 statistics mean[r], inv_std[r]; FP32 gamma[H]):
 //   q_j = dY_j gamma_j, z_j = (x_j - mean) inv_std
@@ -29,113 +35,73 @@
 //
 // Wide rows (more columns than 1024 threads hold, strips > 1): gridDim.y = strips, each block a column strip of
 // W x C columns; the row sums come from the row-sums kernel first (kSumsGiven).
+//
+// RMSNorm: mean is null. Then mean = 0 (z = x inv_std) and dX_j = inv_std (q_j - z_j sum(q z) / H); dBeta's partials
+// are still formed and the finalize skips them where dBeta is null.
+//
+// Samples (AdaptiveLayerNorm, blockIdx.z in the main kernel, blockIdx.y in the row-sums and finalize kernels): rows is
+// the rows of a sample; sample s's x, dY, dX, statistics and row sums start at its first row, its gamma at s hidden;
+// block b's partial row is s gridDim.x + b, and the finalize writes dGamma / dBeta [s][hidden]. Slices are claimed at
+// one sample only (the counter is one a launch).
+//
+// One block a sample: its partial row is the sample's dGamma / dBeta row, so the launcher points the partial arrays at
+// the outputs and runs no finalize. A few blocks a sample: the flat finalize (packedLayerNormBackwardFinalizeFlat).
 
-#include <cstdint>
+using uint32_t = unsigned int;
+using uint16_t = unsigned short;
+using uint8_t = unsigned char;
+using uint64_t = unsigned long;
+using uintptr_t = unsigned long;
 
-#if defined(__CUDACC__)
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-
-#include "Utilities/Common/LowPrecisionFloat.h"
-#endif
-
-namespace ThorImplementation {
-namespace PackedLayerNormBackwardDetail {
-
-inline constexpr uint32_t kGroupBlockThreads = 256;  // a block's thread target
-inline constexpr uint32_t kRowSumsThreads = 256;
-inline constexpr uint32_t kFinalizeThreads = 512;       // 16 warps
+constexpr uint32_t kRowSumsThreads = 256;
+constexpr uint32_t kFinalizeThreads = 512;       // 16 warps
 // The claim state at the start of the workspace: [0] the slice counter, [1] and [2] a tag. The finalize kernel leaves
 // {0, tag} behind after every launch; a main kernel claims slices only when it finds the tag (so a workspace that was
 // never initialized runs its first launch interleaved, which hands out the same slices statically).
-inline constexpr uint32_t kClaimTagA = 0x7C1A9E35u;
-inline constexpr uint32_t kClaimTagB = 0xC4D2F00Du;
-inline constexpr uint32_t kFinalizeRowsAtOnce = 16;  // most rows of a lane's loads in flight together (two loads a row)
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Host-side layout (pure arithmetic, shared with the emulation).
-
-struct Layout {
-    uint32_t vecWidth = 1;       // VW: elements a vector
-    uint32_t vecs = 1;           // kVecs
-    uint32_t chunks = 1;         // kChunks
-    uint32_t threadsPerRow = 0;  // W
-    uint32_t groups = 1;         // rows a block holds at a time
-    uint32_t blockThreads = 0;   // groups x W
-    uint32_t strips = 1;
-    uint64_t stripColumns = 0;   // columns a strip covers (W x C), the whole row when strips == 1
-    uint32_t columnsPerThread() const { return vecWidth * vecs * chunks; }
-};
+constexpr uint32_t kClaimTagA = 0x7C1A9E35u;
+constexpr uint32_t kClaimTagB = 0xC4D2F00Du;
+constexpr uint32_t kFinalizeRowsAtOnce = 16;  // most rows of a lane's loads in flight together (two loads a row)
+// The flat finalize (few partial rows a sample, several samples): its block, and the partial rows a thread has in flight.
+constexpr uint32_t kFlatFinalizeThreads = 256;
+constexpr uint32_t kFlatFinalizeRowsAtOnce = 4;
 
 // The largest group (and block) of a configuration: its kernel's launch bound, set by the registers a thread needs.
 // One pass: 512 threads (up to 128 registers). Chunked: the dGamma / dBeta partials take two registers a column, so 16
-// columns a thread fit 64 registers (1024 threads), 32 columns need 128 (512).
-#if defined(__CUDACC__)
-#define THOR_PLNB_HOST_DEVICE __host__ __device__
-#else
-#define THOR_PLNB_HOST_DEVICE
-#endif
-// Host and device: the plan's layout and the kernels' launch bounds and shared arrays use it.
-THOR_PLNB_HOST_DEVICE constexpr uint32_t maxThreadsFor(uint32_t vecWidth, uint32_t vecs, uint32_t chunks) {
+// columns a thread fit 64 registers (1024 threads), 32 columns need 128 (512). (PackedLayerNormBackwardKernel.cpp plans the
+// layout by the same rule.)
+__device__ constexpr uint32_t maxThreadsFor(uint32_t vecWidth, uint32_t vecs, uint32_t chunks) {
     return chunks > 1 && vecWidth * vecs * chunks <= 16 ? 1024u : 512u;
 }
-
-// The main kernel's launch bound, which is also its register cap (64K registers an SM / the bound). Chunked rows:
-// their largest block. One pass: 512, except that the 16-bit one-vector kernel also exists with 768 (at most 85
-// registers: three 256-thread blocks an SM). Measured on a 5090: 768 is the one for rows of several groups a block
-// (bf16 512-1024 at 8192 rows +6-10% over 512); 512 for rows of one group (hidden 2048 / 4096 at 2048
-// rows: 1.49 / 1.66 TB/s against 1.41 / 1.59, the same grid).
-THOR_PLNB_HOST_DEVICE constexpr uint32_t defaultBoundFor(uint32_t vecWidth, uint32_t vecs, uint32_t chunks) {
-    return chunks > 1 ? maxThreadsFor(vecWidth, vecs, chunks) : 512u;
-}
-
-inline uint32_t pow2Ceil(uint32_t v) {
-    uint32_t p = 1;
-    while (p < v) p <<= 1;
-    return p;
-}
-
-// Layout for a configuration (vecWidth, vecs, chunks) at hidden H. strips > 1 when one row does not fit the
-// configuration's largest group; the caller decides whether that configuration may strip.
-inline Layout layoutFor(uint64_t hidden, uint32_t vecWidth, uint32_t vecs, uint32_t chunks) {
-    Layout l;
-    l.vecWidth = vecWidth;
-    l.vecs = vecs;
-    l.chunks = chunks;
-    const uint64_t vectorsPerRow = hidden / vecWidth;
-    const uint64_t perThread = static_cast<uint64_t>(vecs) * chunks;
-    const uint64_t need = (vectorsPerRow + perThread - 1) / perThread;
-    const uint32_t limit = maxThreadsFor(vecWidth, vecs, chunks);
-    if (need <= limit) {
-        l.threadsPerRow = need <= 32 ? pow2Ceil(static_cast<uint32_t>(need)) : static_cast<uint32_t>((need + 31) / 32 * 32);
-        l.groups = kGroupBlockThreads / l.threadsPerRow > 0 ? kGroupBlockThreads / l.threadsPerRow : 1;
-        l.blockThreads = l.groups * l.threadsPerRow;
-        l.stripColumns = hidden;
-    } else {
-        l.threadsPerRow = limit;
-        l.groups = 1;
-        l.blockThreads = limit;
-        l.stripColumns = static_cast<uint64_t>(limit) * l.columnsPerThread();
-        l.strips = static_cast<uint32_t>((hidden + l.stripColumns - 1) / l.stripColumns);
-    }
-    return l;
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Device code.
 
 template <typename T>
 __device__ __forceinline__ float toF(T v) {
     return static_cast<float>(v);
 }
-#if defined(__CUDACC__)
+// One value of T from a float, rounded to nearest even.
+template <typename T>
+__device__ __forceinline__ T fromF(float v);
+template <>
+__device__ __forceinline__ float fromF<float>(float v) {
+    return v;
+}
+#if defined(THOR_ROUNDING_WITH_FP16)
 template <>
 __device__ __forceinline__ float toF<__half>(__half v) {
     return __half2float(v);
 }
 template <>
+__device__ __forceinline__ __half fromF<__half>(float v) {
+    return thor::rounding::toFp16(v);
+}
+#endif
+#if defined(THOR_ROUNDING_WITH_BF16)
+template <>
 __device__ __forceinline__ float toF<__nv_bfloat16>(__nv_bfloat16 v) {
     return __bfloat162float(v);
+}
+template <>
+__device__ __forceinline__ __nv_bfloat16 fromF<__nv_bfloat16>(float v) {
+    return thor::rounding::toBf16(v);
 }
 #endif
 
@@ -265,7 +231,11 @@ __device__ __forceinline__ P opaquePointer(P p) {
 // kBound: the launch bound (see defaultBoundFor). kClaim: the kernel can claim slices (p.sliceCounter is the claim
 // state); without it the slices are fixed at compile time, so the loops carry no claim branches or hand-over barrier
 // (1650 / 1651 decided it per launch from memory, and every fixed schedule ran 0.5-2 us slower at 4-9 rounds a block).
-template <typename T, uint32_t VW, uint32_t kVecs, uint32_t kChunks, bool kSumsGiven, uint32_t kBound, bool kClaim>
+// kSampled: the norms' form (launchPackedNormBackward): samples on blockIdx.z, and RMSNorm where mean is null. Without
+// it (the LayerNorm active-prefix launch) the offsets are zero at compile time and gamma and the statistics are read
+// through the parameters as before, so that kernel's code does not change. kClaim with kSampled is launched at one
+// sample only: the claim state holds one counter.
+template <typename T, uint32_t VW, uint32_t kVecs, uint32_t kChunks, bool kSumsGiven, uint32_t kBound, bool kClaim, bool kSampled>
 __global__ void __launch_bounds__(kBound) packedLayerNormBackwardMain(const MainParams p) {
     static_assert(!(kClaim && kSumsGiven), "strips do not claim");
     constexpr uint32_t C = VW * kVecs * kChunks;
@@ -280,9 +250,16 @@ __global__ void __launch_bounds__(kBound) packedLayerNormBackwardMain(const Main
     __shared__ float combineGamma[kMaxThreads];
     __shared__ float combineBeta[kMaxThreads];
 
-    const T* __restrict__ x = static_cast<const T*>(p.x);
-    const T* __restrict__ dy = static_cast<const T*>(p.dy);
-    T* __restrict__ dx = static_cast<T*>(p.dx);
+    const uint64_t sample = kSampled ? blockIdx.z : 0;
+    const uint64_t sampleElements = sample * p.rows * p.hidden;
+    const T* __restrict__ x = static_cast<const T*>(p.x) + sampleElements;
+    const T* __restrict__ dy = static_cast<const T*>(p.dy) + sampleElements;
+    T* __restrict__ dx = static_cast<T*>(p.dx) + sampleElements;
+    const float* __restrict__ sampleGamma = p.gamma + sample * p.hidden;
+    const bool centered = !kSampled || p.mean != nullptr;
+    const float* __restrict__ sampleMean = centered ? p.mean + sample * p.rows : nullptr;
+    const float* __restrict__ sampleInvStd = p.invStd + sample * p.rows;
+    const float2* __restrict__ sampleRowSums = kSumsGiven ? p.rowSums + sample * p.rows : nullptr;
     const uint32_t W = p.threadsPerRow;
     const uint32_t tid = threadIdx.x;
     const uint32_t group = tid / W;
@@ -302,6 +279,7 @@ __global__ void __launch_bounds__(kBound) packedLayerNormBackwardMain(const Main
     auto columnOf = [&](uint32_t c, uint32_t k) { return columnBase + (c * kVecs + k) * columnStep; };
     auto liveAt = [&](uint32_t c, uint32_t k) { return columnOf(c, k) < stripEnd; };
     const float invH = 1.0f / static_cast<float>(H);
+    const float qScale = centered ? invH : 0.0f;  // sum(q) / H: LayerNorm only
 
     float accGamma[C];
     float accBeta[C];
@@ -382,17 +360,22 @@ __global__ void __launch_bounds__(kBound) packedLayerNormBackwardMain(const Main
 #pragma unroll
         for (uint32_t k = 0; k < kVecs; ++k) {
             if (!(valid && liveAt(c, k))) continue;
+            //@stitch early ;; sampleElements + rowStart + columnOf(c, k) ;; columnOf(c, k)
+            float gradient[VW];
             Pack<T, VW> out;
 #pragma unroll
             for (uint32_t e = 0; e < VW; ++e) {
                 const float d = toF(dys[k].e[e]);
                 const float z = (toF(xs[k].e[e]) - mu) * inv;
                 const float q = d * g[k][e];
-                out.e[e] = ThorLowPrecision::castToStorage<T>(inv * (q - meanQ - z * meanQZ));
+                gradient[e] = inv * (q - meanQ - z * meanQZ);
+                out.e[e] = fromF<T>(gradient[e]);
                 accGamma[(c * kVecs + k) * VW + e] += d * z;
                 accBeta[(c * kVecs + k) * VW + e] += d;
             }
+            //@stitch store ;; dx ;; sampleElements + rowStart + columnOf(c, k) ;; gradient[*]
             storePack<T, VW>(dx + rowStart + columnOf(c, k), out);
+            //@stitch end
         }
     };
 
@@ -402,12 +385,14 @@ __global__ void __launch_bounds__(kBound) packedLayerNormBackwardMain(const Main
         for (uint32_t k = 0; k < kVecs; ++k) {
             if (valid && liveAt(c, k)) {
                 xs[k] = loadPack<T, VW>(xFrom + rowStart + columnOf(c, k));
+                //@stitch load ;; dy ;; sampleElements + rowStart + columnOf(c, k) ;; columnOf(c, k) ;; dys[k]
                 dys[k] = loadPack<T, VW>(dyFrom + rowStart + columnOf(c, k));
+                //@stitch end
             } else {
 #pragma unroll
                 for (uint32_t e = 0; e < VW; ++e) {
-                    xs[k].e[e] = ThorLowPrecision::castToStorage<T>(0.0f);
-                    dys[k].e[e] = ThorLowPrecision::castToStorage<T>(0.0f);
+                    xs[k].e[e] = fromF<T>(0.0f);
+                    dys[k].e[e] = fromF<T>(0.0f);
                 }
             }
         }
@@ -416,7 +401,7 @@ __global__ void __launch_bounds__(kBound) packedLayerNormBackwardMain(const Main
     auto addSums = [&](uint32_t c, const Pack<T, VW> (&xs)[kVecs], const Pack<T, VW> (&dys)[kVecs], float mu, float inv,
                        float& sumQ, float& sumQZ) {
         float g[kVecs][VW];
-        chunkGamma(p.gamma, c, g);
+        chunkGamma(sampleGamma, c, g);
 #pragma unroll
         for (uint32_t k = 0; k < kVecs; ++k) {
 #pragma unroll
@@ -458,9 +443,9 @@ __global__ void __launch_bounds__(kBound) packedLayerNormBackwardMain(const Main
         while (slice < p.slices) {  // never claimed (claim is false here)
             const uint64_t r = rowOf(slice, inSlice);
             const bool valid = r < p.rows;
-            const float mu = valid ? p.mean[r] : 0.0f;
-            const float inv = valid ? p.invStd[r] : 0.0f;
-            const float2 s = valid ? p.rowSums[r] : make_float2(0.0f, 0.0f);
+            const float mu = valid && centered ? sampleMean[r] : 0.0f;
+            const float inv = valid ? sampleInvStd[r] : 0.0f;
+            const float2 s = valid ? sampleRowSums[r] : make_float2(0.0f, 0.0f);
             const uint64_t rowStart = valid ? r * H : 0;
             const T* xFrom = x;
             const T* dyFrom = dy;
@@ -468,7 +453,7 @@ __global__ void __launch_bounds__(kBound) packedLayerNormBackwardMain(const Main
             for (uint32_t c = 0; c < kChunks; ++c) {
                 Pack<T, VW> xs[kVecs], dys[kVecs];
                 loadChunk(c, xFrom, dyFrom, rowStart, valid, xs, dys);
-                finishChunk(c, xs, dys, p.gamma, rowStart, mu, inv, s.x * invH, s.y * invH, valid);
+                finishChunk(c, xs, dys, sampleGamma, rowStart, mu, inv, s.x * qScale, s.y * invH, valid);
                 chunkDone(c, accGamma[c * kVecs * VW], xFrom, dyFrom);
             }
             uint32_t nextSlice, nextIn;
@@ -489,8 +474,8 @@ __global__ void __launch_bounds__(kBound) packedLayerNormBackwardMain(const Main
             roundBegins();
             const uint64_t r = rowOf(slice, inSlice);
             const bool valid = r < p.rows;
-            const float mu = valid ? p.mean[r] : 0.0f;
-            const float inv = valid ? p.invStd[r] : 0.0f;
+            const float mu = valid && centered ? sampleMean[r] : 0.0f;
+            const float inv = valid ? sampleInvStd[r] : 0.0f;
             float sumQ = 0.0f, sumQZ = 0.0f;
             addSums(0, xs, dys, mu, inv, sumQ, sumQZ);
             Pack<T, VW> nextXs[kVecs], nextDys[kVecs];
@@ -512,7 +497,7 @@ __global__ void __launch_bounds__(kBound) packedLayerNormBackwardMain(const Main
                 makeOpaque(xs[k]);
                 makeOpaque(dys[k]);
             }
-            finishChunk(0, xs, dys, opaquePointer(p.gamma), valid ? r * H : 0, mu, inv, sumQ * invH, sumQZ * invH, valid);
+            finishChunk(0, xs, dys, opaquePointer(sampleGamma), valid ? r * H : 0, mu, inv, sumQ * qScale, sumQZ * invH, valid);
 #pragma unroll
             for (uint32_t k = 0; k < kVecs; ++k) {
                 xs[k] = nextXs[k];
@@ -528,8 +513,8 @@ __global__ void __launch_bounds__(kBound) packedLayerNormBackwardMain(const Main
             roundAfter(nextSlice, nextIn);
             const uint64_t r = rowOf(slice, inSlice);
             const bool valid = r < p.rows;
-            const float mu = valid ? p.mean[r] : 0.0f;
-            const float inv = valid ? p.invStd[r] : 0.0f;
+            const float mu = valid && centered ? sampleMean[r] : 0.0f;
+            const float inv = valid ? sampleInvStd[r] : 0.0f;
             const uint64_t rowStart = valid ? r * H : 0;
             float sumQ = 0.0f, sumQZ = 0.0f;
             const T* xFrom = x;
@@ -545,14 +530,14 @@ __global__ void __launch_bounds__(kBound) packedLayerNormBackwardMain(const Main
             rowReduce(sumQ, sumQZ, roundParity);
             handOverAfter();
             roundParity ^= 1u;
-            const float* gamma = opaquePointer(p.gamma);
+            const float* gamma = opaquePointer(sampleGamma);
             xFrom = opaquePointer(xFrom);
             dyFrom = opaquePointer(dyFrom);
 #pragma unroll
             for (uint32_t c = 0; c < kChunks; ++c) {
                 Pack<T, VW> xs[kVecs], dys[kVecs];
                 loadChunk(c, xFrom, dyFrom, rowStart, valid, xs, dys);
-                finishChunk(c, xs, dys, gamma, rowStart, mu, inv, sumQ * invH, sumQZ * invH, valid);
+                finishChunk(c, xs, dys, gamma, rowStart, mu, inv, sumQ * qScale, sumQZ * invH, valid);
                 chunkDone(c, accGamma[c * kVecs * VW], xFrom, dyFrom);
             }
             slice = nextSlice;
@@ -562,8 +547,9 @@ __global__ void __launch_bounds__(kBound) packedLayerNormBackwardMain(const Main
 
     // The block's partial row. Groups are combined in group order through shared memory first, one of the thread's
     // columns a round (once a block).
-    float* __restrict__ outGamma = p.partialGamma + static_cast<uint64_t>(blockIdx.x) * H;
-    float* __restrict__ outBeta = p.partialBeta + static_cast<uint64_t>(blockIdx.x) * H;
+    const uint64_t partialRow = sample * gridDim.x + blockIdx.x;
+    float* __restrict__ outGamma = p.partialGamma + partialRow * H;
+    float* __restrict__ outBeta = p.partialBeta + partialRow * H;
     if (p.groups > 1) {
 #pragma unroll
         for (uint32_t i = 0; i < C; ++i) {
@@ -598,11 +584,15 @@ __global__ void __launch_bounds__(kBound) packedLayerNormBackwardMain(const Main
 
 // Row sums (sum q, sum q z) for wide rows (strips > 1). A block of 256 threads a row, rows grid-strided.
 template <typename T, uint32_t VW>
-__global__ void __launch_bounds__(kRowSumsThreads)
-    packedLayerNormBackwardRowSums(const MainParams p) {
+__global__ void __launch_bounds__(kRowSumsThreads) packedLayerNormBackwardRowSums(const MainParams p) {
     __shared__ float2 crossWarp[2][kRowSumsThreads / 32];
-    const T* __restrict__ x = static_cast<const T*>(p.x);
-    const T* __restrict__ dy = static_cast<const T*>(p.dy);
+    const uint64_t sample = blockIdx.y;
+    const T* __restrict__ x = static_cast<const T*>(p.x) + sample * p.rows * p.hidden;
+    const T* __restrict__ dy = static_cast<const T*>(p.dy) + sample * p.rows * p.hidden;
+    const float* __restrict__ sampleGamma = p.gamma + sample * p.hidden;
+    const float* __restrict__ sampleMean = p.mean != nullptr ? p.mean + sample * p.rows : nullptr;
+    const float* __restrict__ sampleInvStd = p.invStd + sample * p.rows;
+    float2* __restrict__ sampleRowSums = p.rowSums + sample * p.rows;
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t warp = tid >> 5;
@@ -610,14 +600,14 @@ __global__ void __launch_bounds__(kRowSumsThreads)
     const uint64_t vectors = H / VW;
     uint32_t parity = 0;
     for (uint64_t r = blockIdx.x; r < p.rows; r += gridDim.x, parity ^= 1u) {
-        const float mu = p.mean[r];
-        const float inv = p.invStd[r];
+        const float mu = sampleMean != nullptr ? sampleMean[r] : 0.0f;
+        const float inv = sampleInvStd[r];
         float sumQ = 0.0f, sumQZ = 0.0f;
         for (uint64_t v = tid; v < vectors; v += kRowSumsThreads) {
             const Pack<T, VW> xs = loadPack<T, VW>(x + r * H + v * VW);
             const Pack<T, VW> dys = loadPack<T, VW>(dy + r * H + v * VW);
             float g[VW];
-            loadFloats<VW>(p.gamma + v * VW, g);
+            loadFloats<VW>(sampleGamma + v * VW, g);
 #pragma unroll
             for (uint32_t e = 0; e < VW; ++e) {
                 const float q = toF(dys.e[e]) * g[e];
@@ -633,7 +623,7 @@ __global__ void __launch_bounds__(kRowSumsThreads)
             const float2 v = lane < kRowSumsThreads / 32 ? crossWarp[parity][lane] : make_float2(0.0f, 0.0f);
             float a = v.x, b = v.y;
             groupButterfly(a, b, 32);
-            if (lane == 0) p.rowSums[r] = make_float2(a, b);
+            if (lane == 0) sampleRowSums[r] = make_float2(a, b);
         }
     }
 }
@@ -669,9 +659,7 @@ __device__ __forceinline__ void addPartialRows(uintptr_t& g, uintptr_t& e, uint6
 }
 
 template <uint32_t kCols>
-__global__ void __launch_bounds__(kFinalizeThreads)
-    packedLayerNormBackwardFinalize(const float* partialGamma, const float* partialBeta, float* dGamma, float* dBeta,
-                                    uint32_t partials, uint64_t hidden, uint32_t* claimState) {
+__global__ void __launch_bounds__(kFinalizeThreads) packedLayerNormBackwardFinalize(const float* partialGamma, const float* partialBeta, float* dGamma, float* dBeta, uint32_t partials, uint64_t hidden, uint32_t* claimState) {
     constexpr uint32_t kPerWarp = 32 / kCols;
     constexpr uint32_t kClasses = (kFinalizeThreads / 32) * kPerWarp;
     __shared__ float sumsGamma[kClasses][kCols];
@@ -680,6 +668,11 @@ __global__ void __launch_bounds__(kFinalizeThreads)
     const uint32_t col = lane % kCols;
     const uint32_t cls = (threadIdx.x >> 5) * kPerWarp + lane / kCols;
     const uint64_t column = static_cast<uint64_t>(blockIdx.x) * kCols + col;
+    const uint64_t sample = blockIdx.y;  // its partial rows [sample partials, + partials), its outputs [sample][hidden]
+    partialGamma += sample * partials * hidden;
+    partialBeta += sample * partials * hidden;
+    dGamma += sample * hidden;
+    if (dBeta != nullptr) dBeta += sample * hidden;
     float a = 0.0f, b = 0.0f;
     if (column < hidden && cls < partials) {
         // This lane's rows: cls, cls + kClasses, ... in that order, the most at once first.
@@ -714,16 +707,63 @@ __global__ void __launch_bounds__(kFinalizeThreads)
             sb += sumsBeta[c][col];
         }
         dGamma[column] = sa;
-        dBeta[column] = sb;
+        if (dBeta != nullptr) dBeta[column] = sb;
     }
     // The main kernel is done with the counter (stream order): ready for the next launch. Last, so the stores do not sit
     // in front of the partial rows' loads (1650 stored first and the kernel dropped from 104 registers to 40).
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
         claimState[0] = 0;
         claimState[1] = kClaimTagA;
         claimState[2] = kClaimTagB;
     }
 }
 
-}  // namespace PackedLayerNormBackwardDetail
-}  // namespace ThorImplementation
+// dGamma / dBeta where a sample has few partial rows and there are several samples (the sampled form: a sample's blocks
+// are the wave's divided by the samples). A thread takes kCols neighbouring columns of one sample and adds their
+// partial rows in row order, kFlatFinalizeRowsAtOnce rows' loads in flight; a block covers 256 kCols columns of
+// whatever samples they fall in, so the launch is samples x hidden / (256 kCols) blocks, every thread at work. The
+// class form above launches hidden / kCols blocks of 512 threads a sample, and a sample with p partial rows uses p
+// lanes a column of them: 1024 samples of 4096 columns at one partial row each were 131072 blocks, 242 us against the
+// 27 of a LayerNorm backward on the same rows (the 2413 sweep, Log 205).
+// kCols 4: float4 loads and stores (hidden a multiple of 4 and dGamma / dBeta 16-byte aligned); 1 otherwise.
+template <uint32_t kCols>
+__global__ void __launch_bounds__(kFlatFinalizeThreads) packedLayerNormBackwardFinalizeFlat(const float* partialGamma, const float* partialBeta, float* dGamma, float* dBeta, uint32_t partials, uint64_t hidden, uint32_t samples, uint32_t* claimState) {
+    const uint64_t perSample = (hidden + kCols - 1) / kCols;  // threads a sample
+    const uint64_t index = static_cast<uint64_t>(blockIdx.x) * kFlatFinalizeThreads + threadIdx.x;
+    if (index < perSample * samples) {
+        const uint64_t sample = index / perSample;
+        const uint64_t column = (index - sample * perSample) * kCols;
+        const float* g = partialGamma + sample * partials * hidden + column;  // the sample's partial row 0
+        const float* e = partialBeta + sample * partials * hidden + column;
+        float a[kCols], b[kCols];
+        loadFloats<kCols>(g, a);
+        loadFloats<kCols>(e, b);
+        for (uint32_t r = 1; r < partials; r += kFlatFinalizeRowsAtOnce) {
+            float ga[kFlatFinalizeRowsAtOnce][kCols], be[kFlatFinalizeRowsAtOnce][kCols];
+#pragma unroll
+            for (uint32_t i = 0; i < kFlatFinalizeRowsAtOnce; ++i) {
+                if (r + i < partials) {
+                    loadFloats<kCols>(g + static_cast<uint64_t>(r + i) * hidden, ga[i]);
+                    loadFloats<kCols>(e + static_cast<uint64_t>(r + i) * hidden, be[i]);
+                }
+            }
+#pragma unroll
+            for (uint32_t i = 0; i < kFlatFinalizeRowsAtOnce; ++i) {
+                if (r + i >= partials) break;
+#pragma unroll
+                for (uint32_t c = 0; c < kCols; ++c) {
+                    a[c] += ga[i][c];
+                    b[c] += be[i][c];
+                }
+            }
+        }
+        storeFloats<kCols>(dGamma + sample * hidden + column, a);
+        if (dBeta != nullptr) storeFloats<kCols>(dBeta + sample * hidden + column, b);
+    }
+    // As the class form: the claim state ready for the next launch.
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        claimState[0] = 0;
+        claimState[1] = kClaimTagA;
+        claimState[2] = kClaimTagB;
+    }
+}

@@ -81,7 +81,6 @@ def _run_gamma_nll_loss_network(
         predictions_input.get_feature_output(),
         labels_input.get_feature_output(),
         eps,
-        dtype,
         reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -116,7 +115,6 @@ def _run_tweedie_loss_network(
         labels_input.get_feature_output(),
         power,
         eps,
-        dtype,
         reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -152,7 +150,6 @@ def test_gamma_nll_loss_constructs_with_options_loss_dtype_and_shape():
         preds,
         labels,
         1.0e-5,
-        thor.DataType.fp32,
         thor.losses.LossShape.per_example,
     )
     assert isinstance(loss, thor.losses.distribution.GammaNLLLoss)
@@ -181,7 +178,6 @@ def test_tweedie_loss_constructs_with_options_loss_dtype_and_shape():
         labels,
         2.0,
         1.0e-5,
-        thor.DataType.fp32,
         thor.losses.LossShape.per_example,
     )
     assert isinstance(loss, thor.losses.distribution.TweedieLoss)
@@ -215,9 +211,9 @@ def test_gamma_tweedie_loss_reported_loss_shape_variants_construct(loss_class, s
     loss_shape = getattr(thor.losses.LossShape, shape)
 
     if loss_class is thor.losses.distribution.TweedieLoss:
-        loss = loss_class(n, preds, labels, 1.5, 1.0e-6, None, loss_shape)
+        loss = loss_class(n, preds, labels, 1.5, 1.0e-6, loss_shape)
     else:
-        loss = loss_class(n, preds, labels, 1.0e-6, None, loss_shape)
+        loss = loss_class(n, preds, labels, 1.0e-6, loss_shape)
     assert isinstance(loss, loss_class)
 
 
@@ -247,21 +243,8 @@ def test_gamma_tweedie_loss_rejects_integer_predictions(loss_class):
     preds = _tensor_1d(3, thor.DataType.uint16)
     labels = _tensor_1d(3)
 
-    with pytest.raises(ValueError, match=r"predictions must use fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         loss_class(n, preds, labels)
-
-
-@pytest.mark.parametrize("loss_class", [thor.losses.distribution.GammaNLLLoss, thor.losses.distribution.TweedieLoss])
-def test_gamma_tweedie_loss_rejects_invalid_loss_data_type(loss_class):
-    n = _net(f"test_net_{loss_class.__name__}_invalid_loss_dtype")
-    preds = _tensor_1d(1)
-    labels = _tensor_1d(1)
-
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        if loss_class is thor.losses.distribution.TweedieLoss:
-            loss_class(n, preds, labels, 1.5, 1.0e-6, thor.DataType.int32)
-        else:
-            loss_class(n, preds, labels, 1.0e-6, thor.DataType.int32)
 
 
 @pytest.mark.parametrize("loss_class", [thor.losses.distribution.GammaNLLLoss, thor.losses.distribution.TweedieLoss])
@@ -374,7 +357,6 @@ def test_tweedie_loss_example_weights_mask_forward_loss():
         labels_input.get_feature_output(),
         power=power,
         eps=eps,
-        loss_data_type=dtype,
         reported_loss_shape=thor.losses.LossShape.raw,
         example_weights=weights_input.get_feature_output(),
     )
@@ -402,7 +384,6 @@ def test_gamma_nll_loss_save_load_round_trip_serializes_support_layers(tmp_path)
         predictions_input.get_feature_output(),
         labels_input.get_feature_output(),
         1.0e-5,
-        dtype,
         thor.losses.LossShape.per_example,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -431,7 +412,6 @@ def test_tweedie_loss_save_load_round_trip_serializes_support_layers(tmp_path):
         labels_input.get_feature_output(),
         1.5,
         1.0e-5,
-        dtype,
         thor.losses.LossShape.per_example,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -461,7 +441,6 @@ def test_tweedie_loss_weighted_save_load_round_trip_serializes_support_layers(tm
         labels_input.get_feature_output(),
         power=1.5,
         eps=1.0e-5,
-        loss_data_type=dtype,
         reported_loss_shape=thor.losses.LossShape.per_example,
         example_weights=weights_input.get_feature_output(),
     )

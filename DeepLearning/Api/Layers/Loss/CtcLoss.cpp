@@ -1,5 +1,6 @@
 #include "DeepLearning/Api/Layers/Loss/CtcLoss.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
+#include "DeepLearning/Api/Layers/Utility/TypeConverter.h"
 
 using namespace std;
 using json = nlohmann::json;
@@ -7,12 +8,17 @@ using json = nlohmann::json;
 namespace Thor {
 
 void CtcLoss::buildSupportLayersAndAddToNetwork() {
+    // cuDNN's CTC reads FP32 log-probabilities: other floating predictions are widened first (exactly), and the gradient
+    // comes back through the same conversion.
+    Tensor cudnnPredictions = predictionsTensor;
+    if (cudnnPredictions.getDataType() != DataType::FP32)
+        cudnnPredictions =
+            TypeConverter::Builder().network(*network).featureInput(cudnnPredictions).newDataType(DataType::FP32).build().getFeatureOutput().value();
     CtcLoss::Builder rawBuilder;
     rawBuilder.network(*network)
-        .predictions(predictionsTensor)
+        .predictions(cudnnPredictions)
         .labels(labelsRaggedTensor)
         .inputLengths(inputLengthsTensor)
-        .lossDataType(lossDataType)
         .rawLossAddedToNetwork()
         .reportsRawLoss();
     rawBuilder.lossWeight(lossWeight.value_or(1.0f));
@@ -35,7 +41,6 @@ json CtcLoss::architectureJson() const {
     j["layer_type"] = "ctc_loss";
     j["layer_name"] = string("layer") + to_string(getId());
     j["loss_shape"] = LossShape::RAW;
-    j["loss_data_type"] = lossDataType;
     ThorImplementation::addLossWeightToJson(j, lossWeight);
     j["predictions_tensor"] = predictionsTensor.architectureJson();
     // The labels are ragged: their values, and their row partition once.
@@ -72,7 +77,6 @@ void CtcLoss::deserialize(const json& j, Network* network) {
     ctcLoss.inputLengthsTensor = SegmentedPrimitiveDetail::readGraphTensor(j.at("input_lengths_tensor"), network, "CtcLoss");
     THOR_THROW_IF_FALSE(ThorImplementation::isCudnnCtcLengthDataType(ctcLoss.inputLengthsTensor.getDataType()));
     THOR_THROW_IF_FALSE(ctcLoss.inputLengthsTensor.getDimensions() == vector<uint64_t>{1});
-    ctcLoss.lossDataType = j.at("loss_data_type").get<DataType>();
     ctcLoss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     ctcLoss.lossShape = LossShape::RAW;
     ctcLoss.lossTensor = Tensor::deserialize(j.at("loss_shaper_input_tensor"));

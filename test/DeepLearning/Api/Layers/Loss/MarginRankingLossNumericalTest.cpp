@@ -128,7 +128,6 @@ MarginRankingRunResult runRawMarginRankingLossNetwork(const vector<float>& input
                                       .input2(input2Rivet.getFeatureOutput().value())
                                       .target(targetLayer.getFeatureOutput().value())
                                       .margin(margin)
-                                      .lossDataType(Api::DataType::FP32)
                                       .reportsRawLoss()
                                       .build();
     shared_ptr<Api::MultiInputCustomLoss> rawCustomLoss = findRawMultiInputCustomLoss(network);

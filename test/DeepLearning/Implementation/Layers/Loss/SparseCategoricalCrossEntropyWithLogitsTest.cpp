@@ -150,8 +150,7 @@ TEST(SparseCategoricalCrossEntropyWithLogits, RaggedManagedActiveCountUsesPacked
         copyMaskToGpu(maskHost, mask, maskStream);
         copyActiveCountToGpu(activeRows, activeCountDataType, activeCount, activeCountStream);
 
-        SparseCategoricalCrossEntropyWithLogits loss(
-            DataType::FP32, nullopt, nullopt, logicalBatchSize);
+        SparseCategoricalCrossEntropyWithLogits loss(nullopt, nullopt, logicalBatchSize);
         PassiveEndpoint predictionsSource;
         PassiveEndpoint labelsSource;
         PassiveEndpoint maskSource;
@@ -283,7 +282,7 @@ TEST(SparseCategoricalCrossEntropyWithLogits, RaggedLaunchUsesThePublishedHostAc
         copyLabelsToGpu(labelsHost, labels, labelsStream);
         copyActiveCountToGpu(rowCapacity, DataType::UINT32, activeCount, activeCountStream);  // not this batch's count
 
-        SparseCategoricalCrossEntropyWithLogits loss(DataType::FP32, nullopt, nullopt, logicalBatchSize);
+        SparseCategoricalCrossEntropyWithLogits loss(nullopt, nullopt, logicalBatchSize);
         PassiveEndpoint predictionsSource;
         PassiveEndpoint labelsSource;
         PassiveEndpoint activeCountSource;
@@ -403,7 +402,7 @@ TEST(SparseCategoricalCrossEntropyWithLogits, RaggedHalfPrecisionLogitsMatchRefe
         copyLabelsToGpu(labelsHost, labels, labelsStream);
         copyActiveCountToGpu(activeRows, DataType::UINT32, activeCount, activeCountStream);
 
-        SparseCategoricalCrossEntropyWithLogits loss(DataType::FP32, nullopt, nullopt, logicalBatchSize);
+        SparseCategoricalCrossEntropyWithLogits loss(nullopt, nullopt, logicalBatchSize);
         PassiveEndpoint predictionsSource;
         PassiveEndpoint labelsSource;
         PassiveEndpoint activeCountSource;
@@ -517,7 +516,7 @@ DensePass runDensePass(const vector<float>& logitsHost,
     copyFloatVectorToGpu(logitsHost, predictions, predictionsStream);
     copyLabelsToGpu(labelsHost, labels, labelsStream);
 
-    SparseCategoricalCrossEntropyWithLogits loss(DataType::FP32);
+    SparseCategoricalCrossEntropyWithLogits loss;
     PassiveEndpoint predictionsSource;
     PassiveEndpoint labelsSource;
     PassiveEndpoint lossSink;

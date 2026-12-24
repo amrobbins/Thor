@@ -15,14 +15,12 @@ void NetworkOutput::buildSupportLayersAndAddToNetwork() {
             TypeConverter::Builder().network(*network).featureInput(currentFeatureInput).newDataType(dataType).build().getFeatureOutput().value();
     }
 
-    currentFeatureInput = NetworkOutput::Builder()
-                              .network(*network)
-                              .name(name)
-                              .inputTensor(currentFeatureInput)
-                              .dataType(dataType)
-                              .external(external_)
-                              .build()
-                              .getFeatureOutput().value();
+    NetworkOutput output =
+        NetworkOutput::Builder().network(*network).name(name).inputTensor(currentFeatureInput).dataType(dataType).external(external_).build();
+    currentFeatureInput = output.getFeatureOutput().value();
+    // The layer build() returns names the network's output, as a compound Convolution2d names its convolution: this
+    // layer is not in the network, and with an id of its own it would name nothing there (nor in a placement).
+    this->id = output.getId();
 
     // Replace the output on the compound layer to be the outputs of the last stage
     // i.e. tunnel the actual inputs to actual output of the compound layer,

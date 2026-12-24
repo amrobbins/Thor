@@ -148,7 +148,6 @@ CosineEmbeddingRunResult runRawCosineEmbeddingLossNetwork(
                                         .target(targetLayer.getFeatureOutput().value())
                                         .margin(margin)
                                         .eps(eps)
-                                        .lossDataType(Api::DataType::FP32)
                                         .reportsRawLoss()
                                         .build();
     shared_ptr<Api::MultiInputCustomLoss> rawCustomLoss = findRawMultiInputCustomLoss(network);

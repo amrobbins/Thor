@@ -60,7 +60,6 @@ def _run_binary_focal_loss_network(
         labels_input.get_feature_output(),
         gamma,
         alpha,
-        dtype,
         reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -99,7 +98,6 @@ def test_binary_focal_loss_constructs_custom_values():
         labels,
         1.5,
         0.75,
-        thor.DataType.fp32,
         thor.losses.LossShape.per_example,
     )
     assert isinstance(loss, thor.losses.classification.BinaryFocalLoss)
@@ -113,7 +111,7 @@ def test_binary_focal_loss_reported_loss_shape_variants_construct(shape):
     preds = _tensor_1d(1)
     labels = _tensor_1d(1)
 
-    loss = thor.losses.classification.BinaryFocalLoss(n, preds, labels, 2.0, 0.25, None, getattr(thor.losses.LossShape, shape))
+    loss = thor.losses.classification.BinaryFocalLoss(n, preds, labels, 2.0, 0.25, getattr(thor.losses.LossShape, shape))
     assert isinstance(loss, thor.losses.classification.BinaryFocalLoss)
 
 
@@ -123,7 +121,7 @@ def test_binary_focal_loss_rejects_per_output_shape():
     labels = _tensor_1d(1)
 
     with pytest.raises(ValueError, match=r"Invalid value .* reported_loss_shape"):
-        thor.losses.classification.BinaryFocalLoss(n, preds, labels, 2.0, 0.25, None, thor.losses.LossShape.per_output)
+        thor.losses.classification.BinaryFocalLoss(n, preds, labels, 2.0, 0.25, thor.losses.LossShape.per_output)
 
 
 def test_binary_focal_loss_rejects_invalid_gamma_alpha_and_dtype():
@@ -137,8 +135,6 @@ def test_binary_focal_loss_rejects_invalid_gamma_alpha_and_dtype():
         thor.losses.classification.BinaryFocalLoss(n, preds, labels, 2.0, -0.1)
     with pytest.raises(ValueError, match=r"alpha must be in the range"):
         thor.losses.classification.BinaryFocalLoss(n, preds, labels, 2.0, 1.1)
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.classification.BinaryFocalLoss(n, preds, labels, 2.0, 0.25, thor.DataType.int32)
 
 
 def test_binary_focal_loss_constructs_multidimensional_outputs():
@@ -165,7 +161,7 @@ def test_binary_focal_loss_rejects_bad_shapes_and_dtypes():
         thor.losses.classification.BinaryFocalLoss(n, _tensor_1d(1), thor.Tensor([0], thor.DataType.fp32))
     with pytest.raises(ValueError, match=r"predictions and labels dimensions must match"):
         thor.losses.classification.BinaryFocalLoss(n, _tensor_1d(1), _tensor_1d(2))
-    with pytest.raises(ValueError, match=r"predictions must use fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.classification.BinaryFocalLoss(n, _tensor_1d(1, thor.DataType.uint8), labels)
 
 

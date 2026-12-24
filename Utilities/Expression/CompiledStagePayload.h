@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "DeepLearning/Implementation/Tensor/DataType.h"
@@ -14,6 +15,8 @@ struct CompiledExecutionStage;
 struct StageStampRequest;
 struct StageLogicalByteTally;
 struct StageParameterFanContext;
+struct StageFusion;
+struct StageFusionTensor;
 
 // What a compiled execution stage asks of the compiled operation it holds (CompiledExecutionStage::payload). Each kind
 // of stage has one payload class, which answers for that kind.
@@ -67,6 +70,24 @@ struct CompiledStagePayload {
     [[nodiscard]] virtual RaggedPartitionRequirement raggedPartitionRequirement() const noexcept {
         return RaggedPartitionRequirement::NONE;
     }
+
+    // The stage's kernels as the kernel stitcher joins them to other stages' (StageFusion.h), for tensors of these
+    // names, dtypes and dims, one an input and one an output (then StampedStage::alsoReads's and alsoWrites's). Opt in: by
+    // default a stage is never fused.
+    [[nodiscard]] virtual StageFusion stageFusion(const CompiledExecutionStage& stage,
+                                                  const std::vector<StageFusionTensor>& inputs,
+                                                  const std::vector<StageFusionTensor>& outputs) const;
+
+    // Which of the stage's outputs stageFusion's kernels write, where that is one of several: the stage still launches
+    // what writes the others (StampedStage::runRestOn). Without it they write all.
+    [[nodiscard]] virtual std::optional<size_t> onlyFusedOutput(const CompiledExecutionStage& stage) const {
+        (void)stage;
+        return std::nullopt;
+    }
+    // When it launches them. false: they are kernels beside the fused one, before it and on the stage's own inputs. true: they
+    // finish what the fused kernel has begun: after it, at the stage's turn, on nothing but what it left in the stage's own
+    // memory (StampedStage::alsoWrites).
+    [[nodiscard]] virtual bool restFinishesFused() const noexcept { return false; }
 
     // A payload class's defaulted comparison compares this (empty) base too.
     bool operator==(const CompiledStagePayload&) const = default;

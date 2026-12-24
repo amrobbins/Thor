@@ -1,6 +1,6 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
-#include "DeepLearning/Implementation/Layers/Loss/RegressionLossDType.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Api/Layers/Loss/ExpectileLoss.h"
 
 #include "DeepLearning/Api/Layers/Loss/MultiInputCustomLoss.h"
@@ -26,11 +26,11 @@ constexpr const char* kExampleWeightsName = "example_weights";
 constexpr const char* kLossName = "loss";
 
 void validateLabelsDType(DataType dtype) {
-    ThorImplementation::RegressionLossDType::validateLabelsDType("ExpectileLoss", dtype);
+    ThorImplementation::LossDType::validateLabelsDType("ExpectileLoss", dtype);
 }
 
 void validatePredictionsDType(DataType dtype) {
-    ThorImplementation::RegressionLossDType::validatePredictionsDType("ExpectileLoss", dtype);
+    ThorImplementation::LossDType::validatePredictionsDType("ExpectileLoss", dtype);
 }
 
 void validateExampleWeights(Tensor predictions, Tensor labels, std::optional<Tensor> exampleWeights) {
@@ -39,7 +39,7 @@ void validateExampleWeights(Tensor predictions, Tensor labels, std::optional<Ten
     if (exampleWeights.value() == predictions || exampleWeights.value() == labels)
         throw runtime_error("ExpectileLoss example_weights tensor must be distinct from predictions and labels.");
     const DataType dtype = exampleWeights.value().getDataType();
-    ThorImplementation::RegressionLossDType::validateExampleWeightDType("ExpectileLoss", dtype);
+    ThorImplementation::LossDType::validateExampleWeightDType("ExpectileLoss", dtype);
     const vector<uint64_t>& dims = exampleWeights.value().getDimensions();
     if (dims != vector<uint64_t>{1} && dims != predictions.getDimensions()) {
         throw runtime_error("ExpectileLoss example_weights dimensions must be [1] for per-example weights or match predictions dimensions.");
@@ -54,7 +54,7 @@ vector<uint64_t> raggedPackedScalarWeightBroadcastDimensions(const vector<uint64
     return dimensions;
 }
 
-ThorImplementation::DynamicExpression makeExpectileLossExpression(DataType lossDataType, float expectile) {
+ThorImplementation::DynamicExpression makeExpectileLossExpression(float expectile) {
     ThorImplementation::Expression predictions =
         ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels =
@@ -66,14 +66,14 @@ ThorImplementation::DynamicExpression makeExpectileLossExpression(DataType lossD
     ThorImplementation::Expression overPredictionWeight(2.0f * (1.0f - expectile));
     ThorImplementation::Expression asymmetricWeight =
         ThorImplementation::Expression::where(error > zero, underPredictionWeight, overPredictionWeight);
-    ThorImplementation::Expression loss = (asymmetricWeight * squaredError).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = (asymmetricWeight * squaredError).withOutputDType(DataType::FP32);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
 ThorImplementation::DynamicExpression makeWeightedExpectileLossExpression(
-    DataType lossDataType, float expectile, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
+    float expectile, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
     ThorImplementation::Expression predictions =
         ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels =
@@ -92,7 +92,7 @@ ThorImplementation::DynamicExpression makeWeightedExpectileLossExpression(
     ThorImplementation::Expression asymmetricWeight =
         ThorImplementation::Expression::where(error > zero, underPredictionWeight, overPredictionWeight);
     ThorImplementation::Expression loss =
-        (asymmetricWeight * squaredError * exampleWeights).withOutputDType(lossDataType);
+        (asymmetricWeight * squaredError * exampleWeights).withOutputDType(DataType::FP32);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
@@ -101,7 +101,6 @@ ThorImplementation::DynamicExpression makeWeightedExpectileLossExpression(
 }  // namespace
 
 void ExpectileLoss::buildSupportLayersAndAddToNetwork() {
-    ThorImplementation::RegressionLossDType::validateLossDType("ExpectileLoss", lossDataType);
     THOR_THROW_IF_FALSE(expectile > 0.0f && expectile < 1.0f);
     validatePredictionsDType(predictionsTensor.getDataType());
     validateLabelsDType(labelsTensor.getDataType());
@@ -117,7 +116,6 @@ void ExpectileLoss::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
 
         if (exampleWeightsTensor.has_value()) {
@@ -135,11 +133,11 @@ void ExpectileLoss::buildSupportLayersAndAddToNetwork() {
                                                      .partitionInput(raggedPredictionsTensor.value())
                                                      .build();
             const vector<uint64_t> predictionValueDimensions = raggedPredictionsTensor->getValuesDimensions();
-            rawBuilder.lossExpression(makeWeightedExpectileLossExpression(lossDataType, expectile, predictionValueDimensions))
+            rawBuilder.lossExpression(makeWeightedExpectileLossExpression(expectile, predictionValueDimensions))
                 .exampleWeights(weightBroadcast.getRaggedFeatureOutput())
                 .exampleWeightsName(kExampleWeightsName);
         } else {
-            rawBuilder.lossExpression(makeExpectileLossExpression(lossDataType, expectile))
+            rawBuilder.lossExpression(makeExpectileLossExpression(expectile))
                 ;
         }
 
@@ -176,12 +174,11 @@ void ExpectileLoss::buildSupportLayersAndAddToNetwork() {
     if (exampleWeightsTensor.has_value()) {
         MultiInputCustomLoss rawExpectileLoss = MultiInputCustomLoss::Builder()
             .network(*network)
-            .lossExpression(makeWeightedExpectileLossExpression(lossDataType, expectile))
+            .lossExpression(makeWeightedExpectileLossExpression(expectile))
             .input(kPredictionsName, predictionsTensor)
             .auxiliaryInput(kLabelsName, labelsTensor)
             .auxiliaryInput(kExampleWeightsName, exampleWeightsTensor.value())
             .lossName(kLossName)
-            .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f))
             .reportsRawLoss()
             .build();
@@ -189,13 +186,12 @@ void ExpectileLoss::buildSupportLayersAndAddToNetwork() {
     } else {
         CustomLoss rawExpectileLoss = CustomLoss::Builder()
             .network(*network)
-            .lossExpression(makeExpectileLossExpression(lossDataType, expectile))
+            .lossExpression(makeExpectileLossExpression(expectile))
             .predictions(predictionsTensor)
             .labels(labelsTensor)
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f))
             .reportsRawLoss()
             .build();
@@ -236,7 +232,6 @@ void ExpectileLoss::deserialize(const json& j, Network* network) {
             const uint64_t weightsId = j.at("example_weights_tensor").at("id").get<uint64_t>();
             builder.exampleWeights(network->getApiTensorByOriginalId(weightsId));
         }
-        builder.lossDataType(j.at("loss_data_type").get<DataType>());
         builder.lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         switch (j.at("loss_shape").get<LossShape>()) {
             case LossShape::NONE: builder.reportsNoLoss(); break;
@@ -257,7 +252,6 @@ void ExpectileLoss::deserialize(const json& j, Network* network) {
 
     ExpectileLoss loss;
     loss.lossShape = j.at("loss_shape").get<LossShape>();
-    loss.lossDataType = j.at("loss_data_type").get<DataType>();
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     loss.expectile = j.at("expectile").get<float>();
     THOR_THROW_IF_FALSE(loss.expectile > 0.0f && loss.expectile < 1.0f);

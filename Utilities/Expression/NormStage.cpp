@@ -10,6 +10,7 @@
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
+#include "Utilities/TensorOperations/DeepLearning/LayerNormForward.h"
 
 // The compile functions came from EquationCompiler.cpp, which uses namespace std.
 using namespace std;
@@ -66,19 +67,17 @@ PackedRowNormBuckets::Selection PackedRowNormBuckets::select() const {
     return selection;
 }
 
-// The outer row count a norm descriptor covers: every row, or the first leading_outer of them.
-static uint64_t normDescriptorOuter(uint64_t tensor_outer, std::optional<uint64_t> leading_outer, const char* stage) {
-    if (!leading_outer.has_value()) {
-        return tensor_outer;
-    }
-    if (leading_outer.value() == 0 || leading_outer.value() > tensor_outer) {
-        throw std::runtime_error(std::string(stage) + " leading row count " + std::to_string(leading_outer.value()) +
-                                 " must be in [1, " + std::to_string(tensor_outer) + "].");
-    }
-    return leading_outer.value();
+// A LayerNorm's scale is [hidden] or [samples, hidden] (inferLayerNormOutputDims).
+static uint64_t samplesOfScale(const std::vector<uint64_t>& scale_dims) { return scale_dims.size() == 2 ? scale_dims[0] : 1; }
+
+// Which of a norm backward stage's outputs is the gradient that `op` makes; none where it is not asked for.
+static std::optional<size_t> gradientOutput(const CompiledExecutionStage& stage, ExprOp op) {
+    for (size_t output = 0; output < stage.outputs.size(); ++output)
+        if (stage.expr.nodes.at(stage.outputs[output].local_node_idx).op == op) return output;
+    return std::nullopt;
 }
 
-static void ensureRmsNormExecutionWorkspace(StageScratch& workspace,
+static void ensureNormExecutionWorkspace(StageScratch& workspace,
                                             const TensorPlacement& placement,
                                             uint64_t required_bytes,
                                             std::string_view category,
@@ -86,10 +85,7 @@ static void ensureRmsNormExecutionWorkspace(StageScratch& workspace,
     workspace.ensureBytes(placement, required_bytes, category, detail);
 }
 
-CudnnRmsNormDescriptor CompiledRmsNorm::descriptorFor(const Tensor& inputTensor,
-                                                      const Tensor& scaleTensor,
-                                                      const Tensor& outputTensor,
-                                                      std::optional<uint64_t> leading_outer) const {
+void CompiledRmsNorm::checkTensors(const Tensor& inputTensor, const Tensor& scaleTensor, const Tensor& outputTensor) const {
     const std::vector<uint64_t> inputDims = inputTensor.getDimensions();
     const std::vector<uint64_t> scaleDims = scaleTensor.getDimensions();
     const std::vector<uint64_t> outputDims = outputTensor.getDimensions();
@@ -103,7 +99,7 @@ CudnnRmsNormDescriptor CompiledRmsNorm::descriptorFor(const Tensor& inputTensor,
         throw std::runtime_error("Thor RMSNorm expression stage input/output dimensions must match.");
     }
     if (inputDims[1] != normalized_feature_count || scaleDims[0] != normalized_feature_count) {
-        throw std::runtime_error("Thor RMSNorm expression stage hidden dimension does not match the compiled descriptor.");
+        throw std::runtime_error("Thor RMSNorm expression stage hidden dimension does not match the compiled stage.");
     }
     if (inputTensor.getDataType() != input_dtype) {
         throw std::runtime_error("Thor RMSNorm expression stage input dtype does not match compiled dtype.");
@@ -114,20 +110,6 @@ CudnnRmsNormDescriptor CompiledRmsNorm::descriptorFor(const Tensor& inputTensor,
     if (outputTensor.getDataType() != output_dtype) {
         throw std::runtime_error("Thor RMSNorm expression stage output dtype does not match compiled dtype.");
     }
-
-    CudnnRmsNormDescriptor descriptor;
-    descriptor.outerSize = normDescriptorOuter(inputDims[0], leading_outer, "Thor RMSNorm expression stage");
-    descriptor.normalizedFeatureCount = normalized_feature_count;
-    descriptor.inputDataType = input_dtype;
-    descriptor.parameterDataType = scale_dtype;
-    descriptor.outputDataType = output_dtype;
-    descriptor.computeDataType = compute_dtype;
-    descriptor.epsilon = static_cast<float>(epsilon);
-    descriptor.training = false;
-    descriptor.fusedActivation = fused_activation;
-    descriptor.debugName = debug_name;
-    descriptor.validateForward();
-    return descriptor;
 }
 
 DataType CompiledRmsNormBackward::outputDTypeFor(ExprOp op) const {
@@ -141,12 +123,11 @@ DataType CompiledRmsNormBackward::outputDTypeFor(ExprOp op) const {
     }
 }
 
-CudnnRmsNormDescriptor CompiledRmsNormBackward::descriptorFor(const Tensor& inputTensor,
-                                                              const Tensor& scaleTensor,
-                                                              const Tensor& dyTensor,
-                                                              const Tensor& dxTensor,
-                                                              const Tensor& dscaleTensor,
-                                                              std::optional<uint64_t> leading_outer) const {
+void CompiledRmsNormBackward::checkTensors(const Tensor& inputTensor,
+                                           const Tensor& scaleTensor,
+                                           const Tensor& dyTensor,
+                                           const Tensor& dxTensor,
+                                           const Tensor& dscaleTensor) const {
     const std::vector<uint64_t> inputDims = inputTensor.getDimensions();
     if (inputDims.size() != 2 || dyTensor.getDimensions() != inputDims || dxTensor.getDimensions() != inputDims) {
         throw std::runtime_error("Thor RMSNorm backward stage requires rank-2 x/dy/dx tensors with identical dimensions.");
@@ -156,60 +137,62 @@ CudnnRmsNormDescriptor CompiledRmsNormBackward::descriptorFor(const Tensor& inpu
         throw std::runtime_error("Thor RMSNorm backward stage requires rank-1 scale/dscale tensors matching hidden size.");
     }
     if (inputDims[1] != normalized_feature_count) {
-        throw std::runtime_error("Thor RMSNorm backward hidden dimension does not match the compiled descriptor.");
+        throw std::runtime_error("Thor RMSNorm backward hidden dimension does not match the compiled stage.");
     }
     if (inputTensor.getDataType() != input_dtype || scaleTensor.getDataType() != scale_dtype ||
         dyTensor.getDataType() != dy_dtype || dxTensor.getDataType() != dx_dtype || dscaleTensor.getDataType() != dscale_dtype) {
-        throw std::runtime_error("Thor RMSNorm backward tensor dtype does not match the compiled descriptor.");
+        throw std::runtime_error("Thor RMSNorm backward tensor dtype does not match the compiled stage.");
     }
-
-    CudnnRmsNormDescriptor descriptor;
-    descriptor.outerSize = normDescriptorOuter(inputDims[0], leading_outer, "Thor RMSNorm backward stage");
-    descriptor.normalizedFeatureCount = normalized_feature_count;
-    descriptor.inputDataType = input_dtype;
-    descriptor.parameterDataType = scale_dtype;
-    descriptor.outputDataType = dy_dtype;
-    descriptor.computeDataType = compute_dtype;
-    descriptor.epsilon = static_cast<float>(epsilon);
-    descriptor.training = true;
-    descriptor.fusedActivation = CudnnRmsNormFusedActivation::NONE;
-    descriptor.debugName = debug_name;
-    descriptor.validateBackward();
-    return descriptor;
 }
 
-CudnnLayerNormDescriptor CompiledLayerNorm::descriptorFor(const Tensor& inputTensor,
-                                                           const Tensor& scaleTensor,
-                                                           const Tensor& biasTensor,
-                                                           const Tensor& outputTensor,
-                                                           std::optional<uint64_t> leading_outer) const {
+// What Thor's LayerNorm kernels take: FP16, BF16 or FP32 rows in and out, FP32 scale and bias (one type) and FP32
+// arithmetic, a positive epsilon. A configuration outside that is the caller's, reported as invalid_argument (as the
+// other norms' descriptors report theirs).
+static bool isLayerNormIoDType(DataType dtype) {
+    return dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32;
+}
+
+static void requireLayerNormContract(const char* what,
+                                     DataType input_dtype,
+                                     DataType output_dtype,
+                                     DataType scale_dtype,
+                                     DataType bias_dtype,
+                                     DataType compute_dtype,
+                                     double epsilon) {
+    const std::string prefix = std::string(what) + ": ";
+    if (!isLayerNormIoDType(input_dtype) || !isLayerNormIoDType(output_dtype)) {
+        throw std::invalid_argument(prefix + "input and output must be fp16, bf16 or fp32; got " + TensorDescriptor::getElementTypeName(input_dtype) +
+                                 " and " + TensorDescriptor::getElementTypeName(output_dtype) + ".");
+    }
+    if (scale_dtype != DataType::FP32 || bias_dtype != DataType::FP32) {
+        throw std::invalid_argument(prefix + "scale and bias are currently required to be fp32.");
+    }
+    if (compute_dtype != DataType::FP32) {
+        throw std::invalid_argument(prefix + "compute is currently required to be fp32.");
+    }
+    if (!(epsilon > 0.0)) {
+        throw std::invalid_argument(prefix + "epsilon must be > 0.");
+    }
+}
+
+void CompiledLayerNorm::checkTensors(const Tensor& inputTensor,
+                                     const Tensor& scaleTensor,
+                                     const Tensor& biasTensor,
+                                     const Tensor& outputTensor) const {
     const std::vector<uint64_t> input_dims = inputTensor.getDimensions();
-    if (input_dims.size() != 2 || outputTensor.getDimensions() != input_dims) {
+    if (input_dims.size() != 2 || outputTensor.getDimensions() != input_dims || input_dims[0] == 0) {
         throw std::runtime_error(
             "Thor LayerNorm expression stage requires rank-2 logical [outer, hidden] input/output tensors.");
     }
-    if (scaleTensor.getDimensions() != std::vector<uint64_t>{normalized_feature_count} ||
-        biasTensor.getDimensions() != std::vector<uint64_t>{normalized_feature_count} ||
-        input_dims[1] != normalized_feature_count) {
-        throw std::runtime_error("Thor LayerNorm expression stage parameter/hidden dimensions do not match.");
+    (void)inferLayerNormOutputDims(*this, input_dims, scaleTensor.getDimensions(), biasTensor.getDimensions());
+    if (packed_row_capacity != 0 && scaleTensor.getDimensions().size() != 1) {
+        throw std::runtime_error("Thor LayerNorm expression stage: ragged rows take one scale and bias.");
     }
     if (inputTensor.getDataType() != input_dtype || scaleTensor.getDataType() != scale_dtype ||
         biasTensor.getDataType() != bias_dtype || outputTensor.getDataType() != output_dtype) {
         throw std::runtime_error("Thor LayerNorm expression stage tensor dtype does not match compiled metadata.");
     }
-
-    CudnnLayerNormDescriptor descriptor;
-    descriptor.outerSize = normDescriptorOuter(input_dims[0], leading_outer, "Thor LayerNorm expression stage");
-    descriptor.normalizedFeatureCount = normalized_feature_count;
-    descriptor.inputDataType = input_dtype;
-    descriptor.outputDataType = output_dtype;
-    descriptor.parameterDataType = scale_dtype;
-    descriptor.computeDataType = compute_dtype;
-    descriptor.epsilon = static_cast<float>(epsilon);
-    descriptor.training = false;
-    descriptor.debugName = debug_name;
-    descriptor.validateForward();
-    return descriptor;
+    requireLayerNormContract("Thor LayerNorm expression stage", input_dtype, output_dtype, scale_dtype, bias_dtype, compute_dtype, epsilon);
 }
 
 DataType CompiledLayerNormBackward::outputDTypeFor(ExprOp op) const {
@@ -221,117 +204,33 @@ DataType CompiledLayerNormBackward::outputDTypeFor(ExprOp op) const {
     }
 }
 
-CudnnLayerNormDescriptor CompiledLayerNormBackward::descriptorFor(const Tensor& input,
-                                                                  const Tensor& scale,
-                                                                  const Tensor& dy,
-                                                                  const Tensor& dx,
-                                                                  const Tensor& dscale,
-                                                                  const Tensor& dbias) const {
+void CompiledLayerNormBackward::checkTensors(const Tensor& input,
+                                             const Tensor& scale,
+                                             const Tensor& dy,
+                                             const Tensor& dx,
+                                             const Tensor& dscale,
+                                             const Tensor& dbias) const {
     const std::vector<uint64_t> dims = input.getDimensions();
     if (dims.size() != 2 || dims[1] != normalized_feature_count ||
         dy.getDimensions() != dims || dx.getDimensions() != dims) {
         throw std::runtime_error("LayerNorm backward x/dY/dX must be rank-2 [outer,hidden] with identical shape.");
     }
-    const std::vector<uint64_t> affine_dims{normalized_feature_count};
-    if (scale.getDimensions() != affine_dims || dscale.getDimensions() != affine_dims ||
-        dbias.getDimensions() != affine_dims) {
-        throw std::runtime_error("LayerNorm backward affine tensors must have shape [hidden].");
+    const std::vector<uint64_t> affine_dims = scale.getDimensions();
+    const bool one = affine_dims == std::vector<uint64_t>{normalized_feature_count};
+    const bool a_sample = packed_row_capacity == 0 && affine_dims.size() == 2 && affine_dims[1] == normalized_feature_count &&
+                          affine_dims[0] != 0 && dims[0] % affine_dims[0] == 0;
+    if (!(one || a_sample) || dscale.getDimensions() != affine_dims || dbias.getDimensions() != affine_dims) {
+        throw std::runtime_error("LayerNorm backward affine tensors must have shape [hidden], or [samples, hidden] where the rows are dense.");
     }
     if (input.getDataType() != input_dtype || dy.getDataType() != dy_dtype ||
         dx.getDataType() != dx_dtype || scale.getDataType() != scale_dtype ||
         dscale.getDataType() != dscale_dtype || dbias.getDataType() != dbias_dtype) {
         throw std::runtime_error("LayerNorm backward tensor dtype does not match compiled metadata.");
     }
-    if (dy_dtype != input_dtype) {
-        throw std::runtime_error("LayerNorm backward cuDNN graph currently requires matching dY and x dtypes.");
+    if (dy_dtype != input_dtype || dx_dtype != input_dtype) {
+        throw std::runtime_error("LayerNorm backward requires dY, dX and x in one dtype.");
     }
-    CudnnLayerNormDescriptor descriptor;
-    descriptor.outerSize = dims[0];
-    descriptor.normalizedFeatureCount = normalized_feature_count;
-    descriptor.inputDataType = input_dtype;
-    descriptor.outputDataType = dy_dtype;
-    descriptor.parameterDataType = scale_dtype;
-    descriptor.computeDataType = compute_dtype;
-    descriptor.epsilon = static_cast<float>(epsilon);
-    descriptor.training = true;
-    descriptor.debugName = debug_name;
-    descriptor.validateBackward();
-    return descriptor;
-}
-
-std::vector<uintptr_t> StampedRmsNorm::executablePlanIds() const {
-    std::vector<std::pair<uint64_t, uintptr_t>> keyed;
-    keyed.reserve(forward_executable_plans.size());
-    for (const auto& [outer, plan] : forward_executable_plans) {
-        keyed.emplace_back(outer, plan.executableId());
-    }
-    std::sort(keyed.begin(), keyed.end());
-    std::vector<uintptr_t> ids;
-    ids.reserve(keyed.size());
-    for (const auto& [_, id] : keyed) ids.push_back(id);
-    return ids;
-}
-
-std::vector<CudnnFrontendPlanSelection> StampedRmsNorm::planSelections() const {
-    std::vector<std::pair<uint64_t, CudnnFrontendPlanSelection>> keyed;
-    keyed.reserve(forward_executable_plans.size());
-    for (const auto& [outer, plan] : forward_executable_plans) {
-        keyed.emplace_back(outer, plan.selection());
-    }
-    std::sort(keyed.begin(), keyed.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    std::vector<CudnnFrontendPlanSelection> selections;
-    selections.reserve(keyed.size());
-    for (auto& [_, selection] : keyed) selections.push_back(std::move(selection));
-    return selections;
-}
-
-const CudnnRmsNormExecutablePlan& StampedRmsNorm::forwardExecutableForOuter(uint64_t outer) const {
-    const auto iter = forward_executable_plans.find(outer);
-    if (iter == forward_executable_plans.end()) {
-        throw std::runtime_error("Stamped RMSNorm has no prepared local forward executable for outer extent " +
-                                 std::to_string(outer) + ".");
-    }
-    return iter->second;
-}
-
-void StampedRmsNorm::prepareForwardExecutableFamily(bool training) {
-    if (training && compiled_rms_norm->fused_activation != CudnnRmsNormFusedActivation::NONE) {
-        throw std::runtime_error("RMSNorm fused activation backward is not supported.");
-    }
-
-    std::unordered_map<uint64_t, CudnnRmsNormExecutablePlan> prepared;
-    uint64_t max_workspace_bytes = 0;
-    auto prepare_descriptor = [&](CudnnRmsNormDescriptor descriptor) {
-        descriptor.training = training;
-        CudnnRmsNormExecutablePlan plan = CudnnRmsNorm::instance().prepareForward(descriptor, stream);
-        max_workspace_bytes = std::max(max_workspace_bytes, plan.workspaceBytes());
-        const uint64_t outer = plan.descriptor().outerSize;
-        const auto [_, inserted] = prepared.emplace(outer, std::move(plan));
-        if (!inserted) {
-            throw std::runtime_error("Stamped RMSNorm finite family produced a duplicate outer extent.");
-        }
-    };
-
-    if (!packed_buckets.packed()) {
-        prepare_descriptor(compiled_rms_norm->descriptorFor(input, scale, output));
-    } else {
-        for (const uint64_t bucket_outer : packed_buckets.outerExtents()) {
-            prepare_descriptor(compiled_rms_norm->descriptorFor(input, scale, output, bucket_outer));
-        }
-    }
-
-    if (prepared.empty()) {
-        throw std::runtime_error("Stamped RMSNorm prepared an empty executable family.");
-    }
-    forward_executable_plans = std::move(prepared);
-    prepared_training_forward = training;
-    ensureRmsNormExecutionWorkspace(
-        workspace,
-        input.getPlacement(),
-        max_workspace_bytes,
-        training ? "rmsnorm_training_forward" : "rmsnorm_forward",
-        "input=" + input.getDescriptor().toString() + " packed_capacity=" +
-            std::to_string(compiled_rms_norm->packed_row_capacity));
+    requireLayerNormContract("LayerNorm backward", input_dtype, dy_dtype, scale_dtype, scale_dtype, compute_dtype, epsilon);
 }
 
 StampedRmsNorm::StampedRmsNorm(std::shared_ptr<CompiledRmsNorm> compiled,
@@ -358,8 +257,11 @@ StampedRmsNorm::StampedRmsNorm(std::shared_ptr<CompiledRmsNorm> compiled,
                                               this->input,
                                               this->row_partition_offsets);
     }
-
-    prepareForwardExecutableFamily(this->forward_state->retain_for_backward);
+    compiled_rms_norm->checkTensors(this->input, this->scale, this->output);
+    if (!layerNormForwardKernelCovers(this->input, this->output, compiled_rms_norm->normalized_feature_count)) {
+        throw std::runtime_error("Thor RMSNorm expression stage: the forward kernel does not take these tensors.");
+    }
+    kernel.emplace(this->input, this->output, this->scale, std::nullopt, compiled_rms_norm->normalized_feature_count);
 
     if (this->forward_state->retain_for_backward && !this->forward_state->inv_variance.isInitialized()) {
         ScopedGpuAllocationContext allocation_context("rmsnorm_forward_inv_variance");
@@ -385,14 +287,7 @@ std::optional<uint64_t> StampedRmsNorm::runtimeLogicalFlopCount(uint64_t valid_e
     if (!logical_numel.has_value()) {
         return std::nullopt;
     }
-    uint64_t flops = raggedFlopCheckedMul(logical_numel.value(), 6, "StampedRmsNorm::runtimeLogicalFlopCount");
-    if (compiled_rms_norm->fused_activation == CudnnRmsNormFusedActivation::SWISH) {
-        flops = raggedFlopCheckedAdd(
-            flops,
-            raggedFlopCheckedMul(logical_numel.value(), 5, "StampedRmsNorm::runtimeLogicalFlopCount swish"),
-            "StampedRmsNorm::runtimeLogicalFlopCount swish");
-    }
-    return flops;
+    return raggedFlopCheckedMul(logical_numel.value(), 6, "StampedRmsNorm::runtimeLogicalFlopCount");
 }
 
 std::optional<uint64_t> StampedRmsNorm::runtimeLogicalByteCount(uint64_t valid_example_count) const noexcept {
@@ -431,75 +326,80 @@ std::optional<uint64_t> StampedRmsNorm::runtimeLogicalByteCount(uint64_t valid_e
 void StampedRmsNorm::run() { runOn(stream); }
 
 void StampedRmsNorm::runOn(Stream& run_stream) const {
-    if (compiled_rms_norm->packed_row_capacity == 0) {
-        const CudnnRmsNormExecutablePlan& plan = forwardExecutableForOuter(input.getDimensions().at(0));
-        CudnnRmsNormForwardArgs args;
-        args.x = input;
-        args.scale = scale;
-        args.y = output;
-        if (plan.descriptor().training) {
-            if (forward_state == nullptr || !forward_state->retain_for_backward ||
-                !forward_state->inv_variance.isInitialized()) {
-                throw std::runtime_error("Stamped RMSNorm training forward state was not prepared before execution.");
-            }
-            args.invVariance = forward_state->inv_variance;
-            forward_state->has_valid_state = false;
-        }
-        std::optional<Tensor> workspace_tensor = workspace.tensorFor(run_stream, "RMSNorm forward");
-        CudnnRmsNorm::instance().forward(plan, args, workspace_tensor, run_stream);
-        if (plan.descriptor().training) {
-            forward_state->has_valid_state = true;
-            forward_state->packed_active_rows = 0;
-            forward_state->packed_selected_rows = 0;
-        }
-        return;
+    // Dense: every row. Packed: the active rows only (Thor's kernels read nothing past them).
+    uint64_t rows = input.getDimensions().at(0);
+    uint64_t active_rows = 0;
+    if (compiled_rms_norm->packed_row_capacity != 0) {
+        active_rows = packed_buckets.select().active_rows;
+        rows = active_rows * packed_buckets.outerPerPackedRow();
     }
-
-    const auto [active_rows, selected_rows, selected_outer] = packed_buckets.select();
-
-    // cuDNN executes the selected physical bucket, so it reads the input's rows between the active ones and the
-    // bucket's. The plan zeroes them first (a SANITIZE_PACKED_TAIL dependency); the stage never writes its input.
-
-    // The bucket's plan covers the leading selected_outer rows of the full-capacity tensors.
-    const CudnnRmsNormExecutablePlan& plan = forwardExecutableForOuter(selected_outer);
-    CudnnRmsNormForwardArgs args;
-    args.x = input;
-    args.scale = scale;
-    args.y = output;
-    if (plan.descriptor().training) {
-        if (forward_state == nullptr || !forward_state->retain_for_backward ||
-            !forward_state->inv_variance.isInitialized()) {
-            throw std::runtime_error("Packed stamped RMSNorm training forward state was not prepared before execution.");
-        }
-        args.invVariance = forward_state->inv_variance;
+    const bool training = forward_state->retain_for_backward;
+    if (training && !forward_state->inv_variance.isInitialized()) {
+        throw std::runtime_error("Stamped RMSNorm training forward state was not prepared before execution.");
+    }
+    if (training)
         forward_state->has_valid_state = false;
+    if (rows != 0) {
+        kernel->launch(input,
+                       output,
+                       scale,
+                       std::nullopt,
+                       std::nullopt,
+                       training ? std::optional<Tensor>(forward_state->inv_variance) : std::nullopt,
+                       rows,
+                       rows,
+                       false,
+                       compiled_rms_norm->epsilon,
+                       run_stream);
     }
-    std::optional<Tensor> workspace_tensor = workspace.tensorFor(run_stream, "RMSNorm forward");
-    CudnnRmsNorm::instance().forward(plan, args, workspace_tensor, run_stream);
-    if (plan.descriptor().training) {
+    if (training) {
         forward_state->packed_active_rows = active_rows;
-        forward_state->packed_selected_rows = selected_rows;
+        forward_state->packed_selected_rows = active_rows;
         forward_state->has_valid_state = true;
     }
 }
 
-void StampedRmsNorm::retainForwardStateForBackward() {
-    if (compiled_rms_norm->fused_activation != CudnnRmsNormFusedActivation::NONE) {
-        throw std::runtime_error("RMSNorm fused activation backward is not supported.");
-    }
+std::vector<Tensor> StampedRmsNorm::alsoWrites() const {
+    if (!forward_state->retain_for_backward) return {};
+    return {forward_state->inv_variance};
+}
 
+void StampedRmsNorm::ranFused() const {
+    if (!forward_state->retain_for_backward) return;
+    // Only a dense stage is fused (CompiledRmsNorm::stageFusion): it has no active rows.
+    forward_state->packed_active_rows = 0;
+    forward_state->packed_selected_rows = 0;
+    forward_state->has_valid_state = true;
+}
+
+StageFusion CompiledRmsNorm::stageFusion(const CompiledExecutionStage& stage,
+                                         const std::vector<StageFusionTensor>& inputs,
+                                         const std::vector<StageFusionTensor>& outputs) const {
+    checkStageArity(stage);
+    if (packed_row_capacity != 0) return StageFusion::no("its rows are the batch's (ragged rows)");
+    if (inputs.size() != 2 || (outputs.size() != 1 && outputs.size() != 2)) {
+        throw std::invalid_argument("An RMSNorm stage's fusion takes x, scale and y, and the inverse RMS or not.");
+    }
+    NormForwardFusion norm;
+    norm.input_dtype = inputs[0].dtype;
+    norm.output_dtype = outputs[0].dtype;
+    norm.rows = inputs[0].dims.at(0);
+    norm.features = normalized_feature_count;
+    norm.epsilon = epsilon;
+    norm.centered = false;
+    norm.input = inputs[0].tensor;
+    norm.scale = inputs[1].tensor;
+    norm.output = outputs[0].tensor;
+    if (outputs.size() == 2) norm.inv_std = outputs[1].tensor;
+    return {{fusableNormForward(norm)}, {}};
+}
+
+void StampedRmsNorm::retainForwardStateForBackward() {
     if (!forward_state->retain_for_backward) {
         // A state produced before retention was requested would have come from an
         // inference forward and therefore cannot contain training invVariance.
         forward_state->has_valid_state = false;
     }
-
-    if (!prepared_training_forward) {
-        // Linking is a placement-time transition. Replace the inference family
-        // with a complete local training family before any subsequent runOn().
-        prepareForwardExecutableFamily(true);
-    }
-
     forward_state->retain_for_backward = true;
     if (!forward_state->inv_variance.isInitialized()) {
         ScopedGpuAllocationContext allocation_context("rmsnorm_forward_inv_variance");
@@ -508,46 +408,11 @@ void StampedRmsNorm::retainForwardStateForBackward() {
     }
 }
 
-std::optional<PackedRowConsumerDiagnostic> StampedRmsNorm::packedRowConsumerDiagnostic() const {
-    if (compiled_rms_norm->packed_row_capacity == 0) {
-        return std::nullopt;
-    }
-    const auto [active_rows, selected_rows, selected_outer] = packed_buckets.select();
-    (void)selected_outer;
-    if (selected_rows < active_rows || selected_rows > compiled_rms_norm->packed_row_capacity) {
-        throw std::runtime_error("Packed-row RMSNorm diagnostic selected an invalid physical row extent.");
-    }
-
-    const std::vector<uint64_t> dims = input.getDimensions();
-    if (dims.size() != 2 || dims[0] % compiled_rms_norm->packed_row_capacity != 0 || dims[1] == 0) {
-        throw std::runtime_error("Packed-row RMSNorm diagnostic requires a contiguous rank-2 full-capacity input.");
-    }
-    const uint64_t elements_per_packed_row = packed_buckets.outerPerPackedRow() * dims[1];
-    const uint64_t bytes_per_packed_row = input.getDescriptor().getArraySizeInBytes(elements_per_packed_row);
-
-    PackedRowConsumerDiagnostic diagnostic;
-    diagnostic.kind = PackedRowConsumerKind::RmsNorm;
-    diagnostic.active_rows = active_rows;
-    diagnostic.selected_rows = selected_rows;
-    diagnostic.full_capacity_rows = compiled_rms_norm->packed_row_capacity;
-    diagnostic.sanitized_rows = selected_rows - active_rows;
-    if (diagnostic.sanitized_rows != 0) {
-        diagnostic.sanitized_operand_count = 1;
-        diagnostic.sanitized_bytes = diagnostic.sanitized_rows * bytes_per_packed_row;
-    }
-    diagnostic.full_tail_bytes =
-        (compiled_rms_norm->packed_row_capacity - active_rows) * bytes_per_packed_row;
-    return diagnostic;
-}
-
 bool StampedRmsNorm::canProvideForwardStateFor(const CompiledRmsNormBackward& backward,
                                               const Tensor& input_tensor,
                                               const Tensor& scale_tensor,
                                               const Tensor& dy_tensor,
                                               const std::optional<Tensor>& backward_row_partition_offsets) const {
-    if (compiled_rms_norm->fused_activation != CudnnRmsNormFusedActivation::NONE) {
-        return false;
-    }
     const bool packed_offsets_match =
         compiled_rms_norm->packed_row_capacity == 0
             ? !row_partition_offsets.has_value() && !backward_row_partition_offsets.has_value()
@@ -561,73 +426,6 @@ bool StampedRmsNorm::canProvideForwardStateFor(const CompiledRmsNormBackward& ba
            compiled_rms_norm->epsilon == backward.epsilon && compiled_rms_norm->input_dtype == backward.input_dtype &&
            compiled_rms_norm->scale_dtype == backward.scale_dtype && compiled_rms_norm->output_dtype == backward.dy_dtype &&
            compiled_rms_norm->compute_dtype == backward.compute_dtype;
-}
-
-std::vector<uintptr_t> StampedRmsNormBackward::backwardExecutablePlanIds() const {
-    std::vector<std::pair<uint64_t, uintptr_t>> keyed;
-    keyed.reserve(backward_executable_plans.size());
-    for (const auto& [outer, plan] : backward_executable_plans) keyed.emplace_back(outer, plan.executableId());
-    std::sort(keyed.begin(), keyed.end());
-    std::vector<uintptr_t> ids;
-    ids.reserve(keyed.size());
-    for (const auto& [_, id] : keyed) ids.push_back(id);
-    return ids;
-}
-
-std::vector<CudnnFrontendPlanSelection> StampedRmsNormBackward::backwardPlanSelections() const {
-    std::vector<std::pair<uint64_t, CudnnFrontendPlanSelection>> keyed;
-    keyed.reserve(backward_executable_plans.size());
-    for (const auto& [outer, plan] : backward_executable_plans) keyed.emplace_back(outer, plan.selection());
-    std::sort(keyed.begin(), keyed.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    std::vector<CudnnFrontendPlanSelection> selections;
-    selections.reserve(keyed.size());
-    for (auto& [_, selection] : keyed) selections.push_back(std::move(selection));
-    return selections;
-}
-
-const CudnnRmsNormExecutablePlan& StampedRmsNormBackward::backwardExecutableForOuter(uint64_t outer) const {
-    const auto iter = backward_executable_plans.find(outer);
-    if (iter == backward_executable_plans.end()) {
-        throw std::runtime_error("Stamped RMSNorm backward has no prepared local executable for outer extent " +
-                                 std::to_string(outer) + ".");
-    }
-    return iter->second;
-}
-
-void StampedRmsNormBackward::prepareBackwardExecutableFamilies() {
-    std::unordered_map<uint64_t, CudnnRmsNormExecutablePlan> prepared_backward;
-    uint64_t max_backward_workspace_bytes = 0;
-
-    auto prepare_descriptor = [&](const CudnnRmsNormDescriptor& descriptor) {
-        CudnnRmsNormExecutablePlan backward_plan = CudnnRmsNorm::instance().prepareBackward(descriptor, stream);
-        max_backward_workspace_bytes = std::max(max_backward_workspace_bytes, backward_plan.workspaceBytes());
-        const uint64_t outer = backward_plan.descriptor().outerSize;
-        const auto [_, backward_inserted] = prepared_backward.emplace(outer, std::move(backward_plan));
-        if (!backward_inserted) {
-            throw std::runtime_error("Stamped RMSNorm backward finite family produced a duplicate outer extent.");
-        }
-    };
-
-    if (!packed_buckets.packed()) {
-        prepare_descriptor(compiled_rms_norm_backward->descriptorFor(input, scale, dY, dX, dScale));
-    } else {
-        for (const uint64_t bucket_outer : packed_buckets.outerExtents()) {
-            prepare_descriptor(compiled_rms_norm_backward->descriptorFor(input, scale, dY, dX, dScale, bucket_outer));
-        }
-    }
-
-    if (prepared_backward.empty()) {
-        throw std::runtime_error("Stamped RMSNorm backward prepared an empty executable family.");
-    }
-    backward_executable_plans = std::move(prepared_backward);
-
-    ensureRmsNormExecutionWorkspace(
-        backward_workspace,
-        input.getPlacement(),
-        max_backward_workspace_bytes,
-        "rmsnorm_backward",
-        "input=" + input.getDescriptor().toString() + " packed_capacity=" +
-            std::to_string(compiled_rms_norm_backward->packed_row_capacity));
 }
 
 std::optional<uint64_t> StampedRmsNormBackward::runtimeLogicalFlopCount(uint64_t valid_example_count) const {
@@ -731,8 +529,23 @@ StampedRmsNormBackward::StampedRmsNormBackward(std::shared_ptr<CompiledRmsNormBa
                                               this->input,
                                               this->row_partition_offsets);
     }
+    compiled_rms_norm_backward->checkTensors(this->input, this->scale, this->dY, this->dX, this->dScale);
 
-    prepareBackwardExecutableFamilies();
+    // Thor's plan and its workspace (the dScale partial rows); element loads where a tensor is not 16-byte aligned.
+    PackedLayerNormBackwardTuning tuning;
+    tuning.scalar = !(this->input.isAligned(16) && this->dY.isAligned(16) && this->dX.isAligned(16) && this->scale.isAligned(16));
+    backward_plan = planPackedNormBackward(this->input.getDataType(),
+                                           1,
+                                           this->input.getDimensions().at(0),
+                                           this->input.getDimensions().at(1),
+                                           static_cast<int>(this->input.getPlacement().getDeviceNum()),
+                                           tuning);
+    ensureNormExecutionWorkspace(backward_workspace,
+                                 this->input.getPlacement(),
+                                 backward_plan.workspaceBytes,
+                                 "rmsnorm_backward",
+                                 "input=" + this->input.getDescriptor().toString() + " packed_capacity=" +
+                                     std::to_string(compiled_rms_norm_backward->packed_row_capacity));
 }
 
 bool StampedRmsNormBackward::tryLinkForwardStateFrom(const std::shared_ptr<StampedRmsNorm>& forward) {
@@ -751,143 +564,80 @@ bool StampedRmsNormBackward::tryLinkForwardStateFrom(const std::shared_ptr<Stamp
 
 void StampedRmsNormBackward::run() { runOn(stream); }
 
-void StampedRmsNormBackward::runOn(Stream& run_stream) const {
-    const std::shared_ptr<RmsNormForwardState> state = saved_forward_state;
+const RmsNormForwardState& StampedRmsNormBackward::forwardState() const {
+    const std::shared_ptr<RmsNormForwardState>& state = saved_forward_state;
     if (state == nullptr) {
         throw std::runtime_error(
             "RMSNorm backward is not linked to its matching retained real-forward state; "
             "forward replay is not a supported correctness path.");
     }
+    if (!state->has_valid_state || !state->inv_variance.isInitialized()) {
+        throw std::runtime_error("RMSNorm backward requires statistics from its matching real training forward.");
+    }
+    return *state;
+}
 
-    if (compiled_rms_norm_backward->packed_row_capacity == 0) {
-        const uint64_t outer = input.getDimensions().at(0);
-        if (!state->has_valid_state || !state->inv_variance.isInitialized()) {
-            throw std::runtime_error(
-                "Dense RMSNorm backward requires retained cuDNN state produced by its matching real forward, but that forward state is invalid.");
+Tensor StampedRmsNormBackward::workspaceFor(const Stream& run_stream) const {
+    std::optional<Tensor> workspace = backward_workspace.tensorFor(run_stream, "RMSNorm backward");
+    if (!workspace.has_value()) {
+        throw std::runtime_error("RMSNorm backward was not prepared.");
+    }
+    return std::move(*workspace);
+}
+
+std::vector<Tensor> StampedRmsNormBackward::alsoReads() const {
+    if (saved_forward_state == nullptr || !saved_forward_state->inv_variance.isInitialized()) return {};
+    return {saved_forward_state->inv_variance};
+}
+
+std::vector<Tensor> StampedRmsNormBackward::alsoWrites() const {
+    if (compiled_rms_norm_backward->packed_row_capacity != 0 || backward_plan.strips != 1) return {};
+    if (!fused_partials.has_value())
+        fused_partials = fusedNormBackwardTensors(backward_plan);
+    return {fused_partials->scale, fused_partials->bias};
+}
+
+StageFusion StampedRmsNormBackward::stageFusion(const CompiledExecutionStage& stage,
+                                                const std::vector<StageFusionTensor>& inputs,
+                                                const std::vector<StageFusionTensor>& outputs) const {
+    compiled_rms_norm_backward->checkStageArity(stage);
+    if (compiled_rms_norm_backward->packed_row_capacity != 0) return StageFusion::no("its rows are the batch's (ragged rows)");
+    if (backward_plan.strips != 1) return StageFusion::no("its rows are wider than a block of threads");
+    if (outputs.size() != stage.outputs.size() + 2 || (inputs.size() != 3 && inputs.size() != 4))
+        throw std::invalid_argument("An RMSNorm backward stage's fusion takes x, scale, dY and the forward's statistic, its outputs and their partial rows.");
+    if (inputs.size() != 4) return StageFusion::no("its forward keeps no statistics");
+    const std::optional<size_t> dx = gradientOutput(stage, ExprOp::RMSNORM_BACKWARD_X);
+    if (!dx.has_value()) return StageFusion::no("it has no gradient of x");
+    NormBackwardFusion norm;
+    norm.x = inputs[0].tensor;
+    norm.scale = inputs[1].tensor;
+    norm.dY = inputs[2].tensor;
+    norm.inv_std = inputs[3].tensor;
+    norm.dX = outputs[*dx].tensor;
+    norm.partial_scale = outputs[stage.outputs.size()].tensor;
+    norm.partial_bias = outputs[stage.outputs.size() + 1].tensor;
+    return {{fusableNormBackward(backward_plan, norm)}, {}};
+}
+
+void StampedRmsNormBackward::runRestOn(Stream& run_stream) const {
+    (void)forwardState();
+    if (!fused_partials.has_value()) throw std::logic_error("RMSNorm backward: no fused kernel has made its partial rows.");
+    finalizeFusedNormBackward(backward_plan, *fused_partials, dScale, std::nullopt, workspaceFor(run_stream), run_stream.getStream());
+}
+
+void StampedRmsNormBackward::runOn(Stream& run_stream) const {
+    const RmsNormForwardState& state = forwardState();
+    // Dense: every row. Packed: the active rows only (a reduction over a bucket would add its inactive rows).
+    uint64_t rows = input.getDimensions().at(0);
+    if (compiled_rms_norm_backward->packed_row_capacity != 0) {
+        const uint64_t active_rows = packed_buckets.select().active_rows;
+        if (state.packed_active_rows != active_rows || state.packed_selected_rows < active_rows) {
+            throw std::runtime_error("Packed RMSNorm backward active extent differs from its retained forward.");
         }
-
-        const CudnnRmsNormExecutablePlan& backward_plan = backwardExecutableForOuter(outer);
-        CudnnRmsNormBackwardArgs args;
-        args.dy = dY;
-        args.x = input;
-        args.scale = scale;
-        args.invVariance = state->inv_variance;
-        args.dx = dX;
-        args.dscale = dScale;
-        std::optional<Tensor> workspace_tensor = backward_workspace.tensorFor(run_stream, "RMSNorm backward");
-        CudnnRmsNorm::instance().backward(backward_plan, args, workspace_tensor, run_stream);
-        return;
+        rows = active_rows * packed_buckets.outerPerPackedRow();
     }
-
-    const auto [active_rows, selected_rows, selected_outer] = packed_buckets.select();
-
-    // cuDNN reads x's and dY's rows between the active ones and the selected bucket's (dScale sums over them). The
-    // plan zeroes both first (SANITIZE_PACKED_TAIL dependencies); the stage never writes its inputs.
-
-    if (!state->has_valid_state || !state->inv_variance.isInitialized() ||
-        state->packed_active_rows != active_rows || state->packed_selected_rows != selected_rows) {
-        throw std::runtime_error(
-            "Packed-row RMSNorm backward requires retained cuDNN state from the matching real forward at the current logical/bucket extent.");
-    }
-
-    // The bucket's plan covers the leading selected_outer rows of the full-capacity tensors.
-    const CudnnRmsNormExecutablePlan& backward_plan = backwardExecutableForOuter(selected_outer);
-    CudnnRmsNormBackwardArgs args;
-    args.dy = dY;
-    args.x = input;
-    args.scale = scale;
-    args.invVariance = state->inv_variance;
-    args.dx = dX;
-    args.dscale = dScale;
-    std::optional<Tensor> workspace_tensor = backward_workspace.tensorFor(run_stream, "RMSNorm backward");
-    CudnnRmsNorm::instance().backward(backward_plan, args, workspace_tensor, run_stream);
-}
-
-std::vector<uintptr_t> StampedLayerNorm::executablePlanIds() const {
-    std::vector<std::pair<uint64_t, uintptr_t>> keyed;
-    keyed.reserve(forward_executable_plans.size());
-    for (const auto& [outer, plan] : forward_executable_plans) {
-        keyed.emplace_back(outer, plan.executableId());
-    }
-    std::sort(keyed.begin(), keyed.end());
-    std::vector<uintptr_t> ids;
-    ids.reserve(keyed.size());
-    for (const auto& [_, id] : keyed) ids.push_back(id);
-    return ids;
-}
-
-std::vector<CudnnFrontendPlanSelection> StampedLayerNorm::planSelections() const {
-    std::vector<std::pair<uint64_t, CudnnFrontendPlanSelection>> keyed;
-    keyed.reserve(forward_executable_plans.size());
-    for (const auto& [outer, plan] : forward_executable_plans) {
-        keyed.emplace_back(outer, plan.selection());
-    }
-    std::sort(keyed.begin(), keyed.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    std::vector<CudnnFrontendPlanSelection> selections;
-    selections.reserve(keyed.size());
-    for (auto& [_, selection] : keyed) selections.push_back(std::move(selection));
-    return selections;
-}
-
-uintptr_t StampedLayerNorm::executablePlanId() const {
-    if (forward_executable_plans.size() != 1) {
-        throw std::runtime_error("StampedLayerNorm executablePlanId requires exactly one prepared executable plan.");
-    }
-    return forward_executable_plans.begin()->second.executableId();
-}
-
-CudnnFrontendPlanSelection StampedLayerNorm::planSelection() const {
-    if (forward_executable_plans.size() != 1) {
-        throw std::runtime_error("StampedLayerNorm planSelection requires exactly one prepared executable plan.");
-    }
-    return forward_executable_plans.begin()->second.selection();
-}
-
-const CudnnLayerNormExecutablePlan& StampedLayerNorm::forwardExecutableForOuter(uint64_t outer) const {
-    const auto iter = forward_executable_plans.find(outer);
-    if (iter == forward_executable_plans.end()) {
-        throw std::runtime_error("Stamped LayerNorm has no prepared local forward executable for outer extent " +
-                                 std::to_string(outer) + ".");
-    }
-    return iter->second;
-}
-
-void StampedLayerNorm::prepareForwardExecutableFamily(bool training) {
-    std::unordered_map<uint64_t, CudnnLayerNormExecutablePlan> prepared;
-    uint64_t max_workspace_bytes = 0;
-    auto prepare_descriptor = [&](CudnnLayerNormDescriptor descriptor) {
-        descriptor.training = training;
-        CudnnLayerNormExecutablePlan plan = CudnnLayerNorm::instance().prepareForward(descriptor, stream);
-        max_workspace_bytes = std::max(max_workspace_bytes, plan.workspaceBytes());
-        const uint64_t outer = plan.descriptor().outerSize;
-        const auto [_, inserted] = prepared.emplace(outer, std::move(plan));
-        if (!inserted) {
-            throw std::runtime_error("Stamped LayerNorm finite family produced a duplicate outer extent.");
-        }
-    };
-
-    if (!packed_buckets.packed()) {
-        prepare_descriptor(compiled_layer_norm->descriptorFor(input, scale, bias, output));
-    } else {
-        // LayerNorm does not require tail sanitation: normalization is independent for each outer sample, so inactive
-        // bucket rows cannot affect active rows.
-        for (const uint64_t bucket_outer : packed_buckets.outerExtents()) {
-            prepare_descriptor(compiled_layer_norm->descriptorFor(input, scale, bias, output, bucket_outer));
-        }
-    }
-
-    if (prepared.empty()) {
-        throw std::runtime_error("Stamped LayerNorm prepared an empty executable family.");
-    }
-    forward_executable_plans = std::move(prepared);
-    prepared_training_forward = training;
-    ensureRmsNormExecutionWorkspace(
-        workspace,
-        input.getPlacement(),
-        max_workspace_bytes,
-        training ? "layernorm_training_forward" : "layernorm_forward",
-        "input=" + input.getDescriptor().toString() + " packed_capacity=" +
-            std::to_string(compiled_layer_norm->packed_row_capacity));
+    launchPackedNormBackward(backward_plan, input, scale, dY, std::nullopt, state.inv_variance, dX, dScale, std::nullopt,
+                             workspaceFor(run_stream), run_stream.getStream(), rows);
 }
 
 StampedLayerNorm::StampedLayerNorm(std::shared_ptr<CompiledLayerNorm> compiled,
@@ -921,7 +671,12 @@ StampedLayerNorm::StampedLayerNorm(std::shared_ptr<CompiledLayerNorm> compiled,
                                               this->input,
                                               this->row_partition_offsets);
     }
-    prepareForwardExecutableFamily(this->forward_state->retain_for_backward);
+    // Checked as compileLayerNorm checks them (shapes, types, FP32 parameters and compute).
+    compiled_layer_norm->checkTensors(this->input, this->scale, this->bias, this->output);
+    if (!layerNormForwardKernelCovers(this->input, this->output, compiled_layer_norm->normalized_feature_count)) {
+        throw std::runtime_error("Thor LayerNorm expression stage: the forward kernel does not take these tensors.");
+    }
+    kernel.emplace(this->input, this->output, this->scale, this->bias, compiled_layer_norm->normalized_feature_count);
     if (this->forward_state->retain_for_backward) {
         retainForwardStateForBackward();
     }
@@ -933,9 +688,7 @@ void StampedLayerNorm::retainForwardStateForBackward() {
     if (!forward_state->retain_for_backward) {
         forward_state->has_valid_state = false;
     }
-    if (!prepared_training_forward) {
-        prepareForwardExecutableFamily(true);
-    }
+    prepared_training_forward = true;
     forward_state->retain_for_backward = true;
     const uint64_t outer = input.getDimensions().at(0);
     if (!forward_state->mean.isInitialized()) {
@@ -1035,71 +788,83 @@ std::optional<uint64_t> StampedLayerNorm::runtimeLogicalByteCount(uint64_t valid
 }
 
 void StampedLayerNorm::runOn(Stream& run_stream) const {
-    if (compiled_layer_norm->packed_row_capacity == 0) {
-        if (forward_executable_plans.size() != 1) {
-            throw std::runtime_error("Dense LayerNorm requires exactly one prepared executable plan.");
-        }
-        CudnnLayerNormForwardArgs args;
-        args.x = input;
-        args.scale = scale;
-        args.bias = bias;
-        args.y = output;
-        const CudnnLayerNormExecutablePlan& plan = forward_executable_plans.begin()->second;
-        if (plan.descriptor().training) {
-            if (!forward_state || !forward_state->retain_for_backward || !forward_state->mean.isInitialized() ||
-                !forward_state->inv_variance.isInitialized()) {
-                throw std::runtime_error("LayerNorm training forward was not prepared at placement time.");
-            }
-            args.mean = forward_state->mean;
-            args.invVariance = forward_state->inv_variance;
-            forward_state->has_valid_state = false;
-        }
-        std::optional<Tensor> workspace_tensor = workspace.tensorFor(run_stream, "LayerNorm forward");
-        CudnnLayerNorm::instance().forward(plan, args, workspace_tensor, run_stream);
-        if (plan.descriptor().training) {
-            forward_state->has_valid_state = true;
-            forward_state->packed_active_rows = 0;
-            forward_state->packed_selected_rows = 0;
-        }
-        return;
+    // Dense: every row. Packed: the active rows only (row-local, so the rows past them need nothing).
+    uint64_t rows = input.getDimensions().at(0);
+    uint64_t active_rows = 0;
+    if (compiled_layer_norm->packed_row_capacity != 0) {
+        active_rows = packed_buckets.select().active_rows;
+        rows = active_rows * packed_buckets.outerPerPackedRow();
     }
-
-    const auto [active_rows, selected_rows, selected_outer] = packed_buckets.select();
-    if (active_rows == 0) {
-        // A completed zero-active *training* forward is still a valid state
-        // for zero-affine-gradient backward. Statistics are not read for it.
-        // Do not misidentify an inference forward as a training provider.
-        forward_state->has_valid_state = prepared_training_forward && forward_state->retain_for_backward;
+    const uint64_t rows_per_scale = rows / samplesOfScale(scale.getDimensions());
+    const bool training = prepared_training_forward;
+    if (training && (!forward_state || !forward_state->retain_for_backward || !forward_state->mean.isInitialized() ||
+                     !forward_state->inv_variance.isInitialized())) {
+        throw std::runtime_error("LayerNorm training forward was not prepared at placement time.");
+    }
+    if (training)
+        forward_state->has_valid_state = false;
+    if (rows != 0) {
+        kernel->launch(input,
+                       output,
+                       scale,
+                       bias,
+                       training ? std::optional<Tensor>(forward_state->mean) : std::nullopt,
+                       training ? std::optional<Tensor>(forward_state->inv_variance) : std::nullopt,
+                       rows,
+                       rows_per_scale,
+                       true,
+                       compiled_layer_norm->epsilon,
+                       run_stream);
+    }
+    if (training) {
+        // The packed backward checks that the forward covered its active rows: the kernel ran exactly those.
+        forward_state->packed_active_rows = active_rows;
+        forward_state->packed_selected_rows = active_rows;
+        forward_state->has_valid_state = true;
+    } else if (compiled_layer_norm->packed_row_capacity != 0 && active_rows == 0) {
+        forward_state->has_valid_state = false;
         forward_state->packed_active_rows = 0;
         forward_state->packed_selected_rows = 0;
-        return;
     }
+}
 
-    // LayerNorm is row-local: inactive rows in the selected physical bucket do
-    // not contribute to any active row. Deliberately do not sanitize the tail.
-    // The bucket's plan covers the leading selected_outer rows of the full-capacity tensors.
-    CudnnLayerNormForwardArgs args;
-    args.x = input;
-    args.scale = scale;
-    args.bias = bias;
-    args.y = output;
-    const CudnnLayerNormExecutablePlan& plan = forwardExecutableForOuter(selected_outer);
-    if (plan.descriptor().training) {
-        if (!forward_state || !forward_state->retain_for_backward || !forward_state->mean.isInitialized() ||
-            !forward_state->inv_variance.isInitialized()) {
-            throw std::runtime_error("Packed LayerNorm training forward was not prepared at placement time.");
-        }
-        args.mean = forward_state->mean;
-        args.invVariance = forward_state->inv_variance;
-        forward_state->has_valid_state = false;
+std::vector<Tensor> StampedLayerNorm::alsoWrites() const {
+    if (!prepared_training_forward) return {};
+    return {forward_state->mean, forward_state->inv_variance};
+}
+
+void StampedLayerNorm::ranFused() const {
+    if (!prepared_training_forward) return;
+    // Only a dense stage is fused (CompiledLayerNorm::stageFusion): it has no active rows.
+    forward_state->packed_active_rows = 0;
+    forward_state->packed_selected_rows = 0;
+    forward_state->has_valid_state = true;
+}
+
+StageFusion CompiledLayerNorm::stageFusion(const CompiledExecutionStage& stage,
+                                           const std::vector<StageFusionTensor>& inputs,
+                                           const std::vector<StageFusionTensor>& outputs) const {
+    checkStageArity(stage);
+    if (packed_row_capacity != 0) return StageFusion::no("its rows are the batch's (ragged rows)");
+    if (inputs.size() != 3 || (outputs.size() != 1 && outputs.size() != 3)) {
+        throw std::invalid_argument("A LayerNorm stage's fusion takes x, scale, bias and y, and the mean and inverse variance or neither.");
     }
-    std::optional<Tensor> workspace_tensor = workspace.tensorFor(run_stream, "LayerNorm forward");
-    CudnnLayerNorm::instance().forward(plan, args, workspace_tensor, run_stream);
-    if (plan.descriptor().training) {
-        forward_state->packed_active_rows = active_rows;
-        forward_state->packed_selected_rows = selected_rows;
-        forward_state->has_valid_state = true;
+    NormForwardFusion norm;
+    norm.input_dtype = inputs[0].dtype;
+    norm.output_dtype = outputs[0].dtype;
+    norm.rows = inputs[0].dims.at(0);
+    norm.features = normalized_feature_count;
+    norm.rows_per_scale = norm.rows / samplesOfScale(inputs[1].dims);
+    norm.epsilon = epsilon;
+    norm.input = inputs[0].tensor;
+    norm.scale = inputs[1].tensor;
+    norm.bias = inputs[2].tensor;
+    norm.output = outputs[0].tensor;
+    if (outputs.size() == 3) {
+        norm.mean = outputs[1].tensor;
+        norm.inv_std = outputs[2].tensor;
     }
+    return {{fusableNormForward(norm)}, {}};
 }
 
 StampedLayerNormBackward::StampedLayerNormBackward(
@@ -1129,44 +894,33 @@ StampedLayerNormBackward::StampedLayerNormBackward(
     if (packed != row_partition_offsets.has_value()) {
         throw std::runtime_error("LayerNorm backward row-partition binding does not match packed contract.");
     }
-    // Validate shape/dtypes for both execution routes. The packed route uses
-    // Thor's active-only kernels (cuDNN would reduce over inactive bucket rows);
-    // its plan and workspace (the dScale / dBias partial rows) are made here.
-    const CudnnLayerNormDescriptor descriptor = compiled->descriptorFor(input, scale, dY, dX, dScale, dBias);
+    // Checked as compileLayerNormBackward checks them. Both routes run Thor's kernel: dense on every row, packed on the
+    // active rows only (a reduction over a capacity bucket would add its inactive rows). Its plan and workspace (the
+    // dScale / dBias partial rows) are made here.
+    compiled->checkTensors(input, scale, dY, dX, dScale, dBias);
     if (packed) {
         if (compiled->ragged_batch_size == 0 || compiled->normalized_feature_count == 0 ||
             input.getDimensions().at(0) % compiled->packed_row_capacity != 0 ||
             input.getDimensions().at(0) < compiled->packed_row_capacity) {
             throw std::runtime_error("Packed LayerNorm backward requires a valid physical outer extent.");
         }
-        packed_backward_plan = planPackedLayerNormBackward(input.getDataType(),
-                                                           input.getDimensions().at(0),
-                                                           input.getDimensions().at(1),
-                                                           static_cast<int>(input.getPlacement().getDeviceNum()));
-        ensureRmsNormExecutionWorkspace(workspace,
-                                        input.getPlacement(),
-                                        packed_backward_plan->workspaceBytes,
-                                        "layernorm_backward_packed",
-                                        "input=" + input.getDescriptor().toString());
-        return;
     }
-    CudnnLayerNormExecutablePlan plan = CudnnLayerNorm::instance().prepareBackward(descriptor, stream);
-    const uint64_t required_workspace_bytes = plan.workspaceBytes();
-    backward_executable_plans.emplace(descriptor.outerSize, std::move(plan));
-    ensureRmsNormExecutionWorkspace(workspace,
+    // Element loads where a tensor is not 16-byte aligned (the kernel's vectors need it).
+    PackedLayerNormBackwardTuning tuning;
+    tuning.scalar = !(input.isAligned(16) && dY.isAligned(16) && dX.isAligned(16) && scale.isAligned(16));
+    const uint64_t rows = input.getDimensions().at(0), hidden = input.getDimensions().at(1);
+    const int gpu = static_cast<int>(input.getPlacement().getDeviceNum());
+    if (scale.getDimensions().size() == 2) {
+        const uint64_t samples = samplesOfScale(scale.getDimensions());
+        backward_plan = planPackedNormBackward(input.getDataType(), samples, rows / samples, hidden, gpu, tuning);
+    } else {
+        backward_plan = planPackedLayerNormBackward(input.getDataType(), rows, hidden, gpu, tuning);
+    }
+    ensureNormExecutionWorkspace(workspace,
                                     input.getPlacement(),
-                                    required_workspace_bytes,
-                                    "layernorm_backward",
+                                    backward_plan.workspaceBytes,
+                                    packed ? "layernorm_backward_packed" : "layernorm_backward",
                                     "input=" + input.getDescriptor().toString());
-}
-
-std::vector<uintptr_t> StampedLayerNormBackward::backwardExecutablePlanIds() const {
-    std::vector<uintptr_t> ids;
-    ids.reserve(backward_executable_plans.size());
-    for (const auto& [_, plan] : backward_executable_plans) {
-        ids.push_back(plan.executableId());
-    }
-    return ids;
 }
 
 bool StampedLayerNormBackward::tryLinkForwardStateFrom(const std::shared_ptr<StampedLayerNorm>& forward) {
@@ -1183,12 +937,73 @@ bool StampedLayerNormBackward::tryLinkForwardStateFrom(const std::shared_ptr<Sta
     return true;
 }
 
-void StampedLayerNormBackward::runOn(Stream& run_stream) const {
+const LayerNormForwardState& StampedLayerNormBackward::forwardState() const {
     const auto& state = saved_forward_state;
     if (!state || !state->has_valid_state || !state->mean.isInitialized() ||
         !state->inv_variance.isInitialized()) {
         throw std::runtime_error("LayerNorm backward requires statistics from its matching real training forward.");
     }
+    return *state;
+}
+
+Tensor StampedLayerNormBackward::workspaceFor(const Stream& run_stream) const {
+    std::optional<Tensor> workspace_tensor = workspace.tensorFor(run_stream, "LayerNorm backward");
+    if (!workspace_tensor.has_value()) {
+        throw std::runtime_error("LayerNorm backward was not prepared.");
+    }
+    return std::move(*workspace_tensor);
+}
+
+std::vector<Tensor> StampedLayerNormBackward::alsoReads() const {
+    const auto& state = saved_forward_state;
+    if (!state || !state->mean.isInitialized() || !state->inv_variance.isInitialized()) return {};
+    return {state->mean, state->inv_variance};
+}
+
+std::vector<Tensor> StampedLayerNormBackward::alsoWrites() const {
+    if (compiled->packed_row_capacity != 0 || backward_plan.strips != 1) return {};
+    if (!fused_partials.has_value())
+        fused_partials = fusedNormBackwardTensors(backward_plan);
+    return {fused_partials->scale, fused_partials->bias};
+}
+
+StageFusion StampedLayerNormBackward::stageFusion(const CompiledExecutionStage& stage,
+                                                  const std::vector<StageFusionTensor>& inputs,
+                                                  const std::vector<StageFusionTensor>& outputs) const {
+    compiled->checkStageArity(stage);
+    if (compiled->packed_row_capacity != 0) return StageFusion::no("its rows are the batch's (ragged rows)");
+    if (backward_plan.strips != 1) return StageFusion::no("its rows are wider than a block of threads");
+    if (outputs.size() != stage.outputs.size() + 2 || (inputs.size() != 3 && inputs.size() != 5))
+        throw std::invalid_argument("A LayerNorm backward stage's fusion takes x, scale, dY and the forward's statistics, its outputs and their partial rows.");
+    if (inputs.size() != 5) return StageFusion::no("its forward keeps no statistics");
+    const std::optional<size_t> dx = gradientOutput(stage, ExprOp::LAYERNORM_BACKWARD_X);
+    if (!dx.has_value()) return StageFusion::no("it has no gradient of x");
+    NormBackwardFusion norm;
+    norm.x = inputs[0].tensor;
+    norm.scale = inputs[1].tensor;
+    norm.dY = inputs[2].tensor;
+    norm.mean = inputs[3].tensor;
+    norm.inv_std = inputs[4].tensor;
+    norm.dX = outputs[*dx].tensor;
+    norm.partial_scale = outputs[stage.outputs.size()].tensor;
+    norm.partial_bias = outputs[stage.outputs.size() + 1].tensor;
+    return {{fusableNormBackward(backward_plan, norm)}, {}};
+}
+
+void StampedLayerNormBackward::runRestOn(Stream& run_stream) const {
+    (void)forwardState();
+    if (!fused_partials.has_value()) throw std::logic_error("LayerNorm backward: no fused kernel has made its partial rows.");
+    finalizeFusedNormBackward(backward_plan, *fused_partials, dScale, dBias, workspaceFor(run_stream), run_stream.getStream());
+}
+
+void StampedLayerNormBackward::runOn(Stream& run_stream) const {
+    const LayerNormForwardState& state = forwardState();
+    if (backward_plan.sampled) {
+        launchPackedNormBackward(backward_plan, input, scale, dY, state.mean, state.inv_variance, dX, dScale, dBias, workspaceFor(run_stream),
+                                 run_stream.getStream());
+        return;
+    }
+    uint64_t rows = input.getDimensions().at(0);
     if (compiled->packed_row_capacity != 0) {
         if (!row_partition_offsets.has_value()) {
             throw std::runtime_error("Packed LayerNorm backward is missing its original HOST_EXTENT carrier.");
@@ -1199,40 +1014,19 @@ void StampedLayerNormBackward::runOn(Stream& run_stream) const {
         // Multiple independently-normalized outer samples may belong to each
         // logical packed value; the physical tensor has [capacity*outer_per_value,H].
         const uint64_t outer_per_value = input.getDimensions().at(0) / compiled->packed_row_capacity;
-        const uint64_t active_outer = active_values * outer_per_value;
-        if (state->packed_active_rows != active_values ||
-            (active_values != 0 && state->packed_selected_rows < active_values) ||
-            (active_values == 0 && state->packed_selected_rows != 0)) {
+        rows = active_values * outer_per_value;
+        if (state.packed_active_rows != active_values ||
+            (active_values != 0 && state.packed_selected_rows < active_values) ||
+            (active_values == 0 && state.packed_selected_rows != 0)) {
             throw std::runtime_error("Packed LayerNorm backward active extent differs from its retained forward.");
         }
-        // On zero active values the forward published a valid empty marker;
-        // launch zero affine reductions without reading stale statistics/dY.
-        // The claim state at the workspace's start tolerates another lessee's bytes: a launch that does not find its
-        // tags hands out slices statically, and every launch leaves the tags for the next.
-        const std::optional<Tensor> workspace_tensor = workspace.tensorFor(run_stream, "Packed LayerNorm backward");
-        if (!packed_backward_plan.has_value() || !workspace_tensor.has_value()) {
-            throw std::runtime_error("Packed LayerNorm backward was not prepared.");
-        }
-        launchPackedLayerNormBackwardActivePrefix(*packed_backward_plan, input, scale, dY, state->mean,
-                                                  state->inv_variance, dX, dScale, dBias, *workspace_tensor, active_outer,
-                                                  run_stream.getStream());
-        return;
+        // On zero active values the forward published a valid empty marker; the launch writes zero affine gradients
+        // without reading stale statistics or dY.
     }
-    const auto iter = backward_executable_plans.find(input.getDimensions().at(0));
-    if (iter == backward_executable_plans.end()) {
-        throw std::runtime_error("LayerNorm backward has no prepared stamp-local executable for this outer extent.");
-    }
-    CudnnLayerNormBackwardArgs args;
-    args.dy = dY;
-    args.x = input;
-    args.scale = scale;
-    args.mean = state->mean;
-    args.invVariance = state->inv_variance;
-    args.dx = dX;
-    args.dscale = dScale;
-    args.dbias = dBias;
-    std::optional<Tensor> workspace_tensor = workspace.tensorFor(run_stream, "LayerNorm backward");
-    CudnnLayerNorm::instance().backward(iter->second, args, workspace_tensor, run_stream);
+    // The claim state at the workspace's start tolerates another lessee's bytes: a launch that does not find its tags
+    // hands out slices statically, and every launch leaves the tags for the next.
+    launchPackedLayerNormBackwardActivePrefix(backward_plan, input, scale, dY, state.mean, state.inv_variance, dX, dScale,
+                                              dBias, workspaceFor(run_stream), rows, run_stream.getStream());
 }
 
 DataType CompiledRmsNorm::stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const {
@@ -1247,16 +1041,12 @@ uint64_t CompiledRmsNorm::stageFlops(const CompiledExecutionStage& stage,
     if (stage_input_dims.empty()) {
         throw std::runtime_error("RMSNorm stage missing input dims while computing FLOPs.");
     }
-    const uint64_t base_flops = checkedMulU64(numelFromDims(stage_input_dims[0]), 6, "computeRmsNormStageFlops");
-    if (fused_activation == CudnnRmsNormFusedActivation::SWISH) {
-        return checkedAddU64(base_flops, checkedMulU64(numelFromDims(stage_input_dims[0]), 5, "computeRmsNormStageFlops"), "computeRmsNormStageFlops");
-    }
-    return base_flops;
+    return checkedMulU64(numelFromDims(stage_input_dims[0]), 6, "computeRmsNormStageFlops");
 }
 
 uint64_t CompiledRmsNorm::stageLogicalBytes(StageLogicalByteTally& tally) const {
-    // x + scale -> y. cuDNN workspace and retained inverse-variance
-    // state are implementation details, not logical tensor traffic.
+    // x + scale -> y. The retained inverse-RMS state is an implementation
+    // detail, not logical tensor traffic.
     tally.addInput(0);
     tally.addInput(1);
     tally.addAllOutputs();
@@ -1440,18 +1230,7 @@ void FusedEquation::StampContext::stampRmsNormStage(const CompiledExecutionStage
         }
         rowPartitionOffsets = runtimeInputTensor(stageInputs[stage.rms_norm->ragged_offsets_input_slot]);
     }
-    if (rowPartitionOffsets.has_value()) {
-        const uint32_t offsets_value_id =
-            stage.input_value_ids.at(stage.rms_norm->ragged_offsets_input_slot);
-        ensurePackedTailSanitized(stage.input_value_ids.at(0),
-                                  offsets_value_id,
-                                  inputTensor,
-                                  rowPartitionOffsets.value(),
-                                  stage.rms_norm->ragged_batch_size,
-                                  stage.rms_norm->packed_row_capacity,
-                                  dependency_stage_indices);
-        std::sort(dependency_stage_indices.begin(), dependency_stage_indices.end());
-    }
+    // Packed: Thor's kernel reads the active rows only, so the rows past them need no preparation.
     const CompiledStageOutput& stageOutput = stage.outputs[0];
     const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
     std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
@@ -1498,24 +1277,7 @@ void FusedEquation::StampContext::stampRmsNormBackwardStage(const CompiledExecut
         rowPartitionOffsets = runtimeInputTensor(stageInputs[3]);
     }
 
-    if (packedRmsNormBackward) {
-        const uint32_t offsets_value_id = stage.input_value_ids.at(3);
-        ensurePackedTailSanitized(stage.input_value_ids.at(0),
-                                  offsets_value_id,
-                                  inputTensor,
-                                  rowPartitionOffsets.value(),
-                                  stage.rms_norm_backward->ragged_batch_size,
-                                  stage.rms_norm_backward->packed_row_capacity,
-                                  dependency_stage_indices);
-        ensurePackedTailSanitized(stage.input_value_ids.at(2),
-                                  offsets_value_id,
-                                  dYTensor,
-                                  rowPartitionOffsets.value(),
-                                  stage.rms_norm_backward->ragged_batch_size,
-                                  stage.rms_norm_backward->packed_row_capacity,
-                                  dependency_stage_indices);
-        std::sort(dependency_stage_indices.begin(), dependency_stage_indices.end());
-    }
+    // Packed: Thor's kernel reads the active rows only, so the rows past them need no preparation.
 
     std::vector<std::optional<Tensor>> semanticPreallocated(2, std::nullopt);
     for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
@@ -1654,6 +1416,14 @@ void FusedEquation::StampContext::stampLayerNormBackwardStage(const CompiledExec
     stampedStages.emplace_back(stampedBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
 }
 
+std::optional<size_t> CompiledRmsNormBackward::onlyFusedOutput(const CompiledExecutionStage& stage) const {
+    return stage.outputs.size() > 1 ? gradientOutput(stage, ExprOp::RMSNORM_BACKWARD_X) : std::nullopt;
+}
+
+std::optional<size_t> CompiledLayerNormBackward::onlyFusedOutput(const CompiledExecutionStage& stage) const {
+    return stage.outputs.size() > 1 ? gradientOutput(stage, ExprOp::LAYERNORM_BACKWARD_X) : std::nullopt;
+}
+
 void CompiledLayerNormBackward::stampStage(StageStampRequest& request) const {
     request.context.stampLayerNormBackwardStage(request.stage,
                                                 request.stage_inputs,
@@ -1757,13 +1527,7 @@ std::shared_ptr<StampedRmsNormBackward> FusedEquation::stampRmsNormBackward(
 
     Tensor dX = allocate_or_validate(preallocatedOutputs[0], compiledStage->dx_dtype, dx_dims, "dX");
     Tensor dScale = allocate_or_validate(preallocatedOutputs[1], compiledStage->dscale_dtype, dscale_dims, "dScale");
-    // Dense backward has one physical extent. Packed backward pre-warms its finite
-    // bucket family in StampedRmsNormBackward instead of building the full-capacity graph.
-    (void)compiledStage->descriptorFor(input, scale, dY, dX, dScale);
-    if (compiledStage->packed_row_capacity == 0) {
-        CudnnRmsNormDescriptor warm_descriptor = compiledStage->descriptorFor(input, scale, dY, dX, dScale);
-        CudnnRmsNorm::instance().warmBackward(warm_descriptor, stream.getGpuNum());
-    }
+    compiledStage->checkTensors(input, scale, dY, dX, dScale);
     return std::make_shared<StampedRmsNormBackward>(
         compiledStage,
         input,
@@ -1837,7 +1601,7 @@ std::shared_ptr<StampedLayerNormBackward> FusedEquation::stampLayerNormBackward(
             }
             gradients.push_back(tensor);
         } else {
-            // The cuDNN backward ABI always writes all three gradients. Internal
+            // Thor's LayerNorm backward kernel always writes all three gradients. Internal
             // scratch outputs are not exposed as requested logical gradients.
             gradients.emplace_back(input.getPlacement(), TensorDescriptor(dtype, dims));
         }
@@ -1920,22 +1684,8 @@ shared_ptr<CompiledRmsNorm> EquationCompiler::compileRmsNorm(const PhysicalExpre
     compiled->scale_dtype = scale_dtype;
     compiled->output_dtype = output_dtype;
     compiled->compute_dtype = compute_dtype;
-    compiled->fused_activation = node.rms_norm_fused_activation;
-    compiled->debug_name =
-        node.rms_norm_fused_activation == CudnnRmsNormFusedActivation::SWISH ? "thor_expr_rms_norm_swish" : "thor_expr_rms_norm";
-
-    CudnnRmsNormDescriptor descriptor;
-    descriptor.outerSize = 1;
-    descriptor.normalizedFeatureCount = compiled->normalized_feature_count;
-    descriptor.inputDataType = input_dtype;
-    descriptor.parameterDataType = scale_dtype;
-    descriptor.outputDataType = output_dtype;
-    descriptor.computeDataType = compute_dtype;
-    descriptor.epsilon = static_cast<float>(compiled->epsilon);
-    descriptor.training = false;
-    descriptor.fusedActivation = compiled->fused_activation;
-    descriptor.debugName = compiled->debug_name;
-    descriptor.validateForward();
+    requireLayerNormContract("Thor RMSNorm expression stage", input_dtype, output_dtype, scale_dtype, scale_dtype, compute_dtype,
+                             compiled->epsilon);
     return compiled;
 }
 
@@ -1999,26 +1749,16 @@ shared_ptr<CompiledLayerNorm> EquationCompiler::compileLayerNorm(const PhysicalE
     compiled->output_dtype = node.output_dtype.value();
     compiled->compute_dtype = toSupportedComputeDType(node.op, node.compute_dtype.value());
 
-    CudnnLayerNormDescriptor descriptor;
-    descriptor.outerSize = 1;
-    descriptor.normalizedFeatureCount = compiled->normalized_feature_count;
-    descriptor.inputDataType = compiled->input_dtype;
-    descriptor.outputDataType = compiled->output_dtype;
     if (compiled->scale_dtype != compiled->bias_dtype) {
         throw std::runtime_error("LayerNorm scale and bias must use the same parameter dtype.");
     }
-    descriptor.parameterDataType = compiled->scale_dtype;
-    descriptor.computeDataType = compiled->compute_dtype;
-    descriptor.epsilon = static_cast<float>(compiled->epsilon);
-    descriptor.training = false;
-    descriptor.debugName = compiled->debug_name;
-    descriptor.validateForward();
+    requireLayerNormContract("LayerNorm stage", compiled->input_dtype, compiled->output_dtype, compiled->scale_dtype,
+                             compiled->bias_dtype, compiled->compute_dtype, compiled->epsilon);
     return compiled;
 }
 
-// Compile the three differentiable routes as *one* cuDNN backward descriptor.
-// Its physical execution and link to a real training forward are installed in
-// the next stamped-executor patch. Do not lower these routes to a fused kernel.
+// Compile the three differentiable routes as *one* backward stage (Thor's LayerNorm backward kernel), linked at stamping
+// to its real training forward. Do not lower these routes to a fused kernel.
 shared_ptr<CompiledLayerNormBackward> EquationCompiler::compileLayerNormBackward(const PhysicalExpression& expr) {
     if (expr.numInputs() != 3 && expr.numInputs() != 4) {
         throw std::runtime_error("LayerNorm backward stage expects x, scale and dY, plus optional extent carrier.");
@@ -2079,9 +1819,7 @@ shared_ptr<CompiledLayerNormBackward> EquationCompiler::compileLayerNormBackward
     compiled->dscale_dtype = compiled->scale_dtype;
     compiled->dbias_dtype = compiled->scale_dtype;
     compiled->compute_dtype = toSupportedComputeDType(root.op, root.compute_dtype.value());
-    // The current cuDNN wrapper's backward graph types dY using the input
-    // dtype. Reject mixed output/input dtypes until that physical graph is
-    // explicitly taught to accept and validate a differently typed dY.
+    // Thor's backward kernel reads x and dY and writes dX in one dtype.
     if (compiled->dy_dtype != compiled->input_dtype) {
         throw std::runtime_error("LayerNorm backward currently requires dY and x to have the same storage dtype.");
     }
@@ -2099,7 +1837,7 @@ shared_ptr<CompiledLayerNormBackward> EquationCompiler::compileLayerNormBackward
             throw std::runtime_error("Merged LayerNorm backward routes must describe one operation.");
         }
         if (!route.output_dtype || route.output_dtype.value() != compiled->outputDTypeFor(route.op)) {
-            throw std::runtime_error("LayerNorm backward route must use cuDNN storage dtype; cast after the stage.");
+            throw std::runtime_error("LayerNorm backward route must use the stage's storage dtype; cast after the stage.");
         }
         compiled->produces_dx |= route.op == ExprOp::LAYERNORM_BACKWARD_X;
         compiled->produces_dscale |= route.op == ExprOp::LAYERNORM_BACKWARD_SCALE;
@@ -2108,17 +1846,8 @@ shared_ptr<CompiledLayerNormBackward> EquationCompiler::compileLayerNormBackward
     if (!compiled->produces_dx && !compiled->produces_dscale && !compiled->produces_dbias) {
         throw std::runtime_error("LayerNorm backward stage contains no gradient routes.");
     }
-    CudnnLayerNormDescriptor descriptor;
-    descriptor.outerSize = 1;
-    descriptor.normalizedFeatureCount = compiled->normalized_feature_count;
-    descriptor.inputDataType = compiled->input_dtype;
-    descriptor.outputDataType = compiled->dy_dtype;
-    descriptor.parameterDataType = compiled->scale_dtype;
-    descriptor.computeDataType = compiled->compute_dtype;
-    descriptor.epsilon = static_cast<float>(compiled->epsilon);
-    descriptor.training = true;
-    descriptor.debugName = compiled->debug_name;
-    descriptor.validateBackward();
+    requireLayerNormContract("LayerNorm backward stage", compiled->input_dtype, compiled->dy_dtype, compiled->scale_dtype,
+                             compiled->scale_dtype, compiled->compute_dtype, compiled->epsilon);
     return compiled;
 }
 
@@ -2170,9 +1899,6 @@ shared_ptr<CompiledRmsNormBackward> EquationCompiler::compileRmsNormBackward(con
     } else if (node.ragged_runtime_offsets_input_slot != UINT32_MAX) {
         throw std::runtime_error("Dense RMSNorm backward stage unexpectedly carries a row-partition runtime binding.");
     }
-    if (node.rms_norm_fused_activation != CudnnRmsNormFusedActivation::NONE) {
-        throw std::runtime_error("RMSNorm fused activation backward is not supported.");
-    }
     if (node.rms_norm_normalized_feature_count == 0 || !(node.rms_norm_epsilon > 0.0)) {
         throw std::runtime_error("RMSNorm backward node has invalid hidden size or epsilon.");
     }
@@ -2207,14 +1933,14 @@ shared_ptr<CompiledRmsNormBackward> EquationCompiler::compileRmsNormBackward(con
             route.ragged_runtime_offsets_input_slot != node.ragged_runtime_offsets_input_slot ||
             route.ragged_runtime_batch_size != node.ragged_runtime_batch_size ||
             route.ragged_runtime_max_active_values != node.ragged_runtime_max_active_values ||
-            route.rms_norm_fused_activation != CudnnRmsNormFusedActivation::NONE || route.compute_dtype != node.compute_dtype) {
-            throw std::runtime_error("Merged RMSNorm-backward routes do not describe the same cuDNN backward operation.");
+            route.compute_dtype != node.compute_dtype) {
+            throw std::runtime_error("Merged RMSNorm-backward routes do not describe the same backward operation.");
         }
         const DataType expected_output_dtype =
             route.op == ExprOp::RMSNORM_BACKWARD_X ? compiled->dx_dtype : compiled->dscale_dtype;
         if (!route.output_dtype.has_value() || route.output_dtype.value() != expected_output_dtype) {
             throw std::runtime_error(
-                "RMSNorm-backward route output dtype must match the storage dtype required by cuDNN; cast the gradient after the stage.");
+                "RMSNorm-backward route output dtype must match the stage's storage dtype; cast the gradient after the stage.");
         }
         saw_dx_route = saw_dx_route || route.op == ExprOp::RMSNORM_BACKWARD_X;
         saw_dscale_route = saw_dscale_route || route.op == ExprOp::RMSNORM_BACKWARD_SCALE;
@@ -2225,19 +1951,12 @@ shared_ptr<CompiledRmsNormBackward> EquationCompiler::compileRmsNormBackward(con
     compiled->produces_dx = saw_dx_route;
     compiled->produces_dscale = saw_dscale_route;
 
-    // Validate the dtype/configuration contract independent of the eventual outer dimension.
-    CudnnRmsNormDescriptor descriptor;
-    descriptor.outerSize = 1;
-    descriptor.normalizedFeatureCount = compiled->normalized_feature_count;
-    descriptor.inputDataType = compiled->input_dtype;
-    descriptor.parameterDataType = compiled->scale_dtype;
-    descriptor.outputDataType = compiled->dy_dtype;
-    descriptor.computeDataType = compiled->compute_dtype;
-    descriptor.epsilon = static_cast<float>(compiled->epsilon);
-    descriptor.training = true;
-    descriptor.fusedActivation = CudnnRmsNormFusedActivation::NONE;
-    descriptor.debugName = compiled->debug_name;
-    descriptor.validateBackward();
+    // Thor's backward kernel: x, dY and dX of one type, FP32 scale and arithmetic.
+    if (compiled->dy_dtype != compiled->input_dtype || compiled->dx_dtype != compiled->input_dtype) {
+        throw std::runtime_error("RMSNorm backward requires dY, dX and x in one dtype.");
+    }
+    requireLayerNormContract("RMSNorm backward", compiled->input_dtype, compiled->dy_dtype, compiled->scale_dtype, compiled->scale_dtype,
+                             compiled->compute_dtype, compiled->epsilon);
     return compiled;
 }
 

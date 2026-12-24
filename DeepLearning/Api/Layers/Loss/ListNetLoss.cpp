@@ -12,11 +12,9 @@ namespace {
 
 namespace Common = ListwiseLossCommon;
 
-ThorImplementation::DynamicExpression makeListNetLossExpression(DataType lossDataType,
-                                                                float scoreTemperature,
+ThorImplementation::DynamicExpression makeListNetLossExpression(float scoreTemperature,
                                                                 float labelTemperature,
                                                                 bool useMask) {
-    Common::validateLossDataType("ListNetLoss", lossDataType);
     Common::validatePositiveTemperature("ListNetLoss", "scoreTemperature", scoreTemperature);
     Common::validatePositiveTemperature("ListNetLoss", "labelTemperature", labelTemperature);
 
@@ -37,8 +35,6 @@ ThorImplementation::DynamicExpression makeListNetLossExpression(DataType lossDat
     if (useMask)
         perDocumentLoss = Common::zeroPaddedDocuments(perDocumentLoss, validMask);
     ThorImplementation::Expression perListLoss = perDocumentLoss.reduce_sum({1}, {}, DataType::FP32);
-    if (lossDataType != DataType::FP32)
-        perListLoss = perListLoss.cast(lossDataType);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{Common::kLossName, perListLoss}}));
@@ -49,7 +45,6 @@ ThorImplementation::DynamicExpression makeListNetLossExpression(DataType lossDat
 
 void ListNetLoss::buildSupportLayersAndAddToNetwork() {
     Common::validateFixedSizeListwiseTensors("ListNetLoss", predictionsTensor, labelsTensor, maskTensor);
-    Common::validateLossDataType("ListNetLoss", lossDataType);
     Common::validatePositiveTemperature("ListNetLoss", "scoreTemperature", scoreTemperature);
     Common::validatePositiveTemperature("ListNetLoss", "labelTemperature", labelTemperature);
 
@@ -57,11 +52,9 @@ void ListNetLoss::buildSupportLayersAndAddToNetwork() {
                                                    predictionsTensor,
                                                    labelsTensor,
                                                    maskTensor,
-                                                   makeListNetLossExpression(lossDataType,
-                                                                             scoreTemperature,
+                                                   makeListNetLossExpression(scoreTemperature,
                                                                              labelTemperature,
                                                                              maskTensor.has_value()),
-                                                   lossDataType,
                                                    lossWeight);
     lossTensor = Common::shapeRawListwiseLoss(*network, lossShaperInput, lossShape);
 }
@@ -100,7 +93,6 @@ void ListNetLoss::deserialize(const json& j, Network* network) {
 
     ListNetLoss listNetLoss;
     listNetLoss.lossShape = j.at("loss_shape").get<LossShape>();
-    listNetLoss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     listNetLoss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     listNetLoss.scoreTemperature = j.at("score_temperature").get<float>();

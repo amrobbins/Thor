@@ -63,7 +63,6 @@ def _run_discriminator_loss_network(
         n,
         real_input.get_feature_output(),
         fake_input.get_feature_output(),
-        dtype,
         reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -96,7 +95,6 @@ def _run_generator_loss_network(
     loss = thor.losses.gan.HingeGANGeneratorLoss(
         n,
         fake_input.get_feature_output(),
-        dtype,
         reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -141,13 +139,11 @@ def test_hinge_gan_losses_construct_with_loss_dtype_and_shape():
         n,
         real_scores,
         fake_scores,
-        thor.DataType.fp32,
         thor.losses.LossShape.per_example,
     )
     g_loss = thor.losses.gan.HingeGANGeneratorLoss(
         n,
         fake_scores,
-        thor.DataType.fp32,
         thor.losses.LossShape.raw,
     )
     assert isinstance(d_loss, thor.losses.gan.HingeGANDiscriminatorLoss)
@@ -164,13 +160,11 @@ def test_hinge_gan_loss_reported_loss_shape_variants_construct(shape):
         n,
         real_scores,
         fake_scores,
-        None,
         getattr(thor.losses.LossShape, shape),
     )
     g_loss = thor.losses.gan.HingeGANGeneratorLoss(
         n,
         fake_scores,
-        None,
         getattr(thor.losses.LossShape, shape),
     )
     assert isinstance(d_loss, thor.losses.gan.HingeGANDiscriminatorLoss)
@@ -184,11 +178,9 @@ def test_hinge_gan_discriminator_loss_rejects_mismatched_shapes_dtypes_and_dupli
 
     with pytest.raises(ValueError, match=r"fake_scores dimensions [\s\S]* must match real_scores dimensions"):
         thor.losses.gan.HingeGANDiscriminatorLoss(n, real_scores, _tensor_1d(3))
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.gan.HingeGANDiscriminatorLoss(n, real_scores, fake_scores, thor.DataType.int32)
-    with pytest.raises(ValueError, match=r"real_scores must use fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"real_scores must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.gan.HingeGANDiscriminatorLoss(n, _tensor_1d(4, thor.DataType.uint8), fake_scores)
-    with pytest.raises(ValueError, match=r"same fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"same fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.gan.HingeGANDiscriminatorLoss(n, real_scores, _tensor_1d(4, thor.DataType.fp16))
     with pytest.raises(ValueError, match=r"real_scores and fake_scores must be distinct tensors"):
         thor.losses.gan.HingeGANDiscriminatorLoss(n, real_scores, real_scores)
@@ -215,9 +207,7 @@ def test_hinge_gan_generator_loss_accepts_patch_scores_and_rejects_invalid_dtype
     )
     assert loss.get_loss().get_dimensions() == [1, 8, 8]
 
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.gan.HingeGANGeneratorLoss(n, _tensor_1d(4), thor.DataType.int32)
-    with pytest.raises(ValueError, match=r"fake_scores must use fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"fake_scores must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.gan.HingeGANGeneratorLoss(n, _tensor_1d(4, thor.DataType.uint8))
 
 

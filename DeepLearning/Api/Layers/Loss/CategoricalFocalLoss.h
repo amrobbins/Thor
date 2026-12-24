@@ -116,7 +116,6 @@ class CategoricalFocalLoss::Builder {
             THOR_THROW_IF_FALSE(_predictions.value() != _labels.value());
             THOR_THROW_IF_FALSE(_predictions.value().getDimensions().size() == 1);
             THOR_THROW_IF_FALSE(_predictions.value().getDimensions() == _labels.value().getDimensions());
-            if (!_lossDataType.has_value()) _lossDataType = _predictions.value().getDataType();
             categoricalFocalLoss.predictionsTensor = _predictions.value();
             categoricalFocalLoss.labelsTensor = _labels.value();
         } else {
@@ -132,15 +131,12 @@ class CategoricalFocalLoss::Builder {
                 throw std::invalid_argument("CategoricalFocalLoss ragged predictions and labels must have identical value geometry.");
             if (_lossShape.value() == LossShape::PER_OUTPUT)
                 throw std::invalid_argument("CategoricalFocalLoss LossShape::PER_OUTPUT is undefined for ragged sequences.");
-            if (!_lossDataType.has_value()) _lossDataType = predictions.getValuesDataType();
             categoricalFocalLoss.predictionsTensor = predictions.getValues();
             categoricalFocalLoss.labelsTensor = labels.getValues();
             categoricalFocalLoss.raggedPredictionsTensor = predictions;
             categoricalFocalLoss.raggedLabelsTensor = labels;
         }
 
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
-        categoricalFocalLoss.lossDataType = _lossDataType.value();
         categoricalFocalLoss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         categoricalFocalLoss.lossShape = _lossShape.value();
         categoricalFocalLoss.gamma = gamma;
@@ -236,13 +232,6 @@ class CategoricalFocalLoss::Builder {
         return *this;
     }
 
-    virtual CategoricalFocalLoss::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP16 || _lossDataType == DataType::FP32);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _predictions;
@@ -250,7 +239,6 @@ class CategoricalFocalLoss::Builder {
     std::optional<RaggedTensor> _raggedPredictions;
     std::optional<RaggedTensor> _raggedLabels;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
     std::optional<float> _gamma;
     std::optional<float> _alpha;

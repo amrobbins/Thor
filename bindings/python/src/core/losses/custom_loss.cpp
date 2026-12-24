@@ -28,7 +28,6 @@ void bind_custom_loss(nb::module_& losses) {
            DynamicExpression loss_expression,
            Tensor predictions,
            Tensor labels,
-           DataType loss_data_type,
            Loss::LossShape reported_loss_shape,
            const std::string& predictions_name,
            const std::string& labels_name,
@@ -45,7 +44,6 @@ void bind_custom_loss(nb::module_& losses) {
                 .predictionsName(predictions_name)
                 .labelsName(labels_name)
                 .lossName(loss_name)
-                .lossDataType(loss_data_type)
                 .lossWeight(loss_weight.value_or(1.0f));
             if (gradient_expression.has_value())
                 builder.gradientExpression(std::move(gradient_expression.value()));
@@ -81,7 +79,6 @@ void bind_custom_loss(nb::module_& losses) {
         "loss_expression"_a,
         "predictions"_a,
         "labels"_a,
-        "loss_data_type"_a = DataType::FP32,
         "reported_loss_shape"_a = Loss::LossShape::BATCH,
         "predictions_name"_a = "predictions",
         "labels_name"_a = "labels",
@@ -117,7 +114,6 @@ loss_expression : thor.physical.DynamicExpression
     Expression that maps predictions and labels to a raw per-example loss tensor.
 predictions : thor.Tensor
 labels : thor.Tensor
-loss_data_type : thor.DataType, default thor.DataType.FP32
 reported_loss_shape : thor.losses.Loss.LossShape, default LossShape.batch
     Use ``LossShape.none`` to keep the raw training objective without exposing a report tensor.
 predictions_name : str, default "predictions"

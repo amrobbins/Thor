@@ -1,25 +1,24 @@
 #include "DeepLearning/Implementation/Layers/NeuralNetwork/BatchNormalization.h"
+#include "DeepLearning/Implementation/Layers/NeuralNetwork/BatchNormFold.h"
 #include "Utilities/TensorOperations/DeepLearning/BatchNormalizationInferenceBackward.h"
 #include "Utilities/TensorOperations/DeepLearning/BatchNormFrontendHelpers.h"
-#include <optional>
 #include "DeepLearning/Implementation/ThorError.h"
-#include "Utilities/Expression/CudaHelpers.h"
+#include "Utilities/Common/ScopedGpu.h"
+#include "Utilities/Expression/BatchNormEpilogueKernels.h"
 
 #include <algorithm>
-#include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "DeepLearning/Implementation/ThorError.h"
 using namespace std;
 
 namespace ThorImplementation {
 
 namespace {
-
 
 class BNParameter final : public PhysicalParameter {
    public:
@@ -28,7 +27,7 @@ class BNParameter final : public PhysicalParameter {
 
     void createStorage(const StorageContext& context) override {
         const Tensor& inputTensor = context.getFeatureInput();
-        THOR_THROW_IF_FALSE(inputTensor.getDimensions().size() == 2 || inputTensor.getDimensions().size() == 4 || inputTensor.getDimensions().size() == 5);
+        THOR_THROW_IF_FALSE(inputTensor.getDimensions().size() >= 2 && inputTensor.getDimensions().size() <= 5);
         const uint64_t channels = inputTensor.getDimensions().back();  // channels-last
         DataType resolvedDataType;
         if (storageDataType.has_value())
@@ -43,111 +42,14 @@ class BNParameter final : public PhysicalParameter {
     const std::optional<DataType> storageDataType;
 };
 
-class ScopedCudnnTensorDescriptor final {
-   public:
-    ScopedCudnnTensorDescriptor() { CUDNN_CHECK(cudnnCreateTensorDescriptor(&descriptor)); }
-
-    ~ScopedCudnnTensorDescriptor() {
-        if (descriptor != nullptr) {
-            (void)cudnnDestroyTensorDescriptor(descriptor);
-        }
-    }
-
-    ScopedCudnnTensorDescriptor(const ScopedCudnnTensorDescriptor&) = delete;
-    ScopedCudnnTensorDescriptor& operator=(const ScopedCudnnTensorDescriptor&) = delete;
-
-    ScopedCudnnTensorDescriptor(ScopedCudnnTensorDescriptor&& other) noexcept : descriptor(std::exchange(other.descriptor, nullptr)) {}
-
-    ScopedCudnnTensorDescriptor& operator=(ScopedCudnnTensorDescriptor&& other) noexcept {
-        if (this != &other) {
-            if (descriptor != nullptr) {
-                (void)cudnnDestroyTensorDescriptor(descriptor);
-            }
-            descriptor = std::exchange(other.descriptor, nullptr);
-        }
-        return *this;
-    }
-
-    cudnnTensorDescriptor_t get() const { return descriptor; }
-
-   private:
-    cudnnTensorDescriptor_t descriptor = nullptr;
-};
-
-static bool isCudnnBatchNormDataType(DataType dtype) { return dtype == DataType::FP32 || dtype == DataType::FP16 || dtype == DataType::BF16; }
-
-static cudnnDataType_t toCudnnBatchNormDataType(DataType dtype) {
-    switch (dtype) {
-        case DataType::FP32:
-            return CUDNN_DATA_FLOAT;
-        case DataType::FP16:
-            return CUDNN_DATA_HALF;
-        case DataType::BF16:
-            return CUDNN_DATA_BFLOAT16;
-        default:
-            throw std::runtime_error("BatchNormalization supports FP32, FP16, and BF16 inputs with the cuDNN batch-normalization API; got " +
-                                     TensorDescriptor::getElementTypeName(dtype));
-    }
-}
-
-static int checkedCudnnDim(uint64_t value, const char* name) {
-    if (value > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
-        throw std::runtime_error(std::string("BatchNormalization ") + name + " dimension exceeds cuDNN int descriptor range.");
-    }
-    return static_cast<int>(value);
-}
-
-// BatchNormalization's tensors are channels-last: [N, C], [N, H, W, C] or [N, D, H, W, C]. cuDNN's batch-normalization
-// API lists a tensor's extents in (N, C, spatial...) order and takes its layout from the format, here NHWC (a rank-2
-// [N, C] is [N, C, 1, 1] in that view).
-static std::vector<int> cudnnBatchNormDims(const Tensor& tensor) {
-    const auto dims = tensor.getDimensions();
-    if (dims.size() != 2 && dims.size() != 4 && dims.size() != 5) {
+// BatchNormalization's tensors are channels-last: [N, C], [N, W, C], [N, H, W, C] or [N, D, H, W, C], each channel
+// normalized over every other axis (the rows of Thor's batch normalization kernels).
+static void requireChannelsLastRank(const Tensor& tensor) {
+    const size_t rank = tensor.getDimensions().size();
+    if (rank < 2 || rank > 5) {
         throw std::runtime_error(
-            "BatchNormalization requires rank-2 [N, C], rank-4 [N, H, W, C], or rank-5 [N, D, H, W, C] input tensors.");
+            "BatchNormalization requires rank-2 [N, C], rank-3 [N, W, C], rank-4 [N, H, W, C], or rank-5 [N, D, H, W, C] input tensors.");
     }
-    std::vector<int> cudnnDims = {checkedCudnnDim(dims.front(), "N"), checkedCudnnDim(dims.back(), "C")};
-    for (size_t i = 1; i + 1 < dims.size(); ++i) {
-        cudnnDims.push_back(checkedCudnnDim(dims[i], "spatial"));
-    }
-    while (cudnnDims.size() < 4) {
-        cudnnDims.push_back(1);
-    }
-    return cudnnDims;
-}
-
-static std::vector<int> packedStridesForDims(const std::vector<int>& dims) {
-    THOR_THROW_IF_FALSE(dims.size() >= 4);
-    std::vector<int> strides(dims.size(), 1);
-    for (int i = static_cast<int>(dims.size()) - 2; i >= 0; --i) {
-        strides[static_cast<size_t>(i)] = strides[static_cast<size_t>(i + 1)] * dims[static_cast<size_t>(i + 1)];
-    }
-    return strides;
-}
-
-static ScopedCudnnTensorDescriptor makeChannelsLastTensorDescriptor(const Tensor& tensor) {
-    if (!isCudnnBatchNormDataType(tensor.getDataType())) {
-        throw std::runtime_error("BatchNormalization supports FP32, FP16, and BF16 inputs with the cuDNN batch-normalization API; got " +
-                                 TensorDescriptor::getElementTypeName(tensor.getDataType()));
-    }
-
-    const std::vector<int> dims = cudnnBatchNormDims(tensor);
-    ScopedCudnnTensorDescriptor descriptor;
-    CUDNN_CHECK(cudnnSetTensorNdDescriptorEx(
-        descriptor.get(), CUDNN_TENSOR_NHWC, toCudnnBatchNormDataType(tensor.getDataType()), static_cast<int>(dims.size()), dims.data()));
-    return descriptor;
-}
-
-static ScopedCudnnTensorDescriptor makeBatchNormStatsDescriptor(uint64_t channels, size_t descriptorRank) {
-    THOR_THROW_IF_FALSE(descriptorRank == 4 || descriptorRank == 5);
-    const int c = checkedCudnnDim(channels, "C");
-    std::vector<int> dims(descriptorRank, 1);
-    dims[1] = c;
-    const std::vector<int> strides = packedStridesForDims(dims);
-    ScopedCudnnTensorDescriptor descriptor;
-    CUDNN_CHECK(cudnnSetTensorNdDescriptor(
-        descriptor.get(), CUDNN_DATA_FLOAT, static_cast<int>(dims.size()), dims.data(), strides.data()));
-    return descriptor;
 }
 
 static void validateBatchNormIoTensors(const Tensor& input, const Tensor& output) {
@@ -157,11 +59,7 @@ static void validateBatchNormIoTensors(const Tensor& input, const Tensor& output
     if (input.getDataType() != output.getDataType()) {
         throw std::runtime_error("BatchNormalization input and output dtypes must match.");
     }
-    (void)cudnnBatchNormDims(input);
-    if (!isCudnnBatchNormDataType(input.getDataType())) {
-        throw std::runtime_error("BatchNormalization supports FP32, FP16, and BF16 inputs with the cuDNN batch-normalization API; got " +
-                                 TensorDescriptor::getElementTypeName(input.getDataType()));
-    }
+    requireChannelsLastRank(input);
 }
 
 static void validateRunningAverageFactor(double exponentialRunningAverageFactor) {
@@ -185,9 +83,6 @@ static double computeEffectiveRunningAverageFactor(uint64_t itemsObserved, doubl
 
 }  // namespace
 
-const float BatchNormalization::ALPHA_NO_SCALE = 1.0f;
-const float BatchNormalization::BETA_CLEAR = 0.0f;
-
 BatchNormalization::BatchNormalization(const TensorPlacement& placement,
                                        bool inferenceOnly,
                                        uint64_t numItemsObserved,
@@ -195,10 +90,16 @@ BatchNormalization::BatchNormalization(const TensorPlacement& placement,
                                        std::optional<double> epsilon,
                                        std::optional<DataType> storageDataType,
                                        vector<shared_ptr<PhysicalParameter>> physicalParameters,
-                                       int64_t stampedId)
+                                       int64_t stampedId,
+                                       std::optional<Expression> activation)
     : TrainableLayer(placement, inferenceOnly, stampedId),
       exponentialRunningAverageFactor(exponentialRunningAverageFactor.has_value() ? exponentialRunningAverageFactor.value() : 0.05),
-      epsilon(epsilon.has_value() ? epsilon.value() : 0.0001) {
+      epsilon(epsilon.has_value() ? epsilon.value() : 0.0001),
+      activation(std::move(activation)) {
+    if (this->activation.has_value() && !batchNormKernelsTakeEpilogue(this->activation.value()))
+        throw std::invalid_argument(
+            "BatchNormalization's activation must be pointwise in the normalized value, with a derivative the kernels can compute "
+            "(an expression of the input z alone).");
     for (const auto& parameter : physicalParameters) {
         THOR_THROW_IF_FALSE(parameter != nullptr);
         addParameter(parameter);
@@ -218,9 +119,26 @@ BatchNormalization::BatchNormalization(const TensorPlacement& placement,
 
 BatchNormalization::~BatchNormalization() { cleanup(); }
 
+void BatchNormalization::foldInto(std::shared_ptr<BatchNormFold> fold) {
+    THOR_THROW_IF_FALSE(fold != nullptr);
+    if (!isInferenceOnly()) {
+        throw std::runtime_error("BatchNormalization: only an inference-only layer folds into a convolution (training normalizes by the "
+                                 "batch's statistics).");
+    }
+    if (isCompiled() || !featureInputs.empty() || this->fold != nullptr) {
+        throw std::runtime_error("BatchNormalization: foldInto is called once, before the layer connects.");
+    }
+    fold->setNormalization(getParameter("weights"), getParameter("biases"), getParameter("running_mean"), getParameter("running_variance"),
+                           epsilon);
+    this->fold = std::move(fold);
+}
+
 std::optional<Tensor> BatchNormalization::createFeatureOutputTensor() {
     std::optional<Tensor> maybeInput = getFirstPresentTensor(featureInputs);
     THOR_THROW_IF_FALSE(maybeInput.has_value());
+    // Folded: the convolution's kernels have written this layer's output where its input is.
+    if (isFolded())
+        return maybeInput.value();
     return maybeInput.value().clone();
 }
 
@@ -237,6 +155,8 @@ uint64_t BatchNormalization::flopCountForward() {
     std::optional<Tensor> maybeInput = getFirstPresentTensor(featureInputs);
     if (!maybeInput.has_value())
         return 0;
+    if (isFolded())
+        return 0;
     return maybeInput.value().getTotalNumElements() * 8;
 }
 
@@ -248,7 +168,7 @@ uint64_t BatchNormalization::flopCountBackward() {
 }
 
 uint64_t BatchNormalization::logicalByteCountForward() {
-    if (featureInputs.empty()) return 0;
+    if (featureInputs.empty() || isFolded()) return 0;
     uint64_t bytes = 0;
     const uint64_t weightsBytes = weights.getArraySizeInBytes();
     const uint64_t biasesBytes = biases.getArraySizeInBytes();
@@ -307,6 +227,9 @@ uint64_t BatchNormalization::logicalByteCountBackward() {
     return bytes;
 }
 
+// The smallest epsilon the layer takes (cuDNN's minimum, which the layer has always required).
+static constexpr double kMinimumEpsilon = 1.0e-5;
+
 void BatchNormalization::compileImpl() {
     TrainableLayer::compileImpl();
 
@@ -346,18 +269,34 @@ void BatchNormalization::compileImpl() {
     THOR_THROW_IF_FALSE(weights.getDimensions() == resultRunningMean.getDimensions());
     THOR_THROW_IF_FALSE(weights.getDimensions() == resultRunningVariance.getDimensions());
 
+    requireChannelsLastRank(input);
     const vector<uint64_t> inputDimensions = input.getDescriptor().getDimensions();
-    const vector<int> cudnnInputDimensions = cudnnBatchNormDims(input);
     batchSize = inputDimensions.front();
     numChannels = inputDimensions.back();
-    cudnnTensorRank = cudnnInputDimensions.size();
 
-    if (!isCudnnBatchNormDataType(input.getDataType())) {
-        throw std::runtime_error("BatchNormalization supports FP32, FP16, and BF16 inputs with the cuDNN batch-normalization API; got " +
-                                 TensorDescriptor::getElementTypeName(input.getDataType()));
+    if (isFolded()) {
+        // The convolution in front gives this layer's output: no kernels, plans or workspaces here.
+        if (featureInputs.size() != 1 || weights.getDimensions() != vector<uint64_t>{numChannels}) {
+            throw std::runtime_error("BatchNormalization: a layer folded into a convolution has one connection, of the convolution's "
+                                     "output channels.");
+        }
+        if (epsilon < kMinimumEpsilon) {
+            throw std::runtime_error("BatchNormalization epsilon must be >= 1e-5.");
+        }
+        forwardUsedTrainingStatistics.assign(featureInputs.size(), false);
+        kernelPlans.assign(featureInputs.size(), std::nullopt);
+        epilogueKernels.assign(featureInputs.size(), nullptr);
+        fold->normalizationCompiled();
+        return;
     }
-    if (epsilon < CUDNN_BN_MIN_EPSILON) {
-        throw std::runtime_error("BatchNormalization epsilon must be >= CUDNN_BN_MIN_EPSILON for cuDNN batch normalization.");
+
+    if (!batchNormKernelsCover(input.getDataType(), numChannels)) {
+        throw std::runtime_error("BatchNormalization supports FP32, FP16 and BF16 inputs of 1 to 2^24 channels; got " +
+                                 TensorDescriptor::getElementTypeName(input.getDataType()) + " with " + std::to_string(numChannels) +
+                                 " channels.");
+    }
+    if (epsilon < kMinimumEpsilon) {
+        throw std::runtime_error("BatchNormalization epsilon must be >= 1e-5.");
     }
 
     resultSaveMean.clear();
@@ -365,9 +304,12 @@ void BatchNormalization::compileImpl() {
     forwardUsedTrainingStatistics.assign(featureInputs.size(), false);
     scratchDScale.clear();
     scratchDBias.clear();
-    scratchErrorOutput.reset();
     backwardCompletionEvents.clear();
     backwardCompletionEvents.resize(featureInputs.size());
+    forwardWorkspaces.clear();
+    backwardWorkspaces.clear();
+    kernelPlans.assign(featureInputs.size(), std::nullopt);
+    epilogueKernels.assign(featureInputs.size(), nullptr);
 
     resultSaveMean.reserve(featureInputs.size());
     resultSaveInvVariance.reserve(featureInputs.size());
@@ -378,15 +320,50 @@ void BatchNormalization::compileImpl() {
         resultSaveInvVariance.push_back(weights.clone());
         scratchDScale.push_back(weights.clone());
         scratchDBias.push_back(biases.clone());
-        if (errorInputs.size() > i && errorInputs[i].has_value() && (errorOutputs.size() <= i || !errorOutputs[i].has_value())) {
-            THOR_THROW_IF_FALSE(featureInputs[i].has_value());
-            // We may need a single, right sized, chunk of scratch memory for back prop pruned paths.
-            if (!scratchErrorOutput.has_value())
-                scratchErrorOutput = featureInputs[i].value().clone();
+        if (!featureInputs[i].has_value()) {
+            forwardWorkspaces.emplace_back();
+            backwardWorkspaces.emplace_back();
+            continue;
+        }
+        // The plan, and a workspace for each call (partials and coefficients, nothing kept between calls) leased on the
+        // stream the call runs on: the backward runs on the gradient-update stream when the parameters train (see
+        // computeErrorOutAccumulateWeightsGradienFused; a workspace used on another stream gets a private buffer).
+        kernelPlans[i] = planFor(i);
+        const BatchNormKernelPlan& plan = kernelPlans[i].value();
+        if (activation.has_value()) {
+            // The activation's kernels for this connection's type and form; an inference-only layer has no backward.
+            ScopedGpu scopedGpu(plan.gpuNum);
+            epilogueKernels[i] = std::make_shared<const BatchNormEpilogueKernels>(activation.value(), plan.dtype, plan.form, plan.gpuNum,
+                                                                                  !isInferenceOnly());
+        }
+        prepareBatchNormKernels(plan, {.statistics = !isInferenceOnly(), .runningStatistics = true, .backward = !isInferenceOnly(), .epilogue = activation.has_value()});
+        const uint64_t workspaceBytes = plan.workspaceBytes;
+        forwardWorkspaces.push_back(StageScratch::leased(streams[i], workspaceBytes, "batchnorm_physical", "forward"));
+        if (isInferenceOnly()) {
+            backwardWorkspaces.emplace_back();
+        } else {
+            backwardWorkspaces.push_back(StageScratch::leased(
+                gradientUpdateStream.has_value() ? gradientUpdateStream.value() : streams[i], workspaceBytes, "batchnorm_physical", "backward"));
         }
     }
 
     validateRunningAverageFactor(exponentialRunningAverageFactor);
+}
+
+// The kernels' plan for a connection: their 16-byte packet form when every tensor a launch touches starts on a 16-byte
+// boundary (and a row is a whole number of packets), their element form otherwise.
+BatchNormKernelPlan BatchNormalization::planFor(uint32_t connectionNumber) const {
+    const Tensor& x = featureInputs[connectionNumber].value();
+    bool aligned = x.isAligned(16);
+    if (connectionNumber < featureOutputs.size() && featureOutputs[connectionNumber].has_value())
+        aligned = aligned && featureOutputs[connectionNumber].value().isAligned(16);
+    if (connectionNumber < errorInputs.size() && errorInputs[connectionNumber].has_value())
+        aligned = aligned && errorInputs[connectionNumber].value().isAligned(16);
+    if (connectionNumber < errorOutputs.size() && errorOutputs[connectionNumber].has_value())
+        aligned = aligned && errorOutputs[connectionNumber].value().isAligned(16);
+    ScopedGpu scopedGpu(streams[connectionNumber].getGpuNum());
+    return planBatchNormKernels(x.getDataType(), x.getTotalNumElements() / numChannels, numChannels, streams[connectionNumber].getGpuNum(),
+                                aligned);
 }
 
 void BatchNormalization::forward(std::optional<Tensor> featureInput,
@@ -422,8 +399,11 @@ void BatchNormalization::cleanup() {
     forwardUsedTrainingStatistics.clear();
     scratchDScale.clear();
     scratchDBias.clear();
-    scratchErrorOutput.reset();
     backwardCompletionEvents.clear();
+    forwardWorkspaces.clear();
+    backwardWorkspaces.clear();
+    kernelPlans.clear();
+    epilogueKernels.clear();
 
     TrainableLayer::cleanup();
 }
@@ -436,6 +416,9 @@ void BatchNormalization::runForward(std::optional<Tensor> inputTensor,
                                     std::optional<Tensor> biases) {}
 
 void BatchNormalization::computeFeatureOut(uint32_t connectionNumber) {
+    // Folded: the convolution's kernels wrote the output, which is the input's tensor.
+    if (isFolded())
+        return;
     std::optional<Tensor> inputTensor = featureInputs[connectionNumber];
     std::optional<Tensor> outputTensor = featureOutputs[connectionNumber];
     Stream stream = streams[connectionNumber];
@@ -457,46 +440,67 @@ void BatchNormalization::computeFeatureOut(uint32_t connectionNumber) {
             exponentialRunningAverageFactor);
     }
 
-    const ScopedCudnnTensorDescriptor xDesc = makeChannelsLastTensorDescriptor(inputTensor.value());
-    const ScopedCudnnTensorDescriptor yDesc = makeChannelsLastTensorDescriptor(outputTensor.value());
-    const ScopedCudnnTensorDescriptor bnDesc = makeBatchNormStatsDescriptor(numChannels, cudnnTensorRank);
-
+    THOR_THROW_IF_FALSE(connectionNumber < kernelPlans.size() && kernelPlans[connectionNumber].has_value());
+    const BatchNormKernelPlan& plan = kernelPlans[connectionNumber].value();
     ScopedGpu scopedGpu(stream.getGpuNum());
-    if (useTrainingStatistics) {
-        CUDNN_CHECK(cudnnBatchNormalizationForwardTraining(stream.getCudnnHandle(),
-                                                           CUDNN_BATCHNORM_SPATIAL,
-                                                           &ALPHA_NO_SCALE,
-                                                           &BETA_CLEAR,
-                                                           xDesc.get(),
-                                                           inputTensor.value().getMemPtr(),
-                                                           yDesc.get(),
-                                                           outputTensor.value().getMemPtr(),
-                                                           bnDesc.get(),
-                                                           weights.getMemPtr(),
-                                                           biases.getMemPtr(),
-                                                           effectiveRunningAverageFactor,
-                                                           resultRunningMean.getMemPtr(),
-                                                           resultRunningVariance.getMemPtr(),
-                                                           epsilon,
-                                                           resultSaveMean[connectionNumber].getMemPtr(),
-                                                           resultSaveInvVariance[connectionNumber].getMemPtr()));
+    std::optional<Tensor> workspace = forwardWorkspaces[connectionNumber].tensorFor(stream, "BatchNormalization forward");
+    THOR_THROW_IF_FALSE(workspace.has_value());
+    const std::shared_ptr<const BatchNormEpilogueKernels> kernels =
+        connectionNumber < epilogueKernels.size() ? epilogueKernels[connectionNumber] : nullptr;
+    THOR_THROW_IF_FALSE(activation.has_value() == (kernels != nullptr));
+    if (kernels != nullptr && useTrainingStatistics) {
+        kernels->forwardTraining(plan,
+                                 inputTensor.value(),
+                                 outputTensor.value(),
+                                 weights,
+                                 biases,
+                                 resultRunningMean,
+                                 resultRunningVariance,
+                                 resultSaveMean[connectionNumber],
+                                 resultSaveInvVariance[connectionNumber],
+                                 effectiveRunningAverageFactor,
+                                 epsilon,
+                                 workspace.value(),
+                                 stream);
+    } else if (kernels != nullptr) {
+        kernels->forwardInference(plan,
+                                  inputTensor.value(),
+                                  outputTensor.value(),
+                                  weights,
+                                  biases,
+                                  resultRunningMean,
+                                  resultRunningVariance,
+                                  epsilon,
+                                  workspace.value(),
+                                  stream);
+    } else if (useTrainingStatistics) {
+        launchBatchNormForwardTraining(plan,
+                                       inputTensor.value(),
+                                       outputTensor.value(),
+                                       weights,
+                                       biases,
+                                       resultRunningMean,
+                                       resultRunningVariance,
+                                       resultSaveMean[connectionNumber],
+                                       resultSaveInvVariance[connectionNumber],
+                                       effectiveRunningAverageFactor,
+                                       epsilon,
+                                       workspace.value(),
+                                       stream);
     } else {
-        CUDNN_CHECK(cudnnBatchNormalizationForwardInference(stream.getCudnnHandle(),
-                                                            CUDNN_BATCHNORM_SPATIAL,
-                                                            &ALPHA_NO_SCALE,
-                                                            &BETA_CLEAR,
-                                                            xDesc.get(),
-                                                            inputTensor.value().getMemPtr(),
-                                                            yDesc.get(),
-                                                            outputTensor.value().getMemPtr(),
-                                                            bnDesc.get(),
-                                                            weights.getMemPtr(),
-                                                            biases.getMemPtr(),
-                                                            resultRunningMean.getMemPtr(),
-                                                            resultRunningVariance.getMemPtr(),
-                                                            epsilon));
+        launchBatchNormForwardInference(plan,
+                                        inputTensor.value(),
+                                        outputTensor.value(),
+                                        weights,
+                                        biases,
+                                        resultRunningMean,
+                                        resultRunningVariance,
+                                        epsilon,
+                                        workspace.value(),
+                                        stream);
     }
 }
+
 // Error in is up-to-date by the end of the gradient stream.
 // Gradient accumulation must be performed on the gradient stream, for serialization.
 std::optional<detail::ProducerCompletionEvent> BatchNormalization::computeErrorOutAccumulateWeightsGradienFused(uint32_t connectionNumber,
@@ -515,13 +519,37 @@ std::optional<detail::ProducerCompletionEvent> BatchNormalization::computeErrorO
 
         validateBatchNormIoTensors(featureInputs[connectionNumber].value(), errorOutputs[connectionNumber].value());
         validateBatchNormIoTensors(featureInputs[connectionNumber].value(), errorInputs[connectionNumber].value());
-        launchBatchNormalizationInferenceBackward(errorInputs[connectionNumber].value(),
-                                                  errorOutputs[connectionNumber].value(),
-                                                  weights,
-                                                  resultRunningVariance,
-                                                  epsilon,
-                                                  numChannels,
-                                                  streams[connectionNumber]);
+        const std::shared_ptr<const BatchNormEpilogueKernels> kernels =
+            connectionNumber < epilogueKernels.size() ? epilogueKernels[connectionNumber] : nullptr;
+        if (kernels != nullptr) {
+            // With an activation dx needs its derivative at the forward's pre-activation, from x. The forward's workspace
+            // serves: it is leased on this stream, and nothing in it outlives a call.
+            THOR_THROW_IF_FALSE(connectionNumber < kernelPlans.size() && kernelPlans[connectionNumber].has_value());
+            ScopedGpu scopedGpu(streams[connectionNumber].getGpuNum());
+            std::optional<Tensor> workspace =
+                forwardWorkspaces[connectionNumber].tensorFor(streams[connectionNumber], "BatchNormalization backward on the running statistics");
+            THOR_THROW_IF_FALSE(workspace.has_value());
+            Tensor errorOut = errorOutputs[connectionNumber].value();
+            kernels->backwardOnRunningStatistics(kernelPlans[connectionNumber].value(),
+                                                 featureInputs[connectionNumber].value(),
+                                                 errorInputs[connectionNumber].value(),
+                                                 errorOut,
+                                                 weights,
+                                                 biases,
+                                                 resultRunningMean,
+                                                 resultRunningVariance,
+                                                 epsilon,
+                                                 workspace.value(),
+                                                 streams[connectionNumber]);
+        } else {
+            launchBatchNormalizationInferenceBackward(errorInputs[connectionNumber].value(),
+                                                      errorOutputs[connectionNumber].value(),
+                                                      weights,
+                                                      resultRunningVariance,
+                                                      epsilon,
+                                                      numChannels,
+                                                      streams[connectionNumber]);
+        }
         THOR_THROW_IF_FALSE(connectionNumber < backwardCompletionEvents.size());
         streams[connectionNumber].putEvent(backwardCompletionEvents[connectionNumber]);
         return detail::ProducerCompletionEvent{
@@ -555,9 +583,10 @@ std::optional<detail::ProducerCompletionEvent> BatchNormalization::computeErrorO
         THOR_THROW_IF_FALSE(biasesGradient.has_value());
     }
 
-    std::optional<Tensor> errorOut = needInputGradient ? errorOutputs[connectionNumber] : scratchErrorOutput;
-    THOR_THROW_IF_FALSE(errorOut.has_value());
-    validateBatchNormIoTensors(featureInputs[connectionNumber].value(), errorOut.value());
+    // Without an error output the backward is the parameter gradients alone: no dx is written.
+    std::optional<Tensor> errorOut = needInputGradient ? errorOutputs[connectionNumber] : std::nullopt;
+    if (errorOut.has_value())
+        validateBatchNormIoTensors(featureInputs[connectionNumber].value(), errorOut.value());
     validateBatchNormIoTensors(featureInputs[connectionNumber].value(), errorInputs[connectionNumber].value());
 
     Tensor dscaleOutput = needWeightsGradient && clearWeightsGradientFirstIfFused
@@ -573,31 +602,39 @@ std::optional<detail::ProducerCompletionEvent> BatchNormalization::computeErrorO
         executionStream = gradientUpdateStream.value();
     }
 
-    const ScopedCudnnTensorDescriptor xDesc = makeChannelsLastTensorDescriptor(featureInputs[connectionNumber].value());
-    const ScopedCudnnTensorDescriptor dyDesc = makeChannelsLastTensorDescriptor(errorInputs[connectionNumber].value());
-    const ScopedCudnnTensorDescriptor dxDesc = makeChannelsLastTensorDescriptor(errorOut.value());
-    const ScopedCudnnTensorDescriptor bnDesc = makeBatchNormStatsDescriptor(numChannels, cudnnTensorRank);
-
     ScopedGpu scopedGpu(executionStream.getGpuNum());
-    CUDNN_CHECK(cudnnBatchNormalizationBackward(executionStream.getCudnnHandle(),
-                                                CUDNN_BATCHNORM_SPATIAL,
-                                                &ALPHA_NO_SCALE,
-                                                &BETA_CLEAR,
-                                                &ALPHA_NO_SCALE,
-                                                &BETA_CLEAR,
-                                                xDesc.get(),
-                                                featureInputs[connectionNumber].value().getMemPtr(),
-                                                dyDesc.get(),
-                                                errorInputs[connectionNumber].value().getMemPtr(),
-                                                dxDesc.get(),
-                                                errorOut.value().getMemPtr(),
-                                                bnDesc.get(),
-                                                weights.getMemPtr(),
-                                                dscaleOutput.getMemPtr(),
-                                                dbiasOutput.getMemPtr(),
-                                                epsilon,
-                                                resultSaveMean[connectionNumber].getMemPtr(),
-                                                resultSaveInvVariance[connectionNumber].getMemPtr()));
+    THOR_THROW_IF_FALSE(connectionNumber < backwardWorkspaces.size());
+    std::optional<Tensor> workspace = backwardWorkspaces[connectionNumber].tensorFor(executionStream, "BatchNormalization backward");
+    THOR_THROW_IF_FALSE(workspace.has_value());
+    THOR_THROW_IF_FALSE(connectionNumber < kernelPlans.size() && kernelPlans[connectionNumber].has_value());
+    const std::shared_ptr<const BatchNormEpilogueKernels> kernels =
+        connectionNumber < epilogueKernels.size() ? epilogueKernels[connectionNumber] : nullptr;
+    if (kernels != nullptr)
+        kernels->backward(kernelPlans[connectionNumber].value(),
+                          featureInputs[connectionNumber].value(),
+                          errorInputs[connectionNumber].value(),
+                          errorOut,
+                          weights,
+                          biases,
+                          resultSaveMean[connectionNumber],
+                          resultSaveInvVariance[connectionNumber],
+                          dscaleOutput,
+                          dbiasOutput,
+                          workspace.value(),
+                          executionStream);
+    else
+        launchBatchNormBackward(kernelPlans[connectionNumber].value(),
+                                featureInputs[connectionNumber].value(),
+                                errorInputs[connectionNumber].value(),
+                                errorOut,
+                                weights,
+                                biases,
+                                resultSaveMean[connectionNumber],
+                                resultSaveInvVariance[connectionNumber],
+                                dscaleOutput,
+                                dbiasOutput,
+                                workspace.value(),
+                                executionStream);
 
     if (needWeightsGradient && !clearWeightsGradientFirstIfFused) {
         launchAccumulateBatchNormGradientFp32(weightsGradient->getMemPtr<float>(),
@@ -621,7 +658,7 @@ std::optional<detail::ProducerCompletionEvent> BatchNormalization::computeErrorO
 void BatchNormalization::accumulateWeightsGradient(uint32_t connectionNumber, bool clearGradientFirst) {
     (void)connectionNumber;
     (void)clearGradientFirst;
-    // No-op: the cuDNN batchnorm backward call already produced dscale/dbias on the gradient stream.
+    // No-op: the backward already produced dscale/dbias on the gradient stream.
 }
 
 bool BatchNormalization::shouldApplyParameterUpdatesForBatch(

@@ -62,7 +62,7 @@ TEST(Activations, GeluBuilds) {
     ASSERT_EQ(cloneOutput.value().getDataType(), dataType);
     ASSERT_EQ(cloneOutput.value().getDimensions(), dimensions);
 
-    ASSERT_NE(gelu->getId(), clone->getId());
+    ASSERT_EQ(gelu->getId(), clone->getId());
     ASSERT_GT(gelu->getId(), 1u);
 }
 

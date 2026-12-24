@@ -106,7 +106,6 @@ class SoftTargetCrossEntropy::Builder {
             THOR_THROW_IF_FALSE(_predictions.value() != _labels.value());
             THOR_THROW_IF_FALSE(_predictions.value().getDimensions().size() == 1);
             THOR_THROW_IF_FALSE(_predictions.value().getDimensions() == _labels.value().getDimensions());
-            if (!_lossDataType.has_value()) _lossDataType = _predictions.value().getDataType();
             softTargetCrossEntropy.predictionsTensor = _predictions.value();
             softTargetCrossEntropy.labelsTensor = _labels.value();
         } else {
@@ -122,15 +121,12 @@ class SoftTargetCrossEntropy::Builder {
                 throw std::invalid_argument("SoftTargetCrossEntropy ragged predictions and labels must have identical value geometry.");
             if (_lossShape.value() == LossShape::PER_OUTPUT)
                 throw std::invalid_argument("SoftTargetCrossEntropy LossShape::PER_OUTPUT is undefined for ragged sequences.");
-            if (!_lossDataType.has_value()) _lossDataType = predictions.getValuesDataType();
             softTargetCrossEntropy.predictionsTensor = predictions.getValues();
             softTargetCrossEntropy.labelsTensor = labels.getValues();
             softTargetCrossEntropy.raggedPredictionsTensor = predictions;
             softTargetCrossEntropy.raggedLabelsTensor = labels;
         }
 
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
-        softTargetCrossEntropy.lossDataType = _lossDataType.value();
         softTargetCrossEntropy.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         softTargetCrossEntropy.lossShape = _lossShape.value();
         softTargetCrossEntropy.network = _network.value();
@@ -210,13 +206,6 @@ class SoftTargetCrossEntropy::Builder {
         return *this;
     }
 
-    virtual SoftTargetCrossEntropy::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP16 || _lossDataType == DataType::FP32);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _predictions;
@@ -224,7 +213,6 @@ class SoftTargetCrossEntropy::Builder {
     std::optional<RaggedTensor> _raggedPredictions;
     std::optional<RaggedTensor> _raggedLabels;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
 };
 

@@ -36,7 +36,6 @@ TEST(ExpectileLossApi, ConstructsForecastHorizonWidth100RawLoss) {
                                   .labels(labels)
                                   .exampleWeights(exampleWeights)
                                   .expectile(0.9f)
-                                  .lossDataType(Api::DataType::FP32)
                                   .reportsRawLoss()
                                   .lossWeight(2.6667f)
                                   .build();

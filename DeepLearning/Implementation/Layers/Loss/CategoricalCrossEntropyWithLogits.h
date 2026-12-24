@@ -25,8 +25,7 @@ class CategoricalCrossEntropyWithLogits : public Loss {
    public:
     static constexpr int ACTIVE_COUNT_CONNECTION_TYPE = 9342;  // as the sparse-label loss's
 
-    explicit CategoricalCrossEntropyWithLogits(DataType lossDataType,
-                                               std::optional<float> lossWeight = std::nullopt,
+    explicit CategoricalCrossEntropyWithLogits(std::optional<float> lossWeight = std::nullopt,
                                                std::optional<uint32_t> raggedBatchSize = std::nullopt);
     ~CategoricalCrossEntropyWithLogits() override {}
 

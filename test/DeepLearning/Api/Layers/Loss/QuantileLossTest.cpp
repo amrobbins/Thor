@@ -32,7 +32,6 @@ TEST(QuantileLossApi, ConstructsForecastHorizonWidth100RawLoss) {
                                  .predictions(predictions)
                                  .labels(labels)
                                  .quantile(0.9f)
-                                 .lossDataType(Api::DataType::FP32)
                                  .reportsRawLoss()
                                  .lossWeight(2.6667f)
                                  .build();

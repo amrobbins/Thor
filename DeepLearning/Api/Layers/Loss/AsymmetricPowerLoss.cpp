@@ -1,6 +1,6 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
-#include "DeepLearning/Implementation/Layers/Loss/RegressionLossDType.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Api/Layers/Loss/AsymmetricPowerLoss.h"
 
 #include "DeepLearning/Api/Layers/Loss/MultiInputCustomLoss.h"
@@ -39,11 +39,11 @@ void validateExponent(float exponent) {
 }
 
 void validateLabelsDType(DataType dtype) {
-    ThorImplementation::RegressionLossDType::validateLabelsDType("AsymmetricPowerLoss", dtype);
+    ThorImplementation::LossDType::validateLabelsDType("AsymmetricPowerLoss", dtype);
 }
 
 void validatePredictionsDType(DataType dtype) {
-    ThorImplementation::RegressionLossDType::validatePredictionsDType("AsymmetricPowerLoss", dtype);
+    ThorImplementation::LossDType::validatePredictionsDType("AsymmetricPowerLoss", dtype);
 }
 
 void validateExampleWeights(Tensor predictions, Tensor labels, std::optional<Tensor> exampleWeights) {
@@ -52,7 +52,7 @@ void validateExampleWeights(Tensor predictions, Tensor labels, std::optional<Ten
     if (exampleWeights.value() == predictions || exampleWeights.value() == labels)
         throw runtime_error("AsymmetricPowerLoss example_weights tensor must be distinct from predictions and labels.");
     const DataType dtype = exampleWeights.value().getDataType();
-    ThorImplementation::RegressionLossDType::validateExampleWeightDType("AsymmetricPowerLoss", dtype);
+    ThorImplementation::LossDType::validateExampleWeightDType("AsymmetricPowerLoss", dtype);
     const vector<uint64_t>& dims = exampleWeights.value().getDimensions();
     if (dims != vector<uint64_t>{1} && dims != predictions.getDimensions()) {
         throw runtime_error(
@@ -92,17 +92,17 @@ vector<uint64_t> raggedPackedScalarWeightBroadcastDimensions(const vector<uint64
     return dimensions;
 }
 
-ThorImplementation::DynamicExpression makeAsymmetricPowerLossExpression(DataType lossDataType, float level, float exponent) {
+ThorImplementation::DynamicExpression makeAsymmetricPowerLossExpression(float level, float exponent) {
     validateLevel(level);
     validateExponent(exponent);
-    ThorImplementation::Expression loss = asymmetricPowerLossExpression(level, exponent).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = asymmetricPowerLossExpression(level, exponent).withOutputDType(DataType::FP32);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
 ThorImplementation::DynamicExpression makeWeightedAsymmetricPowerLossExpression(
-    DataType lossDataType, float level, float exponent, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
+    float level, float exponent, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
     validateLevel(level);
     validateExponent(exponent);
     ThorImplementation::Expression exampleWeights =
@@ -112,7 +112,7 @@ ThorImplementation::DynamicExpression makeWeightedAsymmetricPowerLossExpression(
             raggedPackedScalarWeightBroadcastDimensions(raggedPredictionValueDimensions.value()));
     }
     ThorImplementation::Expression loss =
-        (asymmetricPowerLossExpression(level, exponent) * exampleWeights).withOutputDType(lossDataType);
+        (asymmetricPowerLossExpression(level, exponent) * exampleWeights).withOutputDType(DataType::FP32);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
@@ -121,7 +121,6 @@ ThorImplementation::DynamicExpression makeWeightedAsymmetricPowerLossExpression(
 }  // namespace
 
 void AsymmetricPowerLoss::buildSupportLayersAndAddToNetwork() {
-    ThorImplementation::RegressionLossDType::validateLossDType("AsymmetricPowerLoss", lossDataType);
     validateLevel(level);
     validateExponent(exponent);
     validatePredictionsDType(predictionsTensor.getDataType());
@@ -138,7 +137,6 @@ void AsymmetricPowerLoss::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
 
         if (exampleWeightsTensor.has_value()) {
@@ -156,11 +154,11 @@ void AsymmetricPowerLoss::buildSupportLayersAndAddToNetwork() {
                                                      .partitionInput(raggedPredictionsTensor.value())
                                                      .build();
             const vector<uint64_t> predictionValueDimensions = raggedPredictionsTensor->getValuesDimensions();
-            rawBuilder.lossExpression(makeWeightedAsymmetricPowerLossExpression(lossDataType, level, exponent, predictionValueDimensions))
+            rawBuilder.lossExpression(makeWeightedAsymmetricPowerLossExpression(level, exponent, predictionValueDimensions))
                 .exampleWeights(weightBroadcast.getRaggedFeatureOutput())
                 .exampleWeightsName(kExampleWeightsName);
         } else {
-            rawBuilder.lossExpression(makeAsymmetricPowerLossExpression(lossDataType, level, exponent))
+            rawBuilder.lossExpression(makeAsymmetricPowerLossExpression(level, exponent))
                 ;
         }
 
@@ -197,12 +195,11 @@ void AsymmetricPowerLoss::buildSupportLayersAndAddToNetwork() {
     if (exampleWeightsTensor.has_value()) {
         MultiInputCustomLoss rawAsymmetricPowerLoss = MultiInputCustomLoss::Builder()
             .network(*network)
-            .lossExpression(makeWeightedAsymmetricPowerLossExpression(lossDataType, level, exponent))
+            .lossExpression(makeWeightedAsymmetricPowerLossExpression(level, exponent))
             .input(kPredictionsName, predictionsTensor)
             .auxiliaryInput(kLabelsName, labelsTensor)
             .auxiliaryInput(kExampleWeightsName, exampleWeightsTensor.value())
             .lossName(kLossName)
-            .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f))
             .reportsRawLoss()
             .build();
@@ -210,13 +207,12 @@ void AsymmetricPowerLoss::buildSupportLayersAndAddToNetwork() {
     } else {
         CustomLoss rawAsymmetricPowerLoss = CustomLoss::Builder()
             .network(*network)
-            .lossExpression(makeAsymmetricPowerLossExpression(lossDataType, level, exponent))
+            .lossExpression(makeAsymmetricPowerLossExpression(level, exponent))
             .predictions(predictionsTensor)
             .labels(labelsTensor)
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f))
             .reportsRawLoss()
             .build();
@@ -258,7 +254,6 @@ void AsymmetricPowerLoss::deserialize(const json& j, Network* network) {
             const uint64_t weightsId = j.at("example_weights_tensor").at("id").get<uint64_t>();
             builder.exampleWeights(network->getApiTensorByOriginalId(weightsId));
         }
-        builder.lossDataType(j.at("loss_data_type").get<DataType>());
         builder.lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         switch (j.at("loss_shape").get<LossShape>()) {
             case LossShape::NONE: builder.reportsNoLoss(); break;
@@ -279,7 +274,6 @@ void AsymmetricPowerLoss::deserialize(const json& j, Network* network) {
 
     AsymmetricPowerLoss loss;
     loss.lossShape = j.at("loss_shape").get<LossShape>();
-    loss.lossDataType = j.at("loss_data_type").get<DataType>();
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     loss.level = j.at("level").get<float>();
     loss.exponent = j.at("exponent").get<float>();

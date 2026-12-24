@@ -24,7 +24,6 @@ class CustomLoss : public Loss {
                std::string predictionsName = "predictions",
                std::string labelsName = "labels",
                std::string lossName = "loss",
-               DataType lossDataType = DataType::FP32,
                std::optional<float> lossWeight = std::nullopt,
                bool usesBatchValidity = false,
                bool requiresFullBatch = false);

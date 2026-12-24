@@ -91,20 +91,16 @@ class ListNetLoss::Builder {
 
         if (!_lossShape.has_value())
             _lossShape = LossShape::BATCH;
-        if (!_lossDataType.has_value())
-            _lossDataType = _predictions.value().getDataType();
 
         float scoreTemperature = _scoreTemperature.value_or(1.0f);
         float labelTemperature = _labelTemperature.value_or(1.0f);
         ListwiseLossCommon::validateFixedSizeListwiseTensors("ListNetLoss", _predictions.value(), _labels.value(), _mask);
-        ListwiseLossCommon::validateLossDataType("ListNetLoss", _lossDataType.value());
         ListwiseLossCommon::validatePositiveTemperature("ListNetLoss", "scoreTemperature", scoreTemperature);
         ListwiseLossCommon::validatePositiveTemperature("ListNetLoss", "labelTemperature", labelTemperature);
 
         ListNetLoss listNetLoss;
         listNetLoss.predictionsTensor = _predictions.value();
         listNetLoss.labelsTensor = _labels.value();
-        listNetLoss.lossDataType = _lossDataType.value();
 
         listNetLoss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         listNetLoss.lossShape = _lossShape.value();
@@ -197,19 +193,11 @@ class ListNetLoss::Builder {
         return *this;
     }
 
-    virtual ListNetLoss::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP16 || _lossDataType == DataType::FP32);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _predictions;
     std::optional<Tensor> _labels;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
     std::optional<float> _scoreTemperature;
     std::optional<float> _labelTemperature;

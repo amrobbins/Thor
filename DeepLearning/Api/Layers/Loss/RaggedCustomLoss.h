@@ -145,11 +145,6 @@ class RaggedCustomLoss::Builder {
         _exampleWeightsName = std::move(name);
         return *this;
     }
-    Builder& lossDataType(DataType dataType) {
-        THOR_THROW_IF_FALSE(!_lossDataType.has_value());
-        _lossDataType = dataType;
-        return *this;
-    }
     Builder& lossWeight(float lossWeight) {
         THOR_THROW_IF_FALSE(!_lossWeight.has_value());
         ThorImplementation::validateLossWeight(lossWeight);
@@ -172,7 +167,6 @@ class RaggedCustomLoss::Builder {
     std::string _lossName = "loss";
     std::string _exampleWeightsName = "example_weights";
     std::vector<std::string> _secondaryInputNames;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
 };
 

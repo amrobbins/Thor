@@ -528,7 +528,7 @@ void runCase(const Options& o, uint64_t rows, uint64_t classes, uint64_t activeP
         args.gradient = gradient ? set.gradient.getMemPtr() : nullptr;
         args.probabilities = probabilities ? set.probabilities.value().getMemPtr() : nullptr;
         args.labels = set.labels.getMemPtr();
-        args.loss = set.loss.getMemPtr();
+        args.loss = set.loss.getMemPtr<float>();
         if (ragged) args.activeRowCount = activeCount.getMemPtr();
         args.rows = rows;
         args.classes = classes;

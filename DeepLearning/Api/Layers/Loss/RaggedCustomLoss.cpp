@@ -2,7 +2,7 @@
 
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitivePlacement.h"
-#include "DeepLearning/Implementation/Layers/Loss/RegressionLossDType.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "Utilities/Expression/Expression.h"
 
@@ -83,7 +83,7 @@ void requireExampleWeightsCompatible(const RaggedTensor& predictions,
     requireMatchingGeometry(predictions, exampleWeights, "example_weights");
     if (exampleWeights.getTrailingDimensions() != vector<uint64_t>{1})
         throw invalid_argument("RaggedCustomLoss example_weights must contain one scalar weight per packed token.");
-    ThorImplementation::RegressionLossDType::validateExampleWeightDType(
+    ThorImplementation::LossDType::validateExampleWeightDType(
         "RaggedCustomLoss", exampleWeights.getValuesDataType());
 }
 
@@ -98,13 +98,10 @@ RaggedCustomLoss RaggedCustomLoss::Builder::build() {
         throw runtime_error("RaggedCustomLoss requires network, loss expression, predictions, and labels.");
 
     requireSamePartitionAndShape(_predictions.value(), _labels.value());
-    ThorImplementation::RegressionLossDType::validatePredictionsDType(
+    ThorImplementation::LossDType::validatePredictionsDType(
         "RaggedCustomLoss", _predictions->getValuesDataType());
-    ThorImplementation::RegressionLossDType::validateLabelsDType(
+    ThorImplementation::LossDType::validateLabelsDType(
         "RaggedCustomLoss", _labels->getValuesDataType());
-    const DataType lossDataType = _lossDataType.value_or(
-        ThorImplementation::RegressionLossDType::defaultLossDType(_predictions->getValuesDataType()));
-    ThorImplementation::RegressionLossDType::validateLossDType("RaggedCustomLoss", lossDataType);
 
     RaggedCustomLoss layer(_lossExpression.value(), _gradientExpression);
     layer.raggedPredictions = _predictions.value();
@@ -127,14 +124,13 @@ RaggedCustomLoss RaggedCustomLoss::Builder::build() {
     }
     layer.predictionsTensor = layer.raggedPredictions.getValues();
     layer.labelsTensor = layer.raggedLabels.getValues();
-    layer.lossDataType = lossDataType;
     layer.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
     layer.lossShape = LossShape::RAW;
     layer.predictionsName = _predictionsName;
     layer.labelsName = _labelsName;
     layer.lossName = _lossName;
 
-    Tensor rawLossValues(lossDataType, layer.raggedPredictions.getValuesDimensions());
+    Tensor rawLossValues(DataType::FP32, layer.raggedPredictions.getValuesDimensions());
     layer.raggedRawLoss = layer.raggedPredictions.withValues(rawLossValues);
     layer.lossShaperInput = rawLossValues;
     layer.lossTensor = rawLossValues;
@@ -242,7 +238,6 @@ shared_ptr<ThorImplementation::Layer> RaggedCustomLoss::stamp(ThorImplementation
                                                                        predictionsName,
                                                                        labelsName,
                                                                        lossName,
-                                                                       lossDataType,
                                                                        lossWeight,
                                                                        raggedExampleWeights.has_value() ? optional<string>(exampleWeightsName) : nullopt,
                                                                        secondaryInputNames);
@@ -263,7 +258,6 @@ json RaggedCustomLoss::architectureJson() const {
            {"version", "1.0.0"},
            {"layer_type", "ragged_custom_loss"},
            {"loss_shape", LossShape::RAW},
-           {"loss_data_type", lossDataType},
            {"predictions_name", predictionsName},
            {"labels_name", labelsName},
            {"loss_name", lossName},
@@ -330,12 +324,10 @@ void RaggedCustomLoss::deserialize(const json& j, Network* network) {
         exampleWeights = onPartition(j.at("example_weights_tensor"));
         requireExampleWeightsCompatible(predictions, labels, secondaryInputs, exampleWeights.value());
     }
-    ThorImplementation::RegressionLossDType::validatePredictionsDType(
+    ThorImplementation::LossDType::validatePredictionsDType(
         "RaggedCustomLoss", predictions.getValuesDataType());
-    ThorImplementation::RegressionLossDType::validateLabelsDType(
+    ThorImplementation::LossDType::validateLabelsDType(
         "RaggedCustomLoss", labels.getValuesDataType());
-    const DataType serializedLossDType = j.at("loss_data_type").get<DataType>();
-    ThorImplementation::RegressionLossDType::validateLossDType("RaggedCustomLoss", serializedLossDType);
 
     // The raw loss keeps the predictions' row partition and owns its values; its shape is checked below.
     Tensor rawValues = SegmentedPrimitiveDetail::readOwnedTensor(j.at("loss_tensor"), "RaggedCustomLoss");
@@ -350,8 +342,8 @@ void RaggedCustomLoss::deserialize(const json& j, Network* network) {
             throw runtime_error("RaggedCustomLoss raw output aliases a differentiable input tensor.");
     }
     if (rawValues.getDimensions() != predictions.getValuesDimensions() ||
-        rawValues.getDataType() != serializedLossDType) {
-        throw runtime_error("RaggedCustomLoss serialized raw loss values do not match prediction geometry/loss dtype.");
+        rawValues.getDataType() != DataType::FP32) {
+        throw runtime_error("RaggedCustomLoss serialized raw loss values do not match the prediction geometry, or are not FP32.");
     }
 
     ThorImplementation::ExpressionDefinition lossDefinition = ThorImplementation::ExpressionDefinition::deserialize(
@@ -386,7 +378,6 @@ void RaggedCustomLoss::deserialize(const json& j, Network* network) {
     layer.lossShaperInput = rawValues;
     layer.lossTensor = rawValues;
     layer.lossShape = LossShape::RAW;
-    layer.lossDataType = serializedLossDType;
     layer.lossWeight = ThorImplementation::lossWeightFromJson(j);
     layer.predictionsName = j.at("predictions_name").get<string>();
     layer.labelsName = j.at("labels_name").get<string>();

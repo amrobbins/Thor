@@ -141,7 +141,6 @@ class GammaNLLLoss::Builder {
                 if (_dispersion.has_value())
                     THOR_THROW_IF_FALSE(_exampleWeights.value() != _dispersion.value());
             }
-            if (!_lossDataType.has_value()) _lossDataType = _predictions.value().getDataType();
             loss.predictionsTensor = _predictions.value();
             loss.labelsTensor = _labels.value();
             loss.dispersionTensor = _dispersion;
@@ -164,7 +163,6 @@ class GammaNLLLoss::Builder {
             if (_exampleWeights.has_value() && _exampleWeights->getDimensions() != std::vector<uint64_t>{1})
                 throw std::invalid_argument("GammaNLLLoss ragged example_weights must have dimensions [1] for one scalar weight per logical row.");
             if (_lossShape.value() == LossShape::PER_OUTPUT) throw std::invalid_argument("GammaNLLLoss LossShape::PER_OUTPUT is undefined for ragged sequences.");
-            if (!_lossDataType.has_value()) _lossDataType = mean.getValuesDataType();
             loss.predictionsTensor = mean.getValues();
             loss.labelsTensor = labels.getValues();
             loss.raggedPredictionsTensor = mean;
@@ -172,8 +170,6 @@ class GammaNLLLoss::Builder {
             if (_raggedDispersion.has_value()) { loss.raggedDispersionTensor = _raggedDispersion.value(); loss.dispersionTensor = _raggedDispersion->getValues(); }
             loss.exampleWeightsTensor = _exampleWeights;
         }
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
-        loss.lossDataType = _lossDataType.value();
         loss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         loss.lossShape = _lossShape.value();
         loss.logMean = _logMean.value_or(false);
@@ -285,13 +281,6 @@ class GammaNLLLoss::Builder {
         return *this;
     }
 
-    virtual GammaNLLLoss::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP16 || _lossDataType == DataType::FP32);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _predictions;
@@ -302,7 +291,6 @@ class GammaNLLLoss::Builder {
     std::optional<RaggedTensor> _raggedDispersion;
     std::optional<Tensor> _exampleWeights;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
     std::optional<bool> _logMean;
     std::optional<bool> _logDispersion;

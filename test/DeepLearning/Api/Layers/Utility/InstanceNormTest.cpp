@@ -42,13 +42,14 @@ TEST(UtilityApiLayers, InstanceNormRejectsBadInputShape) {
 
 }
 
-TEST(UtilityApiLayers, InstanceNormRejectsReducedPrecisionChannelCountsUnsupportedByCudnnPrimaryEngines) {
-    Network network("instance_norm_bad_cudnn_contract");
-    Tensor fp16BadChannels(DataType::FP16, {32, 4});
-    EXPECT_THROW(InstanceNorm::Builder().network(network).featureInput(fp16BadChannels).build(), std::invalid_argument);
+// Thor's kernels take any channel count (cuDNN's primary engines wanted 16-bit channels in multiples of 8).
+TEST(UtilityApiLayers, InstanceNormAcceptsAnyReducedPrecisionChannelCount) {
+    Network network("instance_norm_any_channels");
+    Tensor fp16FourChannels(DataType::FP16, {32, 4});
+    EXPECT_NO_THROW(InstanceNorm::Builder().network(network).featureInput(fp16FourChannels).build());
 
-    Tensor bf16BadChannels(DataType::BF16, {32, 4});
-    EXPECT_THROW(InstanceNorm::Builder().network(network).featureInput(bf16BadChannels).build(), std::invalid_argument);
+    Tensor bf16ThreeChannels(DataType::BF16, {32, 3});
+    EXPECT_NO_THROW(InstanceNorm::Builder().network(network).featureInput(bf16ThreeChannels).build());
 }
 
 TEST(UtilityApiLayers, InstanceNormRejectsUnsupportedDtypes) {

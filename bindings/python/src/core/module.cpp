@@ -21,6 +21,7 @@ using namespace nb::literals;
 #include "DeepLearning/Api/BatchValidity.h"
 #include "DeepLearning/Api/Layers/Metrics/MetricAggregation.h"
 #include "DeepLearning/Api/Tensor/Tensor.h"
+#include "Utilities/TensorOperations/GpuMatrixMultiply/CublasMatrixMultiply.h"
 #include "bindings/python/src/core/network_registry.h"
 
 using DataType = ThorImplementation::DataType;
@@ -118,6 +119,13 @@ NB_MODULE(_thor, thor) {
     bind_parameter(thor);
     bind_network(thor);
     bind_placed_network(thor);
+
+    // thor.runtime.set_strict_fp32 / strict_fp32 (bindings/python/src/thor/runtime/__init__.py).
+    thor.def(
+        "_set_strict_fp32",
+        [](bool strict) { ThorImplementation::CublasMatrixMultiply::setStrictFp32(strict); },
+        "strict"_a);
+    thor.def("_strict_fp32", []() { return ThorImplementation::CublasMatrixMultiply::strictFp32(); });
 
     thor.def(
         "_infer_network_for_tensors",

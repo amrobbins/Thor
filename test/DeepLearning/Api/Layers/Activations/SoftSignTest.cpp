@@ -62,7 +62,7 @@ TEST(Activations, SoftSignBuilds) {
     ASSERT_EQ(cloneOutput.value().getDataType(), dataType);
     ASSERT_EQ(cloneOutput.value().getDimensions(), dimensions);
 
-    ASSERT_NE(softSign->getId(), clone->getId());
+    ASSERT_EQ(softSign->getId(), clone->getId());
     ASSERT_GT(softSign->getId(), 1u);
 }
 

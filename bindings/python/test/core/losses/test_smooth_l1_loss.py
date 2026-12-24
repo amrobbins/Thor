@@ -59,7 +59,6 @@ def _run_smooth_l1_loss_network(
         predictions_input.get_feature_output(),
         labels_input.get_feature_output(),
         beta,
-        dtype,
         reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -95,7 +94,6 @@ def test_smooth_l1_loss_constructs_with_beta_loss_dtype_and_shape():
         preds,
         labels,
         0.5,
-        thor.DataType.fp32,
         thor.losses.LossShape.per_example,
     )
     assert isinstance(loss, thor.losses.SmoothL1Loss)
@@ -108,7 +106,7 @@ def test_smooth_l1_loss_reported_loss_shape_variants_construct(shape):
     preds = _tensor_1d(3)
     labels = _tensor_1d(3)
 
-    loss = thor.losses.SmoothL1Loss(n, preds, labels, 1.0, None, getattr(thor.losses.LossShape, shape))
+    loss = thor.losses.SmoothL1Loss(n, preds, labels, 1.0, getattr(thor.losses.LossShape, shape))
     assert isinstance(loss, thor.losses.SmoothL1Loss)
 
 
@@ -137,15 +135,6 @@ def test_smooth_l1_loss_constructs_multidimensional_outputs():
 
     loss = thor.losses.SmoothL1Loss(n, preds, labels, reported_loss_shape=thor.losses.LossShape.raw)
     assert loss.get_loss().get_dimensions() == [2, 3, 4]
-
-
-def test_smooth_l1_loss_rejects_invalid_loss_data_type():
-    n = _net()
-    preds = _tensor_1d(1)
-    labels = _tensor_1d(1)
-
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.SmoothL1Loss(n, preds, labels, 1.0, thor.DataType.int32)
 
 
 @pytest.mark.cuda
@@ -193,7 +182,7 @@ def _ragged_pair_smooth_l1(network):
 def test_smooth_l1_loss_constructs_ragged_and_rejects_per_output():
     n = _net()
     predictions, labels = _ragged_pair_smooth_l1(n)
-    loss = thor.losses.SmoothL1Loss(n, predictions, labels, 0.5, thor.DataType.fp32, thor.losses.LossShape.raw)
+    loss = thor.losses.SmoothL1Loss(n, predictions, labels, 0.5, thor.losses.LossShape.raw)
     assert loss.is_ragged
     assert loss.get_predictions() == predictions
     assert loss.get_labels() == labels

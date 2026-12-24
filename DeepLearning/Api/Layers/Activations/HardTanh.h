@@ -17,9 +17,8 @@ class HardTanh : public Activation {
     ~HardTanh() override {}
 
     std::shared_ptr<Layer> clone() const override {
-        std::shared_ptr<HardTanh> myClone = std::make_shared<HardTanh>(*this);
-        myClone->id = getUnusedId();
-        return myClone;
+        // The clone keeps the id, as every layer's clone does, so the network's copy is named by the layer build() returned.
+        return std::make_shared<HardTanh>(*this);
     }
 
     ThorImplementation::Expression toExpression(const ThorImplementation::Expression& input) const override {

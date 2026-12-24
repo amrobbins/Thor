@@ -131,7 +131,7 @@ TEST(RaggedMAEApi, PerExampleAndBatchReportDenseScalars) {
         Network network(shape == Loss::LossShape::PER_EXAMPLE ? "ragged_mae_per_example" : "ragged_mae_batch");
         Inputs inputs = makeSharedPartitionInputs(network, DataType::FP16, DataType::UINT64);
         MAE::Builder builder;
-        builder.network(network).predictions(inputs.predictions).labels(inputs.labels).lossDataType(DataType::FP32);
+        builder.network(network).predictions(inputs.predictions).labels(inputs.labels);
         if (shape == Loss::LossShape::PER_EXAMPLE)
             builder.reportsPerExampleLoss();
         else
@@ -241,7 +241,7 @@ TEST(RaggedMAEApi, MatchesDenseRegressionPredictionDTypeContractAndDefaultLossSt
     const vector<pair<DataType, DataType>> cases{
         {DataType::FP8_E4M3, DataType::FP32},
         {DataType::FP8_E5M2, DataType::FP32},
-        {DataType::FP16, DataType::FP16},
+        {DataType::FP16, DataType::FP32},
         {DataType::BF16, DataType::FP32},
         {DataType::FP32, DataType::FP32},
     };
@@ -288,7 +288,6 @@ TEST(RaggedMAEApi, MatchesDenseRegressionLabelDTypeContract) {
                             .network(network)
                             .predictions(predictions)
                             .labels(labels)
-                            .lossDataType(DataType::FP32)
                             .reportsRawLoss()
                             .build());
     }
@@ -399,17 +398,6 @@ TEST(RaggedMAEApi, RejectsTheSameUnsupportedRegressionDTypesAsDenseMAE) {
                                   .partition(predictions)
                                   .build();
         EXPECT_THROW((void)MAE::Builder().network(network).predictions(predictions).labels(labels).build(), exception);
-    }
-    {
-        Network network("ragged_mae_bad_loss_dtype");
-        Inputs inputs = makeSharedPartitionInputs(network);
-        EXPECT_THROW((void)MAE::Builder()
-                         .network(network)
-                         .predictions(inputs.predictions)
-                         .labels(inputs.labels)
-                         .lossDataType(DataType::BF16)
-                         .build(),
-                     exception);
     }
 }
 

@@ -321,7 +321,6 @@ TEST(BinaryFocalLossApi, NumericalRawLossAndBackwardGradientMatchReference) {
                                             .labels(labelsTensor)
                                             .focusingParameter(gamma)
                                             .alpha(alpha)
-                                            .lossDataType(Api::DataType::FP32)
                                             .reportsRawLoss()
                                             .build();
             return loss.getLoss();
@@ -355,7 +354,6 @@ TEST(BinaryFocalLossApi, VectorNumericalRawLossAndBackwardGradientMatchReference
                                             .labels(labelsTensor)
                                             .focusingParameter(gamma)
                                             .alpha(alpha)
-                                            .lossDataType(Api::DataType::FP32)
                                             .reportsRawLoss()
                                             .build();
             return loss.getLoss();
@@ -386,7 +384,6 @@ TEST(CategoricalFocalLossApi, NumericalRawLossAndBackwardGradientMatchReference)
                                                  .labels(labelsTensor)
                                                  .focusingParameter(gamma)
                                                  .alpha(alpha)
-                                                 .lossDataType(Api::DataType::FP32)
                                                  .reportsRawLoss()
                                                  .build();
             return loss.getLoss();
@@ -417,7 +414,6 @@ TEST(DiceLossApi, NumericalRawLossAndBackwardGradientMatchReference) {
                                     .predictions(predictionsTensor)
                                     .labels(labelsTensor)
                                     .smooth(smooth)
-                                    .lossDataType(Api::DataType::FP32)
                                     .reportsRawLoss()
                                     .build();
             return loss.getLoss();
@@ -452,7 +448,6 @@ TEST(TverskyLossApi, NumericalRawLossAndBackwardGradientMatchReference) {
                                        .alpha(alpha)
                                        .beta(beta)
                                        .smooth(smooth)
-                                       .lossDataType(Api::DataType::FP32)
                                        .reportsRawLoss()
                                        .build();
             return loss.getLoss();
@@ -489,7 +484,6 @@ TEST(FocalTverskyLossApi, NumericalRawLossAndBackwardGradientMatchReference) {
                                             .beta(beta)
                                             .gamma(gamma)
                                             .smooth(smooth)
-                                            .lossDataType(Api::DataType::FP32)
                                             .reportsRawLoss()
                                             .build();
             return loss.getLoss();

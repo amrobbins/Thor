@@ -124,7 +124,7 @@ def test_student_t_nll_loss_rejects_invalid_parameterization_shape_and_dtype():
         )
 
     bad_labels = _tensor_1d(3, thor.DataType.uint16)
-    with pytest.raises(ValueError, match=r"labels must use fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"labels must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.distribution.StudentTNLLLoss(n, location, log_scale, bad_labels)
 
 
@@ -156,7 +156,6 @@ def test_student_t_nll_loss_fixed_df_forward_matches_reference(reported_loss_sha
         log_scale_input.get_feature_output(),
         labels_input.get_feature_output(),
         degrees_of_freedom=nu,
-        loss_data_type=dtype,
         reported_loss_shape=reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -233,7 +232,6 @@ def test_student_t_nll_loss_save_load_round_trip_serializes_support_layers(tmp_p
         labels_input.get_feature_output(),
         minimum_degrees_of_freedom=2.0,
         learned_log_degrees_of_freedom=log_nu_input.get_feature_output(),
-        loss_data_type=dtype,
         reported_loss_shape=thor.losses.LossShape.per_example,
         loss_weight=2.0,
         example_weights=weights_input.get_feature_output(),

@@ -43,7 +43,6 @@ def _build_identity_with_mse_training_outputs_network(
         n,
         examples.get_feature_output(),
         labels.get_feature_output(),
-        thor.DataType.fp32,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), thor.DataType.fp32)
     if include_prediction_output:
@@ -188,7 +187,7 @@ def test_loaded_training_artifact_inference_pruning_keeps_independent_prediction
     features = thor.layers.NetworkInput(net, "features", [1], thor.DataType.fp32)
     context = thor.layers.NetworkInput(net, "context", [1], thor.DataType.fp32)
     labels = thor.layers.NetworkInput(net, "labels", [1], thor.DataType.fp32)
-    loss = thor.losses.MSE(net, features.get_feature_output(), labels.get_feature_output(), thor.DataType.fp32)
+    loss = thor.losses.MSE(net, features.get_feature_output(), labels.get_feature_output())
     thor.layers.NetworkOutput(net, "loss", loss.get_loss(), thor.DataType.fp32)
     thor.layers.NetworkOutput(net, "features_prediction", features.get_feature_output(), thor.DataType.fp32)
     thor.layers.NetworkOutput(net, "context_prediction", context.get_feature_output(), thor.DataType.fp32)
@@ -248,7 +247,7 @@ def test_loaded_training_artifact_inference_pruning_keeps_all_prediction_inputs(
         [features.get_feature_output(), context.get_feature_output()],
         0,
     )
-    loss = thor.losses.MSE(net, prediction.get_feature_output(), labels.get_feature_output(), thor.DataType.fp32)
+    loss = thor.losses.MSE(net, prediction.get_feature_output(), labels.get_feature_output())
     thor.layers.NetworkOutput(net, "loss", loss.get_loss(), thor.DataType.fp32)
     thor.layers.NetworkOutput(net, "prediction", prediction.get_feature_output(), thor.DataType.fp32)
 

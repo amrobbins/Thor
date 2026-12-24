@@ -20,7 +20,6 @@ MultiInputCustomLoss::MultiInputCustomLoss(ThorImplementation::DynamicExpression
                                            vector<InputSpec> inputs,
                                            string lossName,
                                            optional<Tensor> lossTensor,
-                                           optional<DataType> requestedLossDataType,
                                            std::optional<float> lossWeight,
                                            bool usesBatchValidity,
                                            bool requiresFullBatch)
@@ -45,12 +44,6 @@ MultiInputCustomLoss::MultiInputCustomLoss(ThorImplementation::DynamicExpression
         validateExpressionNames(this->gradientExpression.value(), gradientNames, "gradient");
 
     Tensor inferredLossTensor = inferLossTensor();
-    lossDataType = requestedLossDataType.value_or(inferredLossTensor.getDataType());
-    THOR_THROW_IF_FALSE(lossDataType == DataType::FP16 || lossDataType == DataType::FP32);
-    if (inferredLossTensor.getDataType() != lossDataType) {
-        throw runtime_error("MultiInputCustomLoss loss_data_type must match the expression output dtype. Expected " +
-                            inferredLossTensor.getDescriptorString() + ".");
-    }
 
     if (lossTensor.has_value()) {
         if (lossTensor.value().getDataType() != inferredLossTensor.getDataType() ||
@@ -209,7 +202,11 @@ Tensor MultiInputCustomLoss::inferExpressionTensor(const ThorImplementation::Dyn
     return logicalLossTensorFromFakeOutput(shapeIt->second, dtypeIt->second);
 }
 
-Tensor MultiInputCustomLoss::inferLossTensor() const { return inferExpressionTensor(lossExpression, lossName, "loss"); }
+// The loss tensor: the expression's loss output's dimensions, in FP32 (every loss output is FP32; the implementation loss
+// stores the expression's result in FP32 whatever dtype it computes in).
+Tensor MultiInputCustomLoss::inferLossTensor() const {
+    return Tensor(DataType::FP32, inferExpressionTensor(lossExpression, lossName, "loss").getDimensions());
+}
 
 void MultiInputCustomLoss::validateGradientTensors() const {
     // Derived gradients are derived here too, so a loss autodiff can't differentiate is reported when it is built.
@@ -302,7 +299,6 @@ shared_ptr<ThorImplementation::Layer> MultiInputCustomLoss::stamp(ThorImplementa
         inputNames,
         differentiable,
         lossName,
-        lossDataType,
         lossWeight,
         batchValidityMaskEnabled,
         fullBatchRequired);
@@ -315,7 +311,6 @@ void MultiInputCustomLoss::buildSupportLayersAndAddToNetwork() {
     builder.network(*network)
         .lossExpression(lossExpression)
         .lossName(lossName)
-        .lossDataType(lossDataType)
         .lossWeight(lossWeight.value_or(1.0f))
         .reportsRawLoss();
     if (batchValidityMaskEnabled)
@@ -361,7 +356,6 @@ json MultiInputCustomLoss::architectureJson() const {
     // Only physical raw-loss layers are serialized. Reporting layers (or the
     // internal Stub used by NONE) are serialized as their own graph layers.
     j["loss_shape"] = LossShape::RAW;
-    j["loss_data_type"] = lossDataType;
     j["loss_name"] = lossName;
     j["uses_batch_validity"] = batchValidityMaskEnabled;
     j["requires_full_batch"] = fullBatchRequired;
@@ -440,7 +434,6 @@ void MultiInputCustomLoss::deserialize(const json& j, Network* network) {
                                     inputs,
                                     j.at("loss_name").get<std::string>(),
                                     rawLossTensor,
-                                    j.at("loss_data_type").get<DataType>(),
                                     ThorImplementation::lossWeightFromJson(j),
                                     usesBatchValidity,
                                     requiresFullBatch);

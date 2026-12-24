@@ -183,7 +183,7 @@ def test_ragged_softmax_places_training_backward_through_partition_preserving_ou
         net, ordinary, thor.layers.SegmentedReduction.Type.mean
     ).get_feature_output()
     labels = thor.layers.NetworkInput(net, "labels", [3], thor.DataType.fp32).get_feature_output()
-    loss = thor.losses.MSE(net, pooled, labels, thor.DataType.fp32, thor.losses.LossShape.batch)
+    loss = thor.losses.MSE(net, pooled, labels, thor.losses.LossShape.batch)
     thor.layers.NetworkOutput(net, "loss", loss.get_loss(), thor.DataType.fp32)
 
     placed = net.place(

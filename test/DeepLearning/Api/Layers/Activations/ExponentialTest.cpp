@@ -62,7 +62,7 @@ TEST(Activations, ExponentialBuilds) {
     ASSERT_EQ(cloneOutput.value().getDataType(), dataType);
     ASSERT_EQ(cloneOutput.value().getDimensions(), dimensions);
 
-    ASSERT_NE(exponential->getId(), clone->getId());
+    ASSERT_EQ(exponential->getId(), clone->getId());
     ASSERT_GT(exponential->getId(), 1u);
 }
 

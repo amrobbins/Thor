@@ -1,7 +1,10 @@
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/shared_ptr.h>
+#include <memory>
 #include <optional>
 
+#include "DeepLearning/Api/Layers/Activations/Activation.h"
 #include "DeepLearning/Api/Layers/Layer.h"
 #include "DeepLearning/Api/Layers/Utility/BatchNormalization.h"
 #include "DeepLearning/Api/Network/Network.h"
@@ -21,7 +24,12 @@ void bind_batch_normalization(nb::module_ &m) {
 
     batch_normalization.def(
         "__init__",
-        [](BatchNormalization *self, Network &network, Tensor feature_input, float exponential_running_average_factor, float epsilon) {
+        [](BatchNormalization *self,
+           Network &network,
+           Tensor feature_input,
+           float exponential_running_average_factor,
+           float epsilon,
+           std::shared_ptr<Activation> activation) {
             // EMA factor bounds: (0, 1]
             if (!(exponential_running_average_factor > 0.0f && exponential_running_average_factor <= 1.0f)) {
                 string msg =
@@ -41,6 +49,8 @@ void bind_batch_normalization(nb::module_ &m) {
             builder.network(network).exponentialRunningAverageFactor(exponential_running_average_factor).epsilon(epsilon);
 
             builder.featureInput(feature_input);
+            if (activation != nullptr)
+                builder.activation(activation);  // a non-pointwise activation raises ValueError
 
             // Move the batchNormalization layer into the pre-allocated but uninitialized memory at self
             new (self) BatchNormalization(std::move(builder.build()));
@@ -48,7 +58,8 @@ void bind_batch_normalization(nb::module_ &m) {
         "network"_a,
         "feature_input"_a,
         "exponential_running_average_factor"_a = 0.05,
-        "epsilon"_a = 0.0001f);
+        "epsilon"_a = 0.0001f,
+        "activation"_a.none() = nb::none());
 
     batch_normalization.def(
         "get_feature_output",
@@ -71,6 +82,11 @@ void bind_batch_normalization(nb::module_ &m) {
             return maybe_eraf.value();
         return std::nullopt;
     });
+
+    batch_normalization.def(
+        "get_activation",
+        [](BatchNormalization &self) -> std::shared_ptr<Activation> { return self.getActivation(); },
+        "The activation the layer applies after the normalization, or None.");
 
     batch_normalization.def("get_epsilon", [](BatchNormalization &self) -> std::optional<float> {
         std::optional<double> maybe_epsilon = self.getEpsilon();
@@ -98,5 +114,20 @@ void bind_batch_normalization(nb::module_ &m) {
             epsilon : float
                 Added to the variance before the square root in the normalization; at least
                 1e-5. Default 1e-4.
+            activation : thor.activations.Activation or None
+                Applied to the normalized value in the normalization's own kernels, so the
+                layer's output is activation(BN(x)) and no separate activation layer runs.
+                Pointwise activations only (Relu, Relu6, Gelu, Swish, Tanh, ...); Softmax
+                and the gated linear units raise ValueError. Default None.
+
+            Notes
+            -----
+            A network placed for inference only folds a BatchNormalization into the
+            Convolution2d in front of it, where nothing else reads the convolution's
+            output and the convolution has no activation of its own: the convolution
+            computes with a filter and a bias that carry the normalization and runs
+            this layer's activation, and this layer runs nothing. The parameters of
+            both layers stay as trained; the folded filter and bias are the
+            placement's own, recomputed whenever a parameter is loaded or copied in.
             )nbdoc";
 }

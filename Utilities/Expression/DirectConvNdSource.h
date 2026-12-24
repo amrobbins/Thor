@@ -244,6 +244,7 @@
 
 #include "DeepLearning/Implementation/Tensor/DataType.h"
 #include "Utilities/Expression/DirectConv1dSource.h"
+#include "Utilities/Expression/KernelStitcher.h"
 
 #include <cstdint>
 #include <optional>
@@ -300,9 +301,6 @@ enum class ForwardForm { Window, Parts };
 struct ForwardSpec {
     DataType input_dtype = DataType::FP32;
     DataType filter_dtype = DataType::FP32;
-    // FP16, BF16 or FP32 as the others, or FP8 E4M3 / E5M2: then the kernel that stores y stores it under a scale and
-    // leaves its amax (thor/Rounding.h, "The scaled store and its amax": a scale in and an amax out, as cuBLASLt's FP8
-    // GEMM's output has; ForwardSource::stores_fp8). A forward's only: not a lattice's, and no gradient reads FP8.
     DataType output_dtype = DataType::FP32;
     uint64_t channels = 0;  // C_out: the output channels. Depthwise: input channels == output channels == groups
     // The input channels of a group, 1 ... kMaxGroupChannels, and its output channels; both 1: depthwise. The groups
@@ -463,9 +461,6 @@ struct ForwardSource {
     bool writes_partial = false;  // a part that does not end at the filter's last: it stores no y
     bool keeps_sums = false;      // ForwardSpec::kept_sums, in the kernel that stores y: it takes the sums' tensor after y and partial
     uint32_t kept_sums_packet_bytes = 0;  // what that tensor is aligned to: one store's bytes
-    // An FP8 output (ForwardSpec::output_dtype), in the kernel that stores y: it takes `const float* y_scale, float*
-    // y_amax` after y, partial and the kept sums (thor::rounding::Fp8StoreText's arguments).
-    bool stores_fp8 = false;
 };
 
 // Throws std::invalid_argument for a spec the kernel does not have.
@@ -867,5 +862,18 @@ void validate(const GradientSpec& spec);
 // Throws std::invalid_argument for a forward in parts, the spec's form or the rule's: that is several kernels
 // (forwardParts).
 [[nodiscard]] ForwardSource emitForward(const ForwardSpec& spec);
+
+// The forward for the kernel stitcher (KernelStitcher.h): the kernel emitForward gives, whose stores, and the places
+// before a step's sums, before the walk and after it, other kernels may join. Its ports are x (its window: no
+// elementwise input), filter, the epilogue's channel operands e0, e1, ... and the elementwise output y, each of a
+// tensor of the same name; the caller renames the tensors. `rows`: the batch items the tensors hold.
+// Its loop has its own launch rule (DirectConvNdForward::fusable has both).
+struct FusableForward {
+    KernelStitcher::KernelSource kernel;
+    ForwardLayout layout;
+};
+[[nodiscard]] FusableForward emitFusableForward(const ForwardSpec& spec, uint64_t rows);
+// Whether the forward has that form: dense rows, one kernel for the whole filter, no lattice and no kept sums.
+[[nodiscard]] bool isFusableForward(const ForwardSpec& spec);
 
 }  // namespace ThorImplementation::DirectConvNd

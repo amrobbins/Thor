@@ -1117,6 +1117,12 @@ class BackwardGraphBuilder {
         if (lhs_node.output_dtype.has_value() && lhs_node.output_dtype.value() == dtype) {
             return lhs;
         }
+        // A reshape says no dtype of its own: it has that of the tensor under it. A cast to the same dtype would be a stage,
+        // whose kernel is compiled though the stamp then takes the tensor for it. (A strided view's is run: its result is dense.)
+        const bool is_reshape = lhs_node.op == ExprOp::RESHAPE || lhs_node.op == ExprOp::UNSQUEEZE || lhs_node.op == ExprOp::SQUEEZE;
+        if (is_reshape && !readsAStridedView(lhs) && isKnownMaterializedAs(lhs, dtype)) {
+            return lhs;
+        }
         ExprNode node{};
         node.op = ExprOp::CAST;
         node.lhs = lhs;
@@ -1338,13 +1344,15 @@ class BackwardGraphBuilder {
                                 uint64_t groups,
                                 const std::vector<uint64_t>& target_output_dims = {},
                                 std::optional<DataType> output_dtype = std::nullopt,
-                                std::optional<DataType> compute_dtype = std::nullopt) {
+                                std::optional<DataType> compute_dtype = std::nullopt,
+                                bool fp8 = false) {
         ExprNode node{};
         node.op = ExprOp::CONV2D_BACKWARD_DATA;
         node.lhs = filter;
         node.rhs = grad_output;
         node.conv_spatial_2d = spatial;
         node.conv_groups = groups;
+        node.conv_fp8 = fp8;
         node.fill_dims = target_output_dims;
         if (output_dtype.has_value()) {
             node.output_dtype = output_dtype.value();
@@ -1361,13 +1369,15 @@ class BackwardGraphBuilder {
                                   uint64_t groups,
                                   const std::vector<uint64_t>& target_output_dims = {},
                                   std::optional<DataType> output_dtype = std::nullopt,
-                                  std::optional<DataType> compute_dtype = std::nullopt) {
+                                  std::optional<DataType> compute_dtype = std::nullopt,
+                                  bool fp8 = false) {
         ExprNode node{};
         node.op = ExprOp::CONV2D_BACKWARD_FILTER;
         node.lhs = input;
         node.rhs = grad_output;
         node.conv_spatial_2d = spatial;
         node.conv_groups = groups;
+        node.conv_fp8 = fp8;
         node.fill_dims = target_output_dims;
         if (output_dtype.has_value()) {
             node.output_dtype = output_dtype.value();
@@ -1461,10 +1471,6 @@ class BackwardGraphBuilder {
         if (!isRmsNormBackwardOp(op)) {
             throw std::runtime_error("rmsNormBackward builder called with non-RMSNorm-backward op.");
         }
-        if (forward_rms_norm.rms_norm_fused_activation != CudnnRmsNormFusedActivation::NONE) {
-            throw std::runtime_error("cuDNN RMSNorm backward does not support fused activation in training.");
-        }
-
         ExprNode node{};
         node.op = op;
         node.lhs = x;
@@ -1472,7 +1478,6 @@ class BackwardGraphBuilder {
         node.aux = dY;
         node.rms_norm_normalized_feature_count = forward_rms_norm.rms_norm_normalized_feature_count;
         node.rms_norm_epsilon = forward_rms_norm.rms_norm_epsilon;
-        node.rms_norm_fused_activation = CudnnRmsNormFusedActivation::NONE;
         node.rms_norm_packed_row_capacity = forward_rms_norm.rms_norm_packed_row_capacity;
         if (output_dtype.has_value()) {
             node.output_dtype = output_dtype.value();
@@ -1608,9 +1613,8 @@ class BackwardGraphBuilder {
         node.aux = v;
         node.alpha_node = dO;
         node.beta_node = bias;
-        // The forward's attributes; a backward does not take the FP8 forward scaling.
+        // The forward's attributes.
         node.attention = forward_attention.attention;
-        node.attention->use_fp8_forward_scaling = false;
         node.attention_seq_len_q_node = forward_attention.attention_seq_len_q_node;
         node.attention_seq_len_kv_node = forward_attention.attention_seq_len_kv_node;
         node.attention_ragged_offset_q_node = forward_attention.attention_ragged_offset_q_node;
@@ -2215,6 +2219,11 @@ class BackwardGraphBuilder {
     // its input tensor).
     uint32_t retainedForwardValue(uint32_t forward_node_index) { return forwardValueImpl(forward_node_index, false); }
 
+    // Whether the caller names this forward value (SavedForwardValueInputNames): it has it at hand for the backward.
+    [[nodiscard]] bool isSavedByName(uint32_t forward_node_index) const {
+        return saved_forward_value_input_names != nullptr && saved_forward_value_input_names->contains(forward_node_index);
+    }
+
     // The pre-activation z of a direct Conv1D fold or of a DIRECT_CONVND whose stage runs, the sums before its bias and
     // epilogue, as the real forward stored it: a backward input the forward's stage provides when it is stamped to
     // retain it (a Preactivation requirement on the node). A second value of the node's own operation, in its output
@@ -2593,6 +2602,15 @@ class BackwardGraphBuilder {
             .backward_input_name = backward_input_name,
         });
         return saved_index;
+    }
+
+    // Whether a view, or views of views, reads a strided view.
+    bool readsAStridedView(uint32_t node_idx) const {
+        const ExprNode& node = grad_expr.nodes.at(node_idx);
+        if (node.op == ExprOp::STRIDED_VIEW) {
+            return true;
+        }
+        return (node.op == ExprOp::RESHAPE || node.op == ExprOp::UNSQUEEZE || node.op == ExprOp::SQUEEZE) && readsAStridedView(node.lhs);
     }
 
     bool isKnownMaterializedAs(uint32_t node_idx, DataType dtype) const {

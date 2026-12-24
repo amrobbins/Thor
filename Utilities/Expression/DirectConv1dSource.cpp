@@ -107,8 +107,6 @@ std::string packetType(uint32_t packet_bytes, DataType dtype) {
             return "unsigned long long";
         case 4:
             return "unsigned int";
-        case 2:
-            return "unsigned short";
         default:
             throw std::logic_error("Direct conv1d: unsupported packet size.");
     }
@@ -159,30 +157,28 @@ std::string derivativeAt(std::ostringstream& ss,
 
 // From acc_0 ... acc_{P-1} (FP32): the epilogue, then one packet stored at `address` (a pointer to the output dtype).
 // 16-bit outputs are converted two at a time.
+std::vector<std::string> epilogueResults(std::ostringstream& ss, const std::string& indent, uint32_t P, const DirectConv1d::Epilogue& epilogue) {
+    const size_t operands = epilogue.channel_operands.size();
+    std::vector<std::string> results;
+    for (uint32_t j = 0; j < P; ++j) {
+        results.push_back("r_" + std::to_string(j));
+        for (const std::string& statement : epilogue.statements) ss << indent << substitute(statement, j, operands) << "\n";
+        ss << indent << "const float " << results.back() << " = " << substitute(epilogue.result, j, operands) << ";\n";
+    }
+    return results;
+}
+
 void epilogueAndStore(std::ostringstream& ss,
                       const std::string& indent,
                       uint32_t P,
                       const DirectConv1d::Epilogue& epilogue,
                       DataType output_dtype,
-                      const std::string& address,
-                      const thor::rounding::Fp8StoreText* fp8) {
-    if (isFp8DType(output_dtype) != (fp8 != nullptr))
-        throw std::logic_error("Direct conv: an FP8 store has its scale and amax, and no other store has them.");
-    const size_t operands = epilogue.channel_operands.size();
+                      const std::string& address) {
+    // An FP8 tensor is stored by blocks, with its scales, by the block store (Fp8BlockStore): not by this store.
+    if (isFp8DType(output_dtype)) throw std::logic_error("Direct conv: the convolution kernels store no FP8 output.");
     const uint32_t out_bytes = P * elementBytes(output_dtype);
     const std::string out_packet = packetType(out_bytes, output_dtype);
-    for (uint32_t j = 0; j < P; ++j) {
-        const std::string suffix = "_" + std::to_string(j);
-        for (const std::string& statement : epilogue.statements) ss << indent << substitute(statement, j, operands) << "\n";
-        if (fp8 == nullptr) {
-            ss << indent << "const float r" << suffix << " = " << substitute(epilogue.result, j, operands) << ";\n";
-        } else {
-            // The value into the thread's amax as it is, then scaled for the store (thor/Rounding.h's contract).
-            ss << indent << "const float u" << suffix << " = " << substitute(epilogue.result, j, operands) << ";\n";
-            ss << indent << fp8->observe("u" + suffix) << "\n";
-            ss << indent << "const float r" << suffix << " = " << fp8->scaled("u" + suffix) << ";\n";
-        }
-    }
+    (void)epilogueResults(ss, indent, P, epilogue);
     ss << indent << out_packet << " y_out;\n";
     if (P >= 2 && elementBytes(output_dtype) == 2) {
         for (uint32_t j = 0; j < P; j += 2) {

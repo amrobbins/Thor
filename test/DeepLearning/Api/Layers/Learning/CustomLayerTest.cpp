@@ -1194,6 +1194,37 @@ TEST(CustomLayerApi, OptionalValidityMaskIsAvailableInsideExpressionAndNotExpose
     expectAllClose(actual, {1.0f, 2.0f, 3.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0.0f});
 }
 
+// Without inputNames, what the expression reads and the layer has no parameter for comes from other layers.
+TEST(CustomLayerApi, ItsParametersAreNotFeatureInputs) {
+    if (MachineEvaluator::instance().getNumGpus() == 0)
+        GTEST_SKIP() << "CustomLayer compiles its expression for a GPU";
+
+    constexpr uint64_t width = 16;
+    const auto build = [&](const std::vector<std::string>& inputNames) {
+        Api::Network network("custom_layer_parameters");
+        Api::NetworkInput input = Api::NetworkInput::Builder().network(network).name("x").dimensions({width}).dataType(DataType::FP32).build();
+        const auto read = [](const char* name) { return Impl::Expression::input(name, DataType::FP32, DataType::FP32); };
+        const Impl::Expression norm = Impl::Expression::layerNorm(read("x"), read("scale"), read("bias"), width, 1.0e-5, DataType::FP32, DataType::FP32);
+        Api::CustomLayer::Builder builder;
+        builder.network(network)
+            .expression(Impl::DynamicExpression::fromExpressionDefinition(Impl::ExpressionDefinition::fromOutputs(Impl::Expression::outputs({{"y", norm}}))))
+            .inputInterface({{"x", input.getFeatureOutput().value()}});
+        for (const char* name : {"scale", "bias"}) {
+            builder.parameter(std::make_shared<Api::ParameterSpecification>(
+                Api::ParameterSpecification::Builder().name(name).shape({width}).dtype(DataType::FP32)
+                    .initializer(Api::UniformRandom::Builder().minValue(0.5f).maxValue(1.5f).build()).trainable(true).build()));
+        }
+        if (!inputNames.empty()) builder.inputNames(inputNames);
+        return builder.build();
+    };
+
+    const Api::CustomLayer layer = build({});
+    EXPECT_EQ(layer.getInputNames(), (vector<string>{"x"}));
+    EXPECT_EQ(layer.getOutput("y").getDimensions(), (vector<uint64_t>{width}));
+    EXPECT_EQ(build({"x"}).getInputNames(), layer.getInputNames());
+    EXPECT_THROW((void)build({"x", "scale"}), std::runtime_error);
+}
+
 TEST(CustomLayerApi, BatchValidityDeclarationMustMatchExpressionContract) {
     Api::Network network("custom_layer_validity_mask_contract");
     Api::Tensor input(DataType::FP32, {2});

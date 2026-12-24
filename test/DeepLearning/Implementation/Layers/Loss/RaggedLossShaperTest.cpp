@@ -305,6 +305,8 @@ TEST(RaggedLossShaper, BatchAveragesPerRowSumsOverValidLogicalExamples) {
     fixture.shaper.forward(values, false, 2);
     fixture.shaper.forward(offsets, false, 2);
     ASSERT_TRUE(fixture.sink.lastForward.has_value());
+    // The batch's valid example count passes on, as a metric's does: the API RaggedLossShaper says its BATCH output has
+    // no batch-capacity axis (outputTensorDimensionsIncludeBatch), so a layer after it takes the count as cardinality.
     EXPECT_EQ(fixture.sink.lastForwardBatchSize, 2U);
     expectNear(readGpuFloatingTensor(fixture.sink.lastForward.value(), stream), {5.0f}, 1.0e-5f);
 }

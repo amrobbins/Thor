@@ -56,14 +56,6 @@ class ScaledDotProductAttention : public CustomLayer {
                               std::optional<RaggedTensor> valueRaggedInput,
                               std::optional<Tensor> queryRaggedOffsetsInput,
                               std::optional<Tensor> keyValueRaggedOffsetsInput,
-                              std::optional<Tensor> fp8DescaleQInput,
-                              std::optional<Tensor> fp8DescaleKInput,
-                              std::optional<Tensor> fp8DescaleVInput,
-                              std::optional<Tensor> fp8DescaleSInput,
-                              std::optional<Tensor> fp8ScaleSInput,
-                              std::optional<Tensor> fp8ScaleOInput,
-                              std::optional<Tensor> fp8AmaxSInput,
-                              std::optional<Tensor> fp8AmaxOInput,
                               DataType computeDataType,
                               DataType outputDataType)
         : CustomLayer(std::move(expression),
@@ -108,14 +100,6 @@ class ScaledDotProductAttention : public CustomLayer {
           valueRaggedInput(std::move(valueRaggedInput)),
           queryRaggedOffsetsInput(std::move(queryRaggedOffsetsInput)),
           keyValueRaggedOffsetsInput(std::move(keyValueRaggedOffsetsInput)),
-          fp8DescaleQInput(std::move(fp8DescaleQInput)),
-          fp8DescaleKInput(std::move(fp8DescaleKInput)),
-          fp8DescaleVInput(std::move(fp8DescaleVInput)),
-          fp8DescaleSInput(std::move(fp8DescaleSInput)),
-          fp8ScaleSInput(std::move(fp8ScaleSInput)),
-          fp8ScaleOInput(std::move(fp8ScaleOInput)),
-          fp8AmaxSInput(std::move(fp8AmaxSInput)),
-          fp8AmaxOInput(std::move(fp8AmaxOInput)),
           computeDataType(computeDataType),
           outputDataType(outputDataType) {}
 
@@ -175,7 +159,6 @@ class ScaledDotProductAttention : public CustomLayer {
     bool getQueryIsRagged() const { return queryRaggedInput.has_value(); }
     bool getKeyValueIsRagged() const { return keyRaggedInput.has_value(); }
     bool getUseBias() const { return getInputInterface().contains("bias"); }
-    bool getUseFp8ForwardScaling() const { return fp8DescaleQInput.has_value(); }
     std::optional<Tensor> getBiasInput() const {
         const auto inputInterface = getInputInterface();
         const auto it = inputInterface.find("bias");
@@ -194,14 +177,6 @@ class ScaledDotProductAttention : public CustomLayer {
             return std::nullopt;
         return queryRaggedInput->withValues(getOutput("output"));
     }
-    std::optional<Tensor> getFp8DescaleQInput() const { return fp8DescaleQInput; }
-    std::optional<Tensor> getFp8DescaleKInput() const { return fp8DescaleKInput; }
-    std::optional<Tensor> getFp8DescaleVInput() const { return fp8DescaleVInput; }
-    std::optional<Tensor> getFp8DescaleSInput() const { return fp8DescaleSInput; }
-    std::optional<Tensor> getFp8ScaleSInput() const { return fp8ScaleSInput; }
-    std::optional<Tensor> getFp8ScaleOInput() const { return fp8ScaleOInput; }
-    std::optional<Tensor> getFp8AmaxSInput() const { return fp8AmaxSInput; }
-    std::optional<Tensor> getFp8AmaxOInput() const { return fp8AmaxOInput; }
     DataType getComputeDataType() const { return computeDataType; }
     DataType getOutputDataType() const { return outputDataType; }
 
@@ -225,14 +200,6 @@ class ScaledDotProductAttention : public CustomLayer {
     // Internal expression ports. Public callers use RaggedTensor.
     std::optional<Tensor> queryRaggedOffsetsInput;
     std::optional<Tensor> keyValueRaggedOffsetsInput;
-    std::optional<Tensor> fp8DescaleQInput;
-    std::optional<Tensor> fp8DescaleKInput;
-    std::optional<Tensor> fp8DescaleVInput;
-    std::optional<Tensor> fp8DescaleSInput;
-    std::optional<Tensor> fp8ScaleSInput;
-    std::optional<Tensor> fp8ScaleOInput;
-    std::optional<Tensor> fp8AmaxSInput;
-    std::optional<Tensor> fp8AmaxOInput;
     DataType computeDataType;
     DataType outputDataType;
 };
@@ -342,47 +309,6 @@ class ScaledDotProductAttention::Builder {
         return *this;
     }
 
-
-    // Experimental FP8 forward-only SDPA support.  These are explicit cuDNN FP8 scalar tensors with
-    // shape [1,1,1,1] and dtype fp32: descale Q/K/V/S, scale S/O, and output amax S/O.
-    virtual ScaledDotProductAttention::Builder& fp8ForwardScalingInputs(Tensor descaleQ,
-                                                                         Tensor descaleK,
-                                                                         Tensor descaleV,
-                                                                         Tensor descaleS,
-                                                                         Tensor scaleS,
-                                                                         Tensor scaleO,
-                                                                         Tensor amaxS,
-                                                                         Tensor amaxO) {
-        THOR_THROW_IF_FALSE(!this->_fp8DescaleQInput.has_value());
-        THOR_THROW_IF_FALSE(!this->_fp8DescaleKInput.has_value());
-        THOR_THROW_IF_FALSE(!this->_fp8DescaleVInput.has_value());
-        THOR_THROW_IF_FALSE(!this->_fp8DescaleSInput.has_value());
-        THOR_THROW_IF_FALSE(!this->_fp8ScaleSInput.has_value());
-        THOR_THROW_IF_FALSE(!this->_fp8ScaleOInput.has_value());
-        THOR_THROW_IF_FALSE(!this->_fp8AmaxSInput.has_value());
-        THOR_THROW_IF_FALSE(!this->_fp8AmaxOInput.has_value());
-        this->_fp8DescaleQInput = descaleQ;
-        this->_fp8DescaleKInput = descaleK;
-        this->_fp8DescaleVInput = descaleV;
-        this->_fp8DescaleSInput = descaleS;
-        this->_fp8ScaleSInput = scaleS;
-        this->_fp8ScaleOInput = scaleO;
-        this->_fp8AmaxSInput = amaxS;
-        this->_fp8AmaxOInput = amaxO;
-        return *this;
-    }
-
-    virtual ScaledDotProductAttention::Builder& experimentalFp8ForwardScalingInputs(Tensor descaleQ,
-                                                                                     Tensor descaleK,
-                                                                                     Tensor descaleV,
-                                                                                     Tensor descaleS,
-                                                                                     Tensor scaleS,
-                                                                                     Tensor scaleO,
-                                                                                     Tensor amaxS,
-                                                                                     Tensor amaxO) {
-        return fp8ForwardScalingInputs(descaleQ, descaleK, descaleV, descaleS, scaleS, scaleO, amaxS, amaxO);
-    }
-
     virtual ScaledDotProductAttention::Builder& tensorLayout(ThorImplementation::AttentionTensorLayout value) {
         THOR_THROW_IF_FALSE(!this->_tensorLayout.has_value());
         this->_tensorLayout = value;
@@ -477,14 +403,6 @@ class ScaledDotProductAttention::Builder {
     std::optional<RaggedTensor> _valueRaggedInput;
     std::optional<Tensor> _queryRaggedOffsetsInput;
     std::optional<Tensor> _keyValueRaggedOffsetsInput;
-    std::optional<Tensor> _fp8DescaleQInput;
-    std::optional<Tensor> _fp8DescaleKInput;
-    std::optional<Tensor> _fp8DescaleVInput;
-    std::optional<Tensor> _fp8DescaleSInput;
-    std::optional<Tensor> _fp8ScaleSInput;
-    std::optional<Tensor> _fp8ScaleOInput;
-    std::optional<Tensor> _fp8AmaxSInput;
-    std::optional<Tensor> _fp8AmaxOInput;
     std::optional<ThorImplementation::AttentionTensorLayout> _tensorLayout;
     std::optional<ThorImplementation::AttentionMaskKind> _maskKind;
     std::optional<int64_t> _diagonalLeftBound;

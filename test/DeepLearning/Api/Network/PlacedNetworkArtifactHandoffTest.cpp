@@ -1,6 +1,7 @@
 #include "DeepLearning/Api/Initializers/UniformRandom.h"
 #include "DeepLearning/Api/Layers/Learning/Convolution2d.h"
 #include "DeepLearning/Api/Layers/Learning/FullyConnected.h"
+#include "DeepLearning/Api/Layers/Utility/BatchNormalization.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
 #include "DeepLearning/Api/Network/Network.h"
@@ -12,6 +13,7 @@
 #include "DeepLearning/Api/Optimizers/Sgd.h"
 #include "DeepLearning/Api/Training/PhaseGraphConnector.h"
 #include "DeepLearning/Implementation/Layers/CustomLayer.h"
+#include "DeepLearning/Implementation/Layers/NeuralNetwork/BatchNormalization.h"
 #include "DeepLearning/Implementation/Layers/Optimizers/Adam.h"
 #include "DeepLearning/Implementation/Layers/Optimizers/Optimizer.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkInput.h"
@@ -1118,6 +1120,191 @@ TEST(PlacedNetworkArtifactHandoff, DirectArtifactLoadRejectsDestinationWithoutCl
                                                                                          source.network->getNetworkName());
             },
             "no destination parameters matched clone-source keyed artifact parameters");
+    } catch (...) {
+        std::filesystem::remove_all(archiveDir);
+        throw;
+    }
+    std::filesystem::remove_all(archiveDir);
+}
+
+// A batch normalization's running mean and variance are parameters no optimizer trains, and its placed layer counts the
+// batches they average: the next batch's weight in them is 1 / (count + 1) while that is above the configured factor.
+// All of it is a placement's training state, and a placement that takes over another's, or a saved one's, takes it all.
+namespace {
+
+constexpr uint64_t kNormChannels = 3;
+constexpr uint64_t kNormBatchesObserved = 9;
+const std::vector<float> kNormScale = {1.5f, -0.75f, 2.25f};
+const std::vector<float> kNormShift = {0.25f, -1.25f, 0.5f};
+const std::vector<float> kNormRunningMean = {10.0f, 20.0f, 30.0f};
+const std::vector<float> kNormRunningVariance = {4.0f, 0.25f, 9.0f};
+
+std::shared_ptr<Api::Network> buildNormalizedPhaseNetwork(const std::string& networkName) {
+    auto network = std::make_shared<Api::Network>(networkName);
+    Api::NetworkInput input =
+        Api::NetworkInput::Builder().network(*network).name("features").dimensions({2, 2, kNormChannels}).dataType(kDataType).build();
+    Api::BatchNormalization normalization = Api::BatchNormalization::Builder()
+                                                .network(*network)
+                                                .featureInput(input.getFeatureOutput().value())
+                                                .exponentialRunningAverageFactor(0.01)
+                                                .optimizer(Api::Adam::Builder().alpha(0.002f).build())
+                                                .build();
+    Api::NetworkOutput::Builder().network(*network).name("prediction").inputTensor(normalization.getFeatureOutput().value()).dataType(kDataType).build();
+    return network;
+}
+
+struct PlacedNormalizedGraph {
+    std::shared_ptr<Api::Network> network;
+    std::shared_ptr<Api::PlacedNetwork> placed;
+    std::shared_ptr<Impl::NetworkInput> physicalInput;
+    std::shared_ptr<Impl::NetworkOutput> physicalOutput;
+    std::shared_ptr<Impl::BatchNormalization> physicalNormalization;
+
+    [[nodiscard]] bool whole() const { return placed != nullptr && physicalInput != nullptr && physicalOutput != nullptr && physicalNormalization != nullptr; }
+    [[nodiscard]] Impl::Tensor parameter(const std::string& name) const { return physicalNormalization->getParameter(name)->getStorage().value(); }
+};
+
+PlacedNormalizedGraph placeNormalizedGraph(std::shared_ptr<Api::Network> network) {
+    PlacedNormalizedGraph graph;
+    graph.placed = network->place(kBatchSize, /*inferenceOnly=*/false, std::vector<int32_t>{0}, /*forcedNumStampsPerGpu=*/1);
+    EXPECT_NE(graph.placed, nullptr);
+    auto apiInput = findOnlyLayerOfType<Api::NetworkInput>(*network);
+    auto apiOutput = findOnlyLayerOfType<Api::NetworkOutput>(*network);
+    auto apiNormalization = findOnlyLayerOfType<Api::BatchNormalization>(*network);
+    if (graph.placed != nullptr && apiInput != nullptr && apiOutput != nullptr && apiNormalization != nullptr) {
+        Impl::StampedNetwork& stamp = graph.placed->getStampedNetwork(0);
+        graph.physicalInput = std::dynamic_pointer_cast<Impl::NetworkInput>(stamp.getPhysicalLayerFromApiLayer(apiInput->getId()));
+        graph.physicalOutput = std::dynamic_pointer_cast<Impl::NetworkOutput>(stamp.getPhysicalLayerFromApiLayer(apiOutput->getId()));
+        graph.physicalNormalization = std::dynamic_pointer_cast<Impl::BatchNormalization>(stamp.getPhysicalLayerFromApiLayer(apiNormalization->getId()));
+    }
+    EXPECT_NE(graph.physicalInput, nullptr);
+    EXPECT_NE(graph.physicalOutput, nullptr);
+    EXPECT_NE(graph.physicalNormalization, nullptr);
+    graph.network = std::move(network);
+    return graph;
+}
+
+PlacedNormalizedGraph placeComposedNormalizedGraph(const std::string& composedNetworkName, const std::shared_ptr<Api::Network>& phaseNetwork) {
+    Api::PhaseGraphComposeOptions options;
+    options.networkName = composedNetworkName;
+    options.inferenceOnly = false;
+    options.exposePhaseOutputsAsNetworkOutputs = true;
+    Api::ComposedPhaseGraph graph =
+        Api::buildComposedPhaseGraphByName(std::vector<Api::PhaseGraphNetworkSpec>{{"normalized_phase", phaseNetwork, true}}, options);
+    return placeNormalizedGraph(graph.network);
+}
+
+// A placement that has trained: nine batches in its running statistics.
+void trainNormalization(PlacedNormalizedGraph& graph) {
+    Stream stream = graph.physicalNormalization->getStreams()[0];
+    setDeviceTensor(graph.parameter("weights"), kNormScale, stream);
+    setDeviceTensor(graph.parameter("biases"), kNormShift, stream);
+    setDeviceTensor(graph.parameter("running_mean"), kNormRunningMean, stream);
+    setDeviceTensor(graph.parameter("running_variance"), kNormRunningVariance, stream);
+    stream.synchronize();
+    graph.physicalNormalization->setNumItemsObserved(kNormBatchesObserved);
+}
+
+// A placement as placed: nothing observed, the statistics of a standard normal.
+void expectFreshNormalization(PlacedNormalizedGraph& graph) {
+    Stream stream = graph.physicalNormalization->getStreams()[0];
+    EXPECT_EQ(graph.physicalNormalization->getNumItemsObserved(), 0u);
+    expectAllClose(readDeviceTensor(graph.parameter("running_mean"), stream), std::vector<float>(kNormChannels, 0.0f), "fresh running mean");
+    expectAllClose(readDeviceTensor(graph.parameter("running_variance"), stream), std::vector<float>(kNormChannels, 1.0f), "fresh running variance");
+}
+
+// The placement holds what trainNormalization left in another, and trains on from there: its next batch (channel c's
+// mean 2 (c + 1)) is the tenth, a tenth of the running mean, where a count begun again would make it the whole of it.
+void expectNormalizationTrainsOn(PlacedNormalizedGraph& graph, const std::string& how) {
+    Stream stream = graph.physicalNormalization->getStreams()[0];
+    expectAllClose(readDeviceTensor(graph.parameter("weights"), stream), kNormScale, how + ": scale");
+    expectAllClose(readDeviceTensor(graph.parameter("biases"), stream), kNormShift, how + ": shift");
+    expectAllClose(readDeviceTensor(graph.parameter("running_mean"), stream), kNormRunningMean, how + ": running mean");
+    expectAllClose(readDeviceTensor(graph.parameter("running_variance"), stream), kNormRunningVariance, how + ": running variance");
+    EXPECT_EQ(graph.physicalNormalization->getNumItemsObserved(), kNormBatchesObserved) << how;
+
+    const uint64_t rows = kBatchSize * 2 * 2;
+    std::vector<float> batch(rows * kNormChannels);
+    for (uint64_t row = 0; row < rows; ++row)
+        for (uint64_t c = 0; c < kNormChannels; ++c) batch[row * kNormChannels + c] = (row % 2 == 0 ? 1.0f : 3.0f) * static_cast<float>(c + 1);
+    Impl::Tensor input(cpuPlacement, Impl::TensorDescriptor(kDataType, {kBatchSize, 2, 2, kNormChannels}));
+    writeCpuTensor(input, batch);
+    graph.physicalInput->forward(input, false, kBatchSize);
+    Event ready = graph.physicalOutput->getOutputReadyEvent();
+    ready.synchronize();
+
+    EXPECT_EQ(graph.physicalNormalization->getNumItemsObserved(), kNormBatchesObserved + 1) << how;
+    std::vector<float> averaged(kNormChannels);
+    for (uint64_t c = 0; c < kNormChannels; ++c) averaged[c] = 0.9f * kNormRunningMean[c] + 0.1f * 2.0f * static_cast<float>(c + 1);
+    expectAllClose(readDeviceTensor(graph.parameter("running_mean"), stream), averaged, how + ": running mean after the next batch", 1e-4f);
+}
+
+}  // namespace
+
+TEST(PlacedNetworkArtifactHandoff, CopiedTrainingStateCarriesANormalizationsRunningStatisticsAndItsCount) {
+    std::shared_ptr<Api::Network> network = buildNormalizedPhaseNetwork("normalized_copy");
+    PlacedNormalizedGraph source = placeNormalizedGraph(network);
+    PlacedNormalizedGraph destination = placeNormalizedGraph(network);
+    ASSERT_TRUE(source.whole() && destination.whole());
+    trainNormalization(source);
+    expectFreshNormalization(destination);
+
+    destination.placed->copyTrainingStateFrom(*source.placed);
+
+    expectNormalizationTrainsOn(destination, "copied");
+    EXPECT_EQ(source.physicalNormalization->getNumItemsObserved(), kNormBatchesObserved);
+}
+
+TEST(PlacedNetworkArtifactHandoff, MatchingCopyCarriesANormalizationsRunningStatisticsAndItsCount) {
+    std::shared_ptr<Api::Network> phaseNetwork = buildNormalizedPhaseNetwork("normalized_matching_copy_phase");
+    PlacedNormalizedGraph source = placeComposedNormalizedGraph("normalized_matching_copy_source", phaseNetwork);
+    PlacedNormalizedGraph destination = placeComposedNormalizedGraph("normalized_matching_copy_destination", phaseNetwork);
+    ASSERT_TRUE(source.whole() && destination.whole());
+    trainNormalization(source);
+    expectFreshNormalization(destination);
+
+    destination.placed->copyMatchingTrainingStateFrom(*source.placed);
+
+    expectNormalizationTrainsOn(destination, "copied by clone source");
+}
+
+TEST(PlacedNetworkArtifactHandoff, SameNetworkArtifactLoadCarriesANormalizationsRunningStatisticsAndItsCount) {
+    const std::filesystem::path archiveDir = makeUniqueTestArchiveDir("normalized_same_network_handoff");
+    try {
+        std::shared_ptr<Api::Network> network = buildNormalizedPhaseNetwork("normalized_same_network");
+        PlacedNormalizedGraph source = placeNormalizedGraph(network);
+        ASSERT_TRUE(source.whole());
+        trainNormalization(source);
+        source.placed->save(archiveDir.string(), /*overwrite=*/true, /*saveOptimizerState=*/true);
+
+        PlacedNormalizedGraph destination = placeNormalizedGraph(network);
+        ASSERT_TRUE(destination.whole());
+        expectFreshNormalization(destination);
+        destination.placed->loadTrainingStateFromSameNetworkArtifact(archiveDir.string(), source.network->getNetworkName());
+
+        expectNormalizationTrainsOn(destination, "loaded by layer position");
+    } catch (...) {
+        std::filesystem::remove_all(archiveDir);
+        throw;
+    }
+    std::filesystem::remove_all(archiveDir);
+}
+
+TEST(PlacedNetworkArtifactHandoff, MatchingArtifactLoadCarriesANormalizationsRunningStatisticsAndItsCount) {
+    const std::filesystem::path archiveDir = makeUniqueTestArchiveDir("normalized_matching_handoff");
+    try {
+        std::shared_ptr<Api::Network> phaseNetwork = buildNormalizedPhaseNetwork("normalized_matching_phase");
+        PlacedNormalizedGraph source = placeComposedNormalizedGraph("normalized_matching_source", phaseNetwork);
+        ASSERT_TRUE(source.whole());
+        trainNormalization(source);
+        source.placed->save(archiveDir.string(), /*overwrite=*/true, /*saveOptimizerState=*/true);
+
+        PlacedNormalizedGraph destination = placeComposedNormalizedGraph("normalized_matching_destination", phaseNetwork);
+        ASSERT_TRUE(destination.whole());
+        expectFreshNormalization(destination);
+        destination.placed->loadMatchingTrainingStateFromArtifact(archiveDir.string(), source.network->getNetworkName());
+
+        expectNormalizationTrainsOn(destination, "loaded by clone source");
     } catch (...) {
         std::filesystem::remove_all(archiveDir);
         throw;

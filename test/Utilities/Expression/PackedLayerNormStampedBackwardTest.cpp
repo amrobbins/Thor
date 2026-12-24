@@ -165,7 +165,7 @@ TEST(PackedLayerNormStampedBackward, LinkedTrainingReadsOnlyActivePrefixAcrossBu
     Tensor db(gpu, TensorDescriptor(DataType::FP32, {kHidden}));
     auto forward = std::make_shared<StampedLayerNorm>(compiledForward(), x, gamma, beta, y, stream, carrier);
     StampedLayerNormBackward backward(compiledBackward(), x, gamma, dy, dx, dg, db, stream, carrier);
-    EXPECT_EQ(backward.backwardExecutablePlanCount(), 0U) << "Packed backward uses the packed LayerNorm kernel, not cuDNN bucket reductions";
+    EXPECT_GE(backward.backwardPlan().capacityRows, 1U) << "Packed backward uses the LayerNorm backward kernel on the active rows";
     EXPECT_THROW(backward.runOn(stream), std::runtime_error);
     ASSERT_TRUE(backward.tryLinkForwardStateFrom(forward));
     EXPECT_THROW(backward.runOn(stream), std::runtime_error) << "No real training forward executed";

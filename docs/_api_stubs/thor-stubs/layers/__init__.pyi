@@ -252,7 +252,7 @@ class AdaptiveLayerNorm(MultiConnectionLayer):
     epsilon : float, default 1e-5
         Positive numerical-stability epsilon.
     scale_bias_data_type : thor.DataType, default thor.DataType.fp32
-        Data type for scale and bias tensors. Thor currently requires fp32 for cuDNN Frontend AdaLayerNorm.
+        Data type for scale and bias tensors. Thor's norm kernels take fp32.
     """
 
     def __init__(self, network: thor.Network, feature_input: object, scale_input: thor.Tensor, bias_input: thor.Tensor, normalized_shape: object | None = None, epsilon: float = 1e-05, scale_bias_data_type: thor.DataType = thor.DataType.fp32) -> None: ...
@@ -504,9 +504,24 @@ class BatchNormalization(TrainableLayer):
     epsilon : float
         Added to the variance before the square root in the normalization; at least
         1e-5. Default 1e-4.
+    activation : thor.activations.Activation or None
+        Applied to the normalized value in the normalization's own kernels, so the
+        layer's output is activation(BN(x)) and no separate activation layer runs.
+        Pointwise activations only (Relu, Relu6, Gelu, Swish, Tanh, ...); Softmax
+        and the gated linear units raise ValueError. Default None.
+
+    Notes
+    -----
+    A network placed for inference only folds a BatchNormalization into the
+    Convolution2d in front of it, where nothing else reads the convolution's
+    output and the convolution has no activation of its own: the convolution
+    computes with a filter and a bias that carry the normalization and runs
+    this layer's activation, and this layer runs nothing. The parameters of
+    both layers stay as trained; the folded filter and bias are the
+    placement's own, recomputed whenever a parameter is loaded or copied in.
     """
 
-    def __init__(self, network: thor.Network, feature_input: thor.Tensor, exponential_running_average_factor: float = 0.05, epsilon: float = 9.999999747378752e-05) -> None: ...
+    def __init__(self, network: thor.Network, feature_input: thor.Tensor, exponential_running_average_factor: float = 0.05, epsilon: float = 9.999999747378752e-05, activation: thor.activations.Activation | None = None) -> None: ...
 
     def get_feature_output(self) -> thor.Tensor:
         """
@@ -519,6 +534,9 @@ class BatchNormalization(TrainableLayer):
         """
 
     def get_exponential_running_average_factor(self) -> float | None: ...
+
+    def get_activation(self) -> thor.activations.Activation:
+        """The activation the layer applies after the normalization, or None."""
 
     def get_epsilon(self) -> float | None: ...
 
@@ -672,7 +690,9 @@ class Convolution2d(TrainableLayer):
     them) run each direction on whichever of the kernels and cuDNN is the
     faster on the layer's own shapes, timed once when the layer is placed
     (``get_contests_direct_kernel()``): a training layer may run cuDNN's forward
-    with the kernels' backward. Every other convolution runs on cuDNN.
+    with the kernels' backward. Every other convolution runs on cuDNN, or where
+    ``fp8_block_scaling`` asks for it each pass on the faster of cuDNN and
+    Thor's FP8 GEMMs.
 
     Parameters
     ----------
@@ -728,9 +748,25 @@ class Convolution2d(TrainableLayer):
     compute_data_type : thor.DataType, default thor.DataType.fp32
         ``fp32`` requests strict FP32 convolution math. ``tf32`` explicitly
         permits TensorFloat-32 execution for FP32 input, weight, and output storage.
+    fp8_block_scaling : bool, thor.physical.Fp8MatmulRecipe, or None, default None
+        Which of the layer's passes may run block-scaled FP8 (E4M3 by blocks of 32, each with its
+        own power-of-2 scale; compute capability 10 or later). ``True`` names all three: the
+        forward, the input gradient (the recipe's ``lhs_gradient``) and the weight gradient
+        (``rhs_gradient``). Thor's FP8 GEMMs hold a pass of a convolution with dilation 1, one
+        group, a filter of at most 25 taps, input and output channels in multiples of 16 (as
+        FullyConnected's features; a count that is no multiple of 32 costs a filter of more than
+        one tap 16 zero columns a tap in its GEMM), and
+        FP32, BF16 or FP16 tensors: all three passes at stride 1 with an odd filter and ``"same"``
+        padding, and the forward and the weight gradient at other strides and paddings whose
+        output is no larger than the input (a filter narrower than its stride has one tap along
+        that axis), where the input gradient is cuDNN's. A pass they hold is timed against
+        cuDNN's when the layer is placed, on the layer's own shapes, and runs on the faster of
+        the two; every other pass is cuDNN's. An FP8 pass computes in FP32 and its
+        output is in the layer's dtype. In an inference-only placement the weights are quantized
+        once, and again only after they change. None or False: no FP8.
     """
 
-    def __init__(self, network: thor.Network, feature_input: thor.Tensor, num_output_channels: int, filter_height: int, filter_width: int, vertical_stride: int = 1, horizontal_stride: int = 1, padding: object = 'valid', has_bias: bool = True, activation: object | None = '__thor_default_activation__', weights_initializer: thor.initializers.Initializer | None = None, biases_initializer: thor.initializers.Initializer | None = None, epilogue: object | None = None, epilogue_inputs: object | None = None, dilation: object = 1, groups: int = 1, compute_data_type: thor.DataType = thor.DataType.fp32) -> None: ...
+    def __init__(self, network: thor.Network, feature_input: thor.Tensor, num_output_channels: int, filter_height: int, filter_width: int, vertical_stride: int = 1, horizontal_stride: int = 1, padding: object = 'valid', has_bias: bool = True, activation: object | None = '__thor_default_activation__', weights_initializer: thor.initializers.Initializer | None = None, biases_initializer: thor.initializers.Initializer | None = None, epilogue: object | None = None, epilogue_inputs: object | None = None, dilation: object = 1, groups: int = 1, compute_data_type: thor.DataType = thor.DataType.fp32, fp8_block_scaling: object | None = None) -> None: ...
 
     @staticmethod
     def epilogue_input(output_dtype: object | None = None, compute_dtype: object | None = None) -> thor.physical.Expression:
@@ -756,6 +792,12 @@ class Convolution2d(TrainableLayer):
         """
 
     def get_compute_data_type(self) -> thor.DataType: ...
+
+    def get_fp8_block_scaling(self) -> thor.physical.Fp8MatmulRecipe | None:
+        """
+        Return which of the layer's passes may run block-scaled FP8, as a
+        ``thor.physical.Fp8MatmulRecipe``, or None when none may.
+        """
 
     def get_uses_direct_kernel(self) -> bool: ...
 
@@ -1074,6 +1116,42 @@ class FullyConnected(TrainableLayer):
 
     def is_training_dropout_enabled(self) -> bool: ...
 
+class GroupNorm(TrainableLayer):
+    """
+    Group normalization: each sample's channels are split into ``groups`` groups of neighbouring channels, and
+    every group is normalized by its own mean and variance over its channels and all spatial positions, followed
+    by a learned per-channel scale and bias. It uses no batch statistics, so training and inference compute the
+    same thing at any batch size. ``groups == C`` is instance normalization; ``groups == 1`` normalizes each sample
+    over all of its channels and positions.
+
+    Parameters
+    ----------
+    network : thor.Network
+        Network the layer should be added to.
+    feature_input : thor.Tensor
+        Input feature tensor with channels-last API dimensions [spatial..., C] (fp16, bf16 or fp32). The runtime
+        batch dimension is added by stamping. The spatial dimensions may be absent ([C]).
+    groups : int
+        Number of groups. Must be between 1 and C and divide C.
+    epsilon : float, default 1e-5
+        Positive numerical-stability epsilon.
+    parameter_data_type : thor.DataType, default thor.DataType.fp32
+        Data type for scale and bias. Thor requires fp32.
+    """
+
+    def __init__(self, network: thor.Network, feature_input: thor.Tensor, groups: int, epsilon: float = 1e-05, parameter_data_type: thor.DataType = thor.DataType.fp32, weights_initializer: thor.initializers.Initializer | None = None, biases_initializer: thor.initializers.Initializer | None = None, weights_optimizer: thor.optimizers.Optimizer | None = None, biases_optimizer: thor.optimizers.Optimizer | None = None) -> None: ...
+
+    def get_feature_output(self) -> thor.Tensor:
+        """Return the output tensor produced by this layer."""
+
+    def get_channel_count(self) -> int: ...
+
+    def get_group_count(self) -> int: ...
+
+    def get_epsilon(self) -> float: ...
+
+    def get_parameter_data_type(self) -> thor.DataType: ...
+
 class InstanceNorm(TrainableLayer):
     """
     Instance normalization over each sample/channel's contiguous spatial region.
@@ -1088,7 +1166,7 @@ class InstanceNorm(TrainableLayer):
     epsilon : float, default 1e-5
         Positive numerical-stability epsilon.
     parameter_data_type : thor.DataType, default thor.DataType.fp32
-        Data type for scale and bias. Thor currently requires fp32 for cuDNN Frontend InstanceNorm.
+        Data type for scale and bias. Thor requires fp32.
     """
 
     def __init__(self, network: thor.Network, feature_input: thor.Tensor, epsilon: float = 1e-05, parameter_data_type: thor.DataType = thor.DataType.fp32, weights_initializer: thor.initializers.Initializer | None = None, biases_initializer: thor.initializers.Initializer | None = None, weights_optimizer: thor.optimizers.Optimizer | None = None, biases_optimizer: thor.optimizers.Optimizer | None = None) -> None: ...
@@ -1117,7 +1195,7 @@ class LayerNorm(TrainableLayer):
     epsilon : float, default 1e-5
         Positive numerical-stability epsilon.
     parameter_data_type : thor.DataType, default thor.DataType.fp32
-        Data type for scale and bias.  Thor currently requires fp32 for cuDNN Frontend LayerNorm.
+        Data type for scale and bias. Thor's norm kernels take fp32.
     """
 
     def __init__(self, network: thor.Network, feature_input: object, normalized_shape: object | None = None, epsilon: float = 1e-05, parameter_data_type: thor.DataType = thor.DataType.fp32, weights_initializer: thor.initializers.Initializer | None = None, biases_initializer: thor.initializers.Initializer | None = None, weights_optimizer: thor.optimizers.Optimizer | None = None, biases_optimizer: thor.optimizers.Optimizer | None = None) -> None: ...
@@ -1153,8 +1231,8 @@ class RMSNorm(TrainableLayer):
         Data type for scale weights. None chooses fp32.
     epilogue : thor.physical.Expression or None, default None
         Optional expression applied after RMSNorm. Build it from ``RMSNorm.epilogue_input()``.
-        A Swish/SiLU epilogue can use the cuDNN Frontend RMSNorm + SiLU inference fusion when the
-        feature input, output, and scale weights are bf16.
+        With a Swish/SiLU epilogue, an inference RMSNorm may take bf16 scale weights (with bf16
+        feature inputs); they are widened to fp32 for the normalization.
     epilogue_inputs : dict[str, thor.Tensor | thor.RaggedTensor] or None, default None
         Named auxiliary tensors referenced by ``RMSNorm.epilogue_aux_input()``. With a ragged
         feature input, every auxiliary must be a RaggedTensor sharing its exact row partition.
@@ -1230,20 +1308,9 @@ class ScaledDotProductAttention(CustomLayer):
       ``B * Hq * Sq * Skv``.  ``dropout_seed=None`` (the default) takes each stamp's seed
       from the network's seed (``Network.seed``), so a seeded network repeats its masks.
 
-    Experimental FP8 forward-only support:
-
-    * Enable by passing all eight scalar FP32 tensors:
-      ``fp8_descale_q``, ``fp8_descale_k``, ``fp8_descale_v``, ``fp8_descale_s``,
-      ``fp8_scale_s``, ``fp8_scale_o``, ``fp8_amax_s``, and ``fp8_amax_o``.
-    * Q/K/V/O must all be the same FP8 format, either E4M3 or E5M2.  QK and V head
-      dimensions must be multiples of 16 and no larger than 128 on the validated
-      production surface.
-    * FP8 backward is not supported.  FP8 additive bias, dropout, ragged, paged KV,
-      and decode-style ``Sq=1, Skv>1`` are rejected on the validated public surface.
-      ALiBi and the causal and sliding-window masks (top-left and bottom-right) are
-      supported.
-    * FP8 padding masks / sequence lengths are supported for forward; canonical RaggedTensor
-      inputs remain disabled for FP8.
+    Q, K, V and the output are FP16 or BF16. There is no FP8 attention core: cuDNN's scales tensor-wide, and Thor's
+    scaled FP8 is block-scaled only (an attention layer's projections run in FP8 with ``Attention``'s
+    ``fp8_block_scaling``).
 
     Important combination rules:
 
@@ -1257,7 +1324,7 @@ class ScaledDotProductAttention(CustomLayer):
       guarantees.
     """
 
-    def __init__(self, network: thor.Network, query_input: object, key_input: object | None = None, value_input: object | None = None, bias_input: thor.Tensor | None = None, tensor_layout: str | None = None, mask_kind: str | None = 'none', diagonal_left_bound: int = 0, diagonal_right_bound: int = 0, use_alibi_mask: bool = False, attention_scale: float | None = None, compute_data_type: thor.DataType | None = thor.DataType.fp32, output_data_type: thor.DataType | None = None, sequence_lengths: thor.Tensor | None = None, query_sequence_lengths: thor.Tensor | None = None, key_value_sequence_lengths: thor.Tensor | None = None, dropout_probability: float | None = 0.0, dropout_seed: int | None = None, dropout_offset: int | None = 0, fp8_descale_q: thor.Tensor | None = None, fp8_descale_k: thor.Tensor | None = None, fp8_descale_v: thor.Tensor | None = None, fp8_descale_s: thor.Tensor | None = None, fp8_scale_s: thor.Tensor | None = None, fp8_scale_o: thor.Tensor | None = None, fp8_amax_s: thor.Tensor | None = None, fp8_amax_o: thor.Tensor | None = None) -> None: ...
+    def __init__(self, network: thor.Network, query_input: object, key_input: object | None = None, value_input: object | None = None, bias_input: thor.Tensor | None = None, tensor_layout: str | None = None, mask_kind: str | None = 'none', diagonal_left_bound: int = 0, diagonal_right_bound: int = 0, use_alibi_mask: bool = False, attention_scale: float | None = None, compute_data_type: thor.DataType | None = thor.DataType.fp32, output_data_type: thor.DataType | None = None, sequence_lengths: thor.Tensor | None = None, query_sequence_lengths: thor.Tensor | None = None, key_value_sequence_lengths: thor.Tensor | None = None, dropout_probability: float | None = 0.0, dropout_seed: int | None = None, dropout_offset: int | None = 0) -> None: ...
 
     def get_feature_output(self) -> object:
         """Return the logical Tensor or RaggedTensor produced by this layer."""
@@ -1301,24 +1368,6 @@ class ScaledDotProductAttention(CustomLayer):
     def get_key_ragged_input(self) -> thor.RaggedTensor | None: ...
 
     def get_value_ragged_input(self) -> thor.RaggedTensor | None: ...
-
-    def get_use_fp8_forward_scaling(self) -> bool: ...
-
-    def get_fp8_descale_q_input(self) -> thor.Tensor | None: ...
-
-    def get_fp8_descale_k_input(self) -> thor.Tensor | None: ...
-
-    def get_fp8_descale_v_input(self) -> thor.Tensor | None: ...
-
-    def get_fp8_descale_s_input(self) -> thor.Tensor | None: ...
-
-    def get_fp8_scale_s_input(self) -> thor.Tensor | None: ...
-
-    def get_fp8_scale_o_input(self) -> thor.Tensor | None: ...
-
-    def get_fp8_amax_s_input(self) -> thor.Tensor | None: ...
-
-    def get_fp8_amax_o_input(self) -> thor.Tensor | None: ...
 
     def get_compute_data_type(self) -> thor.DataType: ...
 

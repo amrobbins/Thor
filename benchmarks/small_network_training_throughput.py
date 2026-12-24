@@ -69,7 +69,7 @@ def _network(name: str, hidden: int, width: int) -> thor.Network:
     for _ in range(hidden):
         x = thor.layers.FullyConnected(n, x, width, True).get_feature_output()
     predictions = thor.layers.FullyConnected(n, x, OUT_FEATURES, True, activation=None).get_feature_output()
-    loss = thor.losses.MSE(n, predictions, labels.get_feature_output(), thor.DataType.fp32)
+    loss = thor.losses.MSE(n, predictions, labels.get_feature_output())
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), thor.DataType.fp32)
     return n
 

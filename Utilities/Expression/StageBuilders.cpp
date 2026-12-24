@@ -2726,21 +2726,6 @@ static void forceAttentionCanonicalRowPartitionLocalInputDType(PhysicalExpressio
     input_node.backward_compute_dtype = dtype;
 }
 
-static void forceAttentionFp8ScalarLocalInputDType(PhysicalExpression& stage_expr, uint32_t local_idx, const char* label) {
-    if (local_idx >= stage_expr.nodes.size()) {
-        throw std::runtime_error(std::string("Attention FP8 scalar local input index out of range for ") + label + ".");
-    }
-    ExprNode& input_node = stage_expr.nodes.at(local_idx);
-    if (input_node.op != ExprOp::INPUT) {
-        throw std::runtime_error(std::string("Attention FP8 scalar local node must be an INPUT for ") + label + ".");
-    }
-    input_node.input_tensor_dtype = DataType::FP32;
-    input_node.output_dtype = DataType::FP32;
-    input_node.compute_dtype = DataType::FP32;
-    input_node.backward_output_dtype = DataType::FP32;
-    input_node.backward_compute_dtype = DataType::FP32;
-}
-
 static void forceAttentionDropoutLocalInputDType(PhysicalExpression& stage_expr, uint32_t local_idx, const char* label) {
     if (local_idx >= stage_expr.nodes.size()) {
         throw std::runtime_error(std::string("Attention dropout local input index out of range for ") + label + ".");
@@ -2778,7 +2763,7 @@ PhysicalExecutionStage buildAttentionStage(const PhysicalExpression& expr,
     std::vector<uint32_t> input_value_ids;
     input_value_ids.reserve(3 + (node.attention->use_bias ? 1 : 0) + (node.attention->use_padding_mask ? 2 : 0) +
                             (node.attention->use_ragged_offsets ? 2 : 0) + (node.attention->use_paged_kv_cache ? 2 : 0) +
-                            (node.attention->dropout_probability > 0.0f ? 2 : 0) + (node.attention->use_fp8_forward_scaling ? 8 : 0));
+                            (node.attention->dropout_probability > 0.0f ? 2 : 0));
 
     auto inputNameForSlot = [](uint32_t slot) { return std::string("__arg") + std::to_string(slot); };
 
@@ -2891,33 +2876,6 @@ PhysicalExecutionStage buildAttentionStage(const PhysicalExpression& expr,
         forceAttentionDropoutLocalInputDType(stage_expr, dropout_offset_local, "dropout_offset");
     }
 
-    uint32_t descale_q_local = UINT32_MAX;
-    uint32_t descale_k_local = UINT32_MAX;
-    uint32_t descale_v_local = UINT32_MAX;
-    uint32_t descale_s_local = UINT32_MAX;
-    uint32_t scale_s_local = UINT32_MAX;
-    uint32_t scale_o_local = UINT32_MAX;
-    uint32_t amax_s_local = UINT32_MAX;
-    uint32_t amax_o_local = UINT32_MAX;
-    if (node.attention->use_fp8_forward_scaling) {
-        descale_q_local = bind_parent_to_local_tensor_input(node.attention_descale_q_node, next_local_slot++);
-        descale_k_local = bind_parent_to_local_tensor_input(node.attention_descale_k_node, next_local_slot++);
-        descale_v_local = bind_parent_to_local_tensor_input(node.attention_descale_v_node, next_local_slot++);
-        descale_s_local = bind_parent_to_local_tensor_input(node.attention_descale_s_node, next_local_slot++);
-        scale_s_local = bind_parent_to_local_tensor_input(node.attention_scale_s_node, next_local_slot++);
-        scale_o_local = bind_parent_to_local_tensor_input(node.attention_scale_o_node, next_local_slot++);
-        amax_s_local = bind_parent_to_local_tensor_input(node.attention_amax_s_node, next_local_slot++);
-        amax_o_local = bind_parent_to_local_tensor_input(node.attention_amax_o_node, next_local_slot++);
-        forceAttentionFp8ScalarLocalInputDType(stage_expr, descale_q_local, "descale_q");
-        forceAttentionFp8ScalarLocalInputDType(stage_expr, descale_k_local, "descale_k");
-        forceAttentionFp8ScalarLocalInputDType(stage_expr, descale_v_local, "descale_v");
-        forceAttentionFp8ScalarLocalInputDType(stage_expr, descale_s_local, "descale_s");
-        forceAttentionFp8ScalarLocalInputDType(stage_expr, scale_s_local, "scale_s");
-        forceAttentionFp8ScalarLocalInputDType(stage_expr, scale_o_local, "scale_o");
-        forceAttentionFp8ScalarLocalInputDType(stage_expr, amax_s_local, "amax_s");
-        forceAttentionFp8ScalarLocalInputDType(stage_expr, amax_o_local, "amax_o");
-    }
-
     ExprNode route = node;
     route.lhs = q_local;
     route.rhs = k_local;
@@ -2932,14 +2890,6 @@ PhysicalExecutionStage buildAttentionStage(const PhysicalExpression& expr,
     route.attention_page_table_v_node = page_table_v_local;
     route.attention_dropout_seed_node = dropout_seed_local;
     route.attention_dropout_offset_node = dropout_offset_local;
-    route.attention_descale_q_node = descale_q_local;
-    route.attention_descale_k_node = descale_k_local;
-    route.attention_descale_v_node = descale_v_local;
-    route.attention_descale_s_node = descale_s_local;
-    route.attention_scale_s_node = scale_s_local;
-    route.attention_scale_o_node = scale_o_local;
-    route.attention_amax_s_node = amax_s_local;
-    route.attention_amax_o_node = amax_o_local;
     stage_expr.nodes.push_back(std::move(route));
     stage_expr.output_node = static_cast<uint32_t>(stage_expr.nodes.size() - 1);
 

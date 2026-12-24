@@ -1,5 +1,7 @@
 #include "DeepLearning/Api/Layers/Learning/Convolution3d.h"
 #include "DeepLearning/Api/Layers/Activations/Gelu.h"
+#include "DeepLearning/Api/Layers/Utility/BatchNormalization.h"
+#include "DeepLearning/Api/Layers/Utility/DropOut.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
@@ -531,6 +533,56 @@ TEST(Convolution3dApi, PlacedSaveLoadRoundTripRestoresBf16FilterBytesAndExecutio
         throw;
     }
     filesystem::remove_all(archiveDir);
+}
+
+// batchNormalization(): the convolution (no bias, no activation), then BatchNormalization with the layer's activation in
+// its kernels (GELU here), then DropOut; the compound layer's output is the last of them. A bias with it is refused.
+TEST(Convolution3dApi, BatchNormalizationFollowsTheConvolutionAndTakesTheActivation) {
+    Api::Network network("conv3dBatchNorm");
+    Api::NetworkInput input =
+        Api::NetworkInput::Builder().network(network).name("input").dimensions({4, 6, 5, 3}).dataType(DataType::BF16).build();
+    const uint32_t layersBefore = network.getNumLayers();
+    Api::Convolution3d conv = Api::Convolution3d::Builder()
+                                  .network(network)
+                                  .featureInput(input.getFeatureOutput().value())
+                                  .numOutputChannels(4)
+                                  .filterDepth(3)
+                                  .filterHeight(3)
+                                  .filterWidth(3)
+                                  .samePadding()
+                                  .activation(Api::Gelu::Builder().build())
+                                  .batchNormalization()
+                                  .dropOut(0.25f)
+                                  .build();
+
+    ASSERT_EQ(network.getNumLayers(), layersBefore + 3);
+    const auto inner = dynamic_pointer_cast<Api::Convolution3d>(network.getLayer(layersBefore));
+    const auto batchNorm = dynamic_pointer_cast<Api::BatchNormalization>(network.getLayer(layersBefore + 1));
+    const auto dropOut = dynamic_pointer_cast<Api::DropOut>(network.getLayer(layersBefore + 2));
+    ASSERT_NE(inner, nullptr);
+    ASSERT_NE(batchNorm, nullptr);
+    ASSERT_NE(dropOut, nullptr);
+    const json innerJson = inner->architectureJson();
+    EXPECT_TRUE(innerJson.at("activation").is_null());
+    EXPECT_FALSE(innerJson.at("has_bias").get<bool>());
+    EXPECT_EQ(conv.getId(), inner->getId());
+    EXPECT_EQ(batchNorm->getFeatureInput().value(), inner->getFeatureOutput().value());
+    EXPECT_NE(dynamic_pointer_cast<Api::Gelu>(batchNorm->getActivation()), nullptr);
+    EXPECT_EQ(dropOut->getFeatureInput().value(), batchNorm->getFeatureOutput().value());
+    EXPECT_EQ(conv.getFeatureOutput().value(), dropOut->getFeatureOutput().value());
+    EXPECT_EQ(conv.getFeatureOutput().value().getDimensions(), (vector<uint64_t>{4, 6, 5, 4}));
+
+    EXPECT_THROW(Api::Convolution3d::Builder()
+                     .network(network)
+                     .featureInput(input.getFeatureOutput().value())
+                     .numOutputChannels(4)
+                     .filterDepth(3)
+                     .filterHeight(3)
+                     .filterWidth(3)
+                     .hasBias(true)
+                     .batchNormalization()
+                     .build(),
+                 std::invalid_argument);
 }
 
 TEST(Convolution3dApi, DefaultsToSwishAndExplicitNoActivationShape) {

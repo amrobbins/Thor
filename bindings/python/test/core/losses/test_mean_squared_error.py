@@ -46,21 +46,6 @@ def test_mse_exposes_default_and_custom_loss_weight():
     assert weighted_loss.loss_weight == pytest.approx(2.5)
 
 
-def test_mse_constructs_with_loss_data_type():
-    n = _net()
-    preds = _tensor_1d(1, thor.DataType.fp16)
-    labels = _tensor_1d(1, thor.DataType.fp16)
-
-    loss = thor.losses.MSE(
-        n,
-        preds,
-        labels,
-        thor.DataType.fp32,  # explicitly override builder.lossDataType(...)
-        thor.losses.LossShape.batch,
-    )
-    assert isinstance(loss, thor.losses.MSE)
-
-
 def test_mse_constructs_reports_per_example():
     n = _net()
     preds = _tensor_1d(1, thor.DataType.fp32)
@@ -70,7 +55,6 @@ def test_mse_constructs_reports_per_example():
         n,
         preds,
         labels,
-        None,
         thor.losses.LossShape.per_example,
     )
     assert isinstance(loss, thor.losses.MSE)
@@ -131,7 +115,7 @@ def test_mse_rejects_wrong_arity():
         thor.losses.MSE(n, preds)  # missing labels
 
     with pytest.raises(TypeError):
-        thor.losses.MSE(n, preds, labels, None, thor.losses.LossShape.batch, 123, 456)  # extra arg
+        thor.losses.MSE(n, preds, labels, thor.losses.LossShape.batch, 123, 456)  # extra arg
 
 
 def test_mse_constructs_with_scalar_example_weights():
@@ -278,7 +262,7 @@ def test_mse_ragged_accepts_dense_per_row_example_weights():
     [
         (thor.DataType.fp8_e4m3, thor.DataType.fp32),
         (thor.DataType.fp8_e5m2, thor.DataType.fp32),
-        (thor.DataType.fp16, thor.DataType.fp16),
+        (thor.DataType.fp16, thor.DataType.fp32),
         (thor.DataType.bf16, thor.DataType.fp32),
         (thor.DataType.fp32, thor.DataType.fp32),
     ],

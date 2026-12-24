@@ -3,7 +3,6 @@
 #include "DeepLearning/Api/Layers/MultiConnectionLayer.h"
 #include "DeepLearning/Api/Network/Network.h"
 #include "DeepLearning/Api/Tensor/RaggedTensor.h"
-#include "DeepLearning/Implementation/Layers/NeuralNetwork/AdaptiveLayerNorm.h"
 #include "DeepLearning/Implementation/ThorError.h"
 
 #include <limits>
@@ -91,7 +90,6 @@ class AdaptiveLayerNorm : public MultiConnectionLayer {
     static bool isAdaptiveLayerNormInputDataType(DataType dataType);
     static uint64_t checkedFeatureCount(const std::vector<uint64_t>& shape, const std::string& what);
     static void validateNormalizedShapeForInput(const std::vector<uint64_t>& inputDims, const std::vector<uint64_t>& normalizedShape);
-    static void validateCudnnFrontendContract(uint64_t normalizedFeatureCount, DataType inputDataType);
     static const char* portName(uint32_t port);
 
     void resetInputConnectionTracking();

@@ -60,7 +60,6 @@ def _place_conditional_squared_error_training_graph(name, gradient_expression):
         _conditional_squared_error_loss(),
         prediction.get_feature_output(),
         labels,
-        thor.DataType.fp32,
         thor.losses.LossShape.raw,
         gradient_expression=gradient_expression,
         loss_weight=0.5,

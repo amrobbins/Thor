@@ -28,22 +28,6 @@ const ExprNode& ExpressionInternalAccess::rootSemantics(const Expression& expres
     return expression.node->semantics();
 }
 
-Expression ExpressionInternalAccess::withRmsNormFusedActivation(
-    const Expression& expression, CudnnRmsNormFusedActivation fused_activation) {
-    validateLogicalRoot(expression, "withRmsNormFusedActivation");
-    if (expression.node->op() != ExprOp::RMSNORM) {
-        throw std::invalid_argument("withRmsNormFusedActivation requires an RMSNORM root.");
-    }
-
-    ExprNode semantics = expression.node->semantics();
-    semantics.rms_norm_fused_activation = fused_activation;
-    return Expression(LogicalExpressionNode::create(std::move(semantics),
-                                                    expression.node->dependencies(),
-                                                    expression.node->inputBinding(),
-                                                    expression.node->raggedRuntimeOffsetsBinding(),
-                                                    expression.node->cudaKernelApplication()));
-}
-
 std::optional<Expression> ExpressionInternalAccess::lhsDependency(const Expression& expression) {
     validateLogicalRoot(expression, "lhsDependency");
     if (!expression.node->hasDependency(LogicalDependencyKind::Lhs)) {

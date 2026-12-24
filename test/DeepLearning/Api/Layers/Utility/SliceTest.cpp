@@ -270,10 +270,10 @@ TEST(SliceApi, OutputDataTypeConvertsTheWindowAndSurvivesSaveLoad) {
         EXPECT_EQ(physicalSlice->getFeatureOutputs()[0]->getDataType(), DataType::FP8_E5M2);
     }
     // The NetworkOutput handle converts its input, so it is a compound layer: the network holds a TypeConverter and the
-    // NetworkOutput that is stamped.
+    // NetworkOutput that is stamped, whose id the handle has (NetworkOutput::buildSupportLayersAndAddToNetwork).
     std::shared_ptr<Api::NetworkOutput> stampedOutput = findOnlyLayerOfType<Api::NetworkOutput>(network);
     ASSERT_NE(stampedOutput, nullptr);
-    EXPECT_NE(stampedOutput->getId(), output.getId());
+    EXPECT_EQ(stampedOutput->getId(), output.getId());
     expectEqual(runSingleInputNetwork(network, input, *stampedOutput, batchSize, {6, 2}, values),
                 expectedTail(values, batchSize));
 

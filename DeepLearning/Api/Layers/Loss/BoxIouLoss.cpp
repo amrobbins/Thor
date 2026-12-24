@@ -38,7 +38,6 @@ void BoxIouLoss::populateAndAdd(BoxIouLoss& loss,
                                 Tensor predictions,
                                 Tensor labels,
                                 LossShape lossShape,
-                                DataType lossDataType,
                                 float eps,
                                 std::optional<float> lossWeight) {
     THOR_THROW_IF_FALSE(network != nullptr);
@@ -48,7 +47,6 @@ void BoxIouLoss::populateAndAdd(BoxIouLoss& loss,
         throw runtime_error("BoxIouLoss labels dimensions must match predictions dimensions.");
     validateBoxDType("predictions", predictions.getDataType());
     validateBoxDType("labels", labels.getDataType());
-    THOR_THROW_IF_FALSE(lossDataType == DataType::FP16 || lossDataType == DataType::FP32);
     THOR_THROW_IF_FALSE(lossShape == LossShape::NONE || lossShape == LossShape::BATCH || lossShape == LossShape::PER_OUTPUT ||
                         lossShape == LossShape::PER_EXAMPLE || lossShape == LossShape::RAW);
     THOR_THROW_IF_FALSE(eps > 0.0f);
@@ -57,7 +55,6 @@ void BoxIouLoss::populateAndAdd(BoxIouLoss& loss,
     loss.predictionsTensor = predictions;
     loss.labelsTensor = labels;
     loss.lossShape = lossShape;
-    loss.lossDataType = lossDataType;
     loss.lossWeight = lossWeight;
     loss.eps = eps;
     loss.network = network;
@@ -66,7 +63,7 @@ void BoxIouLoss::populateAndAdd(BoxIouLoss& loss,
     if (loss.isMultiLayer()) {
         loss.buildSupportLayersAndAddToNetwork();
     } else {
-        loss.lossTensor = Tensor(lossDataType, rawLossDimensionsForBoxes(predictions.getDimensions()));
+        loss.lossTensor = Tensor(DataType::FP32, rawLossDimensionsForBoxes(predictions.getDimensions()));
         loss.lossShaperInput = loss.lossTensor;
         loss.addToNetwork(network);
     }
@@ -77,12 +74,11 @@ void BoxIouLoss::buildSupportLayersAndAddToNetwork() {
     rawLoss->predictionsTensor = predictionsTensor;
     rawLoss->labelsTensor = labelsTensor;
     rawLoss->lossShape = LossShape::RAW;
-    rawLoss->lossDataType = lossDataType;
     rawLoss->lossWeight = lossWeight;
     rawLoss->eps = eps;
     rawLoss->network = network;
     rawLoss->initialized = true;
-    rawLoss->lossTensor = Tensor(lossDataType, rawLossDimensionsForBoxes(predictionsTensor.getDimensions()));
+    rawLoss->lossTensor = Tensor(DataType::FP32, rawLossDimensionsForBoxes(predictionsTensor.getDimensions()));
     rawLoss->lossShaperInput = rawLoss->lossTensor;
     rawLoss->addToNetwork(network);
 
@@ -98,7 +94,6 @@ json BoxIouLoss::architectureJson() const {
     j["layer_type"] = getSerializedLayerType();
     j["layer_name"] = string("layer") + to_string(getId());
     j["loss_shape"] = lossShape;
-    j["loss_data_type"] = lossDataType;
     j["predictions_tensor"] = predictionsTensor.architectureJson();
     j["labels_tensor"] = labelsTensor.architectureJson();
     j["loss_shaper_input_tensor"] = lossShaperInput.architectureJson();
@@ -123,7 +118,6 @@ void BoxIouLoss::deserializeInto(const json& j, Network* network, BoxIouLoss& lo
     Tensor labels = network->getApiTensorByOriginalId(originalTensorId);
 
     loss.lossShape = j.at("loss_shape").get<LossShape>();
-    loss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     loss.eps = j.at("eps").get<float>();

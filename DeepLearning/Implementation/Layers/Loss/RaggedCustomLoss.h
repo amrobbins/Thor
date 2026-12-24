@@ -60,7 +60,6 @@ class RaggedCustomLoss : public Loss {
                      std::string predictionsName = "predictions",
                      std::string labelsName = "labels",
                      std::string lossName = "loss",
-                     DataType lossDataType = DataType::FP32,
                      std::optional<float> lossWeight = std::nullopt,
                      std::optional<std::string> exampleWeightsName = std::nullopt,
                      std::vector<std::string> secondaryInputNames = {});

@@ -6,7 +6,6 @@
 #include "DeepLearning/Api/Network/Network.h"
 #include "DeepLearning/Api/Tensor/RaggedTensor.h"
 #include "DeepLearning/Api/Parameter/ParameterSpecification.h"
-#include "DeepLearning/Implementation/Layers/NeuralNetwork/LayerNorm.h"
 #include "DeepLearning/Implementation/ThorError.h"
 
 #include <memory>

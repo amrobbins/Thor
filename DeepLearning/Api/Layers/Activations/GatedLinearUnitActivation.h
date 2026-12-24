@@ -80,7 +80,7 @@ class GatedLinearUnitActivation : public Activation {
         featureInput = inputTensor;
         Tensor activationOutput = outputTensorForInput(featureInput.value());
         featureOutput = activationOutput;
-        Layer::addToNetwork(network);
+        addTemplateApplicationToNetwork(network);
 
         featureInput = maybeExistingFeatureInput;
         featureOutput = maybeExistingFeatureOutput;

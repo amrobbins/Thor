@@ -13,8 +13,7 @@ class SparseCategoricalCrossEntropyWithLogits : public Loss {
     static constexpr int MASK_CONNECTION_TYPE = 9341;
     static constexpr int ACTIVE_COUNT_CONNECTION_TYPE = 9342;
 
-    SparseCategoricalCrossEntropyWithLogits(DataType lossDataType,
-                                            std::optional<float> lossWeight = std::nullopt,
+    explicit SparseCategoricalCrossEntropyWithLogits(std::optional<float> lossWeight = std::nullopt,
                                             std::optional<uint32_t> ignoreIndex = std::nullopt,
                                             std::optional<uint32_t> raggedBatchSize = std::nullopt,
                                             float labelSmoothing = 0.0f);

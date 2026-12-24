@@ -33,7 +33,7 @@ One row per case: `status section thor case [err] [reason]`.
 | `thor_guard` | a Thor check the probe does not bypass stopped it first |
 | `error` | anything else (a CUDA error) |
 
-`thor` says what Thor does with the case today: `allowed` (Thor uses it), `guarded` (Thor refuses it) or `workaround`
+`thor` says what Thor does with the case today: `allowed` (Thor uses it), `guarded` (Thor refuses it), `workaround`
 (Thor gets there another way). The summary lists:
 
 - **gaps the library now covers**: a `guarded` / `workaround` case that is now `ok` (or `ran`). The guard or

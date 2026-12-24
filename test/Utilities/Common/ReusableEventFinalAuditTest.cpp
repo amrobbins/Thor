@@ -144,9 +144,7 @@ vector<string> recurringHotPathsUsingValueReturningPutEvent(const filesystem::pa
     const regex booleanOnlyPutEvent(R"(putEvent\s*\(\s*(true|false)\s*(,\s*(true|false)\s*)?\))");
     const vector<filesystem::path> auditedFiles = {
         root / "Utilities" / "Expression" / "FusedEquation.cpp",
-        root / "DeepLearning" / "Implementation" / "Layers" / "NeuralNetwork" / "LayerNorm.cpp",
-        root / "DeepLearning" / "Implementation" / "Layers" / "NeuralNetwork" / "RMSNorm.cpp",
-        root / "DeepLearning" / "Implementation" / "Layers" / "NeuralNetwork" / "InstanceNorm.cpp",
+        root / "DeepLearning" / "Implementation" / "Layers" / "NeuralNetwork" / "GroupNorm.cpp",
         root / "DeepLearning" / "Implementation" / "Layers" / "NeuralNetwork" / "BatchNormalization.cpp",
     };
 

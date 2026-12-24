@@ -937,22 +937,6 @@ void ExpressionDefinition::validate() const {
                 throw std::runtime_error("ExpressionDefinition ATTENTION dropout seed/offset nodes must reference earlier nodes.");
             }
         }
-        if (node.op == ExprOp::ATTENTION && node.attention->use_fp8_forward_scaling) {
-            validateNodeIndex(node.attention_descale_q_node, "attention descale_q");
-            validateNodeIndex(node.attention_descale_k_node, "attention descale_k");
-            validateNodeIndex(node.attention_descale_v_node, "attention descale_v");
-            validateNodeIndex(node.attention_descale_s_node, "attention descale_s");
-            validateNodeIndex(node.attention_scale_s_node, "attention scale_s");
-            validateNodeIndex(node.attention_scale_o_node, "attention scale_o");
-            validateNodeIndex(node.attention_amax_s_node, "attention amax_s");
-            validateNodeIndex(node.attention_amax_o_node, "attention amax_o");
-            if (node.attention_descale_q_node >= node_index_u32 || node.attention_descale_k_node >= node_index_u32 ||
-                node.attention_descale_v_node >= node_index_u32 || node.attention_descale_s_node >= node_index_u32 ||
-                node.attention_scale_s_node >= node_index_u32 || node.attention_scale_o_node >= node_index_u32 ||
-                node.attention_amax_s_node >= node_index_u32 || node.attention_amax_o_node >= node_index_u32) {
-                throw std::runtime_error("ExpressionDefinition ATTENTION FP8 scale/descale/amax nodes must reference earlier nodes.");
-            }
-        }
         if ((node.op == ExprOp::ATTENTION_BACKWARD_Q || node.op == ExprOp::ATTENTION_BACKWARD_K ||
              node.op == ExprOp::ATTENTION_BACKWARD_V || node.op == ExprOp::ATTENTION_BACKWARD_BIAS) &&
             node.attention->use_bias) {
@@ -1133,6 +1117,9 @@ json ExpressionDefinition::architectureJson() const {
     }
 
     appendGraphJson(j, outputs);
+    if (outputs.kernel_fusion_opted_out) {
+        j["kernel_fusion_opted_out"] = true;
+    }
 
     if (outputs.isConditional()) {
         j["conditional"] = json{
@@ -1311,6 +1298,7 @@ ExpressionDefinition ExpressionDefinition::deserializeGraph(const json& j,
 
     ExpressionDefinition definition;
     definition.outputs.expr = std::make_shared<PhysicalExpression>();
+    definition.outputs.kernel_fusion_opted_out = expression_json.value("kernel_fusion_opted_out", false);
     definition.expected_input_names =
         requiredNodeField<std::vector<std::string>>(expression_json, "expected_input_names", "ExpressionDefinition");
     definition.expected_output_names =
@@ -2754,7 +2742,6 @@ Expression Expression::rmsNorm(const Expression& input,
     semantics.op = ExprOp::RMSNORM;
     semantics.rms_norm_normalized_feature_count = normalized_feature_count;
     semantics.rms_norm_epsilon = epsilon;
-    semantics.rms_norm_fused_activation = CudnnRmsNormFusedActivation::NONE;
     if (packed_row_capacity.has_value()) {
         semantics.rms_norm_packed_row_capacity = packed_row_capacity.value();
     }
@@ -2802,21 +2789,24 @@ Expression Expression::layerNorm(const Expression& input,
 
 Expression Expression::mish() const { return *this * this->softplus().tanh(); }
 
-// max(x, 0) whose gradient at 0 is 0 (ExprNode::tie_passes_no_gradient); an explicit max(x, 0) splits a tie.
-Expression Expression::relu() const {
+// max(x, bound) or min(x, bound) whose gradient at the bound is 0 (ExprNode::tie_passes_no_gradient), so that the result
+// gives it (AutoDiff.h, GradientAtResult); an explicit max or min splits a tie.
+Expression Expression::boundedWithoutGradientAt(ExprOp op, double bound) const {
     ExprNode semantics{};
-    semantics.op = ExprOp::MAX;
+    semantics.op = op;
     semantics.tie_passes_no_gradient = true;
-    return binaryOp(*this, Expression(0.0), std::move(semantics));
+    return binaryOp(*this, Expression(bound), std::move(semantics));
 }
 
-Expression Expression::relu6() const { return relu().min(Expression(6.0)); }
+Expression Expression::relu() const { return boundedWithoutGradientAt(ExprOp::MAX, 0.0); }
+
+Expression Expression::relu6() const { return relu().boundedWithoutGradientAt(ExprOp::MIN, 6.0); }
 
 Expression Expression::hardTanh(double min_value, double max_value) const {
     if (min_value > max_value) {
         throw std::invalid_argument("Expression::hardTanh requires min_value <= max_value.");
     }
-    return this->max(Expression(min_value)).min(Expression(max_value));
+    return boundedWithoutGradientAt(ExprOp::MAX, min_value).boundedWithoutGradientAt(ExprOp::MIN, max_value);
 }
 
 Expression Expression::hardSwish() const { return *this * ((*this + Expression(3.0)).relu6() / Expression(6.0)); }
@@ -3186,23 +3176,12 @@ Expression Expression::attentionWithOptionalMetadata(const Expression& q,
                                                      const Expression* page_table_v,
                                                      const Expression* dropout_seed,
                                                      const Expression* dropout_offset,
-                                                     AttentionOptions options,
-                                                     const Expression* descale_q,
-                                                     const Expression* descale_k,
-                                                     const Expression* descale_v,
-                                                     const Expression* descale_s,
-                                                     const Expression* scale_s,
-                                                     const Expression* scale_o,
-                                                     const Expression* amax_s,
-                                                     const Expression* amax_o) {
+                                                     AttentionOptions options) {
     if (!q.node || !k.node || !v.node || (bias != nullptr && !bias->node) || (q_seq_len != nullptr && !q_seq_len->node) ||
         (kv_seq_len != nullptr && !kv_seq_len->node) || (q_ragged_offsets != nullptr && !q_ragged_offsets->node) ||
         (kv_ragged_offsets != nullptr && !kv_ragged_offsets->node) || (page_table_k != nullptr && !page_table_k->node) ||
         (page_table_v != nullptr && !page_table_v->node) || (dropout_seed != nullptr && !dropout_seed->node) ||
-        (dropout_offset != nullptr && !dropout_offset->node) || (descale_q != nullptr && !descale_q->node) ||
-        (descale_k != nullptr && !descale_k->node) || (descale_v != nullptr && !descale_v->node) ||
-        (descale_s != nullptr && !descale_s->node) || (scale_s != nullptr && !scale_s->node) || (scale_o != nullptr && !scale_o->node) ||
-        (amax_s != nullptr && !amax_s->node) || (amax_o != nullptr && !amax_o->node)) {
+        (dropout_offset != nullptr && !dropout_offset->node)) {
         throw std::runtime_error("Cannot build attention from empty expressions.");
     }
     // A ragged side has its row partition; in ragged attention a side without one is dense [B,S,H,D].
@@ -3237,31 +3216,6 @@ Expression Expression::attentionWithOptionalMetadata(const Expression& q,
     if ((dropout_seed == nullptr) != (dropout_offset == nullptr)) {
         throw std::runtime_error("dropout_seed and dropout_offset must be provided together for attention dropout.");
     }
-    const bool use_fp8_forward_scaling = descale_q != nullptr || descale_k != nullptr || descale_v != nullptr || descale_s != nullptr ||
-                                         scale_s != nullptr || scale_o != nullptr || amax_s != nullptr || amax_o != nullptr ||
-                                         options.use_fp8_forward_scaling;
-    if (use_fp8_forward_scaling) {
-        if (descale_q == nullptr || descale_k == nullptr || descale_v == nullptr || descale_s == nullptr || scale_s == nullptr ||
-            scale_o == nullptr || amax_s == nullptr || amax_o == nullptr) {
-            throw std::runtime_error(
-                "FP8 attention forward requires all descale_q/descale_k/descale_v/descale_s/scale_s/scale_o/amax_s/amax_o expressions.");
-        }
-        if (bias != nullptr) {
-            throw std::runtime_error("FP8 attention forward does not support additive bias on the validated cuDNN support surface.");
-        }
-        if (dropout_seed != nullptr || dropout_offset != nullptr || options.dropout_probability > 0.0f) {
-            throw std::runtime_error("FP8 attention forward does not support dropout on the validated cuDNN support surface.");
-        }
-        if (q_ragged_offsets != nullptr || kv_ragged_offsets != nullptr) {
-            throw std::runtime_error("FP8 attention forward is not enabled for ragged offsets on the validated cuDNN support surface.");
-        }
-        if (page_table_k != nullptr || page_table_v != nullptr || options.use_paged_kv_cache) {
-            throw std::runtime_error("FP8 attention forward is not enabled for paged KV on the validated cuDNN support surface.");
-        }
-        // ALiBi and every diagonal mask are validated in FP8 (CudnnAttentionDescriptor::validateForward).
-        options.use_fp8_forward_scaling = true;
-    }
-
     ExprNode semantics{};
     semantics.op = ExprOp::ATTENTION;
     semantics.attention.emplace();
@@ -3269,7 +3223,7 @@ Expression Expression::attentionWithOptionalMetadata(const Expression& q,
     applyAttentionOptions(semantics, options, bias != nullptr);
 
     std::vector<LogicalDependency> dependencies;
-    dependencies.reserve(20);
+    dependencies.reserve(12);
     dependencies.push_back({LogicalDependencyKind::Lhs, 0, q.node});
     dependencies.push_back({LogicalDependencyKind::Rhs, 0, k.node});
     dependencies.push_back({LogicalDependencyKind::Aux, 0, v.node});
@@ -3289,14 +3243,6 @@ Expression Expression::attentionWithOptionalMetadata(const Expression& q,
     add_optional_dependency(LogicalDependencyKind::AttentionPageTableV, page_table_v);
     add_optional_dependency(LogicalDependencyKind::AttentionDropoutSeed, dropout_seed);
     add_optional_dependency(LogicalDependencyKind::AttentionDropoutOffset, dropout_offset);
-    add_optional_dependency(LogicalDependencyKind::AttentionDescaleQ, descale_q);
-    add_optional_dependency(LogicalDependencyKind::AttentionDescaleK, descale_k);
-    add_optional_dependency(LogicalDependencyKind::AttentionDescaleV, descale_v);
-    add_optional_dependency(LogicalDependencyKind::AttentionDescaleS, descale_s);
-    add_optional_dependency(LogicalDependencyKind::AttentionScaleS, scale_s);
-    add_optional_dependency(LogicalDependencyKind::AttentionScaleO, scale_o);
-    add_optional_dependency(LogicalDependencyKind::AttentionAmaxS, amax_s);
-    add_optional_dependency(LogicalDependencyKind::AttentionAmaxO, amax_o);
 
     return Expression(LogicalExpressionNode::create(std::move(semantics), std::move(dependencies)));
 }
@@ -3388,81 +3334,6 @@ Expression Expression::scaledDotProductAttention(const Expression& q,
     options.use_padding_mask = true;
     return attentionWithOptionalMetadata(
         q, k, v, nullptr, &q_seq_len, &kv_seq_len, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, std::move(options));
-}
-
-Expression Expression::scaledDotProductAttentionFp8Forward(const Expression& q,
-                                                           const Expression& k,
-                                                           const Expression& v,
-                                                           const Expression& descale_q,
-                                                           const Expression& descale_k,
-                                                           const Expression& descale_v,
-                                                           const Expression& descale_s,
-                                                           const Expression& scale_s,
-                                                           const Expression& scale_o,
-                                                           const Expression& amax_s,
-                                                           const Expression& amax_o,
-                                                           AttentionOptions options) {
-    options.use_fp8_forward_scaling = true;
-    return attentionWithOptionalMetadata(q,
-                                         k,
-                                         v,
-                                         nullptr,
-                                         nullptr,
-                                         nullptr,
-                                         nullptr,
-                                         nullptr,
-                                         nullptr,
-                                         nullptr,
-                                         nullptr,
-                                         nullptr,
-                                         std::move(options),
-                                         &descale_q,
-                                         &descale_k,
-                                         &descale_v,
-                                         &descale_s,
-                                         &scale_s,
-                                         &scale_o,
-                                         &amax_s,
-                                         &amax_o);
-}
-
-Expression Expression::scaledDotProductAttentionFp8Forward(const Expression& q,
-                                                           const Expression& k,
-                                                           const Expression& v,
-                                                           const Expression& q_seq_len,
-                                                           const Expression& kv_seq_len,
-                                                           const Expression& descale_q,
-                                                           const Expression& descale_k,
-                                                           const Expression& descale_v,
-                                                           const Expression& descale_s,
-                                                           const Expression& scale_s,
-                                                           const Expression& scale_o,
-                                                           const Expression& amax_s,
-                                                           const Expression& amax_o,
-                                                           AttentionOptions options) {
-    options.use_padding_mask = true;
-    options.use_fp8_forward_scaling = true;
-    return attentionWithOptionalMetadata(q,
-                                         k,
-                                         v,
-                                         nullptr,
-                                         &q_seq_len,
-                                         &kv_seq_len,
-                                         nullptr,
-                                         nullptr,
-                                         nullptr,
-                                         nullptr,
-                                         nullptr,
-                                         nullptr,
-                                         std::move(options),
-                                         &descale_q,
-                                         &descale_k,
-                                         &descale_v,
-                                         &descale_s,
-                                         &scale_s,
-                                         &scale_o,
-                                         &amax_s,
-                                         &amax_o);
 }
 
 Expression Expression::scaledDotProductAttentionPagedKv(const Expression& q,
@@ -3672,6 +3543,16 @@ Expression Expression::conv2d(const Expression& input,
                               std::optional<DataType> compute_dtype,
                               std::optional<DataType> output_dtype,
                               uint64_t groups) {
+    return fp8Conv2d(input, filter, spatial, compute_dtype, output_dtype, groups, {.forward = false, .lhs_gradient = false, .rhs_gradient = false});
+}
+
+Expression Expression::fp8Conv2d(const Expression& input,
+                                 const Expression& filter,
+                                 ConvolutionSpatial2d spatial,
+                                 std::optional<DataType> compute_dtype,
+                                 std::optional<DataType> output_dtype,
+                                 uint64_t groups,
+                                 Fp8MatmulRecipe recipe) {
     if (spatial.stride_h <= 0 || spatial.stride_w <= 0) {
         throw std::runtime_error("conv2d stride must be positive.");
     }
@@ -3689,6 +3570,9 @@ Expression Expression::conv2d(const Expression& input,
     semantics.op = ExprOp::CONV2D;
     semantics.conv_spatial_2d = spatial;
     semantics.conv_groups = groups;
+    semantics.conv_fp8 = recipe.forward;
+    semantics.conv_fp8_input_gradient = recipe.lhs_gradient;
+    semantics.conv_fp8_filter_gradient = recipe.rhs_gradient;
     if (compute_dtype.has_value()) {
         semantics.compute_dtype = compute_dtype.value();
     }
@@ -3990,12 +3874,21 @@ PhysicalOutputs Outputs::physicalOutputs() const {
             .expr = conditional_expr,
             .outputs = conditional_named_outputs,
             .conditional = conditional_outputs,
+            .kernel_fusion_opted_out = kernel_fusion_opted_out,
         };
     }
     if (logical_outputs.empty()) {
         throw std::runtime_error("Outputs has no logical roots or conditional outputs.");
     }
-    return LogicalExpressionLowerer::lower(logical_outputs);
+    PhysicalOutputs physical = LogicalExpressionLowerer::lower(logical_outputs);
+    physical.kernel_fusion_opted_out = kernel_fusion_opted_out;
+    return physical;
+}
+
+Outputs Outputs::withoutKernelFusion() const {
+    Outputs outputs = *this;
+    outputs.kernel_fusion_opted_out = true;
+    return outputs;
 }
 
 Outputs Outputs::fromPhysicalOutputs(PhysicalOutputs physical_outputs) {
@@ -4003,20 +3896,27 @@ Outputs Outputs::fromPhysicalOutputs(PhysicalOutputs physical_outputs) {
         throw std::runtime_error("Outputs::fromPhysicalOutputs requires a non-null PhysicalExpression or conditional outputs.");
     }
 
+    const bool opted_out = physical_outputs.kernel_fusion_opted_out;
     if (physical_outputs.conditional) {
-        return Outputs(std::move(physical_outputs.expr),
-                       std::move(physical_outputs.outputs),
-                       std::move(physical_outputs.conditional));
+        Outputs outputs(std::move(physical_outputs.expr),
+                        std::move(physical_outputs.outputs),
+                        std::move(physical_outputs.conditional));
+        outputs.kernel_fusion_opted_out = opted_out;
+        return outputs;
     }
 
     LogicalExpressionImporter importer(*physical_outputs.expr);
-    return Outputs(importer.importOutputs(physical_outputs.outputs));
+    Outputs outputs(importer.importOutputs(physical_outputs.outputs));
+    outputs.kernel_fusion_opted_out = opted_out;
+    return outputs;
 }
 
 Outputs Outputs::combine(const std::vector<Outputs>& parts) {
     std::vector<LogicalNamedOutput> logical_outputs;
     std::unordered_set<std::string> seen_names;
+    bool opted_out = false;
     for (const Outputs& part : parts) {
+        opted_out = opted_out || part.kernel_fusion_opted_out;
         if (part.isConditional()) {
             throw std::runtime_error("Outputs::combine does not accept conditional outputs.");
         }
@@ -4030,7 +3930,9 @@ Outputs Outputs::combine(const std::vector<Outputs>& parts) {
     if (logical_outputs.empty()) {
         throw std::runtime_error("Outputs::combine requires at least one named output.");
     }
-    return Outputs(std::move(logical_outputs));
+    Outputs combined(std::move(logical_outputs));
+    combined.kernel_fusion_opted_out = opted_out;
+    return combined;
 }
 
 std::vector<std::string> Outputs::outputNames() const {

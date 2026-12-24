@@ -62,7 +62,7 @@ TEST(Activations, SeluBuilds) {
     ASSERT_EQ(cloneOutput.value().getDataType(), dataType);
     ASSERT_EQ(cloneOutput.value().getDimensions(), dimensions);
 
-    ASSERT_NE(selu->getId(), clone->getId());
+    ASSERT_EQ(selu->getId(), clone->getId());
     ASSERT_GT(selu->getId(), 1u);
 }
 

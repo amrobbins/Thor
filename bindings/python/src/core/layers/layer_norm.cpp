@@ -121,6 +121,6 @@ void bind_layer_norm(nb::module_& m) {
         epsilon : float, default 1e-5
             Positive numerical-stability epsilon.
         parameter_data_type : thor.DataType, default thor.DataType.fp32
-            Data type for scale and bias.  Thor currently requires fp32 for cuDNN Frontend LayerNorm.
+            Data type for scale and bias. Thor's norm kernels take fp32.
         )nbdoc";
 }

@@ -1,5 +1,6 @@
 #include "Utilities/Expression/StampedEquation.h"
-#include "Utilities/TensorOperations/DeepLearning/CudnnLayerNorm.h"
+#include "Utilities/Common/CudnnFrontendPlan.h"
+#include "Utilities/TensorOperations/DeepLearning/LayerNormForward.h"
 
 #include "cuda_runtime.h"
 #include "gtest/gtest.h"
@@ -12,6 +13,10 @@ using namespace std;
 
 namespace {
 
+// Rows of 130 FP32 features (520 bytes, not whole 16-byte packets): the forward kernel's one-value-a-load form, which
+// used to be the rows left on cuDNN.
+constexpr uint64_t kHidden = 130;
+
 int cudaDeviceCount() {
     int count = 0;
     const cudaError_t status = cudaGetDeviceCount(&count);
@@ -20,7 +25,7 @@ int cudaDeviceCount() {
 
 shared_ptr<CompiledLayerNorm> makeCompiledLayerNorm() {
     auto compiled = make_shared<CompiledLayerNorm>();
-    compiled->normalized_feature_count = 128;
+    compiled->normalized_feature_count = kHidden;
     compiled->epsilon = 1.0e-5;
     compiled->input_dtype = DataType::FP32;
     compiled->scale_dtype = DataType::FP32;
@@ -33,72 +38,72 @@ shared_ptr<CompiledLayerNorm> makeCompiledLayerNorm() {
 
 }  // namespace
 
-TEST(LayerNormExecutionOwnership, EquivalentStampedOperationsShareSelectionButNotExecutable) {
+// Stamping and running LayerNorm stages prepares no cuDNN plan: the forward is Thor's kernel.
+TEST(LayerNormExecutionOwnership, StampedOperationsPrepareNoCudnnPlans) {
     if (cudaDeviceCount() < 1) {
         GTEST_SKIP() << "CUDA device is required for LayerNorm execution ownership tests.";
     }
 
     constexpr int gpuNum = 0;
     const TensorPlacement placement(TensorPlacement::MemDevices::GPU, gpuNum);
-    CudnnLayerNorm& layerNorm = CudnnLayerNorm::instance();
-    layerNorm.clearSelectionCache();
+    const TensorPlacement cpu(TensorPlacement::MemDevices::CPU);
+    const uint64_t cudnnPreparations = cudnnFrontendExecutablePreparationCountForTests();
 
     Stream streamA(gpuNum);
     Stream streamB(gpuNum);
-    Tensor inputA(placement, TensorDescriptor(DataType::FP32, {64, 128}));
-    Tensor inputB(placement, TensorDescriptor(DataType::FP32, {64, 128}));
-    Tensor scale(placement, TensorDescriptor(DataType::FP32, {128}));
-    Tensor bias(placement, TensorDescriptor(DataType::FP32, {128}));
-    Tensor outputA(placement, TensorDescriptor(DataType::FP32, {64, 128}));
-    Tensor outputB(placement, TensorDescriptor(DataType::FP32, {64, 128}));
+    Tensor inputA(placement, TensorDescriptor(DataType::FP32, {64, kHidden}));
+    Tensor inputB(placement, TensorDescriptor(DataType::FP32, {64, kHidden}));
+    Tensor scale(placement, TensorDescriptor(DataType::FP32, {kHidden}));
+    Tensor bias(placement, TensorDescriptor(DataType::FP32, {kHidden}));
+    Tensor outputA(placement, TensorDescriptor(DataType::FP32, {64, kHidden}));
+    Tensor outputB(placement, TensorDescriptor(DataType::FP32, {64, kHidden}));
 
     inputA.fill(0.5, streamA);
     inputB.fill(0.75, streamB);
     scale.fill(1.0, streamA);
-    bias.fill(0.0, streamA);
+    bias.fill(0.25, streamA);
     streamA.synchronize();
     streamB.synchronize();
 
     shared_ptr<CompiledLayerNorm> compiled = makeCompiledLayerNorm();
     StampedLayerNorm stampedA(compiled, inputA, scale, bias, outputA, streamA);
     StampedLayerNorm stampedB(compiled, inputB, scale, bias, outputB, streamB);
-
-    ASSERT_NE(stampedA.executablePlanId(), 0U);
-    ASSERT_NE(stampedB.executablePlanId(), 0U);
-    EXPECT_EQ(stampedA.planSelection(), stampedB.planSelection());
-    EXPECT_NE(stampedA.executablePlanId(), stampedB.executablePlanId());
-    EXPECT_EQ(layerNorm.cachedSelectionCount(), 1U);
-
-    layerNorm.clearSelectionCache();
-    ASSERT_EQ(layerNorm.cachedSelectionCount(), 0U);
+    EXPECT_EQ(stampedA.kernelForm(), LayerNormForwardKernelForm::WarpElements);
+    EXPECT_EQ(cudnnFrontendExecutablePreparationCountForTests(), cudnnPreparations) << "stamping must not prepare cuDNN plans";
 
     stampedA.runOn(streamA);
     stampedB.runOn(streamB);
     streamA.synchronize();
     streamB.synchronize();
+    EXPECT_EQ(cudnnFrontendExecutablePreparationCountForTests(), cudnnPreparations) << "running must not prepare cuDNN plans";
 
-    EXPECT_EQ(layerNorm.cachedSelectionCount(), 0U)
-        << "stamped execution must not consult or repopulate the process-global selection cache";
+    // A constant row normalizes to zero: every output is the bias.
+    for (Tensor* output : {&outputA, &outputB}) {
+        Tensor host(cpu, output->getDescriptor());
+        host.copyFromAsync(*output, streamA);
+        streamA.synchronize();
+        for (uint64_t i = 0; i < 64 * kHidden; ++i)
+            ASSERT_NEAR(host.getMemPtr<float>()[i], 0.25f, 1.0e-6f) << "element " << i;
+    }
 }
 
 TEST(LayerNormForwardTrainingState, RetentionAtPlacementProducesMeanAndInverseVariance) {
     if (cudaDeviceCount() < 1) {
-        GTEST_SKIP() << "CUDA device required for cuDNN LayerNorm training statistics.";
+        GTEST_SKIP() << "CUDA device required for LayerNorm training statistics.";
     }
     const TensorPlacement gpu(TensorPlacement::MemDevices::GPU, 0);
     const TensorPlacement cpu(TensorPlacement::MemDevices::CPU);
     Stream stream(0);
-    Tensor x(gpu, TensorDescriptor(DataType::FP32, {8, 128}));
-    Tensor scale(gpu, TensorDescriptor(DataType::FP32, {128}));
-    Tensor bias(gpu, TensorDescriptor(DataType::FP32, {128}));
-    Tensor y(gpu, TensorDescriptor(DataType::FP32, {8, 128}));
+    Tensor x(gpu, TensorDescriptor(DataType::FP32, {8, kHidden}));
+    Tensor scale(gpu, TensorDescriptor(DataType::FP32, {kHidden}));
+    Tensor bias(gpu, TensorDescriptor(DataType::FP32, {kHidden}));
+    Tensor y(gpu, TensorDescriptor(DataType::FP32, {8, kHidden}));
     x.fill(0.5, stream);
     scale.fill(1.0, stream);
     bias.fill(0.0, stream);
 
     auto state = make_shared<LayerNormForwardState>();
     StampedLayerNorm stamped(makeCompiledLayerNorm(), x, scale, bias, y, stream, std::nullopt, state);
-    ASSERT_EQ(stamped.executablePlanCount(), 1U);
     EXPECT_FALSE(state->retain_for_backward);
     EXPECT_FALSE(state->has_valid_state);
     EXPECT_FALSE(state->mean.isInitialized());
@@ -112,11 +117,11 @@ TEST(LayerNormForwardTrainingState, RetentionAtPlacementProducesMeanAndInverseVa
     EXPECT_EQ(state->mean.getDimensions(), (vector<uint64_t>{8}));
     EXPECT_EQ(state->inv_variance.getDimensions(), (vector<uint64_t>{8}));
 
-    CudnnLayerNorm::instance().clearSelectionCache();
+    const uint64_t cudnnPreparationsBeforeRun = cudnnFrontendExecutablePreparationCountForTests();
     stamped.runOn(stream);
     stream.synchronize();
-    EXPECT_EQ(CudnnLayerNorm::instance().cachedSelectionCount(), 0U)
-        << "training execution may not prepare cuDNN plans inside runOn";
+    EXPECT_EQ(cudnnFrontendExecutablePreparationCountForTests(), cudnnPreparationsBeforeRun)
+        << "training execution prepares no cuDNN plans";
     ASSERT_TRUE(state->has_valid_state);
     EXPECT_EQ(state->packed_active_rows, 0U);
 
@@ -132,17 +137,17 @@ TEST(LayerNormForwardTrainingState, RetentionAtPlacementProducesMeanAndInverseVa
     }
 }
 
-TEST(LayerNormForwardTrainingState, IndependentlyStampedTrainingStatesDoNotSharePlansOrBuffers) {
+TEST(LayerNormForwardTrainingState, IndependentlyStampedTrainingStatesDoNotShareBuffers) {
     if (cudaDeviceCount() < 1) {
-        GTEST_SKIP() << "CUDA device required for cuDNN LayerNorm training ownership.";
+        GTEST_SKIP() << "CUDA device required for LayerNorm training ownership.";
     }
     const TensorPlacement gpu(TensorPlacement::MemDevices::GPU, 0);
     Stream first(0), second(0);
-    Tensor x(gpu, TensorDescriptor(DataType::FP32, {4, 128}));
-    Tensor gamma(gpu, TensorDescriptor(DataType::FP32, {128}));
-    Tensor beta(gpu, TensorDescriptor(DataType::FP32, {128}));
-    Tensor y1(gpu, TensorDescriptor(DataType::FP32, {4, 128}));
-    Tensor y2(gpu, TensorDescriptor(DataType::FP32, {4, 128}));
+    Tensor x(gpu, TensorDescriptor(DataType::FP32, {4, kHidden}));
+    Tensor gamma(gpu, TensorDescriptor(DataType::FP32, {kHidden}));
+    Tensor beta(gpu, TensorDescriptor(DataType::FP32, {kHidden}));
+    Tensor y1(gpu, TensorDescriptor(DataType::FP32, {4, kHidden}));
+    Tensor y2(gpu, TensorDescriptor(DataType::FP32, {4, kHidden}));
     x.fill(0.25, first);
     gamma.fill(1.0, first);
     beta.fill(0.0, first);
@@ -155,8 +160,6 @@ TEST(LayerNormForwardTrainingState, IndependentlyStampedTrainingStatesDoNotShare
     StampedLayerNorm two(compiled, x, gamma, beta, y2, second, std::nullopt, second_state);
     one.retainForwardStateForBackward();
     two.retainForwardStateForBackward();
-    EXPECT_EQ(one.planSelection(), two.planSelection());
-    EXPECT_NE(one.executablePlanId(), two.executablePlanId());
     EXPECT_NE(first_state->mean.getMemPtr<void>(), second_state->mean.getMemPtr<void>());
     EXPECT_NE(first_state->inv_variance.getMemPtr<void>(), second_state->inv_variance.getMemPtr<void>());
     one.runOn(first);
@@ -173,10 +176,10 @@ TEST(LayerNormForwardTrainingState, RejectsIncorrectPreallocatedStatisticsShape)
     }
     const TensorPlacement gpu(TensorPlacement::MemDevices::GPU, 0);
     Stream stream(0);
-    Tensor x(gpu, TensorDescriptor(DataType::FP32, {8, 128}));
-    Tensor gamma(gpu, TensorDescriptor(DataType::FP32, {128}));
-    Tensor beta(gpu, TensorDescriptor(DataType::FP32, {128}));
-    Tensor y(gpu, TensorDescriptor(DataType::FP32, {8, 128}));
+    Tensor x(gpu, TensorDescriptor(DataType::FP32, {8, kHidden}));
+    Tensor gamma(gpu, TensorDescriptor(DataType::FP32, {kHidden}));
+    Tensor beta(gpu, TensorDescriptor(DataType::FP32, {kHidden}));
+    Tensor y(gpu, TensorDescriptor(DataType::FP32, {8, kHidden}));
     auto state = make_shared<LayerNormForwardState>();
     state->mean = Tensor(gpu, TensorDescriptor(DataType::FP32, {7}));
     StampedLayerNorm stamped(makeCompiledLayerNorm(), x, gamma, beta, y, stream, std::nullopt, state);

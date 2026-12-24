@@ -23,8 +23,8 @@
 // terms plus its storage's rounding, the row's loss within 2e-5 plus its storage's rounding.
 //
 // Options: --rows a,b (default 256,2048,16384), --classes a,b (default 10,100,1000,4096,32768), --dtypes fp16,bf16,fp32
-// (default fp16,fp32; no cuDNN softmax for bf16), --labels same|fp16|fp32|uint8 (default same: the probability type), --loss fp32|fp16 (default
-// fp32, the layer's default), --loss-scaling n (default 1: the kernel without scales), --variants
+// (default fp16,fp32; no cuDNN softmax for bf16), --labels same|fp16|fp32|uint8 (default same: the probability type) (the loss is FP32, as
+// every loss's), --loss-scaling n (default 1: the kernel without scales), --variants
 // softmax,copy,fused-train,fused-eval,fused-train-p,fused-eval-p, --vecs 1|2|4, --threads-per-row n, --block-threads n, --grid n,
 // --two-pass, --short-rows n, --samples n, --warmup n, --pool-bytes n, --max-sets n, --max-bytes n (default 20 GiB), --no-verify,
 // --csv path (--csv-append), --label text.
@@ -66,7 +66,6 @@ struct Options {
     std::vector<uint64_t> classes{10, 100, 1000, 4096, 32768};
     std::vector<std::string> dtypes{"fp16", "fp32"};
     std::string labels = "same";
-    std::string loss = "fp32";
     uint32_t lossScaling = 1;
     std::vector<std::string> variants{"softmax", "copy", "fused-train", "fused-eval", "fused-train-p", "fused-eval-p"};
     CategoricalCrossEntropyWithLogitsTuning tuning;
@@ -118,9 +117,6 @@ Options parse(int argc, char** argv) {
             if (o.labels != "same" && o.labels != "fp16" && o.labels != "fp32" && o.labels != "uint8") {
                 throw std::invalid_argument("--labels takes same, fp16, fp32, uint8");
             }
-        } else if (arg == "--loss") {
-            o.loss = value();
-            if (o.loss != "fp32" && o.loss != "fp16") throw std::invalid_argument("--loss takes fp32, fp16");
         } else if (arg == "--loss-scaling") {
             o.lossScaling = static_cast<uint32_t>(std::stoul(value()));
         } else if (arg == "--variants") {
@@ -165,7 +161,7 @@ Options parse(int argc, char** argv) {
         } else {
             throw std::invalid_argument(
                 "usage: thor_cross_entropy_benchmark [--rows a,b] [--classes a,b] [--dtypes fp16,bf16,fp32] "
-                "[--labels same|fp16|fp32|uint8] [--loss fp32|fp16] [--loss-scaling n] "
+                "[--labels same|fp16|fp32|uint8] [--loss-scaling n] "
                 "[--variants softmax,copy,fused-train,fused-eval,fused-train-p,fused-eval-p] [--vecs 1|2|4] [--threads-per-row n] "
                 "[--block-threads n] [--grid n] [--two-pass] [--short-rows 0|1|2] [--samples n] [--warmup n] [--pool-bytes n] [--max-sets n] "
                 "[--max-bytes n] [--no-verify] [--csv path] [--csv-append] [--label text]");
@@ -440,8 +436,7 @@ void runCase(const Options& o, uint64_t rows, uint64_t classes, Stream& stream, 
         args.labelsDataType = Element<L>::dtype;
         args.gradient = gradient ? set.gradient.getMemPtr() : nullptr;
         args.probabilities = writeProbabilities ? set.probabilities.getMemPtr() : nullptr;
-        args.loss = set.rowLoss.getMemPtr();
-        args.lossDataType = Element<Lo>::dtype;
+        args.loss = set.rowLoss.getMemPtr<float>();
         args.rows = rows;
         args.classes = classes;
         args.gradientScale = gradientScale;
@@ -560,11 +555,7 @@ void runCase(const Options& o, uint64_t rows, uint64_t classes, Stream& stream, 
 
 template <typename P, typename L>
 void runWithLoss(const Options& o, uint64_t rows, uint64_t classes, Stream& stream, std::ostream* csv) {
-    if (o.loss == "fp16") {
-        runCase<P, L, half>(o, rows, classes, stream, csv);
-    } else {
-        runCase<P, L, float>(o, rows, classes, stream, csv);
-    }
+    runCase<P, L, float>(o, rows, classes, stream, csv);
 }
 
 template <typename P>

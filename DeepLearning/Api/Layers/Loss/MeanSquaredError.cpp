@@ -1,6 +1,6 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
-#include "DeepLearning/Implementation/Layers/Loss/RegressionLossDType.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Api/Layers/Loss/MeanSquaredError.h"
 
 #include "DeepLearning/Api/Layers/Loss/MultiInputCustomLoss.h"
@@ -26,11 +26,11 @@ constexpr const char* kExampleWeightsName = "example_weights";
 constexpr const char* kLossName = "loss";
 
 void validateLabelsDType(DataType dtype) {
-    ThorImplementation::RegressionLossDType::validateLabelsDType("MSE", dtype);
+    ThorImplementation::LossDType::validateLabelsDType("MSE", dtype);
 }
 
 void validatePredictionsDType(DataType dtype) {
-    ThorImplementation::RegressionLossDType::validatePredictionsDType("MSE", dtype);
+    ThorImplementation::LossDType::validatePredictionsDType("MSE", dtype);
 }
 
 void validateExampleWeights(Tensor predictions, Tensor labels, std::optional<Tensor> exampleWeights) {
@@ -39,18 +39,18 @@ void validateExampleWeights(Tensor predictions, Tensor labels, std::optional<Ten
     if (exampleWeights.value() == predictions || exampleWeights.value() == labels)
         throw runtime_error("MSE example_weights tensor must be distinct from predictions and labels.");
     const DataType dtype = exampleWeights.value().getDataType();
-    ThorImplementation::RegressionLossDType::validateExampleWeightDType("MSE", dtype);
+    ThorImplementation::LossDType::validateExampleWeightDType("MSE", dtype);
     const vector<uint64_t>& dims = exampleWeights.value().getDimensions();
     if (dims != vector<uint64_t>{1} && dims != predictions.getDimensions()) {
         throw runtime_error("MSE example_weights dimensions must be [1] for per-example weights or match predictions dimensions.");
     }
 }
 
-ThorImplementation::DynamicExpression makeMSELossExpression(DataType lossDataType) {
+ThorImplementation::DynamicExpression makeMSELossExpression() {
     ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression diff = predictions - labels;
-    ThorImplementation::Expression loss = (diff * diff).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = (diff * diff).withOutputDType(DataType::FP32);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
@@ -65,7 +65,7 @@ vector<uint64_t> raggedPackedScalarWeightBroadcastDimensions(const vector<uint64
 }
 
 ThorImplementation::DynamicExpression makeWeightedMSELossExpression(
-    DataType lossDataType, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
+    optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
     ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression exampleWeights =
@@ -79,7 +79,7 @@ ThorImplementation::DynamicExpression makeWeightedMSELossExpression(
             raggedPackedScalarWeightBroadcastDimensions(raggedPredictionValueDimensions.value()));
     }
     ThorImplementation::Expression diff = predictions - labels;
-    ThorImplementation::Expression loss = ((diff * diff) * exampleWeights).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = ((diff * diff) * exampleWeights).withOutputDType(DataType::FP32);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
@@ -88,7 +88,6 @@ ThorImplementation::DynamicExpression makeWeightedMSELossExpression(
 }  // namespace
 
 void MSE::buildSupportLayersAndAddToNetwork() {
-    ThorImplementation::RegressionLossDType::validateLossDType("MSE", lossDataType);
     validatePredictionsDType(predictionsTensor.getDataType());
     validateLabelsDType(labelsTensor.getDataType());
 
@@ -103,7 +102,6 @@ void MSE::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
 
         if (exampleWeightsTensor.has_value()) {
@@ -121,11 +119,11 @@ void MSE::buildSupportLayersAndAddToNetwork() {
                                                      .partitionInput(raggedPredictionsTensor.value())
                                                      .build();
             const vector<uint64_t> predictionValueDimensions = raggedPredictionsTensor->getValuesDimensions();
-            rawBuilder.lossExpression(makeWeightedMSELossExpression(lossDataType, predictionValueDimensions))
+            rawBuilder.lossExpression(makeWeightedMSELossExpression(predictionValueDimensions))
                 .exampleWeights(weightBroadcast.getRaggedFeatureOutput())
                 .exampleWeightsName(kExampleWeightsName);
         } else {
-            rawBuilder.lossExpression(makeMSELossExpression(lossDataType))
+            rawBuilder.lossExpression(makeMSELossExpression())
                 ;
         }
 
@@ -162,12 +160,11 @@ void MSE::buildSupportLayersAndAddToNetwork() {
     if (exampleWeightsTensor.has_value()) {
         MultiInputCustomLoss rawMSE = MultiInputCustomLoss::Builder()
                                           .network(*network)
-                                          .lossExpression(makeWeightedMSELossExpression(lossDataType))
+                                          .lossExpression(makeWeightedMSELossExpression())
                                           .input(kPredictionsName, predictionsTensor)
                                           .auxiliaryInput(kLabelsName, labelsTensor)
                                           .auxiliaryInput(kExampleWeightsName, exampleWeightsTensor.value())
                                           .lossName(kLossName)
-                                          .lossDataType(lossDataType)
                                           .lossWeight(lossWeight.value_or(1.0f))
                                           .reportsRawLoss()
                                           .build();
@@ -175,13 +172,12 @@ void MSE::buildSupportLayersAndAddToNetwork() {
     } else {
         CustomLoss rawMSE = CustomLoss::Builder()
                                            .network(*network)
-                                           .lossExpression(makeMSELossExpression(lossDataType))
+                                           .lossExpression(makeMSELossExpression())
                                            .predictions(predictionsTensor)
                                            .labels(labelsTensor)
                                            .predictionsName(kPredictionsName)
                                            .labelsName(kLabelsName)
                                            .lossName(kLossName)
-                                           .lossDataType(lossDataType)
                                            .lossWeight(lossWeight.value_or(1.0f))
                                            .reportsRawLoss()
                                            .build();
@@ -221,7 +217,6 @@ void MSE::deserialize(const json& j, Network* network) {
             const uint64_t weightsId = j.at("example_weights_tensor").at("id").get<uint64_t>();
             builder.exampleWeights(network->getApiTensorByOriginalId(weightsId));
         }
-        builder.lossDataType(j.at("loss_data_type").get<DataType>());
         builder.lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         switch (j.at("loss_shape").get<LossShape>()) {
             case LossShape::NONE: builder.reportsNoLoss(); break;
@@ -242,7 +237,6 @@ void MSE::deserialize(const json& j, Network* network) {
 
     MSE meanSquaredError;
     meanSquaredError.lossShape = j.at("loss_shape").get<LossShape>();
-    meanSquaredError.lossDataType = j.at("loss_data_type").get<DataType>();
 
     meanSquaredError.lossWeight = ThorImplementation::lossWeightFromJson(j);
     meanSquaredError.predictionsTensor = predictions;

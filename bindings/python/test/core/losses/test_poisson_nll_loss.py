@@ -70,7 +70,6 @@ def _run_poisson_nll_loss_network(
         log_input,
         full,
         eps,
-        dtype,
         reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -110,7 +109,6 @@ def test_poisson_nll_loss_constructs_with_options_loss_dtype_and_shape():
         False,
         True,
         1.0e-5,
-        thor.DataType.fp32,
         thor.losses.LossShape.per_example,
     )
     assert isinstance(loss, thor.losses.distribution.PoissonNLLLoss)
@@ -125,7 +123,7 @@ def test_poisson_nll_loss_reported_loss_shape_variants_construct(shape):
     preds = _tensor_1d(3)
     labels = _tensor_1d(3)
 
-    loss = thor.losses.distribution.PoissonNLLLoss(n, preds, labels, True, False, 1.0e-8, None, getattr(thor.losses.LossShape, shape))
+    loss = thor.losses.distribution.PoissonNLLLoss(n, preds, labels, True, False, 1.0e-8, getattr(thor.losses.LossShape, shape))
     assert isinstance(loss, thor.losses.distribution.PoissonNLLLoss)
 
 
@@ -136,8 +134,6 @@ def test_poisson_nll_loss_rejects_mismatched_labels():
 
     with pytest.raises(ValueError, match=r"labels dimensions [\s\S]* must match predictions dimensions"):
         thor.losses.distribution.PoissonNLLLoss(n, preds, labels)
-
-
 
 
 def test_poisson_nll_loss_constructs_with_per_example_weights():
@@ -169,7 +165,7 @@ def test_poisson_nll_loss_rejects_bad_example_weights():
     with pytest.raises(ValueError, match=r"example_weights must be distinct"):
         thor.losses.distribution.PoissonNLLLoss(n, preds, labels, example_weights=labels)
 
-    with pytest.raises(ValueError, match=r"example_weights must use fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"example_weights must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.distribution.PoissonNLLLoss(
             n, preds, labels, example_weights=_tensor_1d(1, thor.DataType.uint32)
         )
@@ -196,17 +192,8 @@ def test_poisson_nll_loss_rejects_integer_predictions():
     preds = _tensor_1d(3, thor.DataType.uint16)
     labels = _tensor_1d(3)
 
-    with pytest.raises(ValueError, match=r"predictions must use fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.distribution.PoissonNLLLoss(n, preds, labels)
-
-
-def test_poisson_nll_loss_rejects_invalid_loss_data_type():
-    n = _net()
-    preds = _tensor_1d(1)
-    labels = _tensor_1d(1)
-
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.distribution.PoissonNLLLoss(n, preds, labels, True, False, 1.0e-8, thor.DataType.int32)
 
 
 def test_poisson_nll_loss_rejects_non_positive_eps():
@@ -262,7 +249,6 @@ def test_poisson_nll_loss_numerical_forward_matches_reference(reported_loss_shap
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
 
 
-
 def test_poisson_nll_loss_save_load_round_trip_serializes_support_layers(tmp_path):
     n = thor.Network("test_net_poisson_nll_loss_round_trip")
     dtype = thor.DataType.fp32
@@ -275,7 +261,6 @@ def test_poisson_nll_loss_save_load_round_trip_serializes_support_layers(tmp_pat
         False,
         True,
         1.0e-5,
-        dtype,
         thor.losses.LossShape.per_example,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)

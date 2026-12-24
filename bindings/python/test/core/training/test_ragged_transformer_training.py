@@ -164,14 +164,12 @@ def _build_network(name: str):
         network,
         dense_ragged.get_feature_output(),
         future_labels.get_feature_output(),
-        thor.DataType.fp32,
         thor.losses.LossShape.batch,
     )
     mirror_loss = thor.losses.MSE(
         network,
         mirror_mean,
         mirror_labels.get_feature_output(),
-        thor.DataType.fp32,
         thor.losses.LossShape.batch,
     )
 

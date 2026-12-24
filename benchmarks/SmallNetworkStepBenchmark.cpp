@@ -351,7 +351,6 @@ class SmallNetworkRun {
                              .network(*network)
                              .predictions(predictions)
                              .labels(labels.getFeatureOutput().value())
-                             .lossDataType(fp32)
                              .build();
         Thor::NetworkOutput::Builder().network(*network).name("loss").inputTensor(loss.getLoss()).dataType(fp32).build();
         if (config.optimizer == "sgd") {

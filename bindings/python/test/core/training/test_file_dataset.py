@@ -1279,7 +1279,6 @@ def test_phase_training_binds_only_active_dataset_field_subset(tmp_path):
         daily,
         daily_prediction,
         daily_labels.get_feature_output(),
-        thor.DataType.fp32,
     )
     thor.layers.NetworkOutput(daily, "daily_loss", daily_loss.get_loss(), thor.DataType.fp32)
 
@@ -1297,7 +1296,6 @@ def test_phase_training_binds_only_active_dataset_field_subset(tmp_path):
         aggregate,
         aggregate_prediction,
         aggregate_labels.get_feature_output(),
-        thor.DataType.fp32,
     )
     thor.layers.NetworkOutput(aggregate, "aggregate_loss", aggregate_loss.get_loss(), thor.DataType.fp32)
 

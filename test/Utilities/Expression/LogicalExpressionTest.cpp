@@ -483,14 +483,6 @@ TEST(LogicalExpressionRoundTrip, AttentionOptionalMetadataDependenciesRemainShar
     const uint32_t page_v = appendPhysicalInput(*expr, "page_v");
     const uint32_t seed = appendPhysicalInput(*expr, "seed", NamedInput::Kind::TensorRuntimeScalar, DataType::UINT64);
     const uint32_t dropout_offset = appendPhysicalInput(*expr, "dropout_offset", NamedInput::Kind::TensorRuntimeScalar, DataType::UINT64);
-    const uint32_t descale_q = appendPhysicalInput(*expr, "descale_q");
-    const uint32_t descale_k = appendPhysicalInput(*expr, "descale_k");
-    const uint32_t descale_v = appendPhysicalInput(*expr, "descale_v");
-    const uint32_t descale_s = appendPhysicalInput(*expr, "descale_s");
-    const uint32_t scale_s = appendPhysicalInput(*expr, "scale_s");
-    const uint32_t scale_o = appendPhysicalInput(*expr, "scale_o");
-    const uint32_t amax_s = appendPhysicalInput(*expr, "amax_s");
-    const uint32_t amax_o = appendPhysicalInput(*expr, "amax_o");
 
     ExprNode attention{};
     attention.op = ExprOp::ATTENTION;
@@ -514,15 +506,6 @@ TEST(LogicalExpressionRoundTrip, AttentionOptionalMetadataDependenciesRemainShar
     attention.attention->dropout_probability = 0.125f;
     attention.attention_dropout_seed_node = seed;
     attention.attention_dropout_offset_node = dropout_offset;
-    attention.attention->use_fp8_forward_scaling = true;
-    attention.attention_descale_q_node = descale_q;
-    attention.attention_descale_k_node = descale_k;
-    attention.attention_descale_v_node = descale_v;
-    attention.attention_descale_s_node = descale_s;
-    attention.attention_scale_s_node = scale_s;
-    attention.attention_scale_o_node = scale_o;
-    attention.attention_amax_s_node = amax_s;
-    attention.attention_amax_o_node = amax_o;
     const uint32_t root = static_cast<uint32_t>(expr->nodes.size());
     expr->nodes.push_back(attention);
 
@@ -533,7 +516,6 @@ TEST(LogicalExpressionRoundTrip, AttentionOptionalMetadataDependenciesRemainShar
     EXPECT_TRUE(logical->semantics().attention->use_padding_mask);
     EXPECT_TRUE(logical->semantics().attention->use_ragged_offsets);
     EXPECT_TRUE(logical->semantics().attention->use_paged_kv_cache);
-    EXPECT_TRUE(logical->semantics().attention->use_fp8_forward_scaling);
     EXPECT_NO_THROW(validateLogicalGraph({{"y", logical, {}}}));
 
     const PhysicalOutputs round_trip = LogicalExpressionLowerer::lower({{"y", logical, {}}});
@@ -543,7 +525,6 @@ TEST(LogicalExpressionRoundTrip, AttentionOptionalMetadataDependenciesRemainShar
     EXPECT_NE(result.attention_ragged_offset_kv_node, UINT32_MAX);
     EXPECT_NE(result.attention_page_table_k_node, UINT32_MAX);
     EXPECT_NE(result.attention_dropout_seed_node, UINT32_MAX);
-    EXPECT_NE(result.attention_amax_o_node, UINT32_MAX);
 }
 
 TEST(LogicalExpressionRoundTrip, AttentionBackwardUpstreamGradientAndBiasDependenciesSurvive) {

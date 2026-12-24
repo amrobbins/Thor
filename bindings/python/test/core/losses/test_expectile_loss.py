@@ -62,7 +62,6 @@ def _run_expectile_loss_network(
         predictions_input.get_feature_output(),
         labels_input.get_feature_output(),
         expectile,
-        dtype,
         reported_loss_shape,
         example_weights=example_weights_tensor,
     )
@@ -102,7 +101,6 @@ def test_expectile_loss_constructs_forecast_horizon_and_example_weights():
         preds,
         labels,
         0.9,
-        thor.DataType.fp32,
         thor.losses.LossShape.raw,
         loss_weight=2.6667,
         example_weights=weights,
@@ -123,8 +121,6 @@ def test_expectile_loss_rejects_invalid_inputs():
     n = _net()
     with pytest.raises(ValueError, match=r"labels dimensions [\s\S]* must match predictions dimensions"):
         thor.losses.ExpectileLoss(n, _tensor_1d(2), _tensor_1d(3))
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.ExpectileLoss(n, _tensor_1d(1), _tensor_1d(1), 0.5, thor.DataType.int32)
 
 
 def test_expectile_loss_constructs_multidimensional_outputs():
@@ -171,7 +167,6 @@ def test_center_expectile_exactly_matches_mse_and_example_weights_apply():
         example_weights,
     )
     np.testing.assert_allclose(actual, raw_expected, rtol=1e-5, atol=1e-6)
-
 
 
 def _ragged_pair(network, prediction_dtype=thor.DataType.fp32, label_dtype=None):
@@ -244,7 +239,7 @@ def test_expectileloss_accepts_dense_per_row_example_weights():
     [
         (thor.DataType.fp8_e4m3, thor.DataType.fp32),
         (thor.DataType.fp8_e5m2, thor.DataType.fp32),
-        (thor.DataType.fp16, thor.DataType.fp16),
+        (thor.DataType.fp16, thor.DataType.fp32),
         (thor.DataType.bf16, thor.DataType.fp32),
         (thor.DataType.fp32, thor.DataType.fp32),
     ],

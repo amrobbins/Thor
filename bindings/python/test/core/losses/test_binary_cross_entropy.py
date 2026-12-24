@@ -40,7 +40,6 @@ def test_binary_cross_entropy_constructs_fp16():
         n,
         preds,
         labels,
-        thor.DataType.fp16,
     )
     assert isinstance(loss, thor.losses.BinaryCrossEntropy)
 
@@ -54,7 +53,6 @@ def test_binary_cross_entropy_constructs_reports_per_example():
         n,
         preds,
         labels,
-        thor.DataType.fp32,
         thor.losses.LossShape.per_example,
     )
     assert isinstance(loss, thor.losses.BinaryCrossEntropy)
@@ -87,20 +85,6 @@ def test_binary_cross_entropy_rejects_mismatched_label_dimensions():
         thor.losses.BinaryCrossEntropy(n, preds, labels)
 
 
-def test_binary_cross_entropy_rejects_invalid_loss_data_type():
-    n = _net()
-    preds = _tensor_1d(1, thor.DataType.fp32)
-    labels = _tensor_1d(1, thor.DataType.fp32)
-
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.BinaryCrossEntropy(
-            n,
-            preds,
-            labels,
-            thor.DataType.int32,
-        )
-
-
 def test_binary_cross_entropy_rejects_wrong_types():
     n = _net()
     preds = _tensor_1d(1, thor.DataType.fp32)
@@ -125,7 +109,7 @@ def test_binary_cross_entropy_rejects_wrong_arity():
         thor.losses.BinaryCrossEntropy(n, preds)  # missing labels
 
     with pytest.raises(TypeError):
-        thor.losses.BinaryCrossEntropy(n, preds, labels, thor.DataType.fp32, thor.losses.LossShape.batch, 123, 456)  # extra arg
+        thor.losses.BinaryCrossEntropy(n, preds, labels, thor.losses.LossShape.batch, 123, 456)  # extra arg
 
 
 def _ragged_bce_pair(network, prediction_dtype=thor.DataType.fp32, label_dtype=thor.DataType.uint8):

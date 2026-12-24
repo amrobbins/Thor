@@ -92,7 +92,6 @@ class CustomLoss(Loss):
         Expression that maps predictions and labels to a raw per-example loss tensor.
     predictions : thor.Tensor
     labels : thor.Tensor
-    loss_data_type : thor.DataType, default thor.DataType.FP32
     reported_loss_shape : thor.losses.Loss.LossShape, default LossShape.batch
         Use ``LossShape.none`` to keep the raw training objective without exposing a report tensor.
     predictions_name : str, default "predictions"
@@ -109,7 +108,7 @@ class CustomLoss(Loss):
         Rejects partial-tail submissions for a batch-coupled loss that does not implement masked semantics.
     """
 
-    def __init__(self, network: thor.Network, loss_expression: thor.physical.DynamicExpression, predictions: thor.Tensor, labels: thor.Tensor, loss_data_type: thor.DataType = thor.DataType.fp32, reported_loss_shape: LossShape = LossShape.batch, predictions_name: str = 'predictions', labels_name: str = 'labels', loss_name: str = 'loss', *, gradient_expression: thor.physical.DynamicExpression | None = None, loss_weight: float | None = None, uses_batch_validity: bool | None = False, requires_full_batch: bool = False) -> None:
+    def __init__(self, network: thor.Network, loss_expression: thor.physical.DynamicExpression, predictions: thor.Tensor, labels: thor.Tensor, reported_loss_shape: LossShape = LossShape.batch, predictions_name: str = 'predictions', labels_name: str = 'labels', loss_name: str = 'loss', *, gradient_expression: thor.physical.DynamicExpression | None = None, loss_weight: float | None = None, uses_batch_validity: bool | None = False, requires_full_batch: bool = False) -> None:
         """Construct an expression-backed CustomLoss."""
 
     @property
@@ -136,7 +135,6 @@ class BinaryCrossEntropy(Loss):
     network : thor.Network
     predictions : thor.Tensor or thor.RaggedTensor
     labels : thor.Tensor or thor.RaggedTensor
-    loss_data_type : thor.DataType, default thor.DataType.fp32
     reported_loss_shape : thor.losses.LossShape, default thor.losses.LossShape.batch
         Controls the reported loss tensor:
 
@@ -150,7 +148,7 @@ class BinaryCrossEntropy(Loss):
     to use SparseCategoricalCrossEntropy with two classes.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, loss_data_type: thor.DataType = thor.DataType.fp32, reported_loss_shape: LossShape = LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, reported_loss_shape: LossShape = LossShape.batch, *, loss_weight: float | None = None) -> None:
         """Construct a dense or rank-1 ragged Binary Cross Entropy loss."""
 
     def get_predictions(self) -> object: ...
@@ -175,7 +173,6 @@ class CategoricalCrossEntropy(Loss):
         Logits whose final/trailing dimension is the class dimension. Ragged inputs must have exactly one trailing class dimension.
     labels : thor.Tensor or thor.RaggedTensor
         Dense class targets matching predictions. Ragged labels must share the exact same row partition.
-    loss_data_type : thor.DataType, default thor.DataType.FP32
     reported_loss_shape : thor.losses.LossShape, default batch
         This setting does not affect training; it only controls the reported loss tensor shape.
 
@@ -198,7 +195,7 @@ class CategoricalCrossEntropy(Loss):
     Use SparseCategoricalCrossEntropy when labels are integer class ids; dense and rank-1 ragged sparse targets are supported.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, loss_data_type: thor.DataType = thor.DataType.fp32, reported_loss_shape: LossShape = LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, reported_loss_shape: LossShape = LossShape.batch, *, loss_weight: float | None = None) -> None:
         """
         Construct a dense or rank-1 ragged dense-target categorical cross-entropy loss.
         """
@@ -230,7 +227,6 @@ class SparseCategoricalCrossEntropy(CategoricalCrossEntropy):
         Ragged labels must share the exact prediction row partition and have scalar trailing shape ``[]`` or ``[1]``.
     num_classes : int
         Number of classes in predictions.
-    loss_data_type : thor.DataType, default thor.DataType.FP32
     reported_loss_shape : thor.losses.LossShape, default batch
         This setting does not affect training; it only controls the reported loss tensor shape.
     ignore_index : int, optional keyword-only
@@ -255,7 +251,7 @@ class SparseCategoricalCrossEntropy(CategoricalCrossEntropy):
     ``batch`` use ragged row reductions. ``per_output`` is undefined.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, num_classes: int, loss_data_type: thor.DataType = thor.DataType.fp32, reported_loss_shape: LossShape = LossShape.batch, *, loss_weight: float | None = None, ignore_index: int | None = None, mask: object | None = None, label_smoothing: float = 0.0) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, num_classes: int, reported_loss_shape: LossShape = LossShape.batch, *, loss_weight: float | None = None, ignore_index: int | None = None, mask: object | None = None, label_smoothing: float = 0.0) -> None:
         """
         Construct a dense or rank-1 ragged sparse categorical cross-entropy loss.
         """
@@ -277,7 +273,7 @@ class MAE(Loss):
     to that row's active tokens and scales both loss and prediction gradient.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, loss_data_type: thor.DataType | None = None, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
         """Construct a dense or rank-1 ragged MAE loss."""
 
     def get_predictions(self) -> object: ...
@@ -303,7 +299,7 @@ class MAPE(Loss):
     Ragged MAPE preserves the dense MAPE stability contract: epsilon=1e-4 and a maximum loss/gradient magnitude of 1000.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, loss_data_type: thor.DataType | None = None, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None) -> None:
         """Construct a dense or rank-1 ragged MAPE loss."""
 
     def get_predictions(self) -> object: ...
@@ -334,7 +330,7 @@ class MSE(Loss):
     to that row's active tokens and scales both loss and prediction gradient.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, loss_data_type: thor.DataType | None = None, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
         """Construct a dense or rank-1 ragged MSE loss."""
 
     def get_predictions(self) -> object: ...
@@ -365,7 +361,7 @@ class MeanPowerError(Loss):
     gradient.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, exponent: float = 1.5, loss_data_type: thor.DataType | None = None, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, exponent: float = 1.5, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
         """Construct a dense or rank-1 ragged MeanPowerError loss."""
 
     def get_predictions(self) -> object: ...
@@ -394,7 +390,7 @@ class SmoothL1Loss(Loss):
     SmoothL1Loss uses the PyTorch-style beta parameterization.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, beta: float = 1.0, loss_data_type: thor.DataType | None = None, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, beta: float = 1.0, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None) -> None:
         """Construct a dense or rank-1 ragged SmoothL1Loss loss."""
 
     def get_predictions(self) -> object: ...
@@ -423,7 +419,7 @@ class HuberLoss(Loss):
     HuberLoss uses the standard delta parameterization.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, delta: float = 1.0, loss_data_type: thor.DataType | None = None, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, delta: float = 1.0, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None) -> None:
         """Construct a dense or rank-1 ragged HuberLoss loss."""
 
     def get_predictions(self) -> object: ...
@@ -459,7 +455,7 @@ class SoftTargetCrossEntropy(Loss):
     The gradient assumes targets are normalized distributions.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, loss_data_type: thor.DataType | None = None, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None) -> None:
         """Construct a dense or rank-1 ragged soft-target cross entropy loss."""
 
     def get_predictions(self) -> object: ...
@@ -486,7 +482,7 @@ class KLDivLoss(Loss):
     normalized distributions.
     """
 
-    def __init__(self, network: thor.Network, predictions: thor.Tensor, labels: thor.Tensor, loss_data_type: thor.DataType | None = None, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: thor.Tensor, labels: thor.Tensor, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None) -> None:
         """Construct a KL divergence loss."""
 
 class QuantileLoss(Loss):
@@ -507,7 +503,7 @@ class QuantileLoss(Loss):
     broadcast over each logical row's active tokens.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, quantile: float = 0.5, loss_data_type: thor.DataType | None = None, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, quantile: float = 0.5, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
         """Construct a dense or rank-1 ragged Quantile / pinball loss."""
 
     def get_predictions(self) -> object: ...
@@ -547,7 +543,7 @@ class ExpectileLoss(Loss):
     broadcast over each logical row's active tokens.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, expectile: float = 0.5, loss_data_type: thor.DataType | None = None, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, expectile: float = 0.5, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
         """
         Construct a dense or rank-1 ragged asymmetric squared-error expectile loss.
         """
@@ -592,7 +588,7 @@ class AsymmetricPowerLoss(Loss):
     broadcast over each logical row's active tokens.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, level: float = 0.5, exponent: float = 1.5, loss_data_type: thor.DataType | None = None, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, level: float = 0.5, exponent: float = 1.5, reported_loss_shape: LossShape | None = LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
         """
         Construct a dense or rank-1 ragged asymmetric absolute-power regression loss.
         """

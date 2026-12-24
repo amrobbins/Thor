@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 #include <optional>
 #include <vector>
@@ -17,7 +18,7 @@ using DataType = ThorImplementation::DataType;
 using LossShape = Loss::LossShape;
 
 namespace {
-bool isFloatingDType(DataType dtype) { return dtype == DataType::FP16 || dtype == DataType::FP32; }
+bool isFloatingDType(DataType dtype) { return ThorImplementation::LossDType::isFloatingDType(dtype); }
 
 bool isCountTargetDType(DataType dtype) {
     return dtype == DataType::BOOLEAN || dtype == DataType::UINT8 || dtype == DataType::UINT16 || dtype == DataType::UINT32 ||
@@ -50,7 +51,6 @@ void setReportedLossShape(NegativeBinomialNLLLoss::Builder& builder, LossShape s
 void validateArguments(Tensor mean,
                        Tensor dispersion,
                        Tensor labels,
-                       optional<DataType> lossDataType,
                        LossShape reportedLossShape,
                        float eps) {
     const string lossName = "NegativeBinomialNLLLoss instance";
@@ -66,14 +66,11 @@ void validateArguments(Tensor mean,
         throw nb::value_error(message.c_str());
     }
     if (!isFloatingDType(mean.getDataType()))
-        throw nb::value_error("NegativeBinomialNLLLoss instance: mean must use fp16 or fp32 dtype.");
+        throw nb::value_error("NegativeBinomialNLLLoss instance: mean must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (!isFloatingDType(dispersion.getDataType()))
-        throw nb::value_error("NegativeBinomialNLLLoss instance: dispersion must use fp16 or fp32 dtype.");
+        throw nb::value_error("NegativeBinomialNLLLoss instance: dispersion must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (!isCountTargetDType(labels.getDataType()))
-        throw nb::value_error("NegativeBinomialNLLLoss instance: labels must use boolean, unsigned integer, fp16, or fp32 dtype.");
-    DataType effectiveLossDataType = lossDataType.value_or(mean.getDataType());
-    if (!isFloatingDType(effectiveLossDataType))
-        throw nb::value_error("NegativeBinomialNLLLoss instance: loss_data_type must be fp16 or fp32.");
+        throw nb::value_error("NegativeBinomialNLLLoss instance: labels must use boolean, unsigned integer, fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (eps <= 0.0f)
         throw nb::value_error("NegativeBinomialNLLLoss instance: eps must be greater than zero.");
     validateReportedLossShape(reportedLossShape, lossName);
@@ -89,7 +86,7 @@ void maybeSetExampleWeights(NegativeBinomialNLLLoss::Builder& builder,
     if (exampleWeights.value() == mean || exampleWeights.value() == dispersion || exampleWeights.value() == labels)
         throw nb::value_error("NegativeBinomialNLLLoss instance: example_weights must be distinct from mean, dispersion, and labels.");
     if (!isFloatingDType(exampleWeights.value().getDataType()))
-        throw nb::value_error("NegativeBinomialNLLLoss instance: example_weights must use fp16 or fp32 dtype.");
+        throw nb::value_error("NegativeBinomialNLLLoss instance: example_weights must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     const vector<uint64_t>& dims = exampleWeights.value().getDimensions();
     if (dims != vector<uint64_t>{1} && dims != mean.getDimensions()) {
         string message =
@@ -104,23 +101,19 @@ void maybeSetExampleWeights(NegativeBinomialNLLLoss::Builder& builder,
 void validateRaggedArguments(const RaggedTensor& mean,
                             const RaggedTensor& dispersion,
                             const RaggedTensor& labels,
-                            optional<DataType> lossDataType,
                             LossShape reportedLossShape,
                             float eps) {
     if (!isFloatingDType(mean.getValuesDataType()))
-        throw nb::value_error("NegativeBinomialNLLLoss instance: mean must use fp16 or fp32 dtype.");
+        throw nb::value_error("NegativeBinomialNLLLoss instance: mean must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (!isFloatingDType(dispersion.getValuesDataType()))
-        throw nb::value_error("NegativeBinomialNLLLoss instance: dispersion must use fp16 or fp32 dtype.");
+        throw nb::value_error("NegativeBinomialNLLLoss instance: dispersion must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (!isCountTargetDType(labels.getValuesDataType()))
-        throw nb::value_error("NegativeBinomialNLLLoss instance: labels must use boolean, unsigned integer, fp16, or fp32 dtype.");
+        throw nb::value_error("NegativeBinomialNLLLoss instance: labels must use boolean, unsigned integer, fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (!mean.sharesPartitionWith(dispersion) || !mean.sharesPartitionWith(labels))
         throw nb::value_error("NegativeBinomialNLLLoss instance: ragged mean, dispersion, and labels must use the exact same row partition.");
     if (mean.getValuesDimensions() != dispersion.getValuesDimensions() ||
         mean.getValuesDimensions() != labels.getValuesDimensions())
         throw nb::value_error("NegativeBinomialNLLLoss instance: ragged mean, dispersion, and labels must have identical value geometry.");
-    DataType effectiveLossDataType = lossDataType.value_or(mean.getValuesDataType());
-    if (!isFloatingDType(effectiveLossDataType))
-        throw nb::value_error("NegativeBinomialNLLLoss instance: loss_data_type must be fp16 or fp32.");
     if (eps <= 0.0f) throw nb::value_error("NegativeBinomialNLLLoss instance: eps must be greater than zero.");
     validateReportedLossShape(reportedLossShape, "NegativeBinomialNLLLoss instance");
     if (reportedLossShape == LossShape::PER_OUTPUT)
@@ -137,7 +130,7 @@ void maybeSetRaggedExampleWeights(NegativeBinomialNLLLoss::Builder& builder,
         exampleWeights.value() == labels.getValues())
         throw nb::value_error("NegativeBinomialNLLLoss instance: example_weights must be distinct from ragged value tensors.");
     if (!isFloatingDType(exampleWeights->getDataType()))
-        throw nb::value_error("NegativeBinomialNLLLoss instance: example_weights must use fp16 or fp32 dtype.");
+        throw nb::value_error("NegativeBinomialNLLLoss instance: example_weights must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype.");
     if (exampleWeights->getDimensions() != vector<uint64_t>{1})
         throw nb::value_error("NegativeBinomialNLLLoss instance: ragged example_weights dimensions must be [1] for one scalar weight per logical row.");
     builder.exampleWeights(exampleWeights.value());
@@ -158,7 +151,6 @@ void bind_negative_binomial_nll_loss(nb::module_& losses) {
            bool log_mean,
            bool log_dispersion,
            float eps,
-           optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            optional<float> loss_weight,
            optional<Tensor> example_weights) {
@@ -172,16 +164,16 @@ void bind_negative_binomial_nll_loss(nb::module_& losses) {
                 Tensor mean = nb::cast<Tensor>(meanObject);
                 Tensor dispersion = nb::cast<Tensor>(dispersionObject);
                 Tensor labels = nb::cast<Tensor>(labelsObject);
-                validateArguments(mean, dispersion, labels, loss_data_type, reported_loss_shape, eps);
-                builder.mean(mean).dispersion(dispersion).labels(labels).lossDataType(loss_data_type.value_or(mean.getDataType()));
+                validateArguments(mean, dispersion, labels, reported_loss_shape, eps);
+                builder.mean(mean).dispersion(dispersion).labels(labels);
                 maybeSetExampleWeights(builder, mean, dispersion, labels, example_weights);
             } else if (nb::isinstance<RaggedTensor>(meanObject) && nb::isinstance<RaggedTensor>(dispersionObject) &&
                        nb::isinstance<RaggedTensor>(labelsObject)) {
                 RaggedTensor mean = nb::cast<RaggedTensor>(meanObject);
                 RaggedTensor dispersion = nb::cast<RaggedTensor>(dispersionObject);
                 RaggedTensor labels = nb::cast<RaggedTensor>(labelsObject);
-                validateRaggedArguments(mean, dispersion, labels, loss_data_type, reported_loss_shape, eps);
-                builder.mean(mean).dispersion(dispersion).labels(labels).lossDataType(loss_data_type.value_or(mean.getValuesDataType()));
+                validateRaggedArguments(mean, dispersion, labels, reported_loss_shape, eps);
+                builder.mean(mean).dispersion(dispersion).labels(labels);
                 maybeSetRaggedExampleWeights(builder, mean, dispersion, labels, example_weights);
             } else {
                 throw nb::type_error("NegativeBinomialNLLLoss mean, dispersion, and labels must all be thor.Tensor or all be thor.RaggedTensor.");
@@ -197,7 +189,6 @@ void bind_negative_binomial_nll_loss(nb::module_& losses) {
         "log_mean"_a = true,
         "log_dispersion"_a = true,
         "eps"_a = 1.0e-8f,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),

@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/CategoricalCrossEntropy.h"
 #include "DeepLearning/Api/Layers/Loss/CustomLoss.h"
@@ -27,19 +28,35 @@ float labelSmoothingFromJson(const json& j) {
 }
 
 void validateDenseTargetRaggedDType(const char* what, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error(string("Unsupported ragged CategoricalCrossEntropy ") + what + " dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
 }
 
-ThorImplementation::DynamicExpression makeRaggedCategoricalCrossEntropyLossExpression(DataType lossDataType) {
+ThorImplementation::DynamicExpression makeRaggedCategoricalCrossEntropyLossExpression() {
     ThorImplementation::Expression logits = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression loss = (-(labels * logits.logSoftmax())).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = (-(labels * logits.logSoftmax())).withOutputDType(DataType::FP32);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
+}
+
+// The logits the fused kernels read: these, or FP8 logits widened to FP16 (fusedKernelLogitsDataType) by a converter
+// the gradient comes back through.
+Tensor fusedKernelLogits(Network &network, const Tensor &logits) {
+    const DataType kernelDataType = CategoricalCrossEntropy::fusedKernelLogitsDataType(logits.getDataType());
+    if (kernelDataType == logits.getDataType())
+        return logits;
+    return TypeConverter::Builder().network(network).featureInput(logits).newDataType(kernelDataType).build().getFeatureOutput().value();
+}
+
+RaggedTensor fusedKernelLogits(Network &network, const RaggedTensor &logits) {
+    const DataType kernelDataType = CategoricalCrossEntropy::fusedKernelLogitsDataType(logits.getValuesDataType());
+    if (kernelDataType == logits.getValuesDataType())
+        return logits;
+    return TypeConverter::Builder().network(network).featureInput(logits).newDataType(kernelDataType).build().getRaggedFeatureOutput().value();
 }
 
 }  // namespace
@@ -50,12 +67,11 @@ void CategoricalCrossEntropy::buildSupportLayersAndAddToNetwork() {
             THOR_THROW_IF_FALSE(!logitsNativeLossAddedToNetwork);
             SparseCategoricalCrossEntropy::Builder sparseBuilder;
             sparseBuilder.network(*network)
-                .predictions(raggedPredictionsTensor.value())
+                .predictions(fusedKernelLogits(*network, raggedPredictionsTensor.value()))
                 .labels(raggedLabelsTensor.value())
                 .numClasses(numClasses)
                 .logitsNativeLossAddedToNetwork()
                 .reportsRawLoss()
-                .lossDataType(lossDataType)
                 .lossWeight(lossWeight.value_or(1.0f));
             if (ignoreIndex.has_value())
                 sparseBuilder.ignoreIndex(ignoreIndex.value());
@@ -101,8 +117,9 @@ void CategoricalCrossEntropy::buildSupportLayersAndAddToNetwork() {
         if (denseLabelsRunFused(lossShape, predictionsTensor.getDataType())) {
             // BATCH / PER_EXAMPLE / NONE: the fused loss on the logits, one loss a token (the per-class sum the shaper
             // took of the loss a class), the gradient, and the probabilities (the predictions) when consumed, over the
-            // active tokens. Labels other than the logits' type or FP32 are converted to the logits' type first.
-            const DataType logitsDataType = predictionsTensor.getDataType();
+            // active tokens. Labels other than the kernel's logits type or FP32 are converted to that type first.
+            const RaggedTensor fusedLogits = fusedKernelLogits(*network, raggedPredictionsTensor.value());
+            const DataType logitsDataType = fusedLogits.getValuesDataType();
             RaggedTensor fusedLabels = raggedLabelsTensor.value();
             if (fusedLabels.getValuesDataType() != logitsDataType && fusedLabels.getValuesDataType() != DataType::FP32) {
                 fusedLabels =
@@ -112,11 +129,10 @@ void CategoricalCrossEntropy::buildSupportLayersAndAddToNetwork() {
             }
             CategoricalCrossEntropy::Builder fusedBuilder;
             fusedBuilder.network(*network)
-                .predictions(raggedPredictionsTensor.value())
+                .predictions(fusedLogits)
                 .labels(fusedLabels)
                 .logitsNativeLossAddedToNetwork()
                 .reportsRawLoss()
-                .lossDataType(lossDataType)
                 .lossWeight(lossWeight.value_or(1.0f));
             CategoricalCrossEntropy fusedCrossEntropy;
             fusedBuilder.populateAndAdd(fusedCrossEntropy, LabelType::DENSE, std::nullopt);
@@ -147,13 +163,12 @@ void CategoricalCrossEntropy::buildSupportLayersAndAddToNetwork() {
         RaggedCustomLoss rawCrossEntropy =
             RaggedCustomLoss::Builder()
                 .network(*network)
-                .lossExpression(makeRaggedCategoricalCrossEntropyLossExpression(lossDataType))
+                .lossExpression(makeRaggedCategoricalCrossEntropyLossExpression())
                 .predictions(raggedPredictionsTensor.value())
                 .labels(raggedLabelsTensor.value())
                 .predictionsName(kPredictionsName)
                 .labelsName(kLabelsName)
                 .lossName(kLossName)
-                .lossDataType(lossDataType)
                 .lossWeight(lossWeight.value_or(1.0f))
                 .build();
         const std::shared_ptr<Activation> predictionsSoftmax =
@@ -192,12 +207,11 @@ void CategoricalCrossEntropy::buildSupportLayersAndAddToNetwork() {
         THOR_THROW_IF_FALSE(!logitsNativeLossAddedToNetwork);
         SparseCategoricalCrossEntropy::Builder sparseBuilder;
         sparseBuilder.network(*network)
-            .predictions(predictionsTensor)
+            .predictions(fusedKernelLogits(*network, predictionsTensor))
             .labels(labelsTensor)
             .numClasses(numClasses)
             .logitsNativeLossAddedToNetwork()
-            .reportsRawLoss()
-            .lossDataType(lossDataType);
+            .reportsRawLoss();
         sparseBuilder.lossWeight(lossWeight.value_or(1.0f));
         if (ignoreIndex.has_value())
             sparseBuilder.ignoreIndex(ignoreIndex.value());
@@ -217,10 +231,11 @@ void CategoricalCrossEntropy::buildSupportLayersAndAddToNetwork() {
 
     if (denseLabelsRunFused(lossShape, predictionsTensor.getDataType())) {
         // One fused loss on the logits: a loss a row, the gradient, and the probabilities (the predictions) when
-        // consumed, in one read of the logits and the labels. It takes labels in the logits' type or FP32; others are
-        // converted to the logits' type first.
+        // consumed, in one read of the logits and the labels. It takes labels in the kernel's logits type or FP32; others
+        // are converted to that type first.
         THOR_THROW_IF_FALSE(!logitsNativeLossAddedToNetwork);
-        const DataType logitsDataType = predictionsTensor.getDataType();
+        const Tensor fusedLogits = fusedKernelLogits(*network, predictionsTensor);
+        const DataType logitsDataType = fusedLogits.getDataType();
         Tensor fusedLabels = labelsTensor;
         if (fusedLabels.getDataType() != logitsDataType && fusedLabels.getDataType() != DataType::FP32) {
             fusedLabels = TypeConverter::Builder()
@@ -233,11 +248,10 @@ void CategoricalCrossEntropy::buildSupportLayersAndAddToNetwork() {
         }
         CategoricalCrossEntropy::Builder fusedBuilder;
         fusedBuilder.network(*network)
-            .predictions(predictionsTensor)
+            .predictions(fusedLogits)
             .labels(fusedLabels)
             .logitsNativeLossAddedToNetwork()
             .reportsRawLoss()
-            .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
         CategoricalCrossEntropy fusedCrossEntropy;
         fusedBuilder.populateAndAdd(fusedCrossEntropy, LabelType::DENSE, std::nullopt);
@@ -254,25 +268,25 @@ void CategoricalCrossEntropy::buildSupportLayersAndAddToNetwork() {
     // it (a Stub takes them where nothing else does): the loss itself writes no probabilities.
     THOR_THROW_IF_FALSE(!logitsNativeLossAddedToNetwork);
     const DataType logitsDataType = predictionsTensor.getDataType();
-    if (logitsDataType != DataType::FP16 && logitsDataType != DataType::FP32)
-        throw invalid_argument("CategoricalCrossEntropy with a loss a class (RAW or PER_OUTPUT) takes FP16 or FP32 logits, got " +
+    if (!ThorImplementation::LossDType::isFloatingDType(logitsDataType))
+        throw invalid_argument(string("CategoricalCrossEntropy with a loss a class (RAW or PER_OUTPUT) takes ") +
+                               ThorImplementation::LossDType::floatingDTypeNames() + " logits, got " +
                                ThorImplementation::TensorDescriptor::getElementTypeName(logitsDataType) + ".");
     Tensor expressionLabels = labelsTensor;
     const DataType labelsDataType = expressionLabels.getDataType();
-    if (labelsDataType != DataType::FP16 && labelsDataType != DataType::BF16 && labelsDataType != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(labelsDataType)) {
         expressionLabels =
             TypeConverter::Builder().network(*network).featureInput(expressionLabels).newDataType(DataType::FP32).build().getFeatureOutput().value();
     }
     CustomLoss rawCrossEntropy = CustomLoss::Builder()
                                      .network(*network)
-                                     .lossExpression(makeRaggedCategoricalCrossEntropyLossExpression(lossDataType))
+                                     .lossExpression(makeRaggedCategoricalCrossEntropyLossExpression())
                                      .predictions(predictionsTensor)
                                      .labels(expressionLabels)
                                      .predictionsName(kPredictionsName)
                                      .labelsName(kLabelsName)
                                      .lossName(kLossName)
                                      .reportsRawLoss()
-                                     .lossDataType(lossDataType)
                                      .lossWeight(lossWeight.value_or(1.0f))
                                      .build();
     lossShaperInput = rawCrossEntropy.getLoss();
@@ -308,7 +322,6 @@ json CategoricalCrossEntropy::architectureJson() const {
     string layerName = string("layer") + to_string(getId());
     j["layer_name"] = layerName;
     j["loss_shape"] = LossShape::RAW;
-    j["loss_data_type"] = lossDataType;
     j["labels_tensor"] = labelsTensor.architectureJson();
     j["predictions_tensor"] = predictionsTensor.architectureJson();
     j["num_classes"] = numClasses;
@@ -354,21 +367,17 @@ void CategoricalCrossEntropy::deserializeInto(const json &j,
         auto restoreRaggedLogitsNative = [&](LabelType nativeLabelType, const char* layerName) {
             if (serializedShape != LossShape::RAW)
                 throw runtime_error(string("Serialized ragged logits-native ") + layerName + " must use LossShape::RAW.");
-            const DataType serializedLossDType = j.at("loss_data_type").get<DataType>();
-            if (serializedLossDType != DataType::FP16 && serializedLossDType != DataType::FP32)
-                throw runtime_error(string("Serialized ragged ") + layerName + " loss dtype must be FP16 or FP32.");
             // The raw loss is the layer's own [M] output on the predictions' partition.
             Tensor rawValues = SegmentedPrimitiveDetail::readOwnedTensor(j.at("loss_shaper_input_tensor"), layerName);
             if (rawValues.getDimensions() != vector<uint64_t>{predictions.getMaxValuesPerRow()} ||
-                rawValues.getDataType() != serializedLossDType) {
-                throw runtime_error(string("Serialized ragged ") + layerName + " raw loss must have logical scalar shape [M].");
+                rawValues.getDataType() != DataType::FP32) {
+                throw runtime_error(string("Serialized ragged ") + layerName + " raw loss must be FP32 of logical scalar shape [M].");
             }
 
             categoricalCrossEntropy.labelType = nativeLabelType;
             categoricalCrossEntropy.numClasses = j.at("num_classes").get<uint32_t>();
             categoricalCrossEntropy.logitsNativeLossAddedToNetwork = true;
             categoricalCrossEntropy.lossShape = LossShape::RAW;
-            categoricalCrossEntropy.lossDataType = serializedLossDType;
             categoricalCrossEntropy.lossWeight = ThorImplementation::lossWeightFromJson(j);
             if (j.contains("ignore_index"))
                 categoricalCrossEntropy.ignoreIndex = j.at("ignore_index").get<uint32_t>();
@@ -450,7 +459,6 @@ void CategoricalCrossEntropy::deserializeInto(const json &j,
                 .predictions(predictions)
                 .labels(labels)
                 .numClasses(serializedNumClasses)
-                .lossDataType(j.at("loss_data_type").get<DataType>())
                 .lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
             if (j.contains("ignore_index")) builder.ignoreIndex(j.at("ignore_index").get<uint32_t>());
             builder.labelSmoothing(labelSmoothingFromJson(j));
@@ -494,7 +502,6 @@ void CategoricalCrossEntropy::deserializeInto(const json &j,
         builder.network(*network)
             .predictions(predictions)
             .labels(labels)
-            .lossDataType(j.at("loss_data_type").get<DataType>())
             .lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         switch (serializedShape) {
             case LossShape::NONE: builder.reportsNoLoss(); break;
@@ -509,7 +516,6 @@ void CategoricalCrossEntropy::deserializeInto(const json &j,
 
     categoricalCrossEntropy.labelType = labelType;
     categoricalCrossEntropy.lossShape = j.at("loss_shape").get<Loss::LossShape>();
-    categoricalCrossEntropy.lossDataType = j.at("loss_data_type").get<DataType>();
     categoricalCrossEntropy.numClasses = j.at("num_classes").get<uint32_t>();
     categoricalCrossEntropy.logitsNativeLossAddedToNetwork = j.at("logits_native").get<bool>();
     if (labelType == LabelType::SPARSE && !categoricalCrossEntropy.logitsNativeLossAddedToNetwork)

@@ -175,6 +175,10 @@ class CustomLayer : public TrainableLayer {
     static std::set<std::string> raggedExpressionPackedInputNames(const RaggedBuildPlan& plan);
     static std::set<std::string> raggedExpressionPackedOutputNames(const RaggedBuildPlan& plan);
     static std::vector<std::string> parameterNames(const std::vector<std::shared_ptr<ParameterSpecification>>& parameters);
+    // What the expression reads of other layers: its inputs but for the layer's own parameters and the batch validity mask.
+    static std::vector<std::string> featureInputNames(const ThorImplementation::DynamicExpression& expression,
+                                                      const std::vector<std::shared_ptr<ParameterSpecification>>& parameters,
+                                                      bool usesBatchValidity);
     // The physical layer's view: ragged outputs packed on their partition's offsets port; every ragged input a
     // packed-rows port.
     void declareRaggedExpressionGeometry(std::vector<ThorImplementation::CustomLayer::DeclaredOutputDescriptor>& declared) const;
@@ -280,14 +284,8 @@ class CustomLayer::Builder {
         THOR_THROW_IF_FALSE(_raggedExpressionInputs.empty());
         THOR_THROW_IF_FALSE(_expr != nullptr);
         THOR_THROW_IF_FALSE(!_inputInterfaces.empty());
-        if (_inputNames.empty()) {
-            _inputNames = _expr->getExpectedInputNames();
-            if (_usesBatchValidity) {
-                _inputNames.erase(
-                    std::remove(_inputNames.begin(), _inputNames.end(), std::string(Thor::BATCH_VALIDITY_MASK_NAME)),
-                    _inputNames.end());
-            }
-        }
+        if (_inputNames.empty())
+            _inputNames = featureInputNames(*_expr, _parameters, _usesBatchValidity);
         if (_outputNames.empty())
             _outputNames = _expr->getExpectedOutputNames();
         THOR_THROW_IF_FALSE(!_inputNames.empty());
@@ -342,6 +340,7 @@ class CustomLayer::Builder {
         return *this;
     }
 
+    // The feature inputs, in the order of their ports. By default what the expression reads but for the layer's parameters.
     virtual CustomLayer::Builder& inputNames(std::vector<std::string> inputNames) {
         THOR_THROW_IF_FALSE(this->_inputNames.empty());
         this->_inputNames = std::move(inputNames);

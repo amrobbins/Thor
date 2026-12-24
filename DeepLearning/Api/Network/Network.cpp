@@ -26,6 +26,7 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Implementation/Training/DeviceStartupCoordinator.h"
 #include "Utilities/Random/SeedDerivation.h"
+#include "Utilities/Expression/PlanFusion.h"
 #include <chrono>
 #include <cstdio>
 #include <exception>
@@ -642,6 +643,7 @@ ApiSubgraphCloneResult Network::cloneSubgraphInto(const Network& sourceNetworkCo
             reductionTuningDepth = sourceDepth;
         }
     }
+    kernelFusionEnabled = kernelFusionEnabled && sourceNetworkConst.kernelFusionEnabled;
 
     return result;
 }
@@ -1189,6 +1191,10 @@ Network::StatusCode Network::stampNetwork(uint32_t gpuNum,
             stampedNetwork.floatingPointOperationsPerExampleBackward += implementationLayer->floatingPointOperationsPerExampleBackward();
         }
 
+        // Every plan is what it will be: fuse the kernels of neighbouring layers.
+        if (ThorImplementation::ScopedKernelFusion::active())
+            stampedNetwork.fuseKernels(inferenceOnly);
+
         // Now that all layers are constructed, connected and compiled, initialize all layers
         // (that in turn initialize their optimizers)
         THOR_THROW_IF_FALSE(lastPlacementSeed.has_value());
@@ -1371,6 +1377,8 @@ shared_ptr<PlacedNetwork> Network::place(uint32_t batchSize,
         // Every reduction stamped by this placement (expressions, losses, metrics, optimizers) autotunes at the
         // network's depth. The scope is thread-local, so concurrent placements of different networks do not mix.
         ThorImplementation::ScopedReductionTuningDepth reductionTuningScope(getReductionTuningDepth());
+        // The layers' plans keep what fusing their kernels takes (stampNetwork fuses them once all have compiled).
+        ThorImplementation::ScopedKernelFusion kernelFusionScope(kernelFusionEnabled && ThorImplementation::kernelFusionAllowed());
         // Every device is pre-optimized before any stamp is made.
         for (uint32_t i = 0; i < devices.size(); ++i) {
             preOptimize(devices[i], batchSize);
@@ -4218,6 +4226,18 @@ std::vector<ParameterReference> Network::getTrainableParameterReferences(bool tr
 }
 
 
+std::vector<ParameterReference> Network::getStateParameterReferences() const {
+    std::vector<ParameterReference> result;
+    for (const std::shared_ptr<TrainableLayer>& trainableLayer : allTrainableLayersInNetwork) {
+        if (trainableLayer == nullptr) {
+            continue;
+        }
+        std::vector<ParameterReference> layerParameters = trainableLayer->getParameterReferences(/*trainableOnly=*/false, /*trainingEnabledOnly=*/false);
+        result.insert(result.end(), layerParameters.begin(), layerParameters.end());
+    }
+    return result;
+}
+
 BoundParameter Network::resolveParameterReference(PlacedNetwork* placedNetwork, const ParameterReference& parameterReference) const {
     if (placedNetwork == nullptr) {
         throw runtime_error("Cannot resolve a ParameterReference without a placed network.");
@@ -4371,6 +4391,20 @@ void Network::attachOptimizerToLayers(bool replaceIfExisting) {
     }
 }
 
+shared_ptr<Layer> Network::layerFoldedInto(const shared_ptr<Layer> &layer) const {
+    const char *setting = std::getenv("THOR_BATCHNORM_FOLD");
+    if (layer == nullptr || (setting != nullptr && std::string(setting) == "0"))
+        return nullptr;
+    const vector<Tensor> outputs = layer->getAllOutputTensors();
+    if (outputs.size() != 1)
+        return nullptr;
+    const auto readers = apiTensorToApiLoadingLayers.find(outputs.front());
+    if (readers == apiTensorToApiLoadingLayers.end() || readers->second.size() != 1 || readers->second.front() == nullptr)
+        return nullptr;
+    const shared_ptr<Layer> &next = readers->second.front();
+    return layer->foldsNextLayerAtInference(*next) ? next : nullptr;
+}
+
 void Network::stampLayer(Tensor inputTensor,
                          const shared_ptr<Thor::Layer> layer,
                          uint32_t gpuNum,
@@ -4467,7 +4501,19 @@ void Network::stampLayer(Tensor inputTensor,
         layer->stampRandomSeed_ = ThorImplementation::deriveSeed(
             ThorImplementation::deriveSeed(lastPlacementSeed.value(), identity),
             ThorImplementation::stableNameHash("stamp random streams") ^ currentStampIndex);
+        // Folding at inference (Layer::foldsNextLayerAtInference): a layer that takes the only reader of its output is
+        // stamped knowing which layer that is, and the layer taken is stamped knowing which layer took it.
+        layer->stampFoldPartner_ = nullptr;
+        if (inferenceOnly) {
+            layer->stampFoldPartner_ = layerFoldedInto(layer);
+            if (layer->stampFoldPartner_ == nullptr && semanticApiDrivingLayer != nullptr) {
+                const shared_ptr<Layer> taken = layerFoldedInto(semanticApiDrivingLayer);
+                if (taken != nullptr && taken->getId() == layer->getId())
+                    layer->stampFoldPartner_ = semanticApiDrivingLayer;
+            }
+        }
         implementationLayer = layer->stamp(placement, physicalDrivingLayer, semanticApiDrivingLayer, inputTensor, inferenceOnly);
+        layer->stampFoldPartner_ = nullptr;
         shared_ptr<ThorImplementation::TrainableLayer> implementationTrainableLayer =
             dynamic_pointer_cast<ThorImplementation::TrainableLayer>(implementationLayer);
         if (implementationTrainableLayer != nullptr) {

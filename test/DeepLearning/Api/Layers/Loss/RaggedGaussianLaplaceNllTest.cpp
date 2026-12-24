@@ -317,7 +317,7 @@ TEST(RaggedGaussianLaplaceNll, ReportingContractsAndExactPartition) {
                 raw = loss.getRaggedLoss();
             }
             EXPECT_EQ(raw.getRowPartitionToken(), inputs.primary.getRowPartitionToken());
-            EXPECT_EQ(raw.getValuesDataType(), DataType::FP16);
+            EXPECT_EQ(raw.getValuesDataType(), DataType::FP32);
             EXPECT_EQ(countLayerType(rawNetwork, "RaggedCustomLoss"), 1u);
 
             Network perExampleNetwork("gaussian_laplace_per_example");

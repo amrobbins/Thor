@@ -1131,7 +1131,6 @@ def _build_byte_transformer_lm(name: str):
         logits,
         labels,
         BYTE_LM_VOCAB_SIZE,
-        thor.DataType.fp32,
         loss_weight=BYTE_LM_LOSS_WEIGHT,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)

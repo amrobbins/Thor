@@ -60,6 +60,8 @@ class Convolution2d : public TrainableLayer {
     virtual uint32_t getPaddingRight() { return static_cast<uint32_t>(spatial.post_padding_w); }
     virtual ConvolutionPaddingMode getPaddingMode() const { return paddingMode; }
     DataType getComputeDataType() const { return computeDataType; }
+    // Which of the layer's passes may run block-scaled FP8 (Builder::fp8BlockScaling); unset, none do.
+    std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> getFp8BlockScaling() const { return fp8BlockScaling; }
     // Whether the layer runs on Thor's direct kernels (DIRECT_CONVND: one stage a direction, the bias and the activation
     // in the forward's launch) rather than cuDNN. In FP16, BF16 or FP32, with one feature input, an activation and an
     // epilogue that are pointwise in the convolution's value (no epilogue inputs): depthwise convolutions (groups ==
@@ -77,6 +79,18 @@ class Convolution2d : public TrainableLayer {
     // and =mixed runs every training layer the kernels cover on cuDNN's forward and their backward, for measuring
     // (ThorImplementation::convNdLayerKernels).
     bool contestsDirectKernel() const;
+
+    // Whether a placement for inference only folds `next` into this convolution: a BatchNormalization of one input, this
+    // layer's output, where this layer has one input and neither an activation nor an epilogue of its own (they would
+    // run before the normalization). The network adds that nothing else reads this layer's output, and
+    // THOR_BATCHNORM_FOLD=0 turns it off. The convolution's kernels then give the normalization's output: its
+    // expression reads a filter and a bias with the normalization folded in,
+    //     W'[k] = s[k] W[k],  b'[k] = s[k] (b[k] - mean[k]) + shift[k],  s = scale / sqrt(variance + epsilon),
+    // and takes the normalization's activation, and the normalization's layer launches nothing
+    // (ThorImplementation::BatchNormFold). The layers' parameters are untouched: W' and b' are the placement's own,
+    // computed in FP32 from the parameters when it is placed and again whenever one of them is loaded or copied in.
+    // A training placement never folds.
+    [[nodiscard]] bool foldsNextLayerAtInference(const Layer &next) const override;
 
     std::string getLayerType() const override { return "Convolution2d"; }
 
@@ -200,6 +214,7 @@ class Convolution2d : public TrainableLayer {
     ConvolutionPaddingMode paddingMode = ConvolutionPaddingMode::VALID;
     bool hasBias;
     DataType computeDataType = DataType::FP32;
+    std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8BlockScaling;
     std::shared_ptr<Initializer> weightsInitializer;
     std::shared_ptr<Initializer> biasInitializer;
     std::shared_ptr<Activation> activation;
@@ -222,6 +237,11 @@ class Convolution2d : public TrainableLayer {
     // set to what the layer runs on (ThorImplementation::directConvNdLayerChoice): cuDNN, the kernels, the faster of
     // the two a direction when the layer is placed, or cuDNN's forward with the kernels' backward.
     std::optional<ThorImplementation::Expression> directKernelEpilogue(ThorImplementation::ConvNdLayerChoice* choice = nullptr) const;
+    // The same for a layer of this configuration with `ofActivation` and, `withBias`, a bias: what an inference stamp
+    // with a batch normalization folded in runs (the normalization's activation, and always a bias).
+    std::optional<ThorImplementation::Expression> directKernelEpilogue(ThorImplementation::ConvNdLayerChoice* choice,
+                                                                       const std::shared_ptr<Activation>& ofActivation,
+                                                                       bool withBias) const;
     std::vector<uint32_t> inputPortIndicesForTensor(Tensor tensor) const;
 
     std::set<uint32_t> connectedInputPortIndices;
@@ -275,6 +295,17 @@ class Convolution2d::Builder {
             _dropProportion = 0.0f;
         if (!_useBatchNormalization.has_value()) {
             _useBatchNormalization = false;
+        }
+        if (_useBatchNormalization.value()) {
+            // The normalization subtracts each channel's mean, so a bias in front of it changes nothing: its shift (beta)
+            // is the bias. And it sits between the sums and the activation, where an epilogue would have to run.
+            if (_hasBias.value_or(false))
+                throw std::invalid_argument(
+                    "Convolution2d with batchNormalization() has no bias: the normalization removes it, and its shift is the bias.");
+            if (_epilogue.has_value() || !_epilogueInputBindings.empty())
+                throw std::invalid_argument(
+                    "Convolution2d with batchNormalization() takes no epilogue: the normalization runs between the convolution and "
+                    "its activation. Apply the epilogue in a layer after it.");
         }
 
         if (!_epilogueInputBindings.empty() && _featureInputs.size() != 1) {
@@ -346,6 +377,7 @@ class Convolution2d::Builder {
 
         convolution2d.hasBias = _hasBias.value();
         convolution2d.computeDataType = _computeDataType.value();
+        convolution2d.fp8BlockScaling = _fp8BlockScaling;
         convolution2d.weightsInitializer = _weightsInitializer->clone();
         convolution2d.biasInitializer = _biasesInitializer->clone();
         if (_activation != nullptr)
@@ -532,6 +564,25 @@ class Convolution2d::Builder {
         return *this;
     }
 
+    // Block-scaled FP8 (Blackwell's 32-element UE8M0 blocks; compute capability 10 or later) for the passes the recipe
+    // names: `forward` for Y, `lhs_gradient` for the input gradient dX, `rhs_gradient` for the weight gradient dW. Such a
+    // pass is one GEMM of operands quantized to E4M3 and computes in FP32; its output is in the layer's dtype. Thor's FP8
+    // GEMMs hold a pass at dilation 1, one group, a filter of at most 25 taps, input and output channels in multiples of
+    // 16 (as FullyConnected's features: the FP8 GEMMs take no other; a count that is no multiple of 32 costs a filter of
+    // more than one tap 16 zero columns a tap in its GEMM), in FP32, BF16 or FP16: all three at stride 1 with an odd filter and "same" padding; the forward and dW at other
+    // strides and paddings whose output is no larger than the input (a filter narrower than its stride has one tap along
+    // that axis), where dX is cuDNN's (Utilities/Expression/Fp8Convolution.h). Such a pass is timed against cuDNN's when the layer
+    // is placed, on the layer's own shapes, once a process, and runs on the faster (dX and dW also as one pass, which
+    // quantizes dY once, where that beats running them apart); every other pass, and every pass of a
+    // layer they do not hold, is cuDNN's. In an inference-only placement an FP8 forward quantizes the weights once, and
+    // again only after their values change (CustomLayer::keepFp8ConvolutionFilters). (Utilities/Expression/Fp8ConvolutionStage.h; THOR_FP8_CONVOLUTIONS=fp8 runs
+    // every pass they hold on them untimed, =cudnn none.)
+    virtual Convolution2d::Builder &fp8BlockScaling(const ThorImplementation::Expression::Fp8MatmulRecipe &recipe) {
+        THOR_THROW_IF_FALSE(!this->_fp8BlockScaling.has_value());
+        this->_fp8BlockScaling = recipe;
+        return *this;
+    }
+
     virtual Convolution2d::Builder &weightsInitializer(std::shared_ptr<Initializer> &_weightsInitializer) {
         THOR_THROW_IF_FALSE(this->_weightsInitializer == nullptr);
         this->_weightsInitializer = _weightsInitializer->clone();
@@ -613,8 +664,11 @@ class Convolution2d::Builder {
         return *this;
     }
 
-    // Adds a BatchNormalization layer before this Convolution2d layer and before the DropOut layer when that is also present
-    // exponentialRunningAverageFactor and epsilon will be set to good default values when not specified.
+    // Convolution, then BatchNormalization, then the layer's activation (conv -> BN -> activation, as the convolutional
+    // families that use it are built). The convolution has no bias (the normalization's shift is the bias) and no
+    // epilogue. exponentialRunningAverageFactor and epsilon take good defaults when not specified.
+    // The activation runs in the normalization's kernels (BatchNormalization::activation) where they can run it, which is any
+    // pointwise one; another (Softmax) is a layer of its own after the normalization.
     virtual Convolution2d::Builder &batchNormalization(
         std::optional<double> exponentialRunningAverageFactor = std::nullopt,
         std::optional<double> epsilon = std::nullopt) {
@@ -625,7 +679,7 @@ class Convolution2d::Builder {
         return *this;
     }
 
-    // Adds a DropOut layer before this Convolution2d layer, but after the BatchNormalization layer when that is also present.
+    // Adds a DropOut layer after this layer's output: after the activation (and the BatchNormalization before it).
     virtual Convolution2d::Builder &dropOut(float _dropProportion) {
         THOR_THROW_IF_FALSE(!this->_dropProportion.has_value());
         this->_dropProportion = _dropProportion;
@@ -685,6 +739,7 @@ class Convolution2d::Builder {
     std::optional<uint32_t> _paddingRight;
     std::optional<bool> _hasBias;
     std::optional<DataType> _computeDataType;
+    std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> _fp8BlockScaling;
     std::shared_ptr<Initializer> _weightsInitializer;
     std::shared_ptr<Initializer> _biasesInitializer;
     std::shared_ptr<Activation> _activation;

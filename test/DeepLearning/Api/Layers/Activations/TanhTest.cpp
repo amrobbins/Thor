@@ -62,7 +62,7 @@ TEST(Activations, TanhBuilds) {
     ASSERT_EQ(cloneOutput.value().getDataType(), dataType);
     ASSERT_EQ(cloneOutput.value().getDimensions(), dimensions);
 
-    ASSERT_NE(tanh->getId(), clone->getId());
+    ASSERT_EQ(tanh->getId(), clone->getId());
     ASSERT_GT(tanh->getId(), 1u);
 }
 

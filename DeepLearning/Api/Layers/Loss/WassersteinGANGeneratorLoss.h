@@ -79,13 +79,9 @@ class WassersteinGANGeneratorLoss::Builder {
 
         if (!_lossShape.has_value())
             _lossShape = LossShape::BATCH;
-        if (!_lossDataType.has_value())
-            _lossDataType = _fakeScores.value().getDataType();
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
 
         WassersteinGANGeneratorLoss wassersteinGANGeneratorLoss;
         wassersteinGANGeneratorLoss.fakeScoresTensor = _fakeScores.value();
-        wassersteinGANGeneratorLoss.lossDataType = _lossDataType.value();
 
         wassersteinGANGeneratorLoss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         wassersteinGANGeneratorLoss.lossShape = _lossShape.value();
@@ -147,18 +143,10 @@ class WassersteinGANGeneratorLoss::Builder {
         return *this;
     }
 
-    virtual WassersteinGANGeneratorLoss::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP16 || _lossDataType == DataType::FP32);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _fakeScores;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
 };
 

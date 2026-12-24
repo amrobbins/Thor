@@ -405,7 +405,6 @@ TEST(NegativeBinomialNLLLossApi, LogMeanAndLogDispersionForwardAndBackwardMatchF
                                                     .labels(labelsTensor)
                                                     .logMean(true)
                                                     .logDispersion(true)
-                                                    .lossDataType(Api::DataType::FP32)
                                                     .reportsRawLoss()
                                                     .build();
             return loss.getLoss();
@@ -456,7 +455,6 @@ TEST(GammaNLLLossApi, LearnedLogMeanAndLogDispersionForwardAndBackwardMatchFinit
                                          .dispersion(dispersionTensor)
                                          .logMean(true)
                                          .logDispersion(true)
-                                         .lossDataType(Api::DataType::FP32)
                                          .reportsRawLoss()
                                          .build();
             return loss.getLoss();
@@ -502,7 +500,6 @@ TEST(LaplaceNLLLossApi, LogScaleForwardAndBackwardMatchFiniteDifferences) {
                                            .scale(logScaleTensor)
                                            .target(labelsTensor)
                                            .logScale(true)
-                                           .lossDataType(Api::DataType::FP32)
                                            .reportsRawLoss()
                                            .build();
             return loss.getLoss();
@@ -543,7 +540,6 @@ TEST(LaplaceNLLLossApi, DirectScaleForwardAndBackwardMatchFiniteDifferences) {
                                            .scale(scaleTensor)
                                            .target(labelsTensor)
                                            .logScale(false)
-                                           .lossDataType(Api::DataType::FP32)
                                            .reportsRawLoss()
                                            .build();
             return loss.getLoss();
@@ -590,7 +586,6 @@ TEST(StudentTNLLLossApi, FixedDegreesOfFreedomForwardAndBackwardMatchFiniteDiffe
                                             .logScale(logScaleTensor)
                                             .target(labelsTensor)
                                             .degreesOfFreedom(4.5f)
-                                            .lossDataType(Api::DataType::FP32)
                                             .reportsRawLoss()
                                             .build();
             return loss.getLoss();
@@ -651,7 +646,6 @@ TEST(StudentTNLLLossApi, LearnedLogDegreesOfFreedomForwardAndBackwardMatchFinite
                                             .logScale(logScaleTensor)
                                             .target(labelsTensor)
                                             .logDegreesOfFreedom(logDegreesOfFreedomTensor)
-                                            .lossDataType(Api::DataType::FP32)
                                             .reportsRawLoss()
                                             .build();
             return loss.getLoss();
@@ -718,7 +712,6 @@ TEST(StudentTNLLLossApi, LearnedLogDegreesOfFreedomWithMinimumForwardAndBackward
                                             .target(labelsTensor)
                                             .logDegreesOfFreedom(logDegreesOfFreedomTensor)
                                             .minimumDegreesOfFreedom(2.0f)
-                                            .lossDataType(Api::DataType::FP32)
                                             .reportsRawLoss()
                                             .build();
             return loss.getLoss();
@@ -766,7 +759,6 @@ TEST(GaussianNLLLossApi, LogVarianceForwardAndBackwardMatchFiniteDifferences) {
                                             .target(labelsTensor)
                                             .variance(logVarianceTensor)
                                             .logVariance(true)
-                                            .lossDataType(Api::DataType::FP32)
                                             .reportsRawLoss()
                                             .build();
             return loss.getLoss();

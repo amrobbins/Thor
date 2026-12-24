@@ -115,6 +115,35 @@ inline PhysicalOutputs transformDynamicExpressionOutputsRecursively(
 
 }  // namespace detail
 
+namespace detail {
+// `expression` with each output replaced by transform(name, output), compiled as one equation.
+inline DynamicExpression transformDynamicExpressionOutputs(const DynamicExpression& expression,
+                                                           std::function<Expression(const std::string&, const Expression&)> transform,
+                                                           std::string what) {
+    return DynamicExpression(
+        expression.getExpectedInputNames(),
+        expression.getExpectedOutputNames(),
+        [expression, transform = std::move(transform), what = std::move(what)](const DynamicExpression::TensorMap& inputs,
+                                                                               const DynamicExpression::TensorMap& outputs,
+                                                                               Stream& stream) {
+            DynamicExpressionBuild build = expression.build(inputs, {}, stream);
+            const PhysicalOutputs& rawOutputs = build.equation->physicalOutputs();
+            PhysicalOutputs transformedOutputs = transformDynamicExpressionOutputsRecursively(rawOutputs, transform, what);
+
+            return DynamicExpressionBuild{
+                .equation = std::make_shared<FusedEquation>(FusedEquation::compile(transformedOutputs, stream.getGpuNum())),
+                .stamp_inputs = std::move(build.stamp_inputs),
+                .tensor_scalar_inputs = std::move(build.tensor_scalar_inputs),
+                .preallocated_outputs = outputs,
+                .requested_output_shapes = std::move(build.requested_output_shapes),
+                .pre_forward_hook = std::move(build.pre_forward_hook),
+                .pre_forward_only_inputs = std::move(build.pre_forward_only_inputs),
+            };
+        });
+}
+
+}  // namespace detail
+
 inline DynamicExpression applyLossWeightToDynamicExpression(
     const DynamicExpression& expression,
     std::unordered_map<std::string, DataType> outputDTypes,
@@ -125,36 +154,35 @@ inline DynamicExpression applyLossWeightToDynamicExpression(
         return expression;
     }
 
-    return DynamicExpression(
-        expression.getExpectedInputNames(),
-        expression.getExpectedOutputNames(),
-        [expression, outputDTypes = std::move(outputDTypes), lossWeight = lossWeight.value(), what = std::move(what)](
-            const DynamicExpression::TensorMap& inputs,
-            const DynamicExpression::TensorMap& outputs,
-            Stream& stream) {
-            DynamicExpressionBuild build = expression.build(inputs, {}, stream);
-            const PhysicalOutputs& rawOutputs = build.equation->physicalOutputs();
-            PhysicalOutputs weightedPhysicalOutputs = detail::transformDynamicExpressionOutputsRecursively(
-                rawOutputs,
-                [&outputDTypes, lossWeight, &what](const std::string& outputName, const Expression& raw) {
-                    auto dtypeIt = outputDTypes.find(outputName);
-                    if (dtypeIt == outputDTypes.end()) {
-                        throw std::runtime_error(what + " is missing output dtype for '" + outputName + "'.");
-                    }
-                    return (raw * Expression::constantScalar(lossWeight)).withOutputDType(dtypeIt->second);
-                },
-                what);
+    return detail::transformDynamicExpressionOutputs(
+        expression,
+        [outputDTypes = std::move(outputDTypes), lossWeight = lossWeight.value(), what](const std::string& outputName,
+                                                                                         const Expression& raw) {
+            auto dtypeIt = outputDTypes.find(outputName);
+            if (dtypeIt == outputDTypes.end()) {
+                throw std::runtime_error(what + " is missing output dtype for '" + outputName + "'.");
+            }
+            return (raw * Expression::constantScalar(lossWeight)).withOutputDType(dtypeIt->second);
+        },
+        what);
+}
 
-            return DynamicExpressionBuild{
-                .equation = std::make_shared<FusedEquation>(FusedEquation::compile(weightedPhysicalOutputs, stream.getGpuNum())),
-                .stamp_inputs = std::move(build.stamp_inputs),
-                .tensor_scalar_inputs = std::move(build.tensor_scalar_inputs),
-                .preallocated_outputs = outputs,
-                .requested_output_shapes = std::move(build.requested_output_shapes),
-                .pre_forward_hook = std::move(build.pre_forward_hook),
-                .pre_forward_only_inputs = std::move(build.pre_forward_only_inputs),
-            };
-        });
+// A loss expression's loss output, weighted when a loss weight is set, and stored in FP32 whatever dtype the expression
+// computes it in (every loss's output is FP32; widening a narrower result is exact, and fuses into the loss's stage).
+inline DynamicExpression weightedFp32LossExpression(const DynamicExpression& expression,
+                                                    const std::string& lossName,
+                                                    std::optional<float> lossWeight,
+                                                    std::string what) {
+    lossWeight = normalizeLossWeight(lossWeight);
+    return detail::transformDynamicExpressionOutputs(
+        expression,
+        [lossName, lossWeight, what](const std::string& outputName, const Expression& raw) {
+            if (outputName != lossName)
+                throw std::runtime_error(what + " has an unexpected output '" + outputName + "'; expected '" + lossName + "'.");
+            const Expression weighted = lossWeight.has_value() ? raw * Expression::constantScalar(lossWeight.value()) : raw;
+            return weighted.withOutputDType(DataType::FP32);
+        },
+        what);
 }
 
 }  // namespace ThorImplementation

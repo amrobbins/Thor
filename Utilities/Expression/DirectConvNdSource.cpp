@@ -111,10 +111,8 @@ std::string axisList(const std::vector<uint32_t>& values) {
 }  // namespace
 
 void validate(const ForwardSpec& spec) {
-    if (!isValueDType(spec.input_dtype) || !isValueDType(spec.filter_dtype) || (!isValueDType(spec.output_dtype) && !isFp8DType(spec.output_dtype)))
-        throw std::invalid_argument("Direct convNd supports FP16, BF16 and FP32 values and filter, and those or FP8 for the output.");
-    // An FP8 output is a forward's, stored under its scale with its amax: a lattice's kernels are the gradient of x's.
-    if (isFp8DType(spec.output_dtype) && spec.lattice.has_value()) throw std::invalid_argument("Direct convNd: a lattice stores no FP8.");
+    if (!isValueDType(spec.input_dtype) || !isValueDType(spec.filter_dtype) || !isValueDType(spec.output_dtype))
+        throw std::invalid_argument("Direct convNd supports FP16, BF16 and FP32 values, filter and output.");
     for (DataType dtype : spec.epilogue.channel_operands) {
         if (!isValueDType(dtype)) throw std::invalid_argument("Direct convNd supports FP16, BF16 and FP32 channel operands.");
     }
@@ -685,8 +683,17 @@ ForwardLayout forwardLayout(const ForwardSpec& spec) {
 
 namespace {
 
+// Where a forward is written for the kernel stitcher (emitFusableForward): with marks in place of its stores and where
+// other kernels may load, begin and end. No other source has any of it.
+struct StitcherMarks {
+    std::streamoff body_begin = 0;  // of the source: what follows the signature's brace
+};
+
 // The window kernel (the header's second list); with `gradient`, the gradient kernel of gradient->forward == spec.
-ForwardSource emitWindowForward(const ForwardSpec& spec, const ForwardLayout& layout, const GradientSpec* gradient = nullptr) {
+ForwardSource emitWindowForward(const ForwardSpec& spec,
+                                const ForwardLayout& layout,
+                                const GradientSpec* gradient = nullptr,
+                                StitcherMarks* marks = nullptr) {
     // Packed ragged rows (ForwardSpec::ragged): the walk is the packed values, a lane a run of them, and a thread
     // takes its lane a row at a time, the walk inside a loop over the lane's rows. A row's ends are the walk's.
     // The gradient kernel's threads there sum their lane, every row of it, into one set.
@@ -754,10 +761,6 @@ ForwardSource emitWindowForward(const ForwardSpec& spec, const ForwardLayout& la
     const bool writes_partial = forward_part && writesPartial(spec);
     // The forward's sums as they are, kept beside y by the kernel that stores y.
     const bool keeps_sums = gradient == nullptr && spec.kept_sums.has_value() && !writes_partial;
-    // An FP8 y, stored under its scale with its amax by the kernel that stores y (thor/Rounding.h's contract; the text
-    // is thor::rounding::Fp8StoreText's, one piece for every emitter).
-    const bool stores_fp8 = gradient == nullptr && isFp8DType(spec.output_dtype) && !writes_partial;
-    const thor::rounding::Fp8StoreText fp8{"y"};
     const bool of_filter_taps = forward_part || z_part;  // its taps are indexed in the whole filter
     const uint32_t filter_taps = tapsOf(spec);
     const uint32_t tap_stride = tapStrideOf(spec, part_axis);  // the filter's taps from one tap of the part's axis to the next
@@ -825,7 +828,6 @@ ForwardSource emitWindowForward(const ForwardSpec& spec, const ForwardLayout& la
     out.writes_partial = writes_partial;
     out.keeps_sums = keeps_sums;
     if (keeps_sums) out.kept_sums_packet_bytes = P * elementBytes(spec.kept_sums.value());
-    out.stores_fp8 = stores_fp8;
 
     std::vector<DataType> dtypes = {spec.input_dtype, spec.filter_dtype, spec.output_dtype};
     if (keeps_sums) dtypes.push_back(spec.kept_sums.value());
@@ -907,10 +909,10 @@ ForwardSource emitWindowForward(const ForwardSpec& spec, const ForwardLayout& la
     } else {
         ss << ", " << out_type << "* y" << (forward_part ? ", float* partial" : "")
            << (keeps_sums ? ", " + storageType(spec.kept_sums.value()) + "* kept_sums" : std::string())
-           << (stores_fp8 ? ", " + fp8.arguments() : std::string())
            << (ragged ? ", unsigned long long active_values, unsigned int num_rows" : ", unsigned int active_rows") << ", unsigned int steps_per_lane"
            << (tap_at_launch ? ", unsigned int first_part_tap" : "") << ") {\n";
     }
+    if (marks != nullptr) marks->body_begin = ss.tellp();
     ss << "  constexpr long long CHANNELS = " << num(spec.channels) << ";\n";
     if (grouped) {
         ss << "  constexpr long long IN_CHANNELS = " << num(inputChannels(spec)) << ", GROUP_INPUTS = " << num(spec.channels_per_group)
@@ -994,8 +996,6 @@ ForwardSource emitWindowForward(const ForwardSpec& spec, const ForwardLayout& la
         ss << "  const long long step_end = (step_begin + lane_steps < OUT_0) ? (step_begin + lane_steps) : OUT_0;\n\n";
     }
 
-    // The thread's scale and running amax, past the returns of the threads that store nothing.
-    if (stores_fp8) ss << "  " << fp8.begin() << "\n";
     // Adjacent threads are adjacent channels: a warp's load of one position is one run of the tensor.
     ss << "  const long long c0 = (lane_thread % CHANNEL_PACKETS) * PACKET;\n";
     ss << "  const long long first_out = ((lane_thread / CHANNEL_PACKETS) % GROUPS) * OUTPUTS;\n";
@@ -1097,6 +1097,10 @@ ForwardSource emitWindowForward(const ForwardSpec& spec, const ForwardLayout& la
             ss << "  const float e" << e << "_" << i << " = "
                << decode("e" + std::to_string(e) + "[c0 + " + num(i) + "]", spec.epilogue.channel_operands[e]) << ";\n";
         }
+    }
+    const auto storedAt = [&](uint32_t o) { return "y_base + step * Y_PLANE_ELEMENTS + " + num(o) + " * CHANNELS"; };
+    if (marks != nullptr) {
+        ss << KernelStitcher::Marks::setup("c0");
     }
     ss << "\n";
 
@@ -1274,6 +1278,8 @@ ForwardSource emitWindowForward(const ForwardSpec& spec, const ForwardLayout& la
                 ss << "      }\n";
             }
         }
+        for (uint32_t o = 0; marks != nullptr && o < M; ++o)
+            ss << KernelStitcher::Marks::early(o, o == 0 ? std::string() : "so_" + std::to_string(o), storedAt(o));
         // The sums, the taps in the filter's order; the outputs' and channels' sums side by side.
         // A part that does not start the filter goes on from the partial sum: the same chain of fmaf.
         uint32_t tap = 0;
@@ -1374,8 +1380,11 @@ ForwardSource emitWindowForward(const ForwardSpec& spec, const ForwardLayout& la
                                      "kept_sums + (y_base + step * Y_PLANE_ELEMENTS + " + num(o) + " * CHANNELS)");
                     ss << "        }\n";
                 }
-                epilogueAndStore(ss, "        ", P, spec.epilogue, spec.output_dtype, "y + (y_base + step * Y_PLANE_ELEMENTS + " + num(o) + " * CHANNELS)",
-                                 stores_fp8 ? &fp8 : nullptr);
+                if (marks != nullptr) {
+                    ss << KernelStitcher::Marks::store("y", o, storedAt(o), epilogueResults(ss, "        ", P, spec.epilogue));
+                } else {
+                    epilogueAndStore(ss, "        ", P, spec.epilogue, spec.output_dtype, "y + (" + storedAt(o) + ")");
+                }
             }
             ss << "      }\n";
         }
@@ -1419,8 +1428,6 @@ ForwardSource emitWindowForward(const ForwardSpec& spec, const ForwardLayout& la
     for (uint32_t t = 0; sums_filter && t <= taps * I; ++t) {
         ss << "  sums[(set * (" << (grouped ? "TAPS * GROUP_INPUTS" : "TAPS") << " + 1) + " << num(t) << ") * CHANNELS + c0] = g" << t << ";\n";
     }
-    // The thread's amax into the launch's, after its last store.
-    if (stores_fp8) ss << "  " << fp8.publish() << "\n";
     ss << "}\n";
 
     out.source = ss.str();
@@ -1446,7 +1453,6 @@ ForwardSource emitWindowForward(const ForwardSpec& spec, const ForwardLayout& la
 void validate(const GradientSpec& spec) {
     validate(spec.forward);
     if (spec.forward.kept_sums.has_value()) throw std::invalid_argument("Direct convNd: a gradient's forward keeps no sums.");
-    if (isFp8DType(spec.forward.output_dtype)) throw std::invalid_argument("Direct convNd: the gradient kernels read no FP8 dY.");
     if (spec.forward.form == ForwardForm::Parts && (spec.forward.epilogue.derivative.empty() || spec.derivative_from_result))
         throw std::invalid_argument("Direct convNd: the form of parts on a gradient is of Z, which is summed for a derivative taken at Z.");
     if (spec.derivative_from_result) {
@@ -1790,6 +1796,37 @@ std::vector<ForwardSpec> forwardParts(const ForwardSpec& spec) {
 }
 
 ForwardSource emitForward(const ForwardSpec& spec) { return emitWindowForward(spec, forwardLayout(spec)); }
+
+bool isFusableForward(const ForwardSpec& spec) {
+    return !spec.ragged.has_value() && !spec.lattice.has_value() && spec.part_taps == 0 && !spec.kept_sums.has_value() && forwardParts(spec).size() == 1;
+}
+
+FusableForward emitFusableForward(const ForwardSpec& spec, uint64_t rows) {
+    if (!isFusableForward(spec)) throw std::invalid_argument("Direct convNd: only a dense forward of one kernel is written for the kernel stitcher.");
+    StitcherMarks marks;
+    const ForwardSource forward = emitWindowForward(spec, forwardLayout(spec), nullptr, &marks);
+    using KernelStitcher::PortAccess;
+    uint64_t positions_in = rows, positions_out = rows;
+    for (const uint64_t size : spec.input_size) positions_in *= size;
+    for (const uint64_t size : spec.output_size) positions_out *= size;
+    FusableForward out;
+    out.layout = forward.layout;
+    KernelStitcher::KernelSource& kernel = out.kernel;
+    kernel.label = "convnd_forward";
+    kernel.inputs = {{"x", "x", spec.input_dtype, PortAccess::Other, positions_in * inputChannels(spec), forward.input_packet_bytes},
+                     {"filter", "filter", spec.filter_dtype, PortAccess::Other, filterElements(spec)}};
+    for (size_t e = 0; e < spec.epilogue.channel_operands.size(); ++e)
+        kernel.inputs.push_back({"e" + std::to_string(e), "e" + std::to_string(e), spec.epilogue.channel_operands[e], PortAccess::Channel, spec.channels});
+    kernel.outputs = {{"y", "y", spec.output_dtype, PortAccess::Elementwise, positions_out * spec.channels}};
+    kernel.channels = spec.channels;
+    const size_t begin = static_cast<size_t>(marks.body_begin);
+    kernel.body = forward.source.substr(begin, forward.source.rfind('}') - begin);
+    kernel.scalars = {{"unsigned int", "active_rows"}, {"unsigned int", "steps_per_lane"}};
+    kernel.block_threads = forward.layout.block_threads;
+    kernel.elements_per_slot = forward.layout.packet_elements;
+    kernel.sensitive = true;
+    return out;
+}
 
 bool holdsPartialSums(const ForwardSpec& spec) { return readsPartial(spec) || writesPartial(spec); }
 

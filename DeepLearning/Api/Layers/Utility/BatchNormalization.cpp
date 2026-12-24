@@ -1,5 +1,9 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Api/Layers/Utility/BatchNormalization.h"
+#include "DeepLearning/Implementation/Layers/CustomLayer.h"
+#include "DeepLearning/Implementation/Layers/NeuralNetwork/BatchNormFold.h"
+#include "Utilities/Expression/BatchNormEpilogueKernels.h"
+#include "Utilities/Expression/DirectConv1dEpilogue.h"
 
 #include <stdexcept>
 
@@ -7,6 +11,43 @@ using namespace std;
 using json = nlohmann::json;
 
 namespace Thor {
+
+namespace {
+
+// The activation of the normalized value z, as the kernels take it.
+ThorImplementation::Expression activationOfZ(const Activation &activation) {
+    return activation.toExpression(ThorImplementation::Expression::input(ThorImplementation::kDirectConv1dEpilogueInput));
+}
+
+}  // namespace
+
+bool BatchNormalization::takesActivation(const shared_ptr<Activation> &activation) {
+    if (activation == nullptr)
+        return true;
+    if (!activation->supportsLearningLayerFusion())
+        return false;  // changes its input's shape
+    try {
+        return ThorImplementation::batchNormKernelsTakeEpilogue(activationOfZ(*activation));
+    } catch (const exception &) {
+        return false;  // no expression of a single value (a reduction over the channels, say)
+    }
+}
+
+void BatchNormalization::foldInto(const shared_ptr<ThorImplementation::Layer> &convolution,
+                                  const shared_ptr<ThorImplementation::BatchNormalization> &stamped) {
+    const auto expression = dynamic_pointer_cast<ThorImplementation::CustomLayer>(convolution);
+    const shared_ptr<ThorImplementation::BatchNormFold> fold =
+        expression != nullptr ? dynamic_pointer_cast<ThorImplementation::BatchNormFold>(expression->getDerivedInputs()) : nullptr;
+    if (fold == nullptr)
+        throw runtime_error("BatchNormalization: the layer stamped in front of a folded normalization holds no fold for it.");
+    stamped->foldInto(fold);
+}
+
+optional<ThorImplementation::Expression> BatchNormalization::activationExpression() const {
+    if (activation == nullptr)
+        return nullopt;
+    return activationOfZ(*activation);
+}
 
 json BatchNormalization::architectureJson() const {
     json j;
@@ -17,6 +58,7 @@ json BatchNormalization::architectureJson() const {
     j["exponential_running_average_factor"] = exponentialRunningAverageFactor;
     j["epsilon"] = epsilon;
     j["num_items_observed"] = numItemsObserved;
+    j["activation"] = activation != nullptr ? activation->architectureJson() : json(nullptr);
 
     json inputs = json::array();
     for (const Tensor& featureInput : featureInputs) {
@@ -51,6 +93,24 @@ json BatchNormalization::serialize(thor_file::TarWriter& archiveWriter,
     return j;
 }
 
+void BatchNormalization::copyPlacedState(ThorImplementation::Layer& destination, const ThorImplementation::Layer& source) const {
+    auto* const to = dynamic_cast<ThorImplementation::BatchNormalization*>(&destination);
+    const auto* const from = dynamic_cast<const ThorImplementation::BatchNormalization*>(&source);
+    if (to == nullptr || from == nullptr)
+        throw runtime_error("BatchNormalization: the placed layers of api layer " + to_string(getId()) + " are not both batch normalizations.");
+    to->setNumItemsObserved(from->getNumItemsObserved());
+}
+
+void BatchNormalization::loadPlacedState(ThorImplementation::Layer& destination, const json& savedLayer) const {
+    auto* const to = dynamic_cast<ThorImplementation::BatchNormalization*>(&destination);
+    if (to == nullptr)
+        throw runtime_error("BatchNormalization: the placed layer of api layer " + to_string(getId()) + " is not a batch normalization.");
+    if (!savedLayer.contains("layer_type") || savedLayer.at("layer_type") != "batch_normalization" || !savedLayer.contains("num_items_observed"))
+        throw runtime_error("BatchNormalization: the saved layer matched to api layer " + to_string(getId()) +
+                            " is not a batch normalization with its count of observed batches.");
+    to->setNumItemsObserved(savedLayer.at("num_items_observed").get<uint64_t>());
+}
+
 void BatchNormalization::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const json& j, Network* network) {
     if (j.at("version").get<string>() != "1.0.0") {
         throw runtime_error("Unsupported version in BatchNormalization::deserialize: " + j.at("version").get<string>());
@@ -63,6 +123,12 @@ void BatchNormalization::deserialize(shared_ptr<thor_file::TarReader>& archiveRe
     layer.exponentialRunningAverageFactor = j.at("exponential_running_average_factor").get<double>();
     layer.epsilon = j.at("epsilon").get<double>();
     layer.numItemsObserved = j.at("num_items_observed").get<uint64_t>();
+    if (!j.at("activation").is_null()) {
+        layer.activation = Activation::deserializeTemplate(j.at("activation"));
+        if (!takesActivation(layer.activation))
+            throw runtime_error("BatchNormalization deserialize: the " + layer.activation->getLayerType() +
+                                " activation is not one the normalization's kernels run.");
+    }
 
     for (const json& inputJson : j.at("inputs")) {
         const uint64_t originalTensorId = inputJson.at("id").get<uint64_t>();

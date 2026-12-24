@@ -32,7 +32,7 @@ bool isBatchLengthVector(const Tensor& tensor, uint64_t batchSize) {
 }  // namespace
 
 CtcLoss::CtcLoss(CtcLossOobGradientMode oobGradientMode, optional<float> lossWeight)
-    : Loss(DataType::FP32), oobGradientMode(oobGradientMode), lossWeight(normalizeLossWeight(lossWeight)) {}
+    : oobGradientMode(oobGradientMode), lossWeight(normalizeLossWeight(lossWeight)) {}
 
 vector<uint64_t> CtcLoss::rawLossDimensionsForProbabilities(const vector<uint64_t>& probabilityDimensions) {
     THOR_THROW_IF_FALSE(probabilityDimensions.size() == 3);

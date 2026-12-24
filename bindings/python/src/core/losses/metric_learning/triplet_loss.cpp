@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 #include <optional>
 
@@ -46,7 +47,6 @@ void validateTripletLossArguments(const string& loss_name,
                                   Tensor negative,
                                   float margin,
                                   float eps,
-                                  optional<DataType> loss_data_type,
                                   LossShape reported_loss_shape) {
     if (anchor.getDimensions().size() != 1 || anchor.getDimensions()[0] == 0) {
         string error_message = loss_name + ": anchor must be a 1 dimensional embedding tensor but anchor is " + anchor.getDescriptorString();
@@ -66,12 +66,12 @@ void validateTripletLossArguments(const string& loss_name,
         string error_message = loss_name + ": anchor, positive, and negative must be distinct tensors";
         throw nb::value_error(error_message.c_str());
     }
-    if (anchor.getDataType() != DataType::FP16 && anchor.getDataType() != DataType::FP32) {
-        string error_message = loss_name + ": anchor must use fp16 or fp32 dtype";
+    if (!ThorImplementation::LossDType::isFloatingDType(anchor.getDataType())) {
+        string error_message = loss_name + ": anchor must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
     if (positive.getDataType() != anchor.getDataType() || negative.getDataType() != anchor.getDataType()) {
-        string error_message = loss_name + ": anchor, positive, and negative must use the same fp16 or fp32 dtype";
+        string error_message = loss_name + ": anchor, positive, and negative must use the same fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
     if (margin <= 0.0f) {
@@ -80,11 +80,6 @@ void validateTripletLossArguments(const string& loss_name,
     }
     if (eps <= 0.0f) {
         string error_message = loss_name + ": eps must be greater than zero";
-        throw nb::value_error(error_message.c_str());
-    }
-    DataType effectiveLossDataType = loss_data_type.value_or(anchor.getDataType());
-    if (effectiveLossDataType != DataType::FP16 && effectiveLossDataType != DataType::FP32) {
-        string error_message = loss_name + ": loss_data_type must be fp16 or fp32";
         throw nb::value_error(error_message.c_str());
     }
     validateReportedLossShape(reported_loss_shape, loss_name);
@@ -104,13 +99,11 @@ void bind_triplet_loss(nb::module_& losses) {
            Tensor negative,
            float margin,
            float eps,
-           std::optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            std::optional<float> loss_weight) {
             const string loss_name = "TripletLoss instance";
-            validateTripletLossArguments(loss_name, anchor, positive, negative, margin, eps, loss_data_type, reported_loss_shape);
+            validateTripletLossArguments(loss_name, anchor, positive, negative, margin, eps, reported_loss_shape);
 
-            DataType effectiveLossDataType = loss_data_type.value_or(anchor.getDataType());
             TripletLoss::Builder builder;
             builder.network(network)
                 .anchor(anchor)
@@ -118,7 +111,6 @@ void bind_triplet_loss(nb::module_& losses) {
                 .negative(negative)
                 .margin(margin)
                 .eps(eps)
-                .lossDataType(effectiveLossDataType)
                 .lossWeight(loss_weight.value_or(1.0f));
             setReportedLossShape(builder, reported_loss_shape);
             TripletLoss built = builder.build();
@@ -131,7 +123,6 @@ void bind_triplet_loss(nb::module_& losses) {
         "negative"_a,
         "margin"_a = 1.0f,
         "eps"_a = 1.0e-6f,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),

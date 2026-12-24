@@ -107,7 +107,6 @@ def _run_box_iou_loss_network(loss_cls, predictions: np.ndarray, labels: np.ndar
         labels_input.get_feature_output(),
         "xyxy",
         eps,
-        dtype,
         reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -141,7 +140,7 @@ def test_box_iou_loss_constructs_defaults(_, loss_cls):
 
 
 @pytest.mark.parametrize("_, loss_cls", _LOSS_CLASSES)
-def test_box_iou_loss_constructs_with_box_format_eps_loss_dtype_and_shape(_, loss_cls):
+def test_box_iou_loss_constructs_with_box_format_eps_and_shape(_, loss_cls):
     n = _net()
     predictions = _tensor([3, 4], thor.DataType.fp16)
     labels = _tensor([3, 4], thor.DataType.fp16)
@@ -152,7 +151,6 @@ def test_box_iou_loss_constructs_with_box_format_eps_loss_dtype_and_shape(_, los
         labels,
         "xyxy",
         1.0e-5,
-        thor.DataType.fp32,
         thor.losses.LossShape.per_example,
     )
     assert isinstance(loss, loss_cls)
@@ -179,7 +177,7 @@ def test_box_iou_loss_reported_loss_shape_variants_construct(shape, _, loss_cls)
     predictions = _tensor([2, 4])
     labels = _tensor([2, 4])
 
-    loss = loss_cls(n, predictions, labels, "xyxy", 1.0e-7, None, getattr(thor.losses.LossShape, shape))
+    loss = loss_cls(n, predictions, labels, "xyxy", 1.0e-7, getattr(thor.losses.LossShape, shape))
     assert isinstance(loss, loss_cls)
 
 
@@ -197,9 +195,7 @@ def test_box_iou_loss_rejects_invalid_shapes_dtype_format_eps_and_duplicate_tens
         loss_cls(n, predictions, labels, "cxcywh")
     with pytest.raises(ValueError, match=r"eps must be greater than zero"):
         loss_cls(n, predictions, labels, "xyxy", 0.0)
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        loss_cls(n, predictions, labels, "xyxy", 1.0e-7, thor.DataType.int32)
-    with pytest.raises(ValueError, match=r"predictions must use fp32, fp16, bf16, fp8_e4m3 or fp8_e5m2 dtype"):
+    with pytest.raises(ValueError, match=r"predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         loss_cls(n, _tensor([2, 4], thor.DataType.uint8), labels)
     with pytest.raises(ValueError, match=r"predictions and labels must be distinct tensors"):
         loss_cls(n, predictions, predictions)

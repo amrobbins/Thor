@@ -48,6 +48,8 @@ Public API metadata source: **generated .pyi**.
 
 ::: thor.layers.FullyConnected
 
+::: thor.layers.GroupNorm
+
 ::: thor.layers.InstanceNorm
 
 ::: thor.layers.LayerNorm

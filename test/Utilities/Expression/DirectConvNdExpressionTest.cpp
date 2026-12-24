@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -332,10 +333,11 @@ size_t countNamed(const std::vector<std::string>& names, const std::string& name
 // The stages of the backward of `forward` (its output y, in FP32) with respect to wrt, from dY "dy" in y's dtype.
 std::vector<PhysicalExecutionStage> backwardStages(const PhysicalOutputs& forward,
                                                    const std::vector<std::string>& wrt,
-                                                   const std::unordered_map<std::string, std::vector<uint64_t>>& dims) {
+                                                   const std::unordered_map<std::string, std::vector<uint64_t>>& dims,
+                                                   DataType dtype = DataType::FP32) {
     PhysicalOutputs backward = buildSelfContainedBackwardOutputs(forward, wrt, std::unordered_map<std::string, std::string>{{"y", "dy"}},
-                                                    std::unordered_map<std::string, DataType>{{"y", DataType::FP32}}, dims);
-    resolveOutputsDTypesInPlace(backward, std::vector<DataType>(backward.expr->numInputs(), DataType::FP32));
+                                                    std::unordered_map<std::string, DataType>{{"y", dtype}}, dims);
+    resolveOutputsDTypesInPlace(backward, std::vector<DataType>(backward.expr->numInputs(), dtype));
     return planStagesForTest(backward);
 }
 
@@ -743,6 +745,55 @@ TEST(DirectConvNdExpression, GradientsAreOneStageWithEveryRoute) {
     EXPECT_FALSE(plain_compiled->bias_gradient);
 }
 
+// What a backward stage gives the kernel stitcher: its kernel for the gradient of x alone, a window over dY that writes dX
+// element by element, where that is one kernel and dZ is dY (host only).
+TEST(DirectConvNdExpression, OfItsGradientsTheStageGivesUpThatOfX) {
+    const auto fusionOf = [](const Geometry& geometry, const std::optional<Expression>& epilogue, const std::vector<std::string>& wrt, std::optional<size_t>& only) {
+        PhysicalOutputs forward = Expression::outputs({{"y", geometry.direct(true, epilogue)}}).physicalOutputs();
+        resolveOutputsDTypesInPlace(forward, std::vector<DataType>(forward.expr->numInputs(), DataType::BF16));
+        const uint64_t channels = geometry.outputChannels();
+        const std::vector<PhysicalExecutionStage> stages =
+            backwardStages(forward, wrt, {{"x", geometry.input}, {"w", geometry.filterDims()}, {"b", {channels}}}, DataType::BF16);
+        EXPECT_EQ(stages.size(), 1U);
+        const std::shared_ptr<CompiledDirectConvNdBackward> payload = compileDirectConvNdBackwardStage(stages.front().expr);
+        const CompiledExecutionStage stage(stages.front().expr, payload, stages.front().input_value_ids, stages.front().outputs);
+        only = payload->onlyFusedOutput(stage);
+        const std::vector<std::vector<uint64_t>> dims = {geometry.input, geometry.filterDims(), geometry.outputDims(), {channels}};
+        std::vector<StageFusionTensor> inputs, outputs;
+        for (size_t i = 0; i < stage.input_value_ids.size(); ++i) inputs.push_back({std::vector<std::string>{"x", "w", "dy", "b"}.at(i), DataType::BF16, dims.at(i)});
+        for (const CompiledStageOutput& output : stage.outputs) {
+            const ExprOp route = stage.expr.nodes[output.local_node_idx].op;
+            outputs.push_back({route == ExprOp::DIRECT_CONVND_BACKWARD_X ? "dx" : route == ExprOp::DIRECT_CONVND_BACKWARD_FILTER ? "dw" : "db", DataType::BF16, payload->outputDimsFor(route, dims)});
+        }
+        if (only.has_value()) {
+            EXPECT_EQ(outputs.at(*only).tensor, "dx");
+        }
+        return payload->stageFusion(stage, inputs, outputs);
+    };
+    const Geometry kept = {"3 x 3 kept", {2, 12, 13, 8}, {3, 3}, 1, 1, 1, 1};
+    const Geometry volume = {"3 x 3 x 3 kept", {2, 5, 6, 7, 8}, {3, 3, 3}, 1, 1, 1, 1};
+    std::optional<size_t> only;
+    for (const Geometry& geometry : {kept, volume}) {
+        for (const std::vector<std::string>& wrt : {std::vector<std::string>{"x", "w", "b"}, std::vector<std::string>{"x"}}) {
+            const StageFusion fusion = fusionOf(geometry, std::nullopt, wrt, only);
+            EXPECT_EQ(only.has_value(), wrt.size() > 1) << geometry.name;  // alone it is the whole stage
+            ASSERT_TRUE(fusion.fusable()) << geometry.name << ": " << fusion.why_not;
+            ASSERT_EQ(fusion.kernels.size(), 1U);
+            const KernelStitcher::KernelSource& kernel = fusion.kernels.front().source;
+            EXPECT_TRUE(kernel.sensitive);
+            std::map<std::string, KernelStitcher::PortAccess> read;
+            for (const KernelStitcher::KernelPort& port : kernel.inputs) read.emplace(port.tensor, port.access);
+            EXPECT_EQ(read, (std::map<std::string, KernelStitcher::PortAccess>{{"dy", KernelStitcher::PortAccess::Other}, {"w", KernelStitcher::PortAccess::Other}}));
+            ASSERT_EQ(kernel.outputs.size(), 1U);
+            EXPECT_EQ(kernel.outputs.front().tensor, "dx");
+            EXPECT_EQ(kernel.outputs.front().access, KernelStitcher::PortAccess::Elementwise);
+        }
+    }
+    EXPECT_FALSE(fusionOf(kept, std::nullopt, {"w", "b"}, only).fusable());  // no gradient of x
+    EXPECT_FALSE(only.has_value());
+    EXPECT_FALSE(fusionOf(kept, Expression::input(kDirectConv1dEpilogueInput).gelu(), {"x", "w"}, only).fusable());  // dZ is made in the stage
+}
+
 // Where the pre-activation would be kernels of its own, the routes have a value the forward stored and the gradient
 // kernel takes the epilogue's derivative there: the forward's result where that gives it (ReLU), else the sums the
 // forward's kernel kept beside it (GELU). A value the backward asks of the real forward, and its stage's last input
@@ -1131,6 +1182,58 @@ TEST(DirectConvNdExpression, OneGradientAloneAndRepeatedRunsAreBitwiseEqual) {
                 ASSERT_EQ(first.size(), second.size());
                 EXPECT_EQ(std::memcmp(first.data(), second.data(), first.size() * sizeof(float)), 0) << "not bitwise reproducible";
             }
+        }
+    }
+}
+
+// ReLU6's, hard tanh's and ELU's results give their derivatives too: where several kernels would sum the pre-activation
+// again, the gradients are taken at the result, as it is stored, and no sums are kept for them. The expected derivative is of
+// the stored result: at a bound (which a value near it may round to) it is 0. A hard tanh whose bounds no 16-bit dtype holds
+// keeps its sums.
+TEST(DirectConvNdExpression, BoundedAndExponentialActivationsAreTakenAtTheResult) {
+    const Geometry g = {"9 x 9 kept", {2, 12, 13, 8}, {9, 9}, 1, 1, 4, 4};
+    const std::vector<std::string> wrt = {"x", "w", "b"};
+    const Expression z = Expression::input(kDirectConv1dEpilogueInput);
+    EXPECT_FALSE(backwardReadsResult(g, true, z.hardTanh(-0.3, 0.7), DataType::BF16, wrt));
+    EXPECT_TRUE(backwardReadsKeptSums(g, true, z.hardTanh(-0.3, 0.7), DataType::BF16, wrt));
+
+    REQUIRE_CUDA_DEVICE();
+    struct AtResult {
+        std::string name;
+        Expression epilogue;
+        std::function<double(double)> value, derivative;  // of the pre-activation; at the result
+    };
+    const std::vector<AtResult> activations_at_result = {
+        {"relu6", z.relu6(), [](double v) { return std::min(6.0, std::max(0.0, v)); }, [](double y) { return y > 0.0 && y < 6.0 ? 1.0 : 0.0; }},
+        {"hard tanh", z.hardTanh(), [](double v) { return std::min(1.0, std::max(-1.0, v)); }, [](double y) { return y > -1.0 && y < 1.0 ? 1.0 : 0.0; }},
+        {"elu", z.elu(), [](double v) { return v > 0.0 ? v : std::expm1(v); }, [](double y) { return y > 0.0 ? 1.0 : y + 1.0; }},
+    };
+    Stream stream(0);
+    std::mt19937 rng(24351);
+    const uint64_t channels = g.outputChannels();
+    const std::vector<uint64_t> filter_dims = g.filterDims(), output_dims = g.outputDims();
+    for (const DataType dtype : {DataType::FP32, DataType::BF16}) {
+        for (const AtResult& activation : activations_at_result) {
+            SCOPED_TRACE(TensorDescriptor::getElementTypeName(dtype) + " " + activation.name);
+            const std::vector<float> x = randomValues(countOf(g.input), rng), filter = randomValues(countOf(filter_dims), rng),
+                                     bias = randomValues(channels, rng), dy = randomValues(countOf(output_dims), rng);
+            EXPECT_TRUE(backwardReadsResult(g, true, activation.epilogue, dtype, wrt));
+            EXPECT_FALSE(backwardReadsKeptSums(g, true, activation.epilogue, dtype, wrt));
+            FusedEquation forward = FusedEquation::compile(Expression::outputs({{"y", g.direct(true, activation.epilogue)}}).physicalOutputs(), 0);
+            const std::unordered_map<std::string, Tensor> inputs = {{"x", toGpu(dtype, g.input, x, stream)},
+                                                                    {"w", toGpu(dtype, filter_dims, filter, stream)},
+                                                                    {"b", toGpu(dtype, {channels}, bias, stream)},
+                                                                    {"dy", toGpu(dtype, output_dims, dy, stream)}};
+            StampedBackward stamped = stampBackward(forward.compileBackward(wrt, "dy"), inputs, stream, /*reads_result=*/true);
+            stamped.plan.run();
+            stream.synchronize();
+            const Gradients expected = backwardReference(g, x, filter, bias, dy, dtype, [&](double v) {
+                return activation.derivative(static_cast<double>(stored(dtype, static_cast<float>(activation.value(v)))));
+            });
+            const float scale = static_cast<float>(countOf(output_dims) / channels) * 0.25F;
+            expectNear(fromGpu(stamped.plan.output("x_grad"), stream), expected.dx, dtype, 1.0F, "dX");
+            expectNear(fromGpu(stamped.plan.output("w_grad"), stream), expected.dw, dtype, scale, "dW");
+            expectNear(fromGpu(stamped.plan.output("b_grad"), stream), expected.db, dtype, scale, "dBias");
         }
     }
 }

@@ -134,6 +134,6 @@ void bind_adaptive_layer_norm(nb::module_& m) {
         epsilon : float, default 1e-5
             Positive numerical-stability epsilon.
         scale_bias_data_type : thor.DataType, default thor.DataType.fp32
-            Data type for scale and bias tensors. Thor currently requires fp32 for cuDNN Frontend AdaLayerNorm.
+            Data type for scale and bias tensors. Thor's norm kernels take fp32.
         )nbdoc";
 }

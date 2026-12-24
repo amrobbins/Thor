@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/FocalTverskyLoss.h"
 
@@ -24,7 +25,10 @@ void validateLabelsDType(DataType dtype) {
         case DataType::UINT8:
         case DataType::UINT16:
         case DataType::UINT32:
+        case DataType::FP8_E4M3:
+        case DataType::FP8_E5M2:
         case DataType::FP16:
+        case DataType::BF16:
         case DataType::FP32:
             return;
         default:
@@ -33,7 +37,7 @@ void validateLabelsDType(DataType dtype) {
 }
 
 void validatePredictionsDType(DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error("Unsupported FocalTverskyLoss predictions dtype: " + ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
 }
@@ -85,8 +89,7 @@ TverskyTerms makeTverskyTerms(const ThorImplementation::Expression& predictions,
     return {numerator, denominator, denominatorDerivative};
 }
 
-ThorImplementation::DynamicExpression makeFocalTverskyLossExpression(DataType lossDataType,
-                                                                     float alpha,
+ThorImplementation::DynamicExpression makeFocalTverskyLossExpression(float alpha,
                                                                      float beta,
                                                                      float gamma,
                                                                      float smooth,
@@ -99,7 +102,7 @@ ThorImplementation::DynamicExpression makeFocalTverskyLossExpression(DataType lo
     TverskyTerms terms = makeTverskyTerms(predictions, labels, alpha, beta, smooth, spatialReductionAxes, lossSqueezeAxes);
     ThorImplementation::Expression tversky = terms.numerator / terms.denominator;
     ThorImplementation::Expression oneMinusTversky = (one - tversky).max(ThorImplementation::Expression(kOverlapEpsilon));
-    ThorImplementation::Expression loss = oneMinusTversky.pow(ThorImplementation::Expression(gamma)).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = oneMinusTversky.pow(ThorImplementation::Expression(gamma)).withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
@@ -122,13 +125,12 @@ void FocalTverskyLoss::buildSupportLayersAndAddToNetwork() {
 
     CustomLoss rawLoss = CustomLoss::Builder()
                              .network(*network)
-                             .lossExpression(makeFocalTverskyLossExpression(lossDataType, alpha, beta, gamma, smooth, spatialReductionAxes, lossSqueezeAxes))
+                             .lossExpression(makeFocalTverskyLossExpression(alpha, beta, gamma, smooth, spatialReductionAxes, lossSqueezeAxes))
                              .predictions(predictionsTensor)
                              .labels(labelsTensor)
                              .predictionsName(kPredictionsName)
                              .labelsName(kLabelsName)
                              .lossName(kLossName)
-                             .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
                              .reportsRawLoss()
                              .build();
@@ -161,7 +163,6 @@ void FocalTverskyLoss::deserialize(const json& j, Network* network) {
 
     FocalTverskyLoss loss;
     loss.lossShape = j.at("loss_shape").get<LossShape>();
-    loss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     loss.alpha = j.at("alpha").get<float>();

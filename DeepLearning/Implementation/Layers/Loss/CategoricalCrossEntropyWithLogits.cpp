@@ -14,10 +14,9 @@
 using namespace ThorImplementation;
 using namespace std;
 
-CategoricalCrossEntropyWithLogits::CategoricalCrossEntropyWithLogits(DataType lossDataType,
-                                                                     optional<float> lossWeight,
+CategoricalCrossEntropyWithLogits::CategoricalCrossEntropyWithLogits(optional<float> lossWeight,
                                                                      optional<uint32_t> raggedBatchSize)
-    : Loss(lossDataType), lossWeight(normalizeLossWeight(lossWeight)), raggedBatchSize(raggedBatchSize) {
+    : lossWeight(normalizeLossWeight(lossWeight)), raggedBatchSize(raggedBatchSize) {
     if (raggedBatchSize.has_value())
         THOR_THROW_IF_FALSE(raggedBatchSize.value() > 0);
 }
@@ -33,7 +32,7 @@ vector<uint64_t> CategoricalCrossEntropyWithLogits::rawLossDimensionsForFeatureI
 optional<Tensor> CategoricalCrossEntropyWithLogits::createFeatureOutputTensor() {
     THOR_THROW_IF_FALSE(featureInput.has_value());
     return Tensor(featureInput.value().getPlacement(),
-                  TensorDescriptor(lossDataType, rawLossDimensionsForFeatureInput(featureInput.value().getDescriptor().getDimensions())));
+                  TensorDescriptor(LOSS_DATA_TYPE, rawLossDimensionsForFeatureInput(featureInput.value().getDescriptor().getDimensions())));
 }
 
 optional<Tensor> CategoricalCrossEntropyWithLogits::createErrorOutputTensor(bool backPropagateError) {
@@ -94,8 +93,7 @@ void CategoricalCrossEntropyWithLogits::compileImpl() {
     const DataType logitsDataType = featureInput.value().getDescriptor().getDataType();
     if (logitsDataType != DataType::FP16 && logitsDataType != DataType::BF16 && logitsDataType != DataType::FP32)
         throw invalid_argument("CategoricalCrossEntropyWithLogits: logits are FP16, BF16 or FP32.");
-    THOR_THROW_IF_FALSE(featureOutput.value().getDescriptor().getDataType() == DataType::FP16 ||
-                        featureOutput.value().getDescriptor().getDataType() == DataType::FP32);
+    THOR_THROW_IF_FALSE(featureOutput.value().getDescriptor().getDataType() == LOSS_DATA_TYPE);
 
     const vector<uint64_t> featureInputDimensions = featureInput.value().getDescriptor().getDimensions();
     THOR_THROW_IF_FALSE(featureInputDimensions.size() >= 1);
@@ -321,8 +319,8 @@ void CategoricalCrossEntropyWithLogits::infer(optional<Tensor> logits, optional<
     args.labelsDataType = labelsInput.value().getDescriptor().getDataType();
     args.gradient = gradientWantedThisPass && errorOutput.has_value() ? errorOutput.value().getMemPtr() : nullptr;
     args.probabilities = probabilitiesOutput.has_value() ? probabilitiesOutput.value().getMemPtr() : nullptr;
-    args.loss = loss.value().getMemPtr();
-    args.lossDataType = loss.value().getDescriptor().getDataType();
+    THOR_THROW_IF_FALSE(loss.value().getDataType() == LOSS_DATA_TYPE);
+    args.loss = loss.value().getMemPtr<float>();
     if (!usesRaggedActiveCount()) {
         // The rows of the batch's valid examples only: the tails of the loss, gradient and probabilities are zeroed by Loss.
         args.rows = validRowsThisBatch();

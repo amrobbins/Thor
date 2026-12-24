@@ -1,4 +1,5 @@
 #include "Utilities/Expression/AutoDiff.h"
+#include "Utilities/Common/Rounding.h"
 #include "Utilities/Common/TensorRequirements.h"
 #include "Utilities/Expression/AutoDiffForwardDims.h"
 #include "Utilities/Expression/AutoDiffVjp.h"
@@ -262,6 +263,15 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
         const uint32_t grad = node_uses_upstream_grad
                                   ? ctx.shapeGradLikeNodeOutput(raw_grad, static_cast<uint32_t>(node_idx), node_dims)
                                   : raw_grad;
+
+        // An activation whose result the caller has at hand (gradientAtResultInputNames): its operations' own rules, which
+        // read its operand, do not run.
+        if (builder.isSavedByName(static_cast<uint32_t>(node_idx))) {
+            if (const std::optional<GradientAtResult> at_result = gradientAtResult(forward_expr, static_cast<uint32_t>(node_idx), node.output_dtype)) {
+                gradientAtResultVjp(ctx, node_idx, *at_result, grad, node_dims);
+                continue;
+            }
+        }
 
         // Exhaustive over ExprOp (no default): a new op fails the build here until it is handled.
         switch (node.op) {
@@ -1159,6 +1169,111 @@ void sortForwardValueRequirements(std::vector<ForwardValueRequirement>& requirem
 }
 
 }  // namespace
+
+namespace {
+
+// A constant as a tensor of dtype stores it; nothing where it is not finite there, or dtype is none of these.
+std::optional<double> storedConstant(double value, std::optional<DataType> dtype) {
+    if (value == 0.0) return 0.0;
+    float stored = 0.0f;
+    if (dtype == DataType::FP32) {
+        stored = static_cast<float>(value);
+    } else if (dtype == DataType::BF16) {
+        stored = __bfloat162float(thor::rounding::toBf16(value));
+    } else if (dtype == DataType::FP16) {
+        stored = __half2float(thor::rounding::toFp16(value));
+    } else {
+        return std::nullopt;
+    }
+    if (!std::isfinite(stored)) return std::nullopt;
+    return static_cast<double>(stored);
+}
+
+std::optional<double> constantAt(const PhysicalExpression& expr, uint32_t node_index) {
+    if (node_index >= expr.nodes.size() || expr.nodes[node_index].op != ExprOp::SCALAR_FP) return std::nullopt;
+    return expr.nodes[node_index].scalar_fp;
+}
+
+// A value as another one times a constant: itself times 1 where it is no such product.
+std::pair<uint32_t, double> withoutConstantFactor(const PhysicalExpression& expr, uint32_t node_index) {
+    const ExprNode& node = expr.nodes.at(node_index);
+    if (node.op == ExprOp::MUL) {
+        if (const std::optional<double> factor = constantAt(expr, node.rhs)) return {node.lhs, *factor};
+        if (const std::optional<double> factor = constantAt(expr, node.lhs)) return {node.rhs, *factor};
+    }
+    return {node_index, 1.0};
+}
+
+// The x of a max(x, 0) or a min(x, 0).
+std::optional<uint32_t> operandBoundedByZero(const PhysicalExpression& expr, uint32_t node_index, ExprOp op) {
+    const ExprNode& node = expr.nodes.at(node_index);
+    if (node.op != op) return std::nullopt;
+    if (constantAt(expr, node.rhs) == 0.0) return node.lhs;
+    if (constantAt(expr, node.lhs) == 0.0) return node.rhs;
+    return std::nullopt;
+}
+
+// An input read by several nodes is one value.
+bool isSameValue(const PhysicalExpression& expr, uint32_t a, uint32_t b) {
+    const ExprNode &x = expr.nodes.at(a), &y = expr.nodes.at(b);
+    return a == b || (x.op == ExprOp::INPUT && y.op == ExprOp::INPUT && x.input_slot == y.input_slot && x.output_dtype == y.output_dtype);
+}
+
+std::optional<GradientAtResult> boundedAtResult(const PhysicalExpression& expr, uint32_t node_index, std::optional<DataType> stored_dtype) {
+    GradientAtResult::Bounded bounded;
+    // At most one bound of each kind: a second belongs to the operand.
+    uint32_t operand = node_index;
+    for (;;) {
+        const ExprNode& node = expr.nodes.at(operand);
+        if ((node.op != ExprOp::MAX && node.op != ExprOp::MIN) || !node.tie_passes_no_gradient) break;
+        std::optional<double>& bound = node.op == ExprOp::MAX ? bounded.lower : bounded.upper;
+        const std::optional<double> constant = constantAt(expr, node.rhs);
+        if (bound.has_value() || !constant.has_value()) break;
+        bound = storedConstant(*constant, stored_dtype);
+        if (!bound.has_value()) return std::nullopt;
+        operand = node.lhs;
+    }
+    if (operand == node_index || (bounded.lower.has_value() && bounded.upper.has_value() && !(*bounded.lower < *bounded.upper))) return std::nullopt;
+    return GradientAtResult{operand, bounded};
+}
+
+std::optional<GradientAtResult> exponentialAtResult(const PhysicalExpression& expr, uint32_t node_index, std::optional<DataType> stored_dtype) {
+    const ExprNode& node = expr.nodes.at(node_index);
+    if (node.op != ExprOp::ADD) return std::nullopt;
+    for (const auto& [positive_term, negative_term] : {std::pair(node.lhs, node.rhs), std::pair(node.rhs, node.lhs)}) {
+        const auto [positive, slope] = withoutConstantFactor(expr, positive_term);
+        const auto [exponential, alpha] = withoutConstantFactor(expr, negative_term);
+        const std::optional<uint32_t> x = operandBoundedByZero(expr, positive, ExprOp::MAX);
+        if (!x.has_value() || expr.nodes.at(exponential).op != ExprOp::EXPM1) continue;
+        const std::optional<uint32_t> below = operandBoundedByZero(expr, expr.nodes.at(exponential).lhs, ExprOp::MIN);
+        // y > 0 exactly where x > 0.
+        if (!below.has_value() || !isSameValue(expr, *x, *below) || !(slope > 0.0) || !(alpha >= 0.0)) continue;
+        const std::optional<double> stored_alpha = storedConstant(alpha, stored_dtype);
+        if (!stored_alpha.has_value()) return std::nullopt;
+        return GradientAtResult{*x, GradientAtResult::Exponential{slope, *stored_alpha}};
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+std::optional<GradientAtResult> gradientAtResult(const PhysicalExpression& expr, uint32_t node_index, std::optional<DataType> stored_dtype) {
+    if (std::optional<GradientAtResult> bounded = boundedAtResult(expr, node_index, stored_dtype)) return bounded;
+    return exponentialAtResult(expr, node_index, stored_dtype);
+}
+
+SavedForwardValueInputNames gradientAtResultInputNames(const PhysicalOutputs& forward_outputs) {
+    SavedForwardValueInputNames names;
+    if (forward_outputs.isConditional() || !forward_outputs.expr) return names;
+    for (const NamedOutput& output : forward_outputs.outputs) {
+        if (forward_outputs.forward_unwritten_outputs.contains(output.name)) continue;
+        if (gradientAtResult(*forward_outputs.expr, output.node_idx, forward_outputs.expr->nodes.at(output.node_idx).output_dtype).has_value()) {
+            // As the backward names the values it asks for itself.
+            names.emplace(output.node_idx, "__thor_saved_forward_value_" + std::to_string(output.node_idx));
+        }
+    }
+    return names;
+}
 
 BackwardBuildResult buildBackwardOutputsWithForwardValueRequirements(
     const PhysicalOutputs& forward_outputs,

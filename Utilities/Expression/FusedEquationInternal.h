@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "Utilities/Common/PlanTemporaryArena.h"
+#include "Utilities/Expression/Fp8Convolution.h"
 #include "Utilities/Expression/FusedEquation.h"
 #include "Utilities/TensorOperations/Reduction/Layout/ViewSplit.h"
 
@@ -318,6 +319,18 @@ struct FusedEquation::StampContext {
                                        std::vector<uint32_t>& dependency_stage_indices,
                                        uint64_t stage_flops,
                                        uint64_t logical_stage_bytes);
+    // A gradient of a CONV2D that Thor's FP8 GEMMs cover (Fp8Convolution.h), as it is stamped: on whichever engine.
+    struct Fp8GradientStage {
+        uint32_t stage_index = 0;
+        std::shared_ptr<CompiledConvolutionBackward> compiled;
+        Fp8ConvolutionSpec spec;
+        Fp8ConvolutionTensors tensors;
+        uint32_t output_value_id = 0;
+    };
+    bool joinFp8Gradients(const Fp8GradientStage& gradient,
+                          const std::vector<uint32_t>& dependency_stage_indices,
+                          uint64_t stage_flops,
+                          uint64_t logical_stage_bytes);
     void stampReduceMinMaxBackwardStage(const CompiledExecutionStage& stage,
                                         std::vector<RuntimeInputValue>& stageInputs,
                                         std::vector<uint32_t>& dependency_stage_indices,
@@ -344,6 +357,12 @@ struct FusedEquation::StampContext {
                           std::vector<uint32_t>& dependency_stage_indices,
                           uint64_t stage_flops,
                           uint64_t logical_stage_bytes);
+
+    // What fusing the stage's kernels with other stages' takes (PlanFusion.h), from its inputs, taken before it is stamped,
+    // and its outputs, once it is. Null where one is not a dense tensor of the GPU.
+    std::shared_ptr<const StageFusionOffer> fusionOfferOf(const CompiledExecutionStage& stage,
+                                                          const std::vector<Tensor>& stage_inputs,
+                                                          std::shared_ptr<const StampedStage> stamped) const;
 
     // stampImpl's arguments.
     const FusedEquation& equation;
@@ -378,6 +397,8 @@ struct FusedEquation::StampContext {
     std::vector<std::vector<uint64_t>> external_read_tensor_ids_by_stage;
     std::vector<std::vector<uint64_t>> preallocated_write_tensor_ids_by_stage;
     std::unordered_set<uint64_t> aliased_preallocated_tensor_ids;
+
+    std::optional<Fp8GradientStage> last_fp8_gradient;  // the last one stamped (joinFp8Gradients)
 
     // The plain quantizations stamped so far (stampFp8BlockStoreStage: a store of a matrix as it is, computing nothing):
     // the matrix read and the routes written. A later store of the same value, or of the same storage where both read

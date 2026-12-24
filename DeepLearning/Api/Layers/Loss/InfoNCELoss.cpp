@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/InfoNCELoss.h"
 
@@ -16,26 +17,24 @@ constexpr const char* kLabelsName = "labels";
 constexpr const char* kLossName = "loss";
 
 void validateLabelsDType(DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error("Unsupported InfoNCELoss label dtype: " + ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
 }
 
 void validatePredictionsDType(DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error("Unsupported InfoNCELoss predictions dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
 }
 
-ThorImplementation::DynamicExpression makeInfoNCELossExpression(DataType lossDataType, float temperature) {
-    validatePredictionsDType(lossDataType);
-
+ThorImplementation::DynamicExpression makeInfoNCELossExpression(float temperature) {
     ThorImplementation::Expression logits = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression scaledLogits = logits / ThorImplementation::Expression(temperature);
     ThorImplementation::Expression logProbabilities = scaledLogits.logSoftmax();
-    ThorImplementation::Expression loss = (-(labels * logProbabilities)).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = (-(labels * logProbabilities)).withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
@@ -51,13 +50,12 @@ void InfoNCELoss::buildSupportLayersAndAddToNetwork() {
 
     CustomLoss rawInfoNCELoss = CustomLoss::Builder()
                                     .network(*network)
-                                    .lossExpression(makeInfoNCELossExpression(lossDataType, temperature))
+                                    .lossExpression(makeInfoNCELossExpression(temperature))
                                     .predictions(predictionsTensor)
                                     .labels(labelsTensor)
                                     .predictionsName(kPredictionsName)
                                     .labelsName(kLabelsName)
                                     .lossName(kLossName)
-                                    .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
                                     .reportsRawLoss()
                                     .build();
@@ -88,7 +86,6 @@ void InfoNCELoss::deserialize(const json& j, Network* network) {
 
     InfoNCELoss infoNCELoss;
     infoNCELoss.lossShape = j.at("loss_shape").get<LossShape>();
-    infoNCELoss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     infoNCELoss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     infoNCELoss.temperature = j.at("temperature").get<float>();

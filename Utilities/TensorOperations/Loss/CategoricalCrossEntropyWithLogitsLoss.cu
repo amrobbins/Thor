@@ -267,7 +267,6 @@ void launchCategoricalCrossEntropyWithLogits(const CategoricalCrossEntropyWithLo
     THOR_THROW_IF_FALSE(args.logits != nullptr);
     THOR_THROW_IF_FALSE(args.labels != nullptr);
     THOR_THROW_IF_FALSE(args.loss != nullptr);
-    THOR_THROW_IF_FALSE(args.lossDataType == DataType::FP16 || args.lossDataType == DataType::FP32);
     THOR_THROW_IF_FALSE(args.activeRowCount == nullptr || args.activeRowCountDataType == DataType::UINT32 ||
                         args.activeRowCountDataType == DataType::UINT64);
 
@@ -309,7 +308,6 @@ void launchCategoricalCrossEntropyWithLogits(const CategoricalCrossEntropyWithLo
         shortParams.labelOff = 0.0f;
         shortParams.labelBytes = 0;
         shortParams.maskKind = SparseCrossEntropyDetail::kMaskNone;
-        shortParams.lossIsHalf = args.lossDataType == DataType::FP16 ? 1 : 0;
         shortParams.hasIgnoreIndex = 0;
         shortParams.activeRowsIs64 = args.activeRowCountDataType == DataType::UINT64 ? 1 : 0;
         ScopedGpu scopedGpu(stream.getGpuNum());
@@ -330,7 +328,6 @@ void launchCategoricalCrossEntropyWithLogits(const CategoricalCrossEntropyWithLo
     params.lossScale = args.lossScale;
     params.threadsPerRow = launch.shape.threadsPerRow;
     params.groups = launch.shape.rowsPerBlock;
-    params.lossIsHalf = args.lossDataType == DataType::FP16 ? 1 : 0;
     params.probabilities = args.probabilities;
     params.activeRows = args.activeRowCount;
     params.activeRowsIs64 = args.activeRowCountDataType == DataType::UINT64 ? 1 : 0;

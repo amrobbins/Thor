@@ -12,10 +12,8 @@ namespace {
 
 namespace Common = ListwiseLossCommon;
 
-ThorImplementation::DynamicExpression makeListwiseSoftmaxCrossEntropyLossExpression(DataType lossDataType,
-                                                                                    float temperature,
+ThorImplementation::DynamicExpression makeListwiseSoftmaxCrossEntropyLossExpression(float temperature,
                                                                                     bool useMask) {
-    Common::validateLossDataType("ListwiseSoftmaxCrossEntropyLoss", lossDataType);
     Common::validatePositiveTemperature("ListwiseSoftmaxCrossEntropyLoss", "temperature", temperature);
 
     ThorImplementation::Expression scores = Common::predictionsInput();
@@ -34,8 +32,6 @@ ThorImplementation::DynamicExpression makeListwiseSoftmaxCrossEntropyLossExpress
     if (useMask)
         perDocumentLoss = Common::zeroPaddedDocuments(perDocumentLoss, validMask);
     ThorImplementation::Expression perListLoss = perDocumentLoss.reduce_sum({1}, {}, DataType::FP32);
-    if (lossDataType != DataType::FP32)
-        perListLoss = perListLoss.cast(lossDataType);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{Common::kLossName, perListLoss}}));
@@ -46,17 +42,14 @@ ThorImplementation::DynamicExpression makeListwiseSoftmaxCrossEntropyLossExpress
 
 void ListwiseSoftmaxCrossEntropyLoss::buildSupportLayersAndAddToNetwork() {
     Common::validateFixedSizeListwiseTensors("ListwiseSoftmaxCrossEntropyLoss", predictionsTensor, labelsTensor, maskTensor);
-    Common::validateLossDataType("ListwiseSoftmaxCrossEntropyLoss", lossDataType);
     Common::validatePositiveTemperature("ListwiseSoftmaxCrossEntropyLoss", "temperature", temperature);
 
     lossShaperInput = Common::buildRawListwiseLoss(*network,
                                                    predictionsTensor,
                                                    labelsTensor,
                                                    maskTensor,
-                                                   makeListwiseSoftmaxCrossEntropyLossExpression(lossDataType,
-                                                                                                 temperature,
+                                                   makeListwiseSoftmaxCrossEntropyLossExpression(temperature,
                                                                                                  maskTensor.has_value()),
-                                                   lossDataType,
                                                    lossWeight);
     lossTensor = Common::shapeRawListwiseLoss(*network, lossShaperInput, lossShape);
 }
@@ -94,7 +87,6 @@ void ListwiseSoftmaxCrossEntropyLoss::deserialize(const json& j, Network* networ
 
     ListwiseSoftmaxCrossEntropyLoss loss;
     loss.lossShape = j.at("loss_shape").get<LossShape>();
-    loss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     loss.temperature = j.at("temperature").get<float>();

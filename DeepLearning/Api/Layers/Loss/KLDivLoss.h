@@ -71,14 +71,10 @@ class KLDivLoss::Builder {
 
         if (!_lossShape.has_value())
             _lossShape = LossShape::BATCH;
-        if (!_lossDataType.has_value())
-            _lossDataType = _predictions.value().getDataType();
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
 
         KLDivLoss klDivLoss;
         klDivLoss.predictionsTensor = _predictions.value();
         klDivLoss.labelsTensor = _labels.value();
-        klDivLoss.lossDataType = _lossDataType.value();
 
         klDivLoss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         klDivLoss.lossShape = _lossShape.value();
@@ -147,19 +143,11 @@ class KLDivLoss::Builder {
         return *this;
     }
 
-    virtual KLDivLoss::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP16 || _lossDataType == DataType::FP32);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _predictions;
     std::optional<Tensor> _labels;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
 };
 

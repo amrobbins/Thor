@@ -110,6 +110,43 @@ def test_conv2d_explicit_tf32_compute_requires_fp32_storage():
             n_bad, x_bad, 8, 3, 3, activation=None, compute_data_type=thor.DataType.tf32)
 
 
+def test_conv2d_fp8_block_scaling_takes_a_bool_or_a_recipe_and_serializes_it():
+    recipe = thor.physical.Fp8MatmulRecipe
+    cases = [
+        (None, None),
+        (False, None),
+        (recipe(forward=False, lhs_gradient=False, rhs_gradient=False), None),
+        (True, (True, True, True)),
+        (recipe(), (True, True, True)),
+        (recipe(lhs_gradient=False, rhs_gradient=False), (True, False, False)),
+        (recipe(forward=False, lhs_gradient=False), (False, False, True)),
+    ]
+    for setting, expected in cases:
+        n = _net("test_conv2d_fp8")
+        x = _image_input(n, 32, 7, 7, thor.DataType.bf16)
+        conv = thor.layers.Convolution2d(
+            n, x, 64, 3, 3, padding="same", activation=None, fp8_block_scaling=setting)
+        got = conv.get_fp8_block_scaling()
+        arch = _only_layer_architecture(n, "convolution_2d")
+        if expected is None:
+            assert got is None, setting
+            assert arch["fp8_block_scaling"] is None, setting
+        else:
+            assert isinstance(got, recipe)
+            assert (got.forward, got.lhs_gradient, got.rhs_gradient) == expected, setting
+            assert arch["fp8_block_scaling"] == {
+                "forward": expected[0],
+                "input_gradient": expected[1],
+                "weights_gradient": expected[2],
+            }
+
+    n = _net("test_conv2d_fp8_types")
+    x = _image_input(n, 32, 7, 7, thor.DataType.bf16)
+    for bad in (1, "yes", {"forward": True}):
+        with pytest.raises(TypeError, match="fp8_block_scaling"):
+            thor.layers.Convolution2d(n, x, 64, 3, 3, activation=None, fp8_block_scaling=bad)
+
+
 @pytest.mark.parametrize(
     ("input_shape", "num_output_channels", "filter_shape", "stride", "padding"),
     [

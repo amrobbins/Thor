@@ -1193,33 +1193,6 @@ TEST(ExpressionPersistentDagInvariant, AttentionMetadataDependenciesPreserveAuth
         ASSERT_NE(physical.attention_dropout_seed_node, UINT32_MAX);
         EXPECT_EQ(physical.attention_dropout_seed_node, physical.attention_dropout_offset_node);
     }
-
-    {
-        AttentionOptions options;
-        const Expression attention = Expression::scaledDotProductAttentionFp8Forward(
-            q, k, v, shared, shared, shared, shared, shared, shared, shared, shared, options);
-        expect_shared_dependency(attention, LogicalDependencyKind::AttentionDescaleQ);
-        expect_shared_dependency(attention, LogicalDependencyKind::AttentionDescaleK);
-        expect_shared_dependency(attention, LogicalDependencyKind::AttentionDescaleV);
-        expect_shared_dependency(attention, LogicalDependencyKind::AttentionDescaleS);
-        expect_shared_dependency(attention, LogicalDependencyKind::AttentionScaleS);
-        expect_shared_dependency(attention, LogicalDependencyKind::AttentionScaleO);
-        expect_shared_dependency(attention, LogicalDependencyKind::AttentionAmaxS);
-        expect_shared_dependency(attention, LogicalDependencyKind::AttentionAmaxO);
-
-        const PhysicalOutputs outputs = Expression::outputs({{"y", attention}}).physicalOutputs();
-        const ExprNode& physical = outputs.expr->nodes.at(outputs.outputs.front().node_idx);
-        EXPECT_TRUE(physical.attention->use_fp8_forward_scaling);
-        const uint32_t shared_node = physical.attention_descale_q_node;
-        ASSERT_NE(shared_node, UINT32_MAX);
-        EXPECT_EQ(shared_node, physical.attention_descale_k_node);
-        EXPECT_EQ(shared_node, physical.attention_descale_v_node);
-        EXPECT_EQ(shared_node, physical.attention_descale_s_node);
-        EXPECT_EQ(shared_node, physical.attention_scale_s_node);
-        EXPECT_EQ(shared_node, physical.attention_scale_o_node);
-        EXPECT_EQ(shared_node, physical.attention_amax_s_node);
-        EXPECT_EQ(shared_node, physical.attention_amax_o_node);
-    }
 }
 
 // PERSISTENT-DAG INVARIANT:
@@ -3050,61 +3023,6 @@ TEST(ExpressionPersistentDagInvariant, CustomCudaRuntimeScalarAbiDTypeAdaptation
     EXPECT_EQ(physical_scale.op, ExprOp::RUNTIME_SCALAR);
     expectAllDTypes(physical_seed, DataType::INT64);
     expectAllDTypes(physical_scale, DataType::FP32);
-}
-
-// The optional cuDNN RMSNorm+Swish fusion is an immutable logical semantic
-// rewrite. The fused root is distinct, but its authored input/scale
-// dependencies must remain exactly shared with the original RMSNorm root.
-TEST(ExpressionPersistentDagInvariant, RmsNormFusedActivationRewriteIsLogicalAndImmutable) {
-    const Expression input = Expression::input("rms_input", DataType::BF16, DataType::BF16);
-    const Expression scale = Expression::input("rms_scale", DataType::BF16, DataType::BF16);
-    const Expression ordinary =
-        Expression::rmsNorm(input, scale, 32, 1.0e-5, DataType::FP32, DataType::BF16);
-    const Expression fused = ExpressionInternalAccess::withRmsNormFusedActivation(
-        ordinary, CudnnRmsNormFusedActivation::SWISH);
-
-    EXPECT_FALSE(ordinary.isSameLogicalNode(fused));
-    EXPECT_EQ(ExpressionInternalAccess::rootOp(ordinary), ExprOp::RMSNORM);
-    EXPECT_EQ(ExpressionInternalAccess::rootOp(fused), ExprOp::RMSNORM);
-    EXPECT_EQ(ExpressionInternalAccess::rootSemantics(ordinary).rms_norm_fused_activation,
-              CudnnRmsNormFusedActivation::NONE);
-    EXPECT_EQ(ExpressionInternalAccess::rootSemantics(fused).rms_norm_fused_activation,
-              CudnnRmsNormFusedActivation::SWISH);
-
-    const auto ordinary_input = ExpressionInternalAccess::lhsDependency(ordinary);
-    const auto ordinary_scale = ExpressionInternalAccess::rhsDependency(ordinary);
-    const auto fused_input = ExpressionInternalAccess::lhsDependency(fused);
-    const auto fused_scale = ExpressionInternalAccess::rhsDependency(fused);
-    ASSERT_TRUE(ordinary_input.has_value());
-    ASSERT_TRUE(ordinary_scale.has_value());
-    ASSERT_TRUE(fused_input.has_value());
-    ASSERT_TRUE(fused_scale.has_value());
-    EXPECT_TRUE(ordinary_input->isSameLogicalNode(input));
-    EXPECT_TRUE(ordinary_scale->isSameLogicalNode(scale));
-    EXPECT_TRUE(fused_input->isSameLogicalNode(input));
-    EXPECT_TRUE(fused_scale->isSameLogicalNode(scale));
-    EXPECT_TRUE(ordinary_input->isSameLogicalNode(*fused_input));
-    EXPECT_TRUE(ordinary_scale->isSameLogicalNode(*fused_scale));
-
-    // The rewrite is deliberately narrow and cannot be used as a generic
-    // semantic mutation escape hatch.
-    EXPECT_THROW((void)ExpressionInternalAccess::withRmsNormFusedActivation(input, CudnnRmsNormFusedActivation::SWISH),
-                 std::invalid_argument);
-
-    const PhysicalOutputs lowered =
-        Expression::outputs({{"ordinary", ordinary}, {"fused", fused}}).physicalOutputs();
-    ASSERT_TRUE(lowered.expr);
-    ASSERT_EQ(lowered.outputs.size(), 2u);
-    EXPECT_EQ(countNodesOfKind(lowered, ExprOp::RMSNORM), 2u);
-    EXPECT_EQ(countInputNodesNamed(lowered, "rms_input"), 1u);
-    EXPECT_EQ(countInputNodesNamed(lowered, "rms_scale"), 1u);
-
-    const ExprNode& ordinary_physical = lowered.expr->nodes.at(lowered.outputs[0].node_idx);
-    const ExprNode& fused_physical = lowered.expr->nodes.at(lowered.outputs[1].node_idx);
-    EXPECT_EQ(ordinary_physical.rms_norm_fused_activation, CudnnRmsNormFusedActivation::NONE);
-    EXPECT_EQ(fused_physical.rms_norm_fused_activation, CudnnRmsNormFusedActivation::SWISH);
-    EXPECT_EQ(ordinary_physical.lhs, fused_physical.lhs);
-    EXPECT_EQ(ordinary_physical.rhs, fused_physical.rhs);
 }
 
 // PERSISTENT-DAG INVARIANT:

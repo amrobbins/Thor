@@ -241,7 +241,6 @@ TEST(RaggedMseAndMeanPowerError, MSESupportsAllRaggedReportingShapesExceptPerOut
                       .network(rawNetwork)
                       .predictions(rawInputs.predictions)
                       .labels(rawInputs.labels)
-                      .lossDataType(DataType::FP32)
                       .reportsRawLoss()
                       .build();
         EXPECT_TRUE(raw.isRagged());
@@ -302,7 +301,6 @@ TEST(RaggedMseAndMeanPowerError, MeanPowerErrorSupportsRaggedReportingAndExponen
                                   .predictions(inputs.predictions)
                                   .labels(inputs.labels)
                                   .exponent(1.5f)
-                                  .lossDataType(DataType::FP32)
                                   .reportsRawLoss()
                                   .build();
         EXPECT_TRUE(loss.isRagged());
@@ -409,7 +407,7 @@ TEST(RaggedMseAndMeanPowerError, BothLossesRejectDifferentPartitionsAndAcceptDen
 TEST(RaggedMseAndMeanPowerError, MatchesDenseRegressionPredictionDTypeAndDefaultLossStorage) {
     const vector<pair<DataType, DataType>> cases{{DataType::FP8_E4M3, DataType::FP32},
                                                  {DataType::FP8_E5M2, DataType::FP32},
-                                                 {DataType::FP16, DataType::FP16},
+                                                 {DataType::FP16, DataType::FP32},
                                                  {DataType::BF16, DataType::FP32},
                                                  {DataType::FP32, DataType::FP32}};
     for (LossKind kind : {LossKind::MSE, LossKind::MEAN_POWER}) {

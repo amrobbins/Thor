@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 #include <optional>
 
@@ -73,16 +74,8 @@ void setReportedLossShape(WassersteinGANCriticGradientPenaltyLoss::Builder& buil
 }
 
 void validateFloatingDType(const string& loss_name, const string& tensor_name, Tensor tensor) {
-    if (tensor.getDataType() != DataType::FP16 && tensor.getDataType() != DataType::FP32) {
-        string error_message = loss_name + ": " + tensor_name + " must use fp16 or fp32 dtype";
-        throw nb::value_error(error_message.c_str());
-    }
-}
-
-void validateLossDataType(const string& loss_name, optional<DataType> loss_data_type, DataType default_dtype) {
-    DataType effectiveLossDataType = loss_data_type.value_or(default_dtype);
-    if (effectiveLossDataType != DataType::FP16 && effectiveLossDataType != DataType::FP32) {
-        string error_message = loss_name + ": loss_data_type must be fp16 or fp32";
+    if (!ThorImplementation::LossDType::isFloatingDType(tensor.getDataType())) {
+        string error_message = loss_name + ": " + tensor_name + " must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
 }
@@ -90,7 +83,6 @@ void validateLossDataType(const string& loss_name, optional<DataType> loss_data_
 void validateWassersteinGANCriticLossArguments(const string& loss_name,
                                                Tensor real_scores,
                                                Tensor fake_scores,
-                                               optional<DataType> loss_data_type,
                                                LossShape reported_loss_shape) {
     if (real_scores.getDimensions().empty()) {
         string error_message = loss_name + ": real_scores must have at least one non-batch dimension";
@@ -107,23 +99,20 @@ void validateWassersteinGANCriticLossArguments(const string& loss_name,
     }
     validateFloatingDType(loss_name, "real_scores", real_scores);
     if (fake_scores.getDataType() != real_scores.getDataType()) {
-        string error_message = loss_name + ": real_scores and fake_scores must use the same fp16 or fp32 dtype";
+        string error_message = loss_name + ": real_scores and fake_scores must use the same fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
-    validateLossDataType(loss_name, loss_data_type, real_scores.getDataType());
     validateReportedLossShape(reported_loss_shape, loss_name);
 }
 
 void validateWassersteinGANGeneratorLossArguments(const string& loss_name,
                                                   Tensor fake_scores,
-                                                  optional<DataType> loss_data_type,
                                                   LossShape reported_loss_shape) {
     if (fake_scores.getDimensions().empty()) {
         string error_message = loss_name + ": fake_scores must have at least one non-batch dimension";
         throw nb::value_error(error_message.c_str());
     }
     validateFloatingDType(loss_name, "fake_scores", fake_scores);
-    validateLossDataType(loss_name, loss_data_type, fake_scores.getDataType());
     validateReportedLossShape(reported_loss_shape, loss_name);
 }
 
@@ -134,7 +123,6 @@ void validateWassersteinGANCriticGradientPenaltyLossArguments(const string& loss
                                                               float gradient_penalty_weight,
                                                               float target_gradient_norm,
                                                               float eps,
-                                                              optional<DataType> loss_data_type,
                                                               LossShape reported_loss_shape) {
     if (real_scores.getDimensions().size() != 1 || real_scores.getDimensions()[0] != 1) {
         string error_message = loss_name + ": real_scores must be a scalar 1D score tensor [1] for WGAN-GP but real_scores is " +
@@ -156,7 +144,7 @@ void validateWassersteinGANCriticGradientPenaltyLossArguments(const string& loss
     }
     validateFloatingDType(loss_name, "real_scores", real_scores);
     if (fake_scores.getDataType() != real_scores.getDataType()) {
-        string error_message = loss_name + ": real_scores and fake_scores must use the same fp16 or fp32 dtype";
+        string error_message = loss_name + ": real_scores and fake_scores must use the same fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
     validateFloatingDType(loss_name, "sample_gradients", sample_gradients);
@@ -172,7 +160,6 @@ void validateWassersteinGANCriticGradientPenaltyLossArguments(const string& loss
         string error_message = loss_name + ": eps must be greater than zero";
         throw nb::value_error(error_message.c_str());
     }
-    validateLossDataType(loss_name, loss_data_type, real_scores.getDataType());
     validateReportedLossShape(reported_loss_shape, loss_name);
 }
 }  // namespace
@@ -187,15 +174,13 @@ void bind_wasserstein_gan_losses(nb::module_& losses) {
            Network& network,
            Tensor real_scores,
            Tensor fake_scores,
-           std::optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            std::optional<float> loss_weight) {
             const string loss_name = "WassersteinGANCriticLoss instance";
-            validateWassersteinGANCriticLossArguments(loss_name, real_scores, fake_scores, loss_data_type, reported_loss_shape);
+            validateWassersteinGANCriticLossArguments(loss_name, real_scores, fake_scores, reported_loss_shape);
 
-            DataType effectiveLossDataType = loss_data_type.value_or(real_scores.getDataType());
             WassersteinGANCriticLoss::Builder builder;
-            builder.network(network).realScores(real_scores).fakeScores(fake_scores).lossDataType(effectiveLossDataType)
+            builder.network(network).realScores(real_scores).fakeScores(fake_scores)
                 .lossWeight(loss_weight.value_or(1.0f));
             setReportedLossShape(builder, reported_loss_shape);
             WassersteinGANCriticLoss built = builder.build();
@@ -205,7 +190,6 @@ void bind_wasserstein_gan_losses(nb::module_& losses) {
         "network"_a,
         "real_scores"_a,
         "fake_scores"_a,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),
@@ -233,15 +217,13 @@ loss intentionally only models the differentiable score objective.
         [](WassersteinGANGeneratorLoss* self,
            Network& network,
            Tensor fake_scores,
-           std::optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            std::optional<float> loss_weight) {
             const string loss_name = "WassersteinGANGeneratorLoss instance";
-            validateWassersteinGANGeneratorLossArguments(loss_name, fake_scores, loss_data_type, reported_loss_shape);
+            validateWassersteinGANGeneratorLossArguments(loss_name, fake_scores, reported_loss_shape);
 
-            DataType effectiveLossDataType = loss_data_type.value_or(fake_scores.getDataType());
             WassersteinGANGeneratorLoss::Builder builder;
-            builder.network(network).fakeScores(fake_scores).lossDataType(effectiveLossDataType)
+            builder.network(network).fakeScores(fake_scores)
                 .lossWeight(loss_weight.value_or(1.0f));
             setReportedLossShape(builder, reported_loss_shape);
             WassersteinGANGeneratorLoss built = builder.build();
@@ -250,7 +232,6 @@ loss intentionally only models the differentiable score objective.
         },
         "network"_a,
         "fake_scores"_a,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),
@@ -278,7 +259,6 @@ The raw elementwise loss is:
            float gradient_penalty_weight,
            float target_gradient_norm,
            float eps,
-           std::optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            std::optional<float> loss_weight) {
             const string loss_name = "WassersteinGANCriticGradientPenaltyLoss instance";
@@ -289,10 +269,8 @@ The raw elementwise loss is:
                                                                      gradient_penalty_weight,
                                                                      target_gradient_norm,
                                                                      eps,
-                                                                     loss_data_type,
                                                                      reported_loss_shape);
 
-            DataType effectiveLossDataType = loss_data_type.value_or(real_scores.getDataType());
             WassersteinGANCriticGradientPenaltyLoss::Builder builder;
             builder.network(network)
                 .realScores(real_scores)
@@ -301,7 +279,6 @@ The raw elementwise loss is:
                 .gradientPenaltyWeight(gradient_penalty_weight)
                 .targetGradientNorm(target_gradient_norm)
                 .epsilon(eps)
-                .lossDataType(effectiveLossDataType)
                 .lossWeight(loss_weight.value_or(1.0f));
             setReportedLossShape(builder, reported_loss_shape);
             WassersteinGANCriticGradientPenaltyLoss built = builder.build();
@@ -315,7 +292,6 @@ The raw elementwise loss is:
         "gradient_penalty_weight"_a = 10.0f,
         "target_gradient_norm"_a = 1.0f,
         "eps"_a = 1.0e-12f,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),

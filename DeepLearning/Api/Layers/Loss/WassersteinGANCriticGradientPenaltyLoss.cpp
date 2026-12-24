@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/WassersteinGANCriticGradientPenaltyLoss.h"
 
@@ -19,7 +20,7 @@ constexpr const char* kSampleGradientsName = "sample_gradients";
 constexpr const char* kLossName = "loss";
 
 void validateFloatingDType(const char* lossName, const char* tensorName, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error(string("Unsupported ") + lossName + " " + tensorName + " dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
@@ -68,14 +69,11 @@ ThorImplementation::Expression gradientPenaltyTerm(const ThorImplementation::Exp
     return ThorImplementation::Expression(gradientPenaltyWeight) * normDiff * normDiff;
 }
 
-ThorImplementation::DynamicExpression makeWassersteinGANCriticGradientPenaltyLossExpression(DataType lossDataType,
-                                                                                            float gradientPenaltyWeight,
+ThorImplementation::DynamicExpression makeWassersteinGANCriticGradientPenaltyLossExpression(float gradientPenaltyWeight,
                                                                                             float targetGradientNorm,
                                                                                             float eps,
                                                                                             const vector<uint64_t>& reductionAxes,
                                                                                             const vector<uint64_t>& lossSqueezeAxes) {
-    validateFloatingDType("WassersteinGANCriticGradientPenaltyLoss", "loss", lossDataType);
-
     ThorImplementation::Expression realScores = ThorImplementation::Expression::input(kRealScoresName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression fakeScores = ThorImplementation::Expression::input(kFakeScoresName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression sampleGradients =
@@ -84,7 +82,7 @@ ThorImplementation::DynamicExpression makeWassersteinGANCriticGradientPenaltyLos
     ThorImplementation::Expression wasserstein = fakeScores - realScores;
     ThorImplementation::Expression penalty =
         gradientPenaltyTerm(sampleGradients, gradientPenaltyWeight, targetGradientNorm, eps, reductionAxes, lossSqueezeAxes);
-    ThorImplementation::Expression loss = (wasserstein + penalty).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = (wasserstein + penalty).withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
@@ -109,12 +107,11 @@ void WassersteinGANCriticGradientPenaltyLoss::buildSupportLayersAndAddToNetwork(
     MultiInputCustomLoss rawLoss = MultiInputCustomLoss::Builder()
                                        .network(*network)
                                        .lossExpression(makeWassersteinGANCriticGradientPenaltyLossExpression(
-                                           lossDataType, gradientPenaltyWeight, targetGradientNorm, eps, reductionAxes, lossSqueezeAxes))
+                                           gradientPenaltyWeight, targetGradientNorm, eps, reductionAxes, lossSqueezeAxes))
                                        .input(kRealScoresName, realScoresTensor)
                                        .input(kFakeScoresName, fakeScoresTensor)
                                        .input(kSampleGradientsName, sampleGradientsTensor)
                                        .lossName(kLossName)
-                                       .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
                                        .reportsRawLoss()
                                        .build();
@@ -131,7 +128,6 @@ json WassersteinGANCriticGradientPenaltyLoss::architectureJson() const {
     j["layer_type"] = "wasserstein_gan_critic_gradient_penalty_loss";
     j["layer_name"] = string("layer") + to_string(getId());
     j["loss_shape"] = lossShape;
-    j["loss_data_type"] = lossDataType;
     j["real_scores_tensor"] = realScoresTensor.architectureJson();
     j["fake_scores_tensor"] = fakeScoresTensor.architectureJson();
     j["sample_gradients_tensor"] = sampleGradientsTensor.architectureJson();
@@ -161,7 +157,6 @@ void WassersteinGANCriticGradientPenaltyLoss::deserialize(const json& j, Network
 
     WassersteinGANCriticGradientPenaltyLoss loss;
     loss.lossShape = j.at("loss_shape").get<LossShape>();
-    loss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     loss.realScoresTensor = realScores;

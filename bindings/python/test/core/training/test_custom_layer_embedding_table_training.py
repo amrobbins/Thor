@@ -50,7 +50,6 @@ def _build_table_bias_poisson_head(name: str, *, initial_bias: float):
         log_input=True,
         full=False,
         eps=1.0e-8,
-        loss_data_type=thor.DataType.fp32,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
     return network

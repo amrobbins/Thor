@@ -124,12 +124,10 @@ CustomLoss::CustomLoss(DynamicExpression lossExpression,
                        std::string predictionsName,
                        std::string labelsName,
                        std::string lossName,
-                       DataType lossDataType,
                        std::optional<float> lossWeight,
                        bool usesBatchValidity,
                        bool requiresFullBatch)
-    : Loss(lossDataType),
-      lossExpression(std::move(lossExpression)),
+    : lossExpression(std::move(lossExpression)),
       gradientExpression(std::move(gradientExpression)),
       predictionsName(std::move(predictionsName)),
       labelsName(std::move(labelsName)),
@@ -226,13 +224,13 @@ std::pair<std::vector<uint64_t>, DataType> CustomLoss::inferExpressionOutputDesc
 
 std::optional<Tensor> CustomLoss::createFeatureOutputTensor() {
     const auto [outputShape, outputDType] = inferExpressionOutputDescriptor(weightedLossExpression(), lossName, "loss");
-    THOR_THROW_IF_FALSE(outputDType == lossDataType);
+    THOR_THROW_IF_FALSE(outputDType == LOSS_DATA_TYPE);
     THOR_THROW_IF_FALSE(featureInput.has_value());
     return Tensor(featureInput.value().getPlacement(), TensorDescriptor(outputDType, outputShape));
 }
 
 DynamicExpression CustomLoss::weightedLossExpression() const {
-    return applyLossWeightToDynamicExpression(lossExpression, {{lossName, lossDataType}}, lossWeight, "CustomLoss loss");
+    return weightedFp32LossExpression(lossExpression, lossName, lossWeight, "CustomLoss loss");
 }
 
 DynamicExpression CustomLoss::weightedGradientExpression() const {
@@ -364,7 +362,7 @@ void CustomLoss::compileImpl() {
     THOR_THROW_IF_FALSE(labelsInput.value().getPlacement().getMemDevice() == TensorPlacement::MemDevices::GPU);
     THOR_THROW_IF_FALSE(featureInput.value().getPlacement() == featureOutput.value().getPlacement());
     THOR_THROW_IF_FALSE(featureInput.value().getPlacement() == labelsInput.value().getPlacement());
-    THOR_THROW_IF_FALSE(featureOutput.value().getDescriptor().getDataType() == lossDataType);
+    THOR_THROW_IF_FALSE(featureOutput.value().getDescriptor().getDataType() == LOSS_DATA_TYPE);
     if (gradientFusedIntoDrivingLayer || batchValidityMaskEnabled) {
         THOR_THROW_IF_FALSE(batchValidityMask.isInitialized());
         THOR_THROW_IF_FALSE(batchValidityMask.getDataType() == DataType::FP32);

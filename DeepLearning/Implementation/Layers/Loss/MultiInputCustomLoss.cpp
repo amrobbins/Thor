@@ -36,12 +36,10 @@ MultiInputCustomLoss::MultiInputCustomLoss(DynamicExpression lossExpression,
                                            vector<string> inputNames,
                                            vector<bool> differentiable,
                                            string lossName,
-                                           DataType lossDataType,
                                            std::optional<float> lossWeight,
                                            bool usesBatchValidity,
                                            bool requiresFullBatch)
-    : Loss(lossDataType),
-      lossExpression(std::move(lossExpression)),
+    : lossExpression(std::move(lossExpression)),
       gradientExpression(std::move(gradientExpression)),
       inputNames(std::move(inputNames)),
       gradientNames(gradientNamesOf(this->inputNames, differentiable)),
@@ -55,7 +53,6 @@ MultiInputCustomLoss::MultiInputCustomLoss(DynamicExpression lossExpression,
     THOR_THROW_IF_FALSE(this->inputNames.size() == this->gradientNames.size());
     THOR_THROW_IF_FALSE(!presentNames(this->gradientNames).empty());
     THOR_THROW_IF_FALSE(!this->lossName.empty());
-    THOR_THROW_IF_FALSE(this->lossDataType == DataType::FP16 || this->lossDataType == DataType::FP32);
     featureInputs.resize(this->inputNames.size(), std::nullopt);
     errorOutputs.resize(this->inputNames.size(), std::nullopt);
     inputStreams.resize(this->inputNames.size());
@@ -190,7 +187,7 @@ pair<vector<uint64_t>, DataType> MultiInputCustomLoss::inferExpressionOutputDesc
 }
 
 DynamicExpression MultiInputCustomLoss::weightedLossExpression() const {
-    return applyLossWeightToDynamicExpression(lossExpression, {{lossName, lossDataType}}, lossWeight, "MultiInputCustomLoss loss");
+    return weightedFp32LossExpression(lossExpression, lossName, lossWeight, "MultiInputCustomLoss loss");
 }
 
 std::unordered_map<std::string, DataType> MultiInputCustomLoss::gradientDataTypes() const {
@@ -241,7 +238,7 @@ optional<DynamicExpressionBuild> MultiInputCustomLoss::buildWeightedLossAndGradi
 
 optional<Tensor> MultiInputCustomLoss::createFeatureOutputTensor() {
     const auto [outputShape, outputDType] = inferExpressionOutputDescriptor(weightedLossExpression(), lossName, "loss");
-    THOR_THROW_IF_FALSE(outputDType == lossDataType);
+    THOR_THROW_IF_FALSE(outputDType == LOSS_DATA_TYPE);
     THOR_THROW_IF_FALSE(!featureInputs.empty() && featureInputs.front().has_value());
     return Tensor(featureInputs.front().value().getPlacement(), TensorDescriptor(outputDType, outputShape));
 }
@@ -331,7 +328,7 @@ void MultiInputCustomLoss::compileImpl() {
     THOR_THROW_IF_FALSE(featureOutput.has_value());
     THOR_THROW_IF_FALSE(featureOutput.value().isInitialized());
     THOR_THROW_IF_FALSE(featureOutput.value().getPlacement().getMemDevice() == TensorPlacement::MemDevices::GPU);
-    THOR_THROW_IF_FALSE(featureOutput.value().getDescriptor().getDataType() == lossDataType);
+    THOR_THROW_IF_FALSE(featureOutput.value().getDescriptor().getDataType() == LOSS_DATA_TYPE);
 
     set<string> inputNameSet(inputNames.begin(), inputNames.end());
     THOR_THROW_IF_FALSE(inputNameSet.size() == inputNames.size());

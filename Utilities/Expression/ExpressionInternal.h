@@ -32,13 +32,6 @@ class ExpressionInternalAccess final {
     [[nodiscard]] static ExprOp rootOp(const Expression& expression);
     [[nodiscard]] static const ExprNode& rootSemantics(const Expression& expression);
 
-    // Narrow immutable backend-semantic rewrite used by the optional cuDNN
-    // RMSNorm+Swish fusion. This is intentionally not a generic root-mutation
-    // escape hatch: it accepts only an RMSNORM root and preserves every logical
-    // dependency/binding handle exactly.
-    [[nodiscard]] static Expression withRmsNormFusedActivation(
-        const Expression& expression, CudnnRmsNormFusedActivation fused_activation);
-
     // Narrow read-only dependency access for internal graph inspection and
     // invariant tests. Returning Expressions keeps physical node indices out of
     // the long-term introspection contract.

@@ -129,6 +129,24 @@ struct DirectConvRegisterFile {
     const uint64_t warps_per_block = (static_cast<uint64_t>(threads_per_block) + file.threads_per_warp - 1U) / file.threads_per_warp;
     return static_cast<uint32_t>(file.registers_per_sm / file.parts / warp_registers * file.parts / warps_per_block);
 }
+// The most registers a kernel of `registers` could hold and keep the blocks an SM the device holds of it: what a kernel
+// fused with others is held to (StitchedKernels.h). block_limit: as below. 0 where the model and the device differ on
+// the kernel, so that it says nothing of it.
+[[nodiscard]] constexpr uint32_t directConvRegistersOfSameBlocks(const DirectConvRegisterFile& file,
+                                                                 uint32_t registers,
+                                                                 uint32_t threads_per_block,
+                                                                 uint32_t device_blocks_per_sm,
+                                                                 uint32_t block_limit) {
+    constexpr uint32_t kMostRegisters = 255;  // a thread's, by the instruction set
+    const auto blocks = [&](uint32_t count) {
+        const uint32_t by_registers = directConvBlocksByRegisters(file, count, threads_per_block);
+        return block_limit != 0 && block_limit < by_registers ? block_limit : by_registers;
+    };
+    if (device_blocks_per_sm == 0 || blocks(registers) != device_blocks_per_sm) return 0;
+    uint32_t most = registers;
+    while (most < kMostRegisters && blocks(most + 1) == device_blocks_per_sm) ++most;
+    return most;
+}
 // The most registers the second link gives a kernel of `registers` the device holds device_blocks_per_sm blocks of:
 // the most, at most `reach` below its own, that the model holds more blocks of. 0 where there is no second link: reach
 // 0, no such count within reach, a kernel the device and the model differ on (the registers are not what limits it, or
@@ -150,13 +168,15 @@ struct DirectConvRegisterFile {
 
 // For the other direct kernel classes (DirectConvNd.cpp): this file's kernel cache, occupancy and tensor checks.
 // A kernel of source for device_num in blocks of threads_per_block threads: its module from the cache, or compiled
-// (NVRTC) and loaded. Throws std::runtime_error where the device holds no block of that size of it.
+// (NVRTC) and loaded. max_registers: the most registers a thread of it may hold (EquationCompiler::linkToCubin); 0
+// sets none. Throws std::runtime_error where the device holds no block of that size of it.
 [[nodiscard]] DirectConv1dKernel compileDirectKernel(const std::string& source,
                                                      const std::string& kernel_name,
                                                      uint32_t tensor_inputs,
                                                      int device_num,
                                                      uint32_t threads_per_block,
-                                                     bool register_trim = false);
+                                                     bool register_trim = false,
+                                                     uint32_t max_registers = 0);
 void releaseDirectKernel(DirectConv1dKernel& kernel);
 // Throws std::invalid_argument unless tensor is of dtype, on device_num's GPU, and at least min_elements long.
 void requireDirectKernelTensor(const Tensor& tensor, int device_num, DataType dtype, uint64_t min_elements, const char* what);

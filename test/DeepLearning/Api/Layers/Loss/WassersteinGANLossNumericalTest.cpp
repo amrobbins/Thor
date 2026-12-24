@@ -126,7 +126,6 @@ CriticRunResult runRawCriticLossNetwork(const vector<float>& realScores, const v
                                              .network(network)
                                              .realScores(realScoresRivet.getFeatureOutput().value())
                                              .fakeScores(fakeScoresRivet.getFeatureOutput().value())
-                                             .lossDataType(Api::DataType::FP32)
                                              .reportsRawLoss()
                                              .build();
     shared_ptr<Api::MultiInputCustomLoss> rawCustomLoss = findRawMultiInputCustomLoss(network);
@@ -196,7 +195,6 @@ GeneratorRunResult runRawGeneratorLossNetwork(const vector<float>& fakeScores) {
     Api::WassersteinGANGeneratorLoss loss = Api::WassersteinGANGeneratorLoss::Builder()
                                                 .network(network)
                                                 .fakeScores(fakeScoresRivet.getFeatureOutput().value())
-                                                .lossDataType(Api::DataType::FP32)
                                                 .reportsRawLoss()
                                                 .build();
     shared_ptr<Api::MultiInputCustomLoss> rawCustomLoss = findRawMultiInputCustomLoss(network);
@@ -296,7 +294,6 @@ GradientPenaltyRunResult runRawGradientPenaltyLossNetwork(const vector<float>& r
                                                             .gradientPenaltyWeight(gradientPenaltyWeight)
                                                             .targetGradientNorm(targetGradientNorm)
                                                             .eps(eps)
-                                                            .lossDataType(Api::DataType::FP32)
                                                             .reportsRawLoss()
                                                             .build();
     shared_ptr<Api::MultiInputCustomLoss> rawCustomLoss = findRawMultiInputCustomLoss(network);

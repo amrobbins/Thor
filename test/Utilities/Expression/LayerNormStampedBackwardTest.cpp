@@ -1,6 +1,6 @@
 #include "test/Utilities/TensorOperations/CopyConvertingAcrossPlacements.h"
 #include "Utilities/Expression/StampedEquation.h"
-#include "Utilities/TensorOperations/DeepLearning/CudnnLayerNorm.h"
+#include "Utilities/Common/CudnnFrontendPlan.h"
 
 #include "cuda_runtime.h"
 #include "gtest/gtest.h"
@@ -64,7 +64,8 @@ TEST(LayerNormStampedBackward, MustLinkRealForwardAndRejectsDifferentInput) {
     Tensor dbias(gpu, TensorDescriptor(DataType::FP32, {128}));
     auto forward = std::make_shared<StampedLayerNorm>(forwardDescriptor(), x, scale, bias, y, stream);
     StampedLayerNormBackward backward(backwardDescriptor(), x, scale, dy, dx, dscale, dbias, stream);
-    EXPECT_EQ(backward.backwardExecutablePlanCount(), 1U);
+    EXPECT_EQ(backward.backwardPlan().capacityRows, 4U);
+    EXPECT_EQ(backward.backwardPlan().hidden, 128U);
     EXPECT_THROW(backward.runOn(stream), std::runtime_error);
     EXPECT_FALSE(forward->canProvideForwardStateFor(*backwardDescriptor(), other_x, scale, dy, std::nullopt));
     auto incompatible_epsilon = backwardDescriptor();
@@ -75,7 +76,7 @@ TEST(LayerNormStampedBackward, MustLinkRealForwardAndRejectsDifferentInput) {
     EXPECT_THROW(backward.runOn(stream), std::runtime_error) << "Only the real forward can produce valid statistics";
 }
 
-TEST(LayerNormStampedBackward, DenseBackwardExecutesWithRetainedStatisticsAndOwnsPlan) {
+TEST(LayerNormStampedBackward, DenseBackwardExecutesWithRetainedStatisticsOnThorsKernel) {
     if (!hasCudaDevice()) GTEST_SKIP() << "CUDA device required";
     const TensorPlacement gpu(TensorPlacement::MemDevices::GPU, 0);
     const TensorPlacement cpu(TensorPlacement::MemDevices::CPU);
@@ -108,14 +109,15 @@ TEST(LayerNormStampedBackward, DenseBackwardExecutesWithRetainedStatisticsAndOwn
     StampedLayerNormBackward other_backward(compiled_backward, x, scale, dy, dx, dscale, dbias, stream);
     ASSERT_TRUE(backward.tryLinkForwardStateFrom(forward));
     ASSERT_TRUE(other_backward.tryLinkForwardStateFrom(forward));
-    ASSERT_EQ(backward.backwardExecutablePlanIds().size(), 1U);
-    ASSERT_EQ(other_backward.backwardExecutablePlanIds().size(), 1U);
-    EXPECT_NE(backward.backwardExecutablePlanIds().front(), other_backward.backwardExecutablePlanIds().front());
+    // Thor's backward kernel on every row, with 16-byte vectors (128 FP32 features, aligned tensors).
+    EXPECT_EQ(backward.backwardPlan().dtype, DataType::FP32);
+    EXPECT_EQ(backward.backwardPlan().capacityRows, 4U);
+    EXPECT_EQ(backward.backwardPlan().vecWidth, 4U);
 
-    CudnnLayerNorm::instance().clearSelectionCache();
+    const uint64_t cudnnPreparations = cudnnFrontendExecutablePreparationCountForTests();
     forward->runOn(stream);
     backward.runOn(stream);
-    EXPECT_EQ(CudnnLayerNorm::instance().cachedSelectionCount(), 0U)
+    EXPECT_EQ(cudnnFrontendExecutablePreparationCountForTests(), cudnnPreparations)
         << "Running backward must not compile or select cuDNN plans";
 
     Tensor host_dbias(cpu, TensorDescriptor(DataType::FP32, {128}));

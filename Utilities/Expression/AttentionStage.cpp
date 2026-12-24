@@ -227,10 +227,6 @@ CudnnAttentionDescriptor CompiledAttention::descriptorFor(const Tensor& qTensor,
     descriptor.dropout.probability = dropout_probability;
     descriptor.dropout.usePhilox = true;
     descriptor.debugName = debug_name;
-    descriptor.useFp8 = qTensor.getDataType() == DataType::FP8_E4M3 || qTensor.getDataType() == DataType::FP8_E5M2 ||
-                        kTensor.getDataType() == DataType::FP8_E4M3 || kTensor.getDataType() == DataType::FP8_E5M2 ||
-                        vTensor.getDataType() == DataType::FP8_E4M3 || vTensor.getDataType() == DataType::FP8_E5M2 ||
-                        oTensor.getDataType() == DataType::FP8_E4M3 || oTensor.getDataType() == DataType::FP8_E5M2;
     descriptor.validateForward();
     return descriptor;
 }
@@ -267,10 +263,6 @@ CudnnAttentionDescriptor CompiledAttentionBackward::descriptorFor(const Tensor& 
     descriptor.generateStats = true;
     descriptor.deterministicBackward = deterministic_backward;
     descriptor.debugName = debug_name;
-    descriptor.useFp8 = qTensor.getDataType() == DataType::FP8_E4M3 || qTensor.getDataType() == DataType::FP8_E5M2 ||
-                        kTensor.getDataType() == DataType::FP8_E4M3 || kTensor.getDataType() == DataType::FP8_E5M2 ||
-                        vTensor.getDataType() == DataType::FP8_E4M3 || vTensor.getDataType() == DataType::FP8_E5M2 ||
-                        oTensor.getDataType() == DataType::FP8_E4M3 || oTensor.getDataType() == DataType::FP8_E5M2;
     descriptor.validateBackward();
     return descriptor;
 }
@@ -292,12 +284,11 @@ DataType CompiledAttentionBackward::outputDTypeFor(ExprOp op) const {
 
 namespace {
 
-// A backward may read the retained state of a forward computing the same attention: every shared field equal, the
-// forward's output in dO's dtype, and no FP8 forward (Thor's FP8 attention is forward-only; AutoDiff refuses its
-// backward).
+// A backward may read the retained state of a forward computing the same attention: every shared field equal, and the
+// forward's output in dO's dtype.
 bool attentionConfigMatchesBackward(const CompiledAttention& forward, const CompiledAttentionBackward& backward, DataType output_dtype) {
     return static_cast<const CompiledAttentionConfig&>(forward) == static_cast<const CompiledAttentionConfig&>(backward) &&
-           !forward.use_fp8_forward_scaling && forward.output_dtype == output_dtype;
+           forward.output_dtype == output_dtype;
 }
 
 void ensureAttentionExecutionWorkspace(StageScratch& workspace,
@@ -520,14 +511,6 @@ std::optional<uint64_t> runtimeLogicalAttentionBytes(
     const std::optional<Tensor>& bias,
     const std::optional<Tensor>& q_ragged_offsets,
     const std::optional<Tensor>& kv_ragged_offsets,
-    const std::optional<Tensor>& descale_q,
-    const std::optional<Tensor>& descale_k,
-    const std::optional<Tensor>& descale_v,
-    const std::optional<Tensor>& descale_s,
-    const std::optional<Tensor>& scale_s,
-    const std::optional<Tensor>& scale_o,
-    const std::optional<Tensor>& amax_s,
-    const std::optional<Tensor>& amax_o,
     const Tensor& output,
     uint64_t valid_example_count) {
     const std::optional<RuntimeLogicalAttentionGeometry> geometry = runtimeLogicalAttentionGeometry(
@@ -573,24 +556,6 @@ std::optional<uint64_t> runtimeLogicalAttentionBytes(
         }
         if (geometry->score_pairs != 0) {
             bytes = raggedFlopCheckedAdd(bytes, bias->getArraySizeInBytes(), "runtimeLogicalAttentionBytes bias");
-        }
-    }
-
-    // FP8 scale/descale/amax tensors are numerical model operands/results, not
-    // structural metadata. Keep the fixed-shape authored-tensor accounting for
-    // them while offsets, sequence metadata, RNG carriers and workspace remain
-    // excluded.
-    if (attention.use_fp8_forward_scaling) {
-        const std::optional<Tensor>* fp8_tensors[] = {
-            &descale_q, &descale_k, &descale_v, &descale_s, &scale_s, &scale_o, &amax_s, &amax_o};
-        for (const std::optional<Tensor>* tensor : fp8_tensors) {
-            if (!tensor->has_value()) {
-                return std::nullopt;
-            }
-            if (geometry->active_q_tokens != 0 || geometry->active_kv_tokens != 0) {
-                bytes = raggedFlopCheckedAdd(
-                    bytes, tensor->value().getArraySizeInBytes(), "runtimeLogicalAttentionBytes fp8 side tensor");
-            }
         }
     }
     return bytes;
@@ -1108,14 +1073,6 @@ std::optional<uint64_t> StampedAttention::runtimeLogicalByteCount(uint64_t valid
                                             bias,
                                             q_ragged_offsets,
                                             kv_ragged_offsets,
-                                            descale_q,
-                                            descale_k,
-                                            descale_v,
-                                            descale_s,
-                                            scale_s,
-                                            scale_o,
-                                            amax_s,
-                                            amax_o,
                                             output,
                                             valid_example_count);
     } catch (...) {
@@ -1165,20 +1122,6 @@ void StampedAttention::runOn(Stream& run_stream) const {
         }
         args.dropoutSeed = dropout_seed.value();
         args.dropoutOffset = dropout_offset.value();
-    }
-    if (compiled_attention->use_fp8_forward_scaling) {
-        if (!descale_q.has_value() || !descale_k.has_value() || !descale_v.has_value() || !descale_s.has_value() || !scale_s.has_value() ||
-            !scale_o.has_value() || !amax_s.has_value() || !amax_o.has_value()) {
-            throw std::runtime_error("StampedAttention requires all FP8 scale/descale/amax tensors for FP8 attention forward.");
-        }
-        args.descaleQ = descale_q.value();
-        args.descaleK = descale_k.value();
-        args.descaleV = descale_v.value();
-        args.descaleS = descale_s.value();
-        args.scaleS = scale_s.value();
-        args.scaleO = scale_o.value();
-        args.amaxS = amax_s.value();
-        args.amaxO = amax_o.value();
     }
 
     if (forward_state && forward_state->retain_for_backward) {
@@ -1276,14 +1219,6 @@ StampedAttention::StampedAttention(std::shared_ptr<CompiledAttention> compiled,
                                    const std::optional<Tensor>& page_table_v,
                                    const std::optional<Tensor>& dropout_seed,
                                    const std::optional<Tensor>& dropout_offset,
-                                   const std::optional<Tensor>& descale_q,
-                                   const std::optional<Tensor>& descale_k,
-                                   const std::optional<Tensor>& descale_v,
-                                   const std::optional<Tensor>& descale_s,
-                                   const std::optional<Tensor>& scale_s,
-                                   const std::optional<Tensor>& scale_o,
-                                   const std::optional<Tensor>& amax_s,
-                                   const std::optional<Tensor>& amax_o,
                                    const Tensor& output,
                                    const Stream& stream,
                                    std::shared_ptr<AttentionForwardState> forward_state)
@@ -1301,14 +1236,6 @@ StampedAttention::StampedAttention(std::shared_ptr<CompiledAttention> compiled,
       page_table_v(page_table_v),
       dropout_seed(dropout_seed),
       dropout_offset(dropout_offset),
-      descale_q(descale_q),
-      descale_k(descale_k),
-      descale_v(descale_v),
-      descale_s(descale_s),
-      scale_s(scale_s),
-      scale_o(scale_o),
-      amax_s(amax_s),
-      amax_o(amax_o),
       output(output),
       stream(stream),
       forward_state(forward_state ? std::move(forward_state) : std::make_shared<AttentionForwardState>()) {
@@ -1842,9 +1769,7 @@ uint64_t CompiledAttentionBackward::stageFlops(const CompiledExecutionStage& sta
 uint64_t CompiledAttention::stageLogicalBytes(StageLogicalByteTally& tally) const {
     // q/k/v and optional bias are semantic tensor operands. Sequence
     // lengths, page tables, and dropout RNG carriers are structural
-    // control metadata and intentionally excluded. FP8 scale/descale
-    // and amax tensors are numerical operands/results, so each counts
-    // one logical tensor movement.
+    // control metadata and intentionally excluded.
     tally.addInput(0);
     tally.addInput(1);
     tally.addInput(2);
@@ -1860,11 +1785,6 @@ uint64_t CompiledAttention::stageLogicalBytes(StageLogicalByteTally& tally) cons
     }
     if (dropout_probability > 0.0f) {
         next += 2;
-    }
-    if (use_fp8_forward_scaling) {
-        for (size_t i = 0; i < 8; ++i) {
-            tally.addInput(next++);
-        }
     }
     if (next != tally.stage_input_dims.size()) {
         throw std::runtime_error("Attention logical byte accounting input contract mismatch.");
@@ -2007,11 +1927,11 @@ void FusedEquation::StampContext::stampAttentionStage(const CompiledExecutionSta
     const size_t expected_attention_stage_inputs =
         3 + (stage.attention->use_bias ? 1 : 0) + (stage.attention->use_padding_mask ? 2 : 0) +
         stage.attention->raggedOffsetsInputCount() + (stage.attention->use_paged_kv_cache ? 2 : 0) +
-        (stage.attention->dropout_probability > 0.0f ? 2 : 0) + (stage.attention->use_fp8_forward_scaling ? 8 : 0);
+        (stage.attention->dropout_probability > 0.0f ? 2 : 0);
     if (stageInputs.size() != expected_attention_stage_inputs) {
         throw std::runtime_error(
             "Attention stage input count mismatch for q/k/v plus optional bias, optional q/kv sequence lengths, optional "
-            "ragged offsets, optional paged-KV page tables, optional dropout seed/offset, and optional FP8 scale/descale/amax tensors.");
+            "ragged offsets, optional paged-KV page tables, and optional dropout seed/offset.");
     }
     if (stage.outputs.size() != 1) {
         throw std::runtime_error("Attention stage expects exactly one output.");
@@ -2054,24 +1974,6 @@ void FusedEquation::StampContext::stampAttentionStage(const CompiledExecutionSta
         dropoutSeedTensor = runtimeInputCudnnScalarTensor(stageInputs[next_attention_input++], "attention dropout seed");
         dropoutOffsetTensor = runtimeInputCudnnScalarTensor(stageInputs[next_attention_input++], "attention dropout offset");
     }
-    std::optional<Tensor> descaleQTensor = std::nullopt;
-    std::optional<Tensor> descaleKTensor = std::nullopt;
-    std::optional<Tensor> descaleVTensor = std::nullopt;
-    std::optional<Tensor> descaleSTensor = std::nullopt;
-    std::optional<Tensor> scaleSTensor = std::nullopt;
-    std::optional<Tensor> scaleOTensor = std::nullopt;
-    std::optional<Tensor> amaxSTensor = std::nullopt;
-    std::optional<Tensor> amaxOTensor = std::nullopt;
-    if (stage.attention->use_fp8_forward_scaling) {
-        descaleQTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-        descaleKTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-        descaleVTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-        descaleSTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-        scaleSTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-        scaleOTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-        amaxSTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-        amaxOTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-    }
     const CompiledStageOutput& stageOutput = stage.outputs[0];
     const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
     const std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
@@ -2089,14 +1991,6 @@ void FusedEquation::StampContext::stampAttentionStage(const CompiledExecutionSta
                                                                         pageTableVTensor,
                                                                         dropoutSeedTensor,
                                                                         dropoutOffsetTensor,
-                                                                        descaleQTensor,
-                                                                        descaleKTensor,
-                                                                        descaleVTensor,
-                                                                        descaleSTensor,
-                                                                        scaleSTensor,
-                                                                        scaleOTensor,
-                                                                        amaxSTensor,
-                                                                        amaxOTensor,
                                                                         preallocated,
                                                                         stream,
                                                                         forwardState);
@@ -2274,12 +2168,6 @@ void CompiledAttentionBackward::stampStage(StageStampRequest& request) const {
                                                 request.logical_stage_bytes);
 }
 
-static bool isCudnnAttentionTensorDType(DataType dtype) {
-    return dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP8_E4M3 || dtype == DataType::FP8_E5M2;
-}
-
-static bool isFp8AttentionTensorDType(DataType dtype) { return dtype == DataType::FP8_E4M3 || dtype == DataType::FP8_E5M2; }
-
 static bool isFp16OrBf16AttentionTensorDType(DataType dtype) { return dtype == DataType::FP16 || dtype == DataType::BF16; }
 
 // The shared config of an attention node (ATTENTION or a backward route), for the forward and backward stages alike.
@@ -2321,11 +2209,11 @@ shared_ptr<CompiledAttention> EquationCompiler::compileAttention(const PhysicalE
         3u + (node.attention->use_bias ? 1u : 0u) + (node.attention->use_padding_mask ? 2u : 0u) +
         (node.attention_ragged_offset_q_node != UINT32_MAX ? 1u : 0u) +
         (node.attention_ragged_offset_kv_node != UINT32_MAX ? 1u : 0u) + (node.attention->use_paged_kv_cache ? 2u : 0u) +
-        (node.attention->dropout_probability > 0.0f ? 2u : 0u) + (node.attention->use_fp8_forward_scaling ? 8u : 0u);
+        (node.attention->dropout_probability > 0.0f ? 2u : 0u);
     if (expr.numInputs() != expected_attention_inputs) {
         throw std::runtime_error(
             "Attention stage input count mismatch for q/k/v plus optional bias, optional q/kv sequence lengths, optional ragged offsets, "
-            "optional paged-KV page tables, optional dropout seed/offset, and optional FP8 scale/descale/amax tensors.");
+            "optional paged-KV page tables, and optional dropout seed/offset.");
     }
     if (node.lhs == UINT32_MAX || node.rhs == UINT32_MAX || node.aux == UINT32_MAX) {
         throw std::runtime_error("Attention node is missing q/k/v inputs.");
@@ -2370,9 +2258,10 @@ shared_ptr<CompiledAttention> EquationCompiler::compileAttention(const PhysicalE
         v_input.input_tensor_dtype.value() == DataType::FP8_E4M3 || v_input.input_tensor_dtype.value() == DataType::FP8_E5M2 ||
         (node.output_dtype.has_value() &&
          (node.output_dtype.value() == DataType::FP8_E4M3 || node.output_dtype.value() == DataType::FP8_E5M2));
-    if (has_fp8_tensor && !node.attention->use_fp8_forward_scaling) {
-        throw std::runtime_error(
-            "FP8 attention tensors require explicit FP8 forward scale/descale/amax inputs; use scaledDotProductAttentionFp8Forward().");
+    // cuDNN's FP8 attention scales tensor-wide, and Thor's scaled FP8 is block-scaled only: Thor runs no FP8 attention
+    // (its FP8 is in an attention layer's projections, Attention::Builder::fp8BlockScaling).
+    if (has_fp8_tensor) {
+        throw std::runtime_error("Attention takes FP16 or BF16 q/k/v and output: Thor runs no FP8 attention core.");
     }
     if (node.attention->use_bias) {
         if (node.alpha_node == UINT32_MAX) {
@@ -2426,25 +2315,6 @@ shared_ptr<CompiledAttention> EquationCompiler::compileAttention(const PhysicalE
             throw std::runtime_error("Attention dropout seed/offset inputs must be INT64 tensors.");
         }
     }
-    if (node.attention->use_fp8_forward_scaling) {
-        auto validate_fp8_scalar = [&](uint32_t local_idx, const char* label) {
-            if (local_idx == UINT32_MAX) {
-                throw std::runtime_error(std::string("Attention FP8 forward is missing required '") + label + "' scale/descale/amax input.");
-            }
-            const ExprNode& input_node = validate_local_input(local_idx, label);
-            if (input_node.input_tensor_dtype.value() != DataType::FP32) {
-                throw std::runtime_error(std::string("Attention FP8 scalar input '") + label + "' must be an FP32 tensor.");
-            }
-        };
-        validate_fp8_scalar(node.attention_descale_q_node, "descale_q");
-        validate_fp8_scalar(node.attention_descale_k_node, "descale_k");
-        validate_fp8_scalar(node.attention_descale_v_node, "descale_v");
-        validate_fp8_scalar(node.attention_descale_s_node, "descale_s");
-        validate_fp8_scalar(node.attention_scale_s_node, "scale_s");
-        validate_fp8_scalar(node.attention_scale_o_node, "scale_o");
-        validate_fp8_scalar(node.attention_amax_s_node, "amax_s");
-        validate_fp8_scalar(node.attention_amax_o_node, "amax_o");
-    }
 
     if (!node.output_dtype.has_value()) {
         throw std::runtime_error("Attention node missing resolved output_dtype.");
@@ -2460,30 +2330,15 @@ shared_ptr<CompiledAttention> EquationCompiler::compileAttention(const PhysicalE
     if (node.compute_dtype.value() != DataType::FP32) {
         throw std::runtime_error("cuDNN attention expression stages require FP32 compute dtype.");
     }
-    if (node.attention->use_fp8_forward_scaling) {
-        if (!isFp8AttentionTensorDType(q_dtype) || q_dtype != k_dtype || q_dtype != v_dtype || output_dtype != q_dtype) {
-            throw std::runtime_error(
-                "FP8 attention forward requires q/k/v/output to use the same FP8 dtype in Thor's experimental cuDNN path.");
-        }
-    } else {
-        if (!isFp16OrBf16AttentionTensorDType(q_dtype) || q_dtype != k_dtype || q_dtype != v_dtype || output_dtype != q_dtype) {
-            throw std::runtime_error(
-                "non-FP8 attention requires q/k/v/output to use the same FP16 or BF16 dtype; insert explicit cast() nodes before attention "
-                "instead of relying on hidden attention-stage conversion.");
-        }
-    }
-    if (node.compute_dtype.value() != DataType::FP32) {
-        throw std::runtime_error("cuDNN attention expression stages require FP32 compute dtype.");
-    }
-    if (!isCudnnAttentionTensorDType(node.output_dtype.value())) {
+    if (!isFp16OrBf16AttentionTensorDType(q_dtype) || q_dtype != k_dtype || q_dtype != v_dtype || output_dtype != q_dtype) {
         throw std::runtime_error(
-            "cuDNN attention expression stages require FP16, BF16, FP8_E4M3, or FP8_E5M2 output dtype. "
-            "Specify AttentionOptions::output_dtype when q/k/v promotion would otherwise resolve to FP32.");
+            "Attention requires q/k/v/output to use the same FP16 or BF16 dtype; insert explicit cast() nodes before attention "
+            "instead of relying on hidden attention-stage conversion, and specify AttentionOptions::output_dtype when q/k/v "
+            "promotion would otherwise resolve to FP32.");
     }
 
     auto compiled = make_shared<CompiledAttention>();
     static_cast<CompiledAttentionConfig&>(*compiled) = compiledAttentionConfigFor(node);
-    compiled->use_fp8_forward_scaling = node.attention->use_fp8_forward_scaling;
     compiled->output_dtype = node.output_dtype.value();
     return compiled;
 }
@@ -2677,14 +2532,6 @@ std::shared_ptr<StampedAttention> FusedEquation::stampAttention(const std::share
                                                                 const std::optional<Tensor>& page_table_v,
                                                                 const std::optional<Tensor>& dropout_seed,
                                                                 const std::optional<Tensor>& dropout_offset,
-                                                                const std::optional<Tensor>& descale_q,
-                                                                const std::optional<Tensor>& descale_k,
-                                                                const std::optional<Tensor>& descale_v,
-                                                                const std::optional<Tensor>& descale_s,
-                                                                const std::optional<Tensor>& scale_s,
-                                                                const std::optional<Tensor>& scale_o,
-                                                                const std::optional<Tensor>& amax_s,
-                                                                const std::optional<Tensor>& amax_o,
                                                                 std::optional<Tensor> preallocatedOutput,
                                                                 const Stream& stream,
                                                                 std::shared_ptr<AttentionForwardState> forward_state) const {
@@ -2737,20 +2584,6 @@ std::shared_ptr<StampedAttention> FusedEquation::stampAttention(const std::share
         }
         stage_input_dims.push_back(dropout_seed->getDimensions());
         stage_input_dims.push_back(dropout_offset->getDimensions());
-    }
-    if (compiledStage->use_fp8_forward_scaling) {
-        if (!descale_q.has_value() || !descale_k.has_value() || !descale_v.has_value() || !descale_s.has_value() || !scale_s.has_value() ||
-            !scale_o.has_value() || !amax_s.has_value() || !amax_o.has_value()) {
-            throw std::runtime_error("stampAttention requires FP8 descale/scale/amax tensors for this compiled stage.");
-        }
-        stage_input_dims.push_back(descale_q->getDimensions());
-        stage_input_dims.push_back(descale_k->getDimensions());
-        stage_input_dims.push_back(descale_v->getDimensions());
-        stage_input_dims.push_back(descale_s->getDimensions());
-        stage_input_dims.push_back(scale_s->getDimensions());
-        stage_input_dims.push_back(scale_o->getDimensions());
-        stage_input_dims.push_back(amax_s->getDimensions());
-        stage_input_dims.push_back(amax_o->getDimensions());
     }
     const std::vector<uint64_t> output_dims = resolveAttentionOutputDimsFromInputs(*compiledStage, stage_input_dims);
     uint64_t raggedBatchSize = 0;
@@ -2890,30 +2723,6 @@ std::shared_ptr<StampedAttention> FusedEquation::stampAttention(const std::share
         validate_dropout_scalar(dropout_seed, "seed");
         validate_dropout_scalar(dropout_offset, "offset");
     }
-    if (compiledStage->use_fp8_forward_scaling) {
-        auto validate_fp8_scalar = [&](const std::optional<Tensor>& tensor, const char* label) {
-            if (!tensor.has_value()) {
-                throw std::runtime_error(std::string("Attention FP8 missing ") + label + " tensor.");
-            }
-            if (tensor->getPlacement() != q.getPlacement()) {
-                throw std::runtime_error(std::string("Attention FP8 ") + label + " placement must match q.");
-            }
-            if (tensor->getDataType() != DataType::FP32) {
-                throw std::runtime_error(std::string("Attention FP8 ") + label + " dtype must be FP32.");
-            }
-            if (tensor->getDimensions() != std::vector<uint64_t>{1, 1, 1, 1}) {
-                throw std::runtime_error(std::string("Attention FP8 ") + label + " shape must be [1,1,1,1].");
-            }
-        };
-        validate_fp8_scalar(descale_q, "descale_q");
-        validate_fp8_scalar(descale_k, "descale_k");
-        validate_fp8_scalar(descale_v, "descale_v");
-        validate_fp8_scalar(descale_s, "descale_s");
-        validate_fp8_scalar(scale_s, "scale_s");
-        validate_fp8_scalar(scale_o, "scale_o");
-        validate_fp8_scalar(amax_s, "amax_s");
-        validate_fp8_scalar(amax_o, "amax_o");
-    }
 
     // Build and validate the cuDNN descriptor during stamping so shape/layout errors fail before execution.
     (void)compiledStage->descriptorFor(q, k, v, output, raggedBatchSize);
@@ -2948,14 +2757,6 @@ std::shared_ptr<StampedAttention> FusedEquation::stampAttention(const std::share
                                          page_table_v,
                                          dropout_seed,
                                          dropout_offset,
-                                         descale_q,
-                                         descale_k,
-                                         descale_v,
-                                         descale_s,
-                                         scale_s,
-                                         scale_o,
-                                         amax_s,
-                                         amax_o,
                                          output,
                                          stream,
                                          std::move(forward_state));

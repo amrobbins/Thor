@@ -106,7 +106,7 @@ Pass runPass(const vector<float>& logitsHost,
     toGpu(logitsHost, predictions, predictionsStream);
     toGpu(labelsHost, labels, labelsStream);
 
-    CategoricalCrossEntropyWithLogits loss(DataType::FP32, lossWeight);
+    CategoricalCrossEntropyWithLogits loss(lossWeight);
     Endpoint predictionsSource;
     Endpoint labelsSource;
     Endpoint lossSink;
@@ -283,7 +283,7 @@ TEST(CategoricalCrossEntropyWithLogits, RejectsLabelsOfAnotherTypeOrShape) {
         Stream labelsStream(0);
         Tensor predictions(gpu, TensorDescriptor(DataType::FP32, {4, 10}));
         Tensor labels = which == 0 ? Tensor(gpu, TensorDescriptor(DataType::FP16, {4, 10})) : Tensor(gpu, TensorDescriptor(DataType::FP32, {4, 1}));
-        CategoricalCrossEntropyWithLogits loss(DataType::FP32);
+        CategoricalCrossEntropyWithLogits loss;
         Endpoint predictionsSource;
         Endpoint labelsSource;
         Endpoint lossSink;
@@ -333,7 +333,7 @@ TEST(CategoricalCrossEntropyWithLogits, RaggedLaunchCoversTheActiveTokens) {
                 activeCountStream.synchronize();
             }
 
-            CategoricalCrossEntropyWithLogits loss(DataType::FP32, nullopt, logicalBatchSize);
+            CategoricalCrossEntropyWithLogits loss(nullopt, logicalBatchSize);
             Endpoint predictionsSource;
             Endpoint labelsSource;
             Endpoint activeCountSource;

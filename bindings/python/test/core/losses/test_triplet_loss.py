@@ -65,7 +65,6 @@ def _run_triplet_loss_network(
         negative_input.get_feature_output(),
         margin,
         eps,
-        dtype,
         reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -112,7 +111,6 @@ def test_triplet_loss_constructs_with_margin_eps_loss_dtype_and_shape():
         negative,
         0.25,
         1.0e-4,
-        thor.DataType.fp32,
         thor.losses.LossShape.per_example,
     )
     assert isinstance(loss, thor.losses.metric_learning.TripletLoss)
@@ -127,7 +125,7 @@ def test_triplet_loss_reported_loss_shape_variants_construct(shape):
     positive = _tensor_1d(3)
     negative = _tensor_1d(3)
 
-    loss = thor.losses.metric_learning.TripletLoss(n, anchor, positive, negative, 1.0, 1.0e-6, None, getattr(thor.losses.LossShape, shape))
+    loss = thor.losses.metric_learning.TripletLoss(n, anchor, positive, negative, 1.0, 1.0e-6, getattr(thor.losses.LossShape, shape))
     assert isinstance(loss, thor.losses.metric_learning.TripletLoss)
 
 
@@ -162,11 +160,9 @@ def test_triplet_loss_rejects_invalid_dtypes_and_duplicate_tensors():
     positive = _tensor_1d(4)
     negative = _tensor_1d(4)
 
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.metric_learning.TripletLoss(n, anchor, positive, negative, 1.0, 1.0e-6, thor.DataType.int32)
-    with pytest.raises(ValueError, match=r"anchor must use fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"anchor must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.metric_learning.TripletLoss(n, _tensor_1d(4, thor.DataType.uint8), positive, negative)
-    with pytest.raises(ValueError, match=r"must use the same fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"must use the same fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.metric_learning.TripletLoss(n, anchor, _tensor_1d(4, thor.DataType.fp16), negative)
     with pytest.raises(ValueError, match=r"must be distinct tensors"):
         thor.losses.metric_learning.TripletLoss(n, anchor, anchor, negative)

@@ -1,6 +1,7 @@
-// Packed LayerNorm backward (launchPackedLayerNormBackwardActivePrefix: dX, dScale, dBias over the active rows) against
-// cuDNN's LayerNorm backward on the same dense [rows, hidden] tensors (the kernel Thor's non-packed LayerNorm backward
-// runs), and against a device copy of one [rows, hidden] tensor.
+// Thor's LayerNorm backward (launchPackedLayerNormBackwardActivePrefix: dX, dScale, dBias over the active rows; every
+// LayerNorm backward in Thor, dense or packed, runs it) against a device copy of one [rows, hidden] tensor. cuDNN's
+// LayerNorm backward, which this benchmark also timed, is no longer in Thor: on an RTX 5090 Thor's was as fast or faster
+// at every shape measured (1.6 times at 96 features; plans/Thor_Convolution_Performance_Log185).
 //
 // Reported per variant: the median us per launch and TB/s of the bytes the operation has to move at least: read x and
 // dY, write dX (3 x rows x hidden x element size), read mean and inv_std (8 bytes a row), read scale and write dScale
@@ -12,7 +13,7 @@
 // reference in double (dX: every element; dScale, dBias: every column), see checkResult.
 //
 // Options: --hidden a,b (default 256,512,768,1024,2048,4096,8192,16384), --rows a,b (default 2048,8192,32768),
-// --dtypes bf16,fp16,fp32, --variants thor,cudnn,copy, --samples n, --warmup n, --pool-bytes n (the sets together are
+// --dtypes bf16,fp16,fp32, --variants thor,copy, --samples n, --warmup n, --pool-bytes n (the sets together are
 // at least this, default 1 GiB), --max-sets n, --max-elements n (cases with more rows x hidden are skipped, default
 // 2^29), --no-verify, --csv path.
 // Thor's configurations: --thor-configs auto,VxC,... (auto: the plan's own; VxC: vecs x chunks, see
@@ -27,7 +28,6 @@
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Expression/CudaHelpers.h"
 #include "Utilities/Expression/PackedLayerNormBackwardKernel.h"
-#include "Utilities/TensorOperations/DeepLearning/CudnnLayerNorm.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -56,7 +56,7 @@ struct Options {
     std::vector<uint64_t> hidden{256, 512, 768, 1024, 2048, 4096, 8192, 16384};
     std::vector<uint64_t> rows{2048, 8192, 32768};
     std::vector<std::string> dtypes{"bf16", "fp16", "fp32"};
-    std::vector<std::string> variants{"thor", "cudnn", "copy"};
+    std::vector<std::string> variants{"thor", "copy"};
     std::vector<std::string> thorConfigs{"auto"};
     std::vector<uint32_t> thorGrids{0};
     std::vector<std::string> thorSchedules{"auto"};
@@ -106,7 +106,7 @@ Options parse(int argc, char** argv) {
         } else if (arg == "--variants") {
             o.variants = split(value());
             for (const std::string& v : o.variants) {
-                if (v != "thor" && v != "cudnn" && v != "copy") throw std::invalid_argument("--variants takes thor, cudnn, copy");
+                if (v != "thor" && v != "copy") throw std::invalid_argument("--variants takes thor, copy");
             }
         } else if (arg == "--thor-configs") {
             o.thorConfigs = split(value());
@@ -143,7 +143,7 @@ Options parse(int argc, char** argv) {
         } else {
             throw std::invalid_argument(
                 "usage: thor_packed_layernorm_backward_benchmark [--hidden a,b] [--rows a,b] [--dtypes bf16,fp16,fp32] "
-                "[--variants thor,cudnn,copy] [--thor-configs auto,VxC] [--thor-grids 0,n] [--thor-schedules auto,contig,inter,claim] [--thor-slices 0,r] [--thor-bounds 0,512,768] [--samples n] [--warmup n] "
+                "[--variants thor,copy] [--thor-configs auto,VxC] [--thor-grids 0,n] [--thor-schedules auto,contig,inter,claim] [--thor-slices 0,r] [--thor-bounds 0,512,768] [--samples n] [--warmup n] "
                 "[--pool-bytes n] [--max-sets n] [--max-elements n] [--no-verify] [--csv path]");
         }
     }
@@ -502,45 +502,6 @@ void runCase(const Options& o, uint64_t rows, uint64_t hidden, Stream& stream, s
             r.tbps = movedBytes / (r.median * 1e6);
             results.push_back(r);
         }
-    }
-    if (wanted("cudnn")) {
-        CudnnLayerNormDescriptor d;
-        d.outerSize = rows;
-        d.normalizedFeatureCount = hidden;
-        d.inputDataType = dtype;
-        d.outputDataType = dtype;
-        d.parameterDataType = DataType::FP32;
-        d.computeDataType = DataType::FP32;
-        d.epsilon = 1.0e-5f;
-        d.training = true;
-        d.debugName = "packed_layernorm_backward_benchmark";
-        Result r;
-        r.variant = "cudnn";
-        try {
-            CudnnLayerNormExecutablePlan plan = CudnnLayerNorm::instance().prepareBackward(d, stream);
-            std::optional<Tensor> workspace;
-            if (plan.workspaceBytes() > 0) {
-                workspace = Tensor(gpuPlacement(), TensorDescriptor(DataType::UINT8, {plan.workspaceBytes()}), 256);
-            }
-            measure(r, true, [&](Set& set) {
-                CudnnLayerNormBackwardArgs args;
-                args.dy = set.dy;
-                args.x = set.x;
-                args.scale = gamma;
-                args.mean = set.mean;
-                args.invVariance = set.invStd;
-                args.dx = set.dx;
-                args.dscale = set.dgamma;
-                args.dbias = set.dbeta;
-                CudnnLayerNorm::instance().backward(plan, args, workspace, stream);
-            });
-            r.tbps = movedBytes / (r.median * 1e6);
-        } catch (const std::exception& e) {
-            std::cerr << "cudnn unavailable for rows " << rows << " hidden " << hidden << " " << Element<T>::name << ": "
-                      << e.what() << '\n';
-            r.check = "unavailable";
-        }
-        results.push_back(r);
     }
     if (wanted("copy")) {
         Result r;

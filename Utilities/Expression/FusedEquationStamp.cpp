@@ -1811,9 +1811,18 @@ void FusedEquation::StampContext::stampCompiledStage(const CompiledExecutionStag
                                     .stage_flops = stage_flops,
                                     .logical_stage_flops = logical_stage_flops,
                                     .logical_stage_bytes = logical_stage_bytes};
+    std::vector<Tensor> tensors_to_offer;
+    // Whole tensors only: a kernel that reads a strided span reads other elements than the stitcher would give it.
+    const auto isWholeTensor = [](const RuntimeInputValue& input) { return std::holds_alternative<Tensor>(input); };
+    if (ScopedKernelFusion::active() && std::all_of(stageInputs.begin(), stageInputs.end(), isWholeTensor)) {
+        for (const RuntimeInputValue& input : stageInputs) tensors_to_offer.push_back(std::get<Tensor>(input));
+    }
     stage.payload->stampStage(stamp_request);
 
     const uint32_t stamped_stage_end = static_cast<uint32_t>(stampedStages.size());
+    if (!tensors_to_offer.empty() && stamped_stage_end == stamped_stage_begin + 1) {
+        stampedStages.back().fusion_offer = fusionOfferOf(stage, tensors_to_offer, stampedStages.back().stage);
+    }
 #ifdef THOR_DEBUG
     for (uint32_t stamped_stage_idx = stamped_stage_begin; stamped_stage_idx < stamped_stage_end; ++stamped_stage_idx) {
         stampedStages[stamped_stage_idx].execution_provenance = stage.execution_provenance;
@@ -1822,6 +1831,39 @@ void FusedEquation::StampContext::stampCompiledStage(const CompiledExecutionStag
     recordStorageHazards(stage, stamped_stage_begin, stamped_stage_end, external_read_tensor_ids);
 
     applyAvailableValueAliases(compiled_outputs->value_aliases, values, &producer_stage_by_value_id);
+}
+
+std::shared_ptr<const StageFusionOffer> FusedEquation::StampContext::fusionOfferOf(const CompiledExecutionStage& stage,
+                                                                                    const std::vector<Tensor>& stage_inputs,
+                                                                                    std::shared_ptr<const StampedStage> stamped) const {
+    auto offer = std::make_shared<StageFusionOffer>();
+    offer->stage = std::shared_ptr<const CompiledExecutionStage>(compiled_outputs, &stage);  // one of compiled_outputs->stages
+    offer->stamped = std::move(stamped);
+    offer->inputs = stage_inputs;
+    for (const CompiledStageOutput& output : stage.outputs) {
+        const auto value = values.find(output.value_id);
+        if (value == values.end() || !std::holds_alternative<Tensor>(value->second)) return nullptr;
+        offer->outputs.push_back(std::get<Tensor>(value->second));
+    }
+    for (const std::vector<Tensor>* tensors : {&offer->inputs, &offer->outputs}) {
+        for (const Tensor& tensor : *tensors) {
+            if (!tensor.isInitialized() || tensor.valuesReleased() || !tensor.isDenseContiguous() ||
+                tensor.getPlacement().getMemDevice() != TensorPlacement::MemDevices::GPU ||
+                tensor.getPlacement().getDeviceNum() != stream.getGpuNum()) {
+                return nullptr;
+            }
+        }
+    }
+    offer->opted_out = equation.outputs_template.kernel_fusion_opted_out ||
+                       (equation.backward_config.has_value() && equation.backward_config->forward_outputs_template.kernel_fusion_opted_out);
+    const auto has_plan_temporary = [&](const std::vector<Tensor>& tensors) {
+        return plan_temporary_arena != nullptr && std::any_of(tensors.begin(), tensors.end(), [&](const Tensor& tensor) {
+                   return plan_temporary_arena->contains(tensor.getMemPtr<void>());
+               });
+    };
+    offer->reads_plan_temporary = has_plan_temporary(offer->inputs);
+    offer->writes_plan_temporary = has_plan_temporary(offer->fusedOutputs());
+    return offer;
 }
 
 void FusedEquation::StampContext::recordStorageHazards(const CompiledExecutionStage& stage,

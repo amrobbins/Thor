@@ -62,7 +62,6 @@ def _run_contrastive_loss_network(
         predictions_input.get_feature_output(),
         labels_input.get_feature_output(),
         margin,
-        dtype,
         reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -98,7 +97,6 @@ def test_contrastive_loss_constructs_with_margin_loss_dtype_and_shape():
         preds,
         labels,
         2.0,
-        thor.DataType.fp32,
         thor.losses.LossShape.per_example,
     )
     assert isinstance(loss, thor.losses.metric_learning.ContrastiveLoss)
@@ -111,7 +109,7 @@ def test_contrastive_loss_reported_loss_shape_variants_construct(shape):
     preds = _tensor_1d(3)
     labels = _tensor_1d(3)
 
-    loss = thor.losses.metric_learning.ContrastiveLoss(n, preds, labels, 1.0, None, getattr(thor.losses.LossShape, shape))
+    loss = thor.losses.metric_learning.ContrastiveLoss(n, preds, labels, 1.0, getattr(thor.losses.LossShape, shape))
     assert isinstance(loss, thor.losses.metric_learning.ContrastiveLoss)
 
 
@@ -149,11 +147,9 @@ def test_contrastive_loss_rejects_invalid_dtypes():
     preds = _tensor_1d(1)
     labels = _tensor_1d(1)
 
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.metric_learning.ContrastiveLoss(n, preds, labels, 1.0, thor.DataType.int32)
-    with pytest.raises(ValueError, match=r"predictions must use fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.metric_learning.ContrastiveLoss(n, _tensor_1d(1, thor.DataType.uint8), labels)
-    with pytest.raises(ValueError, match=r"labels must use bool, uint8, uint16, uint32, fp16, or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"labels must use bool, uint8, uint16, uint32, fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.metric_learning.ContrastiveLoss(n, preds, _tensor_1d(1, thor.DataType.int32))
 
 

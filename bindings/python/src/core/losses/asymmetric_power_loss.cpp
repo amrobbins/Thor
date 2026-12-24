@@ -11,7 +11,7 @@
 #include "DeepLearning/Api/Tensor/Tensor.h"
 #include "DeepLearning/Api/Tensor/RaggedTensor.h"
 
-#include "bindings/python/src/core/losses/regression_loss_dtype.h"
+#include "bindings/python/src/core/losses/loss_dtype.h"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -55,7 +55,7 @@ void maybeSetExampleWeights(AsymmetricPowerLoss::Builder& builder,
         return;
     if (example_weights.value() == predictions || example_weights.value() == labels)
         throw nb::value_error("AsymmetricPowerLoss instance: example_weights must be distinct from predictions and labels.");
-    ThorPython::RegressionLossDType::validateExampleWeights("AsymmetricPowerLoss instance", example_weights.value());
+    ThorPython::LossDType::validateExampleWeights("AsymmetricPowerLoss instance", example_weights.value());
     const std::vector<uint64_t>& dims = example_weights.value().getDimensions();
     if (dims != std::vector<uint64_t>{1} && dims != predictions.getDimensions()) {
         string error_message =
@@ -75,7 +75,7 @@ void maybeSetRaggedExampleWeights(AsymmetricPowerLoss::Builder& builder,
         return;
     if (example_weights.value() == predictions.getValues() || example_weights.value() == labels.getValues())
         throw nb::value_error("AsymmetricPowerLoss instance: ragged example_weights must be distinct from predictions and labels values.");
-    ThorPython::RegressionLossDType::validateExampleWeights("AsymmetricPowerLoss instance", example_weights.value());
+    ThorPython::LossDType::validateExampleWeights("AsymmetricPowerLoss instance", example_weights.value());
     if (example_weights->getDimensions() != std::vector<uint64_t>{1})
         throw nb::value_error("AsymmetricPowerLoss instance: ragged example_weights dimensions must be [1] for one scalar weight per logical row.");
     builder.exampleWeights(example_weights.value());
@@ -94,7 +94,6 @@ void bind_asymmetric_power_loss(nb::module_& losses) {
            nb::object labelsObject,
            float level,
            float exponent,
-           std::optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            std::optional<float> loss_weight,
            std::optional<Tensor> example_weights) {
@@ -115,8 +114,8 @@ void bind_asymmetric_power_loss(nb::module_& losses) {
             if (nb::isinstance<Tensor>(predictionsObject) && nb::isinstance<Tensor>(labelsObject)) {
                 Tensor predictions = nb::cast<Tensor>(predictionsObject);
                 Tensor labels = nb::cast<Tensor>(labelsObject);
-                ThorPython::RegressionLossDType::validatePredictions(loss_name, predictions);
-                ThorPython::RegressionLossDType::validateLabels(loss_name, labels);
+                ThorPython::LossDType::validatePredictions(loss_name, predictions);
+                ThorPython::LossDType::validateLabels(loss_name, labels);
                 if (predictions.getDimensions().empty()) {
                     string error_message = loss_name + ": predictions must have at least one per-example dimension but predictions is " +
                                            predictions.getDescriptorString();
@@ -127,24 +126,20 @@ void bind_asymmetric_power_loss(nb::module_& losses) {
                                            " must match predictions dimensions " + predictions.getDescriptorString();
                     throw nb::value_error(error_message.c_str());
                 }
-                const DataType effectiveLossDataType =
-                    ThorPython::RegressionLossDType::effectiveLossDType(loss_name, predictions.getDataType(), loss_data_type);
-                builder.predictions(predictions).labels(labels).lossDataType(effectiveLossDataType);
+                builder.predictions(predictions).labels(labels);
                 maybeSetExampleWeights(builder, predictions, labels, example_weights);
             } else if (nb::isinstance<RaggedTensor>(predictionsObject) && nb::isinstance<RaggedTensor>(labelsObject)) {
                 RaggedTensor predictions = nb::cast<RaggedTensor>(predictionsObject);
                 RaggedTensor labels = nb::cast<RaggedTensor>(labelsObject);
-                ThorPython::RegressionLossDType::validatePredictions(loss_name, predictions.getValues());
-                ThorPython::RegressionLossDType::validateLabels(loss_name, labels.getValues());
+                ThorPython::LossDType::validatePredictions(loss_name, predictions.getValues());
+                ThorPython::LossDType::validateLabels(loss_name, labels.getValues());
                 if (reported_loss_shape == LossShape::PER_OUTPUT)
                     throw nb::value_error("AsymmetricPowerLoss instance: per_output reporting is undefined for ragged predictions.");
                 if (!predictions.sharesPartitionWith(labels))
                     throw nb::value_error("AsymmetricPowerLoss instance: ragged predictions and labels must use the exact same row partition.");
                 if (predictions.getValuesDimensions() != labels.getValuesDimensions())
                     throw nb::value_error("AsymmetricPowerLoss instance: ragged predictions and labels must have identical value geometry.");
-                const DataType effectiveLossDataType = ThorPython::RegressionLossDType::effectiveLossDType(
-                    loss_name, predictions.getValuesDataType(), loss_data_type);
-                builder.predictions(predictions).labels(labels).lossDataType(effectiveLossDataType);
+                builder.predictions(predictions).labels(labels);
                 maybeSetRaggedExampleWeights(builder, predictions, labels, example_weights);
             } else {
                 throw nb::type_error("AsymmetricPowerLoss predictions and labels must both be thor.Tensor or both be thor.RaggedTensor.");
@@ -160,7 +155,6 @@ void bind_asymmetric_power_loss(nb::module_& losses) {
         "labels"_a,
         "level"_a = 0.5f,
         "exponent"_a = 1.5f,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),

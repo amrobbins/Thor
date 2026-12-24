@@ -73,7 +73,6 @@ def _run_discriminator_loss_network(
         n,
         real_input.get_feature_output(),
         fake_input.get_feature_output(),
-        dtype,
         reported_loss_shape,
         real_target,
         fake_target,
@@ -109,7 +108,6 @@ def _run_generator_loss_network(
     loss = thor.losses.gan.LSGANGeneratorLoss(
         n,
         fake_input.get_feature_output(),
-        dtype,
         reported_loss_shape,
         target,
     )
@@ -158,7 +156,6 @@ def test_lsgan_losses_construct_with_loss_dtype_shape_and_targets():
         n,
         real_scores,
         fake_scores,
-        thor.DataType.fp32,
         thor.losses.LossShape.per_example,
         0.9,
         -0.1,
@@ -166,7 +163,6 @@ def test_lsgan_losses_construct_with_loss_dtype_shape_and_targets():
     g_loss = thor.losses.gan.LSGANGeneratorLoss(
         n,
         fake_scores,
-        thor.DataType.fp32,
         thor.losses.LossShape.raw,
         0.8,
     )
@@ -187,13 +183,11 @@ def test_lsgan_loss_reported_loss_shape_variants_construct(shape):
         n,
         real_scores,
         fake_scores,
-        None,
         getattr(thor.losses.LossShape, shape),
     )
     g_loss = thor.losses.gan.LSGANGeneratorLoss(
         n,
         fake_scores,
-        None,
         getattr(thor.losses.LossShape, shape),
     )
     assert isinstance(d_loss, thor.losses.gan.LSGANDiscriminatorLoss)
@@ -207,11 +201,9 @@ def test_lsgan_discriminator_loss_rejects_mismatched_shapes_dtypes_and_duplicate
 
     with pytest.raises(ValueError, match=r"fake_scores dimensions [\s\S]* must match real_scores dimensions"):
         thor.losses.gan.LSGANDiscriminatorLoss(n, real_scores, _tensor_1d(3))
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.gan.LSGANDiscriminatorLoss(n, real_scores, fake_scores, thor.DataType.int32)
-    with pytest.raises(ValueError, match=r"real_scores must use fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"real_scores must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.gan.LSGANDiscriminatorLoss(n, _tensor_1d(4, thor.DataType.uint8), fake_scores)
-    with pytest.raises(ValueError, match=r"same fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"same fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.gan.LSGANDiscriminatorLoss(n, real_scores, _tensor_1d(4, thor.DataType.fp16))
     with pytest.raises(ValueError, match=r"real_scores and fake_scores must be distinct tensors"):
         thor.losses.gan.LSGANDiscriminatorLoss(n, real_scores, real_scores)
@@ -238,9 +230,7 @@ def test_lsgan_generator_loss_accepts_patch_scores_and_rejects_invalid_dtype():
     )
     assert loss.get_loss().get_dimensions() == [1, 8, 8]
 
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.gan.LSGANGeneratorLoss(n, _tensor_1d(4), thor.DataType.int32)
-    with pytest.raises(ValueError, match=r"fake_scores must use fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"fake_scores must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.gan.LSGANGeneratorLoss(n, _tensor_1d(4, thor.DataType.uint8))
 
 
@@ -326,7 +316,6 @@ def test_lsgan_generator_loss_weight_none_and_one_are_noop_in_python_api_and_jso
         loss = thor.losses.gan.LSGANGeneratorLoss(
             n,
             fake_scores.get_feature_output(),
-            dtype,
             thor.losses.LossShape.raw,
             1.0,
             loss_weight=loss_weight,
@@ -344,7 +333,6 @@ def test_lsgan_generator_loss_weight_non_noop_reaches_public_and_support_layer_j
     loss = thor.losses.gan.LSGANGeneratorLoss(
         n,
         fake_scores.get_feature_output(),
-        dtype,
         thor.losses.LossShape.raw,
         1.0,
         loss_weight=2.5,

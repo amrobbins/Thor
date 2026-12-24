@@ -38,7 +38,6 @@ class MultiInputCustomLoss : public Loss {
                          std::vector<InputSpec> inputs,
                          std::string lossName = "loss",
                          std::optional<Tensor> lossTensor = std::nullopt,
-                         std::optional<DataType> lossDataType = std::nullopt,
                          std::optional<float> lossWeight = std::nullopt,
                          bool usesBatchValidity = false,
                          bool requiresFullBatch = false);
@@ -145,7 +144,6 @@ class MultiInputCustomLoss::Builder {
                                         _inputs,
                                         _lossName.value_or("loss"),
                                         _lossTensor,
-                                        _lossDataType,
                                         ThorImplementation::normalizeLossWeight(_lossWeight),
                                         _usesBatchValidity,
                                         _requiresFullBatch);
@@ -217,13 +215,6 @@ class MultiInputCustomLoss::Builder {
         return *this;
     }
 
-    virtual MultiInputCustomLoss::Builder& lossDataType(DataType lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(lossDataType == DataType::FP32 || lossDataType == DataType::FP16);
-        this->_lossDataType = lossDataType;
-        return *this;
-    }
-
     /**
      * Declares that the loss expression (and a supplied gradient expression) consume runtime batch-validity information
      * through the current reserved FP32 Thor::BATCH_VALIDITY_MASK_NAME expression input.
@@ -279,7 +270,6 @@ class MultiInputCustomLoss::Builder {
     std::vector<InputSpec> _inputs;
     std::optional<std::string> _lossName;
     std::optional<Tensor> _lossTensor;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
     std::optional<LossShape> _lossShape;
     bool _usesBatchValidity = false;

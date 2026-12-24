@@ -110,7 +110,6 @@ class HuberLoss::Builder {
             THOR_THROW_IF_FALSE(_predictions.value() != _labels.value());
             THOR_THROW_IF_FALSE(!_predictions.value().getDimensions().empty());
             THOR_THROW_IF_FALSE(_predictions.value().getDimensions() == _labels.value().getDimensions());
-            if (!_lossDataType.has_value()) _lossDataType = _predictions.value().getDataType();
             loss.predictionsTensor = _predictions.value();
             loss.labelsTensor = _labels.value();
         } else {
@@ -124,15 +123,12 @@ class HuberLoss::Builder {
                 throw std::invalid_argument("HuberLoss ragged predictions and labels must have identical value geometry.");
             if (_lossShape.value() == LossShape::PER_OUTPUT)
                 throw std::invalid_argument("HuberLoss LossShape::PER_OUTPUT is undefined for ragged sequences.");
-            if (!_lossDataType.has_value()) _lossDataType = predictions.getValuesDataType();
             loss.predictionsTensor = predictions.getValues();
             loss.labelsTensor = labels.getValues();
             loss.raggedPredictionsTensor = predictions;
             loss.raggedLabelsTensor = labels;
         }
 
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
-        loss.lossDataType = _lossDataType.value();
         loss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         loss.lossShape = _lossShape.value();
         loss.delta = parameter;
@@ -196,13 +192,6 @@ class HuberLoss::Builder {
         return *this;
     }
 
-    virtual Builder &lossDataType(DataType lossDataType) {
-        THOR_THROW_IF_FALSE(!_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(lossDataType == DataType::FP16 || lossDataType == DataType::FP32);
-        _lossDataType = lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _predictions;
@@ -210,7 +199,6 @@ class HuberLoss::Builder {
     std::optional<RaggedTensor> _raggedPredictions;
     std::optional<RaggedTensor> _raggedLabels;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
     std::optional<float> _delta;
 };

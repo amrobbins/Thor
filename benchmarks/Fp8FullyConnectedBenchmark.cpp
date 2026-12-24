@@ -1,6 +1,13 @@
-// Two FullyConnected layers as production stamps them, BF16 against block-scaled FP8 (Blackwell's 32-element UE8M0
-// blocks; compute capability 10 or later). features -> FC1 (bias, ReLU) -> h -> FC2 (bias) -> MSE, all BF16 storage,
-// SGD. FC1 is BF16 in every variant; FC2 is the layer under test:
+// Two FullyConnected layers as production stamps them, FP32, TF32 and BF16 against block-scaled FP8 (Blackwell's
+// 32-element UE8M0 blocks; compute capability 10 or later). features -> FC1 (bias, ReLU) -> h -> FC2 (bias) -> MSE,
+// SGD. All BF16 storage, except:
+//
+//   fp32        the whole network FP32 (inputs, weights, activations, gradients), both layers' GEMMs strict FP32
+//               (CublasMatrixMultiply::setStrictFp32, set while the network is built and placed)
+//   tf32        as fp32, both layers' GEMMs TF32 (Thor's default for FP32; asked for explicitly here too:
+//               FullyConnected::Builder::computeDataType(TF32))
+//
+// In the BF16 variants FC1 is BF16 except in fp8_all; FC2 is the layer under test:
 //
 //   bf16        FC2's three GEMMs in BF16
 //   fp8_self    FC2's three GEMMs FP8 (FullyConnected::Builder::fp8BlockScaling), FC2 quantizing h itself
@@ -24,15 +31,17 @@
 // --inference-rows, default 16,64,256,1024,8192): BF16, FP8 with the weights quantized every batch, and FP8 with the
 // weights quantized once (CustomLayer::quantizeFp8WeightsOnceBeforeCompile).
 // --train N instead trains N steps on a teacher's labels (--train-shape, default 1024,256,512,64; --lr 0.001,
-// --momentum 0.9) and prints the loss along the way for bf16, fp8_fc1 (only FC1 in FP8), fp8_copies (only FC2 in
-// FP8), fp8_fwd_all (both layers' forwards FP8, BF16 backwards) and fp8_all. The loss is summed over a row's outputs, so the stable learning rate falls as the layers widen. Then the
+// --momentum 0.9) and prints the loss along the way for fp32, tf32, bf16, fp8_fc1 (only FC1 in FP8), fp8_copies (only FC2
+// in FP8), fp8_fwd_all (both layers' forwards FP8, BF16 backwards) and fp8_all. The fp32 and tf32 networks train on the
+// same values as the others (the features and labels are BF16 values, held in FP32). The loss is summed over a row's outputs, so the stable learning rate falls as the layers widen. Then the
 // trained weights' mean loss over the pool, by the variant's own forward and by an all-BF16 forward of the same
 // weights (an FP8 forward's loss carries its quantization error whatever the weights learned). --seeds N repeats the
 // training from N initializations and prints those two lines for each. --bias-limit L starts the biases uniform in
 // [-L, L] instead of by FullyConnected's default initializer; the first network's initial parameter rms is printed.
 //
-// step_ms is the whole submitted batch: it includes the upload of the batch's features and labels from the host, which
-// no variant changes. plans_ms is the four plans' sum, the layers' own work.
+// step_ms is the whole submitted batch: it includes the upload of the batch's features and labels from the host (twice
+// the bytes in fp32 and tf32). plans_ms is the four plans' sum, the layers' own work. bf16/x is the bf16 row's plans_ms
+// over this row's: above 1, this variant's layers are faster than BF16's.
 //
 // Per row: three training steps first (kernel selection, warm-up); then the layers' own plans
 // (CustomLayer::stampedPlansForDiagnostics), each timed as `--runs` back-to-back runs on its stamping stream between two
@@ -60,6 +69,7 @@
 #include "Utilities/Common/Event.h"
 #include "Utilities/Common/Stream.h"
 #include "Utilities/TensorOperations/GpuAttention/CudnnAttention.h"
+#include "Utilities/TensorOperations/GpuMatrixMultiply/CublasMatrixMultiply.h"
 
 #include "cuda_bf16.h"
 #include "cuda_runtime.h"
@@ -85,10 +95,16 @@ struct Shape {
     uint64_t rows, in, hidden, out;
 };
 
-enum class Variant { Bf16, Fp8Self, Fp8Copies, Fp8Forward, Fp8All, Fp8ForwardAll, Fp8First };
+enum class Variant { Fp32, Tf32, Bf16, Fp8Self, Fp8Copies, Fp8Forward, Fp8All, Fp8ForwardAll, Fp8First };
+
+bool isFp32Storage(Variant v) { return v == Variant::Fp32 || v == Variant::Tf32; }
 
 const char* variantName(Variant v) {
     switch (v) {
+        case Variant::Fp32:
+            return "fp32";
+        case Variant::Tf32:
+            return "tf32";
         case Variant::Bf16:
             return "bf16";
         case Variant::Fp8Self:
@@ -119,6 +135,28 @@ Impl::Tensor hostBf16(uint64_t rows, uint64_t columns, uint64_t salt, float scal
     for (uint64_t i = 0; i < rows * columns; ++i)
         p[i] = __float2bfloat16(scale * std::sin(0.37f * static_cast<float>(i % 100003) + 1.3f * static_cast<float>(salt)));
     return host;
+}
+
+// A host BF16 tensor's values in FP32 (exact): the same batch for an FP32 network.
+Impl::Tensor toHostFp32(const Impl::Tensor& bf16) {
+    Impl::Tensor host(Impl::TensorPlacement(Impl::TensorPlacement::MemDevices::CPU),
+                      Impl::TensorDescriptor(Impl::DataType::FP32, bf16.getDimensions()));
+    const __nv_bfloat16* from = bf16.getMemPtr<__nv_bfloat16>();
+    float* to = host.getMemPtr<float>();
+    for (uint64_t i = 0; i < bf16.getTotalNumElements(); ++i) {
+        const float value = __bfloat162float(from[i]);
+        to[i] = value;
+    }
+    return host;
+}
+
+// The batch as `variant` reads it: FP32 for fp32 and tf32, the BF16 tensors as they are otherwise.
+std::map<std::string, Impl::Tensor> batchFor(Variant variant, const std::map<std::string, Impl::Tensor>& bf16) {
+    if (!isFp32Storage(variant))
+        return bf16;
+    std::map<std::string, Impl::Tensor> fp32;
+    for (const auto& [name, tensor] : bf16) fp32.emplace(name, toHostFp32(tensor));
+    return fp32;
 }
 
 // A plan's time per run, us: `runs` back-to-back runs between two events on its stamping stream, median of `samples`.
@@ -186,18 +224,21 @@ Built build(const Shape& shape,
             float momentum,
             std::optional<uint64_t> seed,
             std::optional<float> biasLimit = std::nullopt) {
-    const Impl::DataType bf16 = Impl::DataType::BF16;
+    const Impl::DataType storage = isFp32Storage(variant) ? Impl::DataType::FP32 : Impl::DataType::BF16;
     const Impl::Expression::Fp8MatmulRecipe all{.forward = true, .lhs_gradient = true, .rhs_gradient = true};
     const Impl::Expression::Fp8MatmulRecipe forwardOnly{.forward = true, .lhs_gradient = false, .rhs_gradient = false};
     if (variant == Variant::Fp8Self)
         setenv("THOR_FP8_INPUT_COPIES", "0", 1);
+    // FP32 GEMMs run TF32 unless strict FP32 is set; the switch is read when the network is placed (below), so each
+    // variant's network keeps its own mode: strict for fp32, TF32 (the default) for everything else.
+    Impl::CublasMatrixMultiply::setStrictFp32(variant == Variant::Fp32);
     Thor::Network network(std::string("fp8_fc_") + variantName(variant));
     if (seed.has_value())
         network.setSeed(seed);
     Thor::NetworkInput features =
-        Thor::NetworkInput::Builder().network(network).name("features").dimensions({shape.in}).dataType(bf16).build();
+        Thor::NetworkInput::Builder().network(network).name("features").dimensions({shape.in}).dataType(storage).build();
     Thor::NetworkInput labels =
-        Thor::NetworkInput::Builder().network(network).name("labels").dimensions({shape.out}).dataType(bf16).build();
+        Thor::NetworkInput::Builder().network(network).name("labels").dimensions({shape.out}).dataType(storage).build();
     Thor::FullyConnected::Builder fc1Builder;
     fc1Builder.network(network)
         .featureInput(features.getFeatureOutput().value())
@@ -206,6 +247,8 @@ Built build(const Shape& shape,
         .activation(Thor::Relu::Builder().build());
     if (biasLimit.has_value())
         fc1Builder.biasInitializer(Thor::UniformRandom::Builder().minValue(-biasLimit.value()).maxValue(biasLimit.value()).build());
+    if (variant == Variant::Tf32)
+        fc1Builder.computeDataType(Impl::DataType::TF32);
     if (variant == Variant::Fp8All || variant == Variant::Fp8First)
         fc1Builder.fp8BlockScaling(all);
     if (variant == Variant::Fp8ForwardAll)
@@ -219,6 +262,8 @@ Built build(const Shape& shape,
         .noActivation();
     if (biasLimit.has_value())
         fc2Builder.biasInitializer(Thor::UniformRandom::Builder().minValue(-biasLimit.value()).maxValue(biasLimit.value()).build());
+    if (variant == Variant::Tf32)
+        fc2Builder.computeDataType(Impl::DataType::TF32);
     if (variant == Variant::Fp8Self || variant == Variant::Fp8Copies || variant == Variant::Fp8All)
         fc2Builder.fp8BlockScaling(all);
     if (variant == Variant::Fp8Forward || variant == Variant::Fp8ForwardAll)
@@ -228,7 +273,6 @@ Built build(const Shape& shape,
                          .network(network)
                          .predictions(fc2.getFeatureOutput().value())
                          .labels(labels.getFeatureOutput().value())
-                         .lossDataType(Impl::DataType::FP32)
                          .build();
     Thor::NetworkOutput::Builder().network(network).name("loss").inputTensor(loss.getLoss()).dataType(Impl::DataType::FP32).build();
     (void)Thor::Sgd::Builder().network(network).initialLearningRate(learningRate).decay(0.0f).momentum(momentum).build();
@@ -359,6 +403,9 @@ Trained train(const Shape& shape,
         batches.push_back(std::map<std::string, Impl::Tensor>{{"features", x}, {"labels", y}});
     }
 
+    std::vector<std::map<std::string, Impl::Tensor>> ownBatches;
+    for (const std::map<std::string, Impl::Tensor>& batch : batches) ownBatches.push_back(batchFor(variant, batch));
+
     const Built built = build(shape, variant, learningRate, momentum, seed, biasLimit);
     if (printInitialRms)
         printParameterRms(built);
@@ -367,7 +414,7 @@ Trained train(const Shape& shape,
     for (int step = 1; step <= steps; ++step) {
         std::map<std::string, Impl::Tensor> outputs;
         std::map<std::string, Event> ready;
-        const Batch inputs(batches[static_cast<size_t>(step - 1) % pool]);
+        const Batch inputs(ownBatches[static_cast<size_t>(step - 1) % pool]);
         Event done = built.placed->submitBatch(0, inputs, outputs, ready, /*isInferenceOnly=*/false);
         done.synchronize();
         if (step != next && step != steps)
@@ -381,11 +428,12 @@ Trained train(const Shape& shape,
     }
     built.placed->synchronize();
 
-    trained.ownForward = evaluate(built, batches);
+    trained.ownForward = evaluate(built, ownBatches);
     trained.bf16Forward = trained.ownForward;
     if (variant != Variant::Bf16) {
         // The trained weights and biases, copied into the all-BF16 network and evaluated there: an FP8 forward's own
-        // loss includes its quantization error on every evaluation, whatever the weights learned.
+        // loss includes its quantization error on every evaluation, whatever the weights learned. FP32 weights are
+        // rounded to BF16 by the copy (a conversion on the device).
         const Built reference = build(shape, Variant::Bf16, learningRate, momentum, seed, biasLimit);
         Stream stream(0);
         const std::vector<std::pair<uint64_t, uint64_t>> layers = {{built.fc1Id, reference.fc1Id}, {built.fc2Id, reference.fc2Id}};
@@ -502,7 +550,6 @@ AttentionRow measureAttention(const AttentionShape& shape, AttentionVariant vari
                          .network(network)
                          .predictions(head.getFeatureOutput().value())
                          .labels(labels.getFeatureOutput().value())
-                         .lossDataType(Impl::DataType::FP32)
                          .build();
     Thor::NetworkOutput::Builder().network(network).name("loss").inputTensor(loss.getLoss()).dataType(Impl::DataType::FP32).build();
     (void)Thor::Sgd::Builder().network(network).initialLearningRate(1.0e-5f).decay(0.0f).momentum(0.0f).build();
@@ -772,8 +819,8 @@ Row measure(const Shape& shape, Variant variant, int runs, int samples) {
     const Built built = build(shape, variant, 1.0e-4f, 0.0f, std::nullopt);
     const std::shared_ptr<Thor::PlacedNetwork>& placed = built.placed;
 
-    const Batch inputs(std::map<std::string, Impl::Tensor>{{"features", hostBf16(shape.rows, shape.in, 1, 1.0f)},
-                                                           {"labels", hostBf16(shape.rows, shape.out, 2, 0.5f)}});
+    const Batch inputs(batchFor(variant, std::map<std::string, Impl::Tensor>{{"features", hostBf16(shape.rows, shape.in, 1, 1.0f)},
+                                                                             {"labels", hostBf16(shape.rows, shape.out, 2, 0.5f)}}));
     const auto step = [&]() {
         std::map<std::string, Impl::Tensor> outputs;
         std::map<std::string, Event> ready;
@@ -999,14 +1046,16 @@ int main(int argc, char** argv) {
     }
     if (trainSteps > 0) {
         // fp8_fc1: only the hidden layer in FP8; fp8_copies: only the output layer; then both.
-        const std::vector<Variant> variants = {Variant::Bf16, Variant::Fp8First, Variant::Fp8Copies, Variant::Fp8ForwardAll, Variant::Fp8All};
+        const std::vector<Variant> variants = {Variant::Fp32,      Variant::Tf32,          Variant::Bf16,  Variant::Fp8First,
+                                               Variant::Fp8Copies, Variant::Fp8ForwardAll, Variant::Fp8All};
         std::printf("%s. Training loss (MSE), %d steps, rows,in,hidden,out = %lu,%lu,%lu,%lu, SGD lr %g momentum %g.\n", prop.name, trainSteps,
                     trainShape.rows, trainShape.in, trainShape.hidden, trainShape.out, learningRate, momentum);
         if (biasLimit.has_value())
             std::printf("Biases start uniform in [-%g, %g].\n", biasLimit.value(), biasLimit.value());
         else
             std::printf("Biases start by FullyConnected's default initializer.\n");
-        std::printf("fp8_fc1: FC1 (hidden layer) all FP8, FC2 BF16. fp8_copies: FC2 (output layer) all FP8, FC1 BF16. "
+        std::printf("fp32: all FP32, strict FP32 GEMMs. tf32: all FP32, TF32 GEMMs. "
+                    "fp8_fc1: FC1 (hidden layer) all FP8, FC2 BF16. fp8_copies: FC2 (output layer) all FP8, FC1 BF16. "
                     "fp8_fwd_all: both forwards FP8, backwards BF16. fp8_all: everything FP8.\n");
         const auto header = [&](const char* first, const char* second) {
             std::printf("%8s", first);
@@ -1041,30 +1090,43 @@ int main(int argc, char** argv) {
         return 0;
     }
     std::printf("%s, runs %d, samples %d. Times in us per run (plans) and ms (training step).\n", prop.name, runs, samples);
-    std::printf("%-26s %-11s %9s %9s %9s %9s %9s %9s  %s\n", "rows,in,hidden,out", "variant", "fc1_fwd", "fc2_fwd", "fc2_bwd", "fc1_bwd",
-                "plans_ms", "step_ms", "stores fc1/fc2f/fc2b");
+    std::printf("%-26s %-11s %9s %9s %9s %9s %9s %8s %9s  %s\n", "rows,in,hidden,out", "variant", "fc1_fwd", "fc2_fwd", "fc2_bwd", "fc1_bwd",
+                "plans_ms", "bf16/x", "step_ms", "stores fc1/fc2f/fc2b");
     FILE* csv = csvPath.empty() ? nullptr : std::fopen(csvPath.c_str(), "w");
     if (csv)
-        std::fprintf(csv, "rows,in,hidden,out,variant,fc1_fwd_us,fc2_fwd_us,fc2_bwd_us,fc1_bwd_us,plans_ms,step_ms,fc1_stores,fc2_fwd_stores,fc2_bwd_stores\n");
+        std::fprintf(csv, "rows,in,hidden,out,variant,fc1_fwd_us,fc2_fwd_us,fc2_bwd_us,fc1_bwd_us,plans_ms,step_ms,fc1_stores,fc2_fwd_stores,"
+                          "fc2_bwd_stores,bf16_plans_over_this\n");
+    const std::vector<Variant> timed = {Variant::Fp32,      Variant::Tf32,       Variant::Bf16,  Variant::Fp8Self,
+                                        Variant::Fp8Copies, Variant::Fp8Forward, Variant::Fp8All};
     for (const Shape& shape : shapes) {
-        for (Variant variant : {Variant::Bf16, Variant::Fp8Self, Variant::Fp8Copies, Variant::Fp8Forward, Variant::Fp8All}) {
-            const Row row = measure(shape, variant, runs, samples);
+        // Every variant of the shape first, then the rows: each row's bf16/x needs the bf16 row.
+        std::vector<Row> rows;
+        for (Variant variant : timed) rows.push_back(measure(shape, variant, runs, samples));
+        const auto plansMsOf = [](const Row& row) { return (row.fc1Forward + row.fc2Forward + row.fc2Backward + row.fc1Backward) / 1000.0; };
+        double bf16PlansMs = 0.0;
+        for (size_t i = 0; i < timed.size(); ++i)
+            if (timed[i] == Variant::Bf16)
+                bf16PlansMs = plansMsOf(rows[i]);
+        for (size_t i = 0; i < timed.size(); ++i) {
+            const Variant variant = timed[i];
+            const Row& row = rows[i];
             char label[64];
             std::snprintf(label, sizeof(label), "%lu,%lu,%lu,%lu", shape.rows, shape.in, shape.hidden, shape.out);
-            const double plansMs = (row.fc1Forward + row.fc2Forward + row.fc2Backward + row.fc1Backward) / 1000.0;
-            std::printf("%-26s %-11s %9.1f %9.1f %9.1f %9.1f %9.3f %9.3f  %ld/%ld/%ld\n", label, variantName(variant), row.fc1Forward,
-                        row.fc2Forward, row.fc2Backward, row.fc1Backward, plansMs, row.step, row.fc1Stores, row.fc2ForwardStores,
+            const double plansMs = plansMsOf(row);
+            const double vsBf16 = bf16PlansMs / plansMs;
+            std::printf("%-26s %-11s %9.1f %9.1f %9.1f %9.1f %9.3f %7.2fx %9.3f  %ld/%ld/%ld\n", label, variantName(variant), row.fc1Forward,
+                        row.fc2Forward, row.fc2Backward, row.fc1Backward, plansMs, vsBf16, row.step, row.fc1Stores, row.fc2ForwardStores,
                         row.fc2BackwardStores);
             if (plans)
                 std::printf("    %s\n", row.plans.c_str());
-            std::fflush(stdout);
             if (csv) {
-                std::fprintf(csv, "%lu,%lu,%lu,%lu,%s,%.2f,%.2f,%.2f,%.2f,%.4f,%.4f,%ld,%ld,%ld\n", shape.rows, shape.in, shape.hidden, shape.out,
-                             variantName(variant), row.fc1Forward, row.fc2Forward, row.fc2Backward, row.fc1Backward, plansMs, row.step,
-                             row.fc1Stores, row.fc2ForwardStores, row.fc2BackwardStores);
+                std::fprintf(csv, "%lu,%lu,%lu,%lu,%s,%.2f,%.2f,%.2f,%.2f,%.4f,%.4f,%ld,%ld,%ld,%.4f\n", shape.rows, shape.in, shape.hidden,
+                             shape.out, variantName(variant), row.fc1Forward, row.fc2Forward, row.fc2Backward, row.fc1Backward, plansMs, row.step,
+                             row.fc1Stores, row.fc2ForwardStores, row.fc2BackwardStores, vsBf16);
                 std::fflush(csv);
             }
         }
+        std::fflush(stdout);
     }
     if (csv)
         std::fclose(csv);

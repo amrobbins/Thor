@@ -44,7 +44,6 @@ json Loss::architectureJson() const {
     string layerName = string("layer") + to_string(getId());
     j["layer_name"] = layerName;
     j["loss_shape"] = LossShape::RAW;
-    j["loss_data_type"] = lossDataType;
     ThorImplementation::addLossWeightToJson(j, lossWeight);
     j["labels_tensor"] = labelsTensor.architectureJson();
     j["predictions_tensor"] = predictionsTensor.architectureJson();

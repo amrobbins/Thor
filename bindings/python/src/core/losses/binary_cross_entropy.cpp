@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 
 #include "DeepLearning/Api/Layers/Loss/BinaryCrossEntropy.h"
@@ -51,15 +52,12 @@ void bind_binary_cross_entropy(nb::module_ &losses) {
            Network &network,
            nb::object predictionsObject,
            nb::object labelsObject,
-           DataType loss_data_type,
            LossShape reported_loss_shape,
            std::optional<float> loss_weight) {
             validateReportedLossShape(reported_loss_shape, "BinaryCrossEntropy instance");
-            if (loss_data_type != DataType::FP16 && loss_data_type != DataType::FP32)
-                throw nb::value_error("BinaryCrossEntropy instance: loss_data_type must be fp16 or fp32");
 
             BinaryCrossEntropy::Builder builder;
-            builder.network(network).lossDataType(loss_data_type).lossWeight(loss_weight.value_or(1.0f));
+            builder.network(network).lossWeight(loss_weight.value_or(1.0f));
             if (nb::isinstance<Tensor>(predictionsObject) && nb::isinstance<Tensor>(labelsObject)) {
                 Tensor predictions = nb::cast<Tensor>(predictionsObject);
                 Tensor labels = nb::cast<Tensor>(labelsObject);
@@ -83,8 +81,8 @@ void bind_binary_cross_entropy(nb::module_ &losses) {
             } else if (nb::isinstance<RaggedTensor>(predictionsObject) && nb::isinstance<RaggedTensor>(labelsObject)) {
                 RaggedTensor predictions = nb::cast<RaggedTensor>(predictionsObject);
                 RaggedTensor labels = nb::cast<RaggedTensor>(labelsObject);
-                if (predictions.getValuesDataType() != DataType::FP16 && predictions.getValuesDataType() != DataType::FP32)
-                    throw nb::value_error("BinaryCrossEntropy instance: ragged predictions must use fp16 or fp32 dtype");
+                if (!ThorImplementation::LossDType::isFloatingDType(predictions.getValuesDataType()))
+                    throw nb::value_error("BinaryCrossEntropy instance: ragged predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype");
                 if (reported_loss_shape == LossShape::PER_OUTPUT)
                     throw nb::value_error("BinaryCrossEntropy instance: per_output reporting is undefined for ragged predictions.");
                 if (!predictions.sharesPartitionWith(labels))
@@ -103,7 +101,6 @@ void bind_binary_cross_entropy(nb::module_ &losses) {
         "network"_a,
         "predictions"_a,
         "labels"_a,
-        "loss_data_type"_a = DataType::FP32,
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),
@@ -135,7 +132,6 @@ Parameters
 network : thor.Network
 predictions : thor.Tensor or thor.RaggedTensor
 labels : thor.Tensor or thor.RaggedTensor
-loss_data_type : thor.DataType, default thor.DataType.fp32
 reported_loss_shape : thor.losses.LossShape, default thor.losses.LossShape.batch
     Controls the reported loss tensor:
 

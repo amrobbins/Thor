@@ -10,7 +10,7 @@ enum class BoxIouExpressionKind { IOU = 0, GIOU = 1, DIOU = 2, CIOU = 3 };
 
 // The box IoU losses as an expression: one loss a box, for predictions and labels of physical dimensions [batch, 4]
 // (loss [batch, 1]) or [batch, boxes, 4] (loss [batch, boxes]), boxes as [x1, y1, x2, y2], stored in any floating dtype
-// (FP32, FP16, BF16, FP8). Every value is computed in FP32; the loss is stored in lossDataType. The gradient is
+// (FP32, FP16, BF16, FP8). Every value is computed in FP32, and the loss is stored in FP32. The gradient is
 // AutoDiff's (CustomLoss derives it). The API IoULoss / GIoULoss / DIoULoss / CIoULoss stamp a CustomLoss with it.
 //
 // It is the formula of the BoxIoU kernel it replaced (BoxIouLoss.cu, deleted in patch 2339), step for step, including
@@ -21,7 +21,6 @@ DynamicExpression boxIouLossExpression(BoxIouExpressionKind kind,
                                        float eps,
                                        std::string predictionsName = "predictions",
                                        std::string labelsName = "labels",
-                                       std::string lossName = "loss",
-                                       DataType lossDataType = DataType::FP32);
+                                       std::string lossName = "loss");
 
 }  // namespace ThorImplementation

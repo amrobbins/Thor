@@ -330,6 +330,10 @@ class Layer {
         return false;
     }
 
+    // Whether the layer's forward only hands its input's tensor on as its output: it reads and writes nothing, so the
+    // tensor's readers are the layers after it (a batch normalization folded into the convolution in front of it).
+    virtual bool handsFeatureInputOn() const { return false; }
+
     // The backward tensor pool may let an upstream layer's backward write a buffer this layer reads as `errorInput`
     // only if this layer's backward reads `errorInput` for the last time before the point its upstream layers'
     // backward is ordered after. Layers that guarantee it return true.

@@ -24,7 +24,6 @@ CustomLoss::CustomLoss(ThorImplementation::DynamicExpression lossExpression,
                        std::string labelsName,
                        std::string lossName,
                        std::optional<Tensor> lossTensor,
-                       std::optional<DataType> requestedLossDataType,
                        std::optional<float> lossWeight,
                        bool usesBatchValidity,
                        bool requiresFullBatch)
@@ -54,12 +53,6 @@ CustomLoss::CustomLoss(ThorImplementation::DynamicExpression lossExpression,
     }
 
     Tensor inferredLossTensor = inferLossTensor();
-    lossDataType = requestedLossDataType.value_or(inferredLossTensor.getDataType());
-    THOR_THROW_IF_FALSE(lossDataType == DataType::FP16 || lossDataType == DataType::FP32);
-    if (inferredLossTensor.getDataType() != lossDataType) {
-        throw runtime_error("CustomLoss loss_data_type must match the expression output dtype. Expected " +
-                            inferredLossTensor.getDescriptorString() + ".");
-    }
 
     if (lossTensor.has_value()) {
         if (lossTensor.value().getDataType() != inferredLossTensor.getDataType() ||
@@ -188,7 +181,11 @@ Tensor CustomLoss::inferExpressionTensor(const ThorImplementation::DynamicExpres
     return logicalLossTensorFromFakeOutput(shapeIt->second, dtypeIt->second);
 }
 
-Tensor CustomLoss::inferLossTensor() const { return inferExpressionTensor(lossExpression, lossName, "loss"); }
+// The loss tensor: the expression's loss output's dimensions, in FP32 (every loss output is FP32; the implementation loss
+// stores the expression's result in FP32 whatever dtype it computes in).
+Tensor CustomLoss::inferLossTensor() const {
+    return Tensor(DataType::FP32, inferExpressionTensor(lossExpression, lossName, "loss").getDimensions());
+}
 
 void CustomLoss::validateGradientTensor() const {
     // A derived gradient is derived here too, so a loss autodiff can't differentiate is reported when it is built.
@@ -223,7 +220,6 @@ std::shared_ptr<ThorImplementation::Layer> CustomLoss::stamp(ThorImplementation:
         predictionsName,
         labelsName,
         lossName,
-        lossDataType,
         lossWeight,
         batchValidityMaskEnabled,
         fullBatchRequired);
@@ -240,7 +236,6 @@ void CustomLoss::buildSupportLayersAndAddToNetwork() {
         .predictionsName(predictionsName)
         .labelsName(labelsName)
         .lossName(lossName)
-        .lossDataType(lossDataType)
         .lossWeight(lossWeight.value_or(1.0f))
         .reportsRawLoss();
     if (gradientExpression.has_value())
@@ -362,7 +357,6 @@ void CustomLoss::deserialize(const json& j, Network* network) {
                           labelsName,
                           lossName,
                           rawLossTensor,
-                          j.at("loss_data_type").get<DataType>(),
                           ThorImplementation::lossWeightFromJson(j),
                           usesBatchValidity,
                           requiresFullBatch);

@@ -236,7 +236,8 @@ std::string ltMatmulAlgorithmSelectionKey(const char* direction,
         << ":B=" << B_rows << 'x' << B_cols << ":ld=" << ld_A << ',' << ld_B << ',' << ld_C << ',' << ld_D
         << ":trans=" << static_cast<int>(transposeA) << static_cast<int>(transposeB) << ":types="
         << static_cast<int>(dataTypes.A) << ',' << static_cast<int>(dataTypes.B) << ',' << static_cast<int>(dataTypes.C) << ','
-        << static_cast<int>(dataTypes.D) << ',' << static_cast<int>(dataTypes.compute) << ":epilogue=" << epilogue
+        << static_cast<int>(dataTypes.D) << ',' << static_cast<int>(CublasMatrixMultiply::resolvedComputeDataType(dataTypes))
+        << ":epilogue=" << epilogue
         << ":addend=" << static_cast<int>(hasAddend) << ":secondary=" << static_cast<int>(secondaryFlag)
         << ":auxld=" << epilogueAuxLd << ":align=" << alignment.a << ',' << alignment.b << ',' << alignment.c << ','
         << alignment.d;
@@ -610,14 +611,10 @@ void validateFp8GemmShapeOrThrow(const OperationType &operationType,
     }
 }
 
-void configureTensorwideFp8Scales(cublasLtMatmulDesc_t operationDesc,
-                                  const OperationType &operationType,
-                                  const CublasMatrixMultiply::Fp8MatmulScales &fp8Scales) {
-    configureCublasLtFp8Scales(operationDesc,
-                               operationType,
-                               getLtADescDataType(operationType),
-                               getLtBDescDataType(operationType),
-                               getLtFp8Scales(operationType, fp8Scales));
+void configureFp8Scales(cublasLtMatmulDesc_t operationDesc,
+                        const OperationType &operationType,
+                        const CublasMatrixMultiply::Fp8MatmulScales &fp8Scales) {
+    configureCublasLtFp8Scales(operationDesc, operationType, getLtFp8Scales(operationType, fp8Scales));
 }
 
 void configureLtOperationTransposes(
@@ -771,6 +768,23 @@ cudaDataType_t CublasMatrixMultiply::mapToCublasDataType(DataType dataType) {
     }
 }
 
+namespace {
+std::atomic<bool> strictFp32Gemms{false};
+}  // namespace
+
+void CublasMatrixMultiply::setStrictFp32(bool strict) { strictFp32Gemms.store(strict, std::memory_order_relaxed); }
+
+bool CublasMatrixMultiply::strictFp32() { return strictFp32Gemms.load(std::memory_order_relaxed); }
+
+DataType CublasMatrixMultiply::resolvedComputeDataType(const MatmulDataTypes &dataTypes) {
+    const bool allFp32 =
+        dataTypes.A == DataType::FP32 && dataTypes.B == DataType::FP32 && dataTypes.C == DataType::FP32 && dataTypes.D == DataType::FP32;
+    if (allFp32 && dataTypes.compute == DataType::FP32 && !strictFp32()) {
+        return DataType::TF32;
+    }
+    return dataTypes.compute;
+}
+
 std::optional<cublasComputeType_t> CublasMatrixMultiply::mapToCublasComputeType(DataType dataType) {
     switch (dataType) {
         case DataType::FP32:
@@ -865,7 +879,8 @@ OperationType CublasMatrixMultiply::makeOperationType(MatmulDataTypes dataTypes)
     const cudaDataType_t CDataType = mapToCublasDataType(dataTypes.C);
     const cudaDataType_t DDataType = mapToCublasDataType(dataTypes.D);
 
-    const std::optional<cublasComputeType_t> computeType = mapToCublasComputeType(dataTypes.compute);
+    // The one place a GEMM's compute becomes cuBLASLt's: an all-FP32 GEMM runs TF32 unless strict FP32 is set.
+    const std::optional<cublasComputeType_t> computeType = mapToCublasComputeType(resolvedComputeDataType(dataTypes));
     if (!computeType.has_value()) {
         throw std::invalid_argument("Unsupported Thor compute dtype for cuBLASLt GEMM: " + dataTypeToString(dataTypes.compute));
     }
@@ -910,59 +925,24 @@ bool CublasMatrixMultiply::isFp8Matmul(MatmulDataTypes dataTypes) {
     return isFp8DataType(dataTypes.A) || isFp8DataType(dataTypes.B) || isFp8DataType(dataTypes.C) || isFp8DataType(dataTypes.D);
 }
 
-bool CublasMatrixMultiply::isFp8InputsWithFp32Output(MatmulDataTypes dataTypes) {
-    return (isFp8DataType(dataTypes.A) || isFp8DataType(dataTypes.B)) && dataTypes.C == DataType::FP32 && dataTypes.D == DataType::FP32;
-}
-
 bool CublasMatrixMultiply::hasRequiredExplicitFp8Scales(MatmulDataTypes dataTypes, Fp8MatmulScales fp8Scales) {
-    // A block-scaled GEMM takes no tensorwide scale; its block scales are the launch's (the timing contest gives its own).
-    if (dataTypes.fp8Scaling == CublasFp8Scaling::Blocks32Ue8m0) {
-        return !fp8Scales.hasAnyTensorwidePointer();
-    }
-    if (fp8Scales.hasAnyBlockScales()) {
-        return false;
-    }
-    if (!isFp8InputsWithFp32Output(dataTypes)) {
-        return true;
-    }
-
-    return fp8Scales.hasAScale() && fp8Scales.hasBScale();
+    // A block-scaled GEMM's block scales are the launch's (the timing contest gives its own); no other GEMM takes any.
+    return dataTypes.fp8Scaling == CublasFp8Scaling::Blocks32Ue8m0 || !fp8Scales.hasAnyBlockScales();
 }
 
 std::string CublasMatrixMultiply::unsupportedMatmulDataTypesMessage(MatmulDataTypes dataTypes, const std::string &context) {
     return context + ": unsupported cuBLASLt GEMM data type combination " + dataTypesToString(dataTypes) +
            ". Supported Thor cuBLASLt matmul/GEMM dtypes are FP32, TF32 compute for FP32 storage, FP16, BF16, selected INT8 paths, and selected FP8 paths. "
-           "FP8 input GEMM with FP32 C/D output additionally requires explicit tensorwide FP8 scale pointers.";
+           "FP8 inputs (not both E5M2) run into FP32, BF16 or FP16 C/D, or a 16-bit C into an FP8 D; block-scaled ones into FP32, BF16 or "
+           "FP16 only (MatmulDataTypes::fp8BlockScaled).";
 }
 
 std::string CublasMatrixMultiply::unsupportedFp8ScaleConfigurationMessage(MatmulDataTypes dataTypes,
                                                                           Fp8MatmulScales fp8Scales,
                                                                           const std::string &context) {
-    std::string message =
-        context + ": FP8 GEMM scale configuration is incomplete for data type combination " + dataTypesToString(dataTypes) + ".";
-
-    if (dataTypes.fp8Scaling == CublasFp8Scaling::Blocks32Ue8m0) {
-        return message + " A block-scaled FP8 GEMM takes A's and B's block scales (Fp8MatmulScales::blocks) and no tensorwide scale.";
-    }
-    if (fp8Scales.hasAnyBlockScales()) {
-        return message + " Block scales are given to a GEMM that is not block-scaled (MatmulDataTypes::fp8BlockScaled).";
-    }
-
-    if (isFp8InputsWithFp32Output(dataTypes)) {
-        message +=
-            " FP8 input GEMM with FP32 C/D output requires explicit tensorwide device scale pointers for A and B. "
-            "Pass CublasMatrixMultiply::Fp8MatmulScales::tensorwide(aScaleDevicePtr, bScaleDevicePtr, ...) to the scale-aware "
-            "heuristic GEMM/matmul API. Missing:";
-        if (!fp8Scales.hasAScale()) {
-            message += " A_SCALE_POINTER";
-        }
-        if (!fp8Scales.hasBScale()) {
-            message += " B_SCALE_POINTER";
-        }
-        message += ".";
-    }
-
-    return message;
+    (void)fp8Scales;
+    return context + ": block scales are given to a GEMM that is not block-scaled, data types " + dataTypesToString(dataTypes) +
+           " (MatmulDataTypes::fp8BlockScaled).";
 }
 
 void CublasMatrixMultiply::validateMatmulDataTypesOrThrow(MatmulDataTypes dataTypes, const std::string &context) {
@@ -992,7 +972,7 @@ static void refuseFp8BlockScaledEpilogue(const CublasMatrixMultiply::MatmulDataT
 // FP8 GEMM epilogues. cuBLASLt 13.10 runs bias, ReLU / GELU (+ bias), GELU aux, dReLU / dGELU (+ bias gradient) on FP8 inputs
 // correctly into a BF16 or FP16 D (thor_library_support_probe). Thor runs them there, with C the same type as D. Not with an
 // FP8 D: the bias and aux would go in C's 16-bit type, cuBLASLt has no bias-gradient epilogue, and the epilogue path
-// carries no D scale or amax. Not with an FP32 D: FP8 into FP32 needs A and B scale pointers, which it does not carry either.
+// carries no D scale or amax. Not with an FP32 D: the probe checks none there. Not block-scaled: a block-scaled GEMM takes no epilogue.
 static bool isFp8MatmulInput(DataType dataType) { return dataType == DataType::FP8_E4M3 || dataType == DataType::FP8_E5M2; }
 
 static bool fp8EpilogueInputs(const CublasMatrixMultiply::MatmulDataTypes &dataTypes) {
@@ -1148,7 +1128,7 @@ std::unique_ptr<CublasMatrixMultiply::LtMatmulPlan> CublasMatrixMultiply::buildG
     auto createOperationDesc = [&](cublasLtPointerMode_t pointerMode, cublasLtMatmulDesc_t *desc) {
         CHECK_CUBLAS(cublasLtMatmulDescCreate(desc, operationType.computeDataType, operationType.scaleDataType));
         CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pointerMode, sizeof(pointerMode)));
-        configureTensorwideFp8Scales(*desc, operationType, Fp8MatmulScales::none());
+        configureFp8Scales(*desc, operationType, Fp8MatmulScales::none());
         CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &cublasEpilogue, sizeof(cublasEpilogue)));
         setFp8EpilogueVectorTypes(*desc, dataTypes, operationType, addendIsBiasVector, forwardEpilogueAux.has_value());
         if (addendIsBiasVector) {
@@ -1271,7 +1251,7 @@ std::unique_ptr<CublasMatrixMultiply::LtMatmulPlan> CublasMatrixMultiply::buildG
     auto createOperationDesc = [&](cublasLtPointerMode_t pointerMode, cublasLtMatmulDesc_t *desc) {
         CHECK_CUBLAS(cublasLtMatmulDescCreate(desc, operationType.computeDataType, operationType.scaleDataType));
         CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pointerMode, sizeof(pointerMode)));
-        configureTensorwideFp8Scales(*desc, operationType, Fp8MatmulScales::none());
+        configureFp8Scales(*desc, operationType, Fp8MatmulScales::none());
         CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &cublasEpilogue, sizeof(cublasEpilogue)));
         setFp8EpilogueVectorTypes(*desc, dataTypes, operationType, biasGradient.has_value(), epilogue == BackwardEpilogueFusion::DGelu);
         const void *auxPtr = epilogueAux.getMemPtr();
@@ -2260,7 +2240,7 @@ std::optional<CublasMatrixMultiply::LtMatmulAlgorithmSelection> CublasMatrixMult
             cublasLtMatrixLayout_t DDesc;
 
             CHECK_CUBLAS(cublasLtMatmulDescCreate(&operationDesc, operationType.computeDataType, operationType.scaleDataType));
-            configureTensorwideFp8Scales(operationDesc, operationType, Fp8MatmulScales::none());  // as the plan's descriptor
+            configureFp8Scales(operationDesc, operationType, Fp8MatmulScales::none());  // as the plan's descriptor
             const cublasLtEpilogue_t cublasEpilogue =
                 toCublasLtEpilogue(epilogue, addendIsBiasVector, produceEpilogueAux);
             CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(operationDesc, CUBLASLT_MATMUL_DESC_EPILOGUE, &cublasEpilogue, sizeof(cublasEpilogue)));
@@ -2470,7 +2450,7 @@ std::optional<CublasMatrixMultiply::LtMatmulAlgorithmSelection> CublasMatrixMult
             cublasLtMatrixLayout_t DDesc;
 
             CHECK_CUBLAS(cublasLtMatmulDescCreate(&operationDesc, operationType.computeDataType, operationType.scaleDataType));
-            configureTensorwideFp8Scales(operationDesc, operationType, Fp8MatmulScales::none());  // as the plan's descriptor
+            configureFp8Scales(operationDesc, operationType, Fp8MatmulScales::none());  // as the plan's descriptor
             const cublasLtEpilogue_t cublasEpilogue = toCublasLtBackwardEpilogue(epilogue, hasBiasGradient);
             CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(operationDesc, CUBLASLT_MATMUL_DESC_EPILOGUE, &cublasEpilogue, sizeof(cublasEpilogue)));
             setFp8EpilogueVectorTypes(operationDesc, dataTypes, operationType, hasBiasGradient, epilogue == BackwardEpilogueFusion::DGelu);
@@ -2663,7 +2643,7 @@ vector<CublasKernel> CublasMatrixMultiply::getHeuristicGemmKernels(const int32_t
     const cublasLtMatmulDescAttributes_t pointerModeAttribute = CUBLASLT_MATMUL_DESC_POINTER_MODE;
     const cublasLtPointerMode_t hostPointerMode = CUBLASLT_POINTER_MODE_HOST;
     CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(operationDesc, pointerModeAttribute, &hostPointerMode, sizeof(hostPointerMode)));
-    configureTensorwideFp8Scales(operationDesc, operationType, fp8Scales);
+    configureFp8Scales(operationDesc, operationType, fp8Scales);
     configureLtOperationTransposes(operationDesc, operationType, transposeA, transposeB, transposeC);
     createLtMatrixLayoutsForRowMajorGemm(&ADesc,
                                          &BDesc,

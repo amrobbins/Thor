@@ -13,9 +13,8 @@ class HardSigmoid : public Activation {
     ~HardSigmoid() override {}
 
     std::shared_ptr<Layer> clone() const override {
-        std::shared_ptr<HardSigmoid> myClone = std::make_shared<HardSigmoid>(*this);
-        myClone->id = getUnusedId();
-        return myClone;
+        // The clone keeps the id, as every layer's clone does, so the network's copy is named by the layer build() returned.
+        return std::make_shared<HardSigmoid>(*this);
     }
 
     ThorImplementation::Expression toExpression(const ThorImplementation::Expression& input) const override {

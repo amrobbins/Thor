@@ -382,7 +382,7 @@ TEST(Activations, SoftmaxBuilds) {
     ASSERT_EQ(cloneOutput.value().getDataType(), dataType);
     ASSERT_EQ(cloneOutput.value().getDimensions(), dimensions);
 
-    ASSERT_NE(softmax->getId(), clone->getId());
+    ASSERT_EQ(softmax->getId(), clone->getId());
     ASSERT_GT(softmax->getId(), 1u);
 }
 
@@ -433,7 +433,7 @@ TEST(Activations, RaggedSoftmaxBuildCloneAndExpressionPreservePartitionWithOrdin
     ASSERT_TRUE(clone->getRaggedFeatureOutput().has_value());
     EXPECT_TRUE(clone->getRaggedFeatureInput()->sharesPartitionWith(featureInput));
     EXPECT_TRUE(clone->getRaggedFeatureOutput()->sharesPartitionWith(featureInput));
-    EXPECT_NE(clone->getId(), softmax->getId());
+    EXPECT_EQ(clone->getId(), softmax->getId());
 
     const json architecture = softmax->architectureJson();
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());

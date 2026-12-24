@@ -816,7 +816,7 @@ def _build_mrnet_axial_conv3d_classifier(
 
     abnormal_prediction = _vector_element(network, predictions.get_feature_output(), 0, output_dtype=dtype)
     abnormal_label = _vector_element(network, labels.get_feature_output(), 0, output_dtype=dtype)
-    loss = thor.losses.BinaryCrossEntropy(network, abnormal_prediction, abnormal_label, thor.DataType.fp32)
+    loss = thor.losses.BinaryCrossEntropy(network, abnormal_prediction, abnormal_label)
 
     # Keep the ACL/meniscus outputs visible so the test exercises a real multi-label
     # head shape even though the scalar training loss is the abnormality BCE.
@@ -857,7 +857,6 @@ def _build_msd_brain_3d_segmentation_network(
         mask_probs.get_feature_output(),
         labels.get_feature_output(),
         1.0,
-        thor.DataType.fp32,
         thor.losses.LossShape.batch,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)

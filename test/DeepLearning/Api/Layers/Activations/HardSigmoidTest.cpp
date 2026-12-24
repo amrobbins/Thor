@@ -62,7 +62,7 @@ TEST(Activations, HardSigmoidBuilds) {
     ASSERT_EQ(cloneOutput.value().getDataType(), dataType);
     ASSERT_EQ(cloneOutput.value().getDimensions(), dimensions);
 
-    ASSERT_NE(hardSigmoid->getId(), clone->getId());
+    ASSERT_EQ(hardSigmoid->getId(), clone->getId());
     ASSERT_GT(hardSigmoid->getId(), 1u);
 }
 

@@ -86,7 +86,6 @@ ContrastiveRunResult runRawContrastiveLossNetwork(const vector<float>& predictio
                                     .predictions(predictionsRivet.getFeatureOutput().value())
                                     .labels(labelsInput.getFeatureOutput().value())
                                     .margin(margin)
-                                    .lossDataType(Api::DataType::FP32)
                                     .reportsRawLoss()
                                     .build();
     shared_ptr<Api::CustomLoss> rawCustomLoss = findRawCustomLoss(network);

@@ -69,7 +69,6 @@ def _run_gaussian_nll_loss_network(
         variance_input.get_feature_output(),
         full,
         eps,
-        dtype,
         reported_loss_shape,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)
@@ -116,7 +115,6 @@ def test_gaussian_nll_loss_constructs_with_options_loss_dtype_and_shape():
         variance,
         True,
         1.0e-5,
-        thor.DataType.fp32,
         thor.losses.LossShape.per_example,
     )
     assert isinstance(loss, thor.losses.distribution.GaussianNLLLoss)
@@ -131,7 +129,7 @@ def test_gaussian_nll_loss_reported_loss_shape_variants_construct(shape):
     labels = _tensor_1d(3)
     variance = _tensor_1d(3)
 
-    loss = thor.losses.distribution.GaussianNLLLoss(n, preds, labels, variance, False, 1.0e-6, None, getattr(thor.losses.LossShape, shape))
+    loss = thor.losses.distribution.GaussianNLLLoss(n, preds, labels, variance, False, 1.0e-6, getattr(thor.losses.LossShape, shape))
     assert isinstance(loss, thor.losses.distribution.GaussianNLLLoss)
 
 
@@ -173,18 +171,8 @@ def test_gaussian_nll_loss_rejects_integer_variance():
     labels = _tensor_1d(3)
     variance = _tensor_1d(3, thor.DataType.uint16)
 
-    with pytest.raises(ValueError, match=r"variance must use fp16 or fp32 dtype"):
+    with pytest.raises(ValueError, match=r"variance must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype"):
         thor.losses.distribution.GaussianNLLLoss(n, preds, labels, variance)
-
-
-def test_gaussian_nll_loss_rejects_invalid_loss_data_type():
-    n = _net()
-    preds = _tensor_1d(1)
-    labels = _tensor_1d(1)
-    variance = _tensor_1d(1)
-
-    with pytest.raises(ValueError, match=r"loss_data_type must be fp16 or fp32"):
-        thor.losses.distribution.GaussianNLLLoss(n, preds, labels, variance, False, 1.0e-6, thor.DataType.int32)
 
 
 def test_gaussian_nll_loss_rejects_non_positive_eps():
@@ -239,7 +227,6 @@ def test_gaussian_nll_loss_numerical_forward_matches_reference(reported_loss_sha
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
 
 
-
 def test_gaussian_nll_loss_save_load_round_trip_serializes_support_layers(tmp_path):
     n = thor.Network("test_net_gaussian_nll_loss_round_trip")
     dtype = thor.DataType.fp32
@@ -253,7 +240,6 @@ def test_gaussian_nll_loss_save_load_round_trip_serializes_support_layers(tmp_pa
         variance_input.get_feature_output(),
         True,
         1.0e-5,
-        dtype,
         thor.losses.LossShape.per_example,
     )
     thor.layers.NetworkOutput(n, "loss", loss.get_loss(), dtype)

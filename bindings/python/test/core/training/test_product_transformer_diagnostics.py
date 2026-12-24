@@ -142,7 +142,6 @@ def test_product_transformer_bounded_dense_head_places_for_training_with_poisson
         log_input=True,
         full=False,
         eps=1.0e-8,
-        loss_data_type=thor.DataType.fp32,
         loss_weight=1.0 / FUTURE_DAYS,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
@@ -165,7 +164,6 @@ def _attach_ragged_mean_loss(network: thor.Network, ragged_values, label_name: s
         network,
         pooled,
         labels,
-        thor.DataType.fp32,
         thor.losses.LossShape.batch,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
@@ -402,7 +400,6 @@ def test_product_transformer_ragged_encoder_block_with_fused_residual_dropout_pl
         network,
         pooled,
         labels,
-        thor.DataType.fp32,
         thor.losses.LossShape.batch,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
@@ -504,7 +501,6 @@ def test_product_transformer_dense_query_ragged_kv_decoder_with_fused_residual_d
         network,
         future_x,
         labels,
-        thor.DataType.fp32,
         thor.losses.LossShape.batch,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
@@ -570,7 +566,6 @@ def test_product_transformer_ragged_fp32_diagnostic_custom_layer_backpropagates_
         network,
         pooled,
         labels,
-        thor.DataType.fp32,
         thor.losses.LossShape.batch,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)

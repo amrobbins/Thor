@@ -350,7 +350,6 @@ TEST(ApiSubgraphClone, ClonesACrossEntropyLossWhoseProbabilitiesAreConsumed) {
                                                      .predictions(logits.getFeatureOutput().value())
                                                      .labels(labels.getFeatureOutput().value())
                                                      .numClasses(3)
-                                                     .lossDataType(DataType::FP32)
                                                      .build();
             probabilities = loss.getPredictions();
             lossTensor = loss.getLoss();
@@ -359,7 +358,6 @@ TEST(ApiSubgraphClone, ClonesACrossEntropyLossWhoseProbabilitiesAreConsumed) {
                                                .network(source)
                                                .predictions(logits.getFeatureOutput().value())
                                                .labels(labels.getFeatureOutput().value())
-                                               .lossDataType(DataType::FP32)
                                                .build();
             probabilities = loss.getPredictions();
             lossTensor = loss.getLoss();

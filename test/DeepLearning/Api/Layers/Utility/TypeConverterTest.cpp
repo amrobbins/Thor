@@ -291,3 +291,24 @@ TEST(UtilityApiLayers, TypeConverterRaggedBuildsAndPreservesPartition) {
     EXPECT_TRUE(j.at("use_ragged").get<bool>());
     EXPECT_EQ(j.at("row_partition").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
 }
+
+// A NetworkOutput of another type than its input is a TypeConverter and an output behind it. The layer the builder
+// returns names that output, the one the network holds and a placement stamps: looked up by its id, it is found.
+TEST(UtilityApiLayers, ANetworkOutputOfAnotherTypeNamesTheNetworksOutput) {
+    Network network("testNetwork");
+    NetworkInput input = NetworkInput::Builder().network(network).name("input").dimensions({4, 3}).dataType(DataType::BF16).build();
+    const uint32_t layersBefore = network.getNumLayers();
+    NetworkOutput converted =
+        NetworkOutput::Builder().network(network).name("converted").inputTensor(input.getFeatureOutput().value()).dataType(DataType::FP32).build();
+    ASSERT_EQ(network.getNumLayers(), layersBefore + 2);
+    ASSERT_NE(dynamic_pointer_cast<TypeConverter>(network.getLayer(layersBefore)), nullptr);
+    const shared_ptr<NetworkOutput> held = dynamic_pointer_cast<NetworkOutput>(network.getLayer(layersBefore + 1));
+    ASSERT_NE(held, nullptr);
+    EXPECT_EQ(converted.getId(), held->getId());
+    EXPECT_EQ(converted.getFeatureOutput().value(), held->getFeatureOutput().value());
+
+    // Of the input's own type it is one layer, itself.
+    NetworkOutput plain = NetworkOutput::Builder().network(network).name("plain").inputTensor(input.getFeatureOutput().value()).build();
+    ASSERT_EQ(network.getNumLayers(), layersBefore + 3);
+    EXPECT_EQ(plain.getId(), network.getLayer(layersBefore + 2)->getId());
+}

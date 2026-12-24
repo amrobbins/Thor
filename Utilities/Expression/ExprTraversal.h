@@ -76,15 +76,6 @@ inline ExprOperandRole exprOperandRole(ExprOp op, LogicalDependencyKind kind) {
         case LogicalDependencyKind::AttentionDropoutSeed:
         case LogicalDependencyKind::AttentionDropoutOffset:
             return onFamily(isAnyAttentionOp(op), ExprOperandRole::Control);
-        case LogicalDependencyKind::AttentionDescaleQ:
-        case LogicalDependencyKind::AttentionDescaleK:
-        case LogicalDependencyKind::AttentionDescaleV:
-        case LogicalDependencyKind::AttentionDescaleS:
-        case LogicalDependencyKind::AttentionScaleS:
-        case LogicalDependencyKind::AttentionScaleO:
-        case LogicalDependencyKind::AttentionAmaxS:
-        case LogicalDependencyKind::AttentionAmaxO:
-            return onFamily(isAnyAttentionOp(op), ExprOperandRole::Fp8Scaling);
         case LogicalDependencyKind::MatmulBlockScalesLhs:
         case LogicalDependencyKind::MatmulBlockScalesRhs:
             return onFamily(op == ExprOp::MATMUL, ExprOperandRole::Fp8Scaling);

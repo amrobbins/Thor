@@ -250,7 +250,8 @@ def test_operator_gemm_pattern_preserves_fp16_inputs_fp32_addend_and_output_nume
 
 
 @pytest.mark.cuda
-def test_matmul_fp8_inputs_fp32_output_tn_rejected_with_first_class_error():
+def test_matmul_unscaled_fp8_inputs_fp32_output_numerical():
+    # FP8 operands as stored (unscaled, cuBLASLt's default scales) into an FP32 output.
     if not _gpu_supports_fp8_matmul(0):
         pytest.skip("FP8 tensors require an FP8-capable GPU for this runtime validation test.")
 
@@ -275,9 +276,62 @@ def test_matmul_fp8_inputs_fp32_output_tn_rejected_with_first_class_error():
 
     assert eq._debug_stage_kinds(inputs_gpu) == ["Matmul(op=MATMUL,lhsT=1,rhsT=0,auxT=0)"]
 
-    with pytest.raises(Exception, match="FP8 input GEMM with FP32 C/D output"):
-        stamped = eq.stamp(inputs_gpu, stream)
+    stamped = eq.stamp(inputs_gpu, stream)
+    stamped.run()
+
+    # The FP8 values are exact and the products accumulate in FP32.
+    expected = a_np.astype(np.float32).T @ b_np.astype(np.float32)
+    got = _copy_to_host(stamped.output(), thor.DataType.fp32, stream)
+    _assert_allclose_fp32_output(got, expected, rtol=1e-5, atol=1e-5)
+
+
+def test_strict_fp32_switch_round_trips():
+    previous = thor.runtime.strict_fp32()
+    try:
+        thor.runtime.set_strict_fp32(False)
+        assert thor.runtime.strict_fp32() is False
+        thor.runtime.set_strict_fp32(True)
+        assert thor.runtime.strict_fp32() is True
+        with pytest.raises(TypeError):
+            thor.runtime.set_strict_fp32(1)
+    finally:
+        thor.runtime.set_strict_fp32(previous)
+
+
+@pytest.mark.cuda
+def test_fp32_matmul_is_strict_only_when_asked():
+    # Each element of a is 1 + 2^-12, which FP32 holds and TF32 does not; b is all ones; K = 64. Stamped strict, the
+    # matmul gives 64 + 2^-6 exactly. Stamped by default it runs TF32: 64 (a read as 1), or 64 + 2^-6 where cuBLASLt's
+    # heuristic gives a kernel without tensor cores.
+    a = ex.input("a")
+    b = ex.input("b")
+    eq = ex.compile(ex.matmul(a, b), device_num=0)
+
+    m, k, n = 128, 64, 128
+    a_np = np.full((m, k), np.float32(1.0) + np.float32(2.0**-12), dtype=np.float32)
+    b_np = np.ones((k, n), dtype=np.float32)
+    strict_sum = np.float32(64.0) + np.float32(2.0**-6)
+
+    stream = Stream(gpu_num=0)
+    inputs_gpu = {
+        "a": _host_to_gpu(a_np, thor.DataType.fp32, stream),
+        "b": _host_to_gpu(b_np, thor.DataType.fp32, stream),
+    }
+
+    def run(strict: bool) -> np.ndarray:
+        previous = thor.runtime.strict_fp32()
+        thor.runtime.set_strict_fp32(strict)
+        try:
+            stamped = eq.stamp(inputs_gpu, stream)
+        finally:
+            thor.runtime.set_strict_fp32(previous)
         stamped.run()
+        return _copy_to_host(stamped.output(), thor.DataType.fp32, stream)
+
+    assert eq._debug_stage_kinds(inputs_gpu) == ["Matmul(op=MATMUL,lhsT=0,rhsT=0,auxT=0)"]
+    np.testing.assert_array_equal(run(True), np.full((m, n), strict_sum, dtype=np.float32))
+    by_default = run(False)
+    assert np.all((by_default == np.float32(64.0)) | (by_default == strict_sum)), by_default
 
 
 @pytest.mark.cuda

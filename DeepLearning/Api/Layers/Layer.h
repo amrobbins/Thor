@@ -139,6 +139,15 @@ class Layer {
 
     virtual std::vector<Tensor> getAllOutputTensors() const { return {getFeatureOutput().value()}; }
 
+    // Folding at inference. A layer may take the layer that alone reads its output into its own kernels when the network
+    // is placed for inference only: a convolution the batch normalization after it (Convolution2d). Whether this layer
+    // takes `next`, as the two are built; the network adds that `next` is the only reader of this layer's one output
+    // (Network::layerFoldedInto).
+    [[nodiscard]] virtual bool foldsNextLayerAtInference(const Layer &next) const {
+        (void)next;
+        return false;
+    }
+
     virtual std::shared_ptr<Layer> clone() const = 0;
 
     static uint64_t getUnusedId() { return nextId.fetch_add(1); }
@@ -153,6 +162,18 @@ class Layer {
                                      bool saveOptimizerState,
                                      ThorImplementation::StampedNetwork &stampedNetwork) const {
         return serialize(archiveWriter, stream);
+    }
+    // What a placed layer keeps from batch to batch that is neither a parameter's tensor nor an optimizer's (a
+    // BatchNormalization: how many batches its running statistics average). A placement that takes over another's training
+    // takes it with the layer's parameters: from that placement's layer, or from the layer's JSON as serialize() wrote it
+    // (PlacedNetwork::copyTrainingStateFrom and its three siblings).
+    virtual void copyPlacedState(ThorImplementation::Layer &destination, const ThorImplementation::Layer &source) const {
+        (void)destination;
+        (void)source;
+    }
+    virtual void loadPlacedState(ThorImplementation::Layer &destination, const nlohmann::json &savedLayer) const {
+        (void)destination;
+        (void)savedLayer;
     }
     static void deserialize(std::shared_ptr<thor_file::TarReader> &archiveReader, const nlohmann::json &j, Network *network);
     using Deserializer = std::function<void(const nlohmann::json &, Network *)>;
@@ -228,6 +249,11 @@ class Layer {
                                     static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
     }
     std::optional<uint64_t> stampRandomSeed_;
+
+    // Folding at inference (foldsNextLayerAtInference). Set by Network around stamp(), as stampRandomSeed_ is, in an
+    // inference-only stamp of such a pair: on the layer that takes the other, the layer it takes; on the layer taken,
+    // the layer that takes it. nullptr otherwise.
+    std::shared_ptr<Layer> stampFoldPartner_;
 
     static std::string to_snake_case(const std::string &input) {
         std::string out;

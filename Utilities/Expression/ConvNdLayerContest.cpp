@@ -1,10 +1,9 @@
 #include "Utilities/Expression/ConvNdLayerContest.h"
 
+#include "Utilities/Common/ContestColdStart.h"
 #include "Utilities/Common/CudnnFrontendPlanContest.h"
 #include "Utilities/Expression/FusedEquation.h"
 #include "Utilities/Expression/StampedEquation.h"
-
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <array>
@@ -30,16 +29,6 @@ constexpr size_t kKeptResults = 1024;
 // kSlotBytesTarget of slots, at most kMaxSlots); one for a large layer.
 constexpr uint64_t kSlotBytesTarget = 16ULL * 1024ULL * 1024ULL;
 constexpr int kMaxSlots = 8;
-
-// What the contest moves before every sample so that nothing a run reads is in the cache: the device's L2 in bytes,
-// copied from one buffer of that size onto another (0 where the device does not say).
-uint64_t cacheClearingBytes(int device_num) {
-    cudaDeviceProp properties{};
-    if (cudaGetDeviceProperties(&properties, device_num) != cudaSuccess) {
-        throw std::runtime_error("Convolution layer contest: no properties for the device.");
-    }
-    return properties.l2CacheSize > 0 ? static_cast<uint64_t>(properties.l2CacheSize) : 0;
-}
 
 struct KeptContests {
     std::mutex mutex;  // held through a contest: two are not timed at once
@@ -175,23 +164,12 @@ ConvNdLayerContestResult timeEngines(const PhysicalOutputs& direct,
         // What a slot holds that is the layer's size: x (and dY), and each engine's own y (and dX).
         const uint64_t x_bytes = x.getArraySizeInBytes(), y_bytes = output_descriptor->getArraySizeInBytes();
         const uint64_t slot_bytes = std::max<uint64_t>(training ? 3 * (x_bytes + y_bytes) : x_bytes + 2 * y_bytes, 1);
-        const uint64_t clearing_bytes = cacheClearingBytes(device_num);
+        const uint64_t clearing_bytes = ContestColdStart::bytes(device_num);
         const int wanted_slots = static_cast<int>(std::clamp<uint64_t>((kSlotBytesTarget + slot_bytes - 1) / slot_bytes, 1, kMaxSlots));
         // Within what the device has free, after the clearing buffer.
         const int slot_count = std::max(
             1, std::min(wanted_slots, cudnnFrontendContestRotationSlots(slot_bytes, placement, 2 * clearing_bytes, contestants.size())));
-        std::optional<Tensor> clearing_from, clearing_to;
-        if (clearing_bytes != 0) {
-            try {
-                clearing_from.emplace(placement, TensorDescriptor(DataType::UINT8, {clearing_bytes}));
-                clearing_to.emplace(placement, TensorDescriptor(DataType::UINT8, {clearing_bytes}));
-                clearing_from->memsetAsync(stream, 1);
-            } catch (const std::exception&) {
-                // No room for them: the contest runs on what the slots' rotation leaves cold.
-                clearing_from.reset();
-                clearing_to.reset();
-            }
-        }
+        ContestColdStart cold(placement, stream);
         std::vector<std::unordered_map<std::string, Tensor>> slots;
         // The gradients in the layer's order, so the backward plans' stages are in the layer's: x, then its parameters.
         std::vector<std::string> wrt_names = {rotating_input};
@@ -285,7 +263,7 @@ ConvNdLayerContestResult timeEngines(const PhysicalOutputs& direct,
                 // Between every sample's hold and its executions, and one taken again's: the cache emptied, then the
                 // upstream operand written.
                 [&]() {
-                    if (clearing_to.has_value()) clearing_to->copyFromAsync(clearing_from.value(), stream);
+                    cold.emptyCache(stream);
                     for (std::unordered_map<std::string, Tensor>& operands : slots) {
                         operands.at(backward ? std::string(kUpstreamInput) : rotating_input).fill(kOperandValue, stream);
                     }

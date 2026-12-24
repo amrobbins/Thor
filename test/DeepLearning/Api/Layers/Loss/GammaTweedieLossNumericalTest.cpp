@@ -290,7 +290,6 @@ TEST(GammaNLLLossApi, NumericalRawLossAndBackwardGradientMatchReference) {
                                          .predictions(predictionsTensor)
                                          .labels(labelsTensor)
                                          .eps(eps)
-                                         .lossDataType(Api::DataType::FP32)
                                          .reportsRawLoss()
                                          .build();
             return loss.getLoss();
@@ -322,7 +321,6 @@ TEST(TweedieLossApi, NumericalRawLossAndBackwardGradientMatchReferenceForCompoun
                                         .labels(labelsTensor)
                                         .power(power)
                                         .eps(eps)
-                                        .lossDataType(Api::DataType::FP32)
                                         .reportsRawLoss()
                                         .build();
             return loss.getLoss();
@@ -354,7 +352,6 @@ TEST(TweedieLossApi, NumericalRawLossAndBackwardGradientMatchReferenceForNormalP
                                             .labels(labelsTensor)
                                             .power(power)
                                             .eps(eps)
-                                            .lossDataType(Api::DataType::FP32)
                                             .reportsRawLoss()
                                             .build();
                 return loss.getLoss();

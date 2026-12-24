@@ -12,22 +12,15 @@
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Expression/DirectConv1d.h"
 #include "Utilities/Expression/DirectConvNdSource.h"
+#include "Utilities/Expression/StitchedKernels.h"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace ThorImplementation {
-
-// The scale and the amax of an FP8 output (DirectConvNd::ForwardSpec::output_dtype of FP8 E4M3 or E5M2), as cuBLASLt's
-// FP8 GEMM has them for its output (thor/Rounding.h, "The scaled store and its amax"): y holds toE4m3(value * scale),
-// satfinite, and the launch leaves the largest |value| of what it stored in amax. Each is one FP32 element on the
-// kernel's GPU; the scale is read by the launch on its stream, and the amax is zeroed and then written on it.
-struct DirectConvFp8Store {
-    Tensor scale;
-    Tensor amax;
-};
 
 class DirectConvNdForward {
    public:
@@ -65,7 +58,6 @@ class DirectConvNdForward {
     //   kept_sums         with DirectConvNd::ForwardSpec::kept_sums, and only then: y's elements of that dtype, in
     //                     y's order and aligned as y is, where every output's sum is stored as it is, before the
     //                     channel operands and the epilogue
-    //   fp8_store         with an FP8 output dtype, and only then: y's scale and amax (DirectConvFp8Store)
     void run(const Tensor& x,
              const Tensor& filter,
              const std::vector<Tensor>& channel_operands,
@@ -73,8 +65,7 @@ class DirectConvNdForward {
              uint64_t active_rows,
              Stream& stream,
              Tensor* partial = nullptr,
-             Tensor* kept_sums = nullptr,
-             const DirectConvFp8Store* fp8_store = nullptr) const;
+             Tensor* kept_sums = nullptr) const;
 
     // A spec of packed ragged rows (DirectConvNd::ForwardSpec::ragged; run is for the others): y for the first
     // active_values values, which the first num_rows rows of offsets partition. Nothing past them is read or written.
@@ -88,7 +79,6 @@ class DirectConvNdForward {
     //   channel_operands, partial   as run's; partialElements(active_values)
     //   kept_sums         with DirectConvNd::ForwardSpec::kept_sums, and only then: at least active_values * C elements
     //                     of that dtype, [A, C], where every output's sum is stored as it is
-    //   fp8_store         as run's
     void runRagged(const Tensor& x,
                    const Tensor& offsets,
                    const Tensor& filter,
@@ -98,8 +88,7 @@ class DirectConvNdForward {
                    uint64_t num_rows,
                    Stream& stream,
                    Tensor* partial = nullptr,
-                   Tensor* kept_sums = nullptr,
-                   const DirectConvFp8Store* fp8_store = nullptr) const;
+                   Tensor* kept_sums = nullptr) const;
 
     // The FP32 elements run needs in `partial` for active_rows batch items (on ragged rows, runRagged for that many
     // active values): one for every element of y, for a forward in parts whose y is not FP32. 0 otherwise: one kernel
@@ -121,6 +110,11 @@ class DirectConvNdForward {
     // lanes * layout().blocks_per_lane blocks by the same rule (a lane's cost there is also a window for each row it
     // has values of, which the host does not know: not counted. Not measured on a device yet).
     [[nodiscard]] Launch launchFor(uint64_t active_rows) const;
+
+    // The forward of `rows` batch items for the kernel stitcher, with this class' launch rule, for a spec
+    // DirectConvNd::isFusableForward has: its ports, by name x, filter, e0, e1, ... and y, are of the tensors `tensors`
+    // gives those names (every one of them).
+    [[nodiscard]] static FusableKernel fusable(const DirectConvNd::ForwardSpec& spec, uint64_t rows, const std::map<std::string, std::string>& tensors);
 
     // Tuning: the steps a lane takes; 0: the rule. Every part's.
     void setStepsPerLane(uint32_t steps);
@@ -160,11 +154,10 @@ class DirectConvNdForward {
                    uint64_t num_rows,
                    Stream& stream,
                    Tensor* partial,
-                   Tensor* kept_sums,
-                   const DirectConvFp8Store* fp8_store) const;
+                   Tensor* kept_sums) const;
     // This object's kernel alone, on tensors launchAll has checked. partial: where a part's sums are, null for one
-    // kernel. kept_sums: where the kernel that stores y keeps the sums, null without them. y_scale, y_amax: an FP8
-    // y's, for the kernel that stores it, null otherwise. offsets, active, num_rows: launchAll's.
+    // kernel. kept_sums: where the kernel that stores y keeps the sums, null without them. offsets, active, num_rows:
+    // launchAll's.
     void launchKernel(const void* x,
                       const void* offsets,
                       const void* filter,
@@ -172,8 +165,6 @@ class DirectConvNdForward {
                       void* y,
                       void* partial,
                       void* kept_sums,
-                      const void* y_scale,
-                      void* y_amax,
                       uint64_t active,
                       uint64_t num_rows,
                       Stream& stream) const;

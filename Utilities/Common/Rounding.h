@@ -498,19 +498,10 @@ inline __host__ __device__ __nv_fp8x4_e5m2 toE5m2x4(float x0, float x1, float x2
     return result;
 }
 
-// ---- The scaled store and its amax ----
+// ---- The amax of FP8 values ----
 //
-// A tensor stored in FP8 under a scale holds toE4m3(x * scale) (or toE5m2), satfinite, and whatever stores it leaves the
-// amax of what it stored: the largest |x| of its elements, on the FP32 values before the scale and the rounding, in one
-// FP32 element. That is the contract cuBLASLt's FP8 GEMM has for its output (D = scale_D * (...) with
-// CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, and CUBLASLT_MATMUL_DESC_AMAX_D_POINTER), so a Thor kernel and a GEMM are
-// interchangeable producers of an FP8 tensor and its next scale is (the format's largest value) / amax whichever
-// stored it. A NaN is not counted.
-// One piece for every kernel that stores FP8 (the owner's requirement of 19 Dec: the fused amax is reused in many
-// places). A thread keeps a running amax in a register, amaxWith at each value it stores, and publishes it once, after
-// its last store (publishAmax). The amax element is zero when the launch begins: its launcher writes that on the
-// launch's stream. The kernel text that goes with these, for a JIT emitter: thor::rounding::Fp8StoreText
-// (RoundingSource.h).
+// The largest |x| of FP32 values, before any scale and rounding, of which a block's scale is made (Block scales, below).
+// A NaN is not counted. Thor's scaled FP8 is block-scaled only: there is no tensor-wide scale and no tensor-wide amax.
 
 // The running amax with one more value.
 inline __host__ __device__ float amaxWith(float running, float x) {
@@ -522,28 +513,15 @@ inline __host__ __device__ float amaxWith(float running, float x) {
 #endif
 }
 
-// A thread's running amax into the launch's. Non-negative floats order as their bits do, so it is one atomic maximum
-// of an unsigned integer; and only where the thread's is past what is there already (a plain read first: when the
-// launch's amax has settled, a thread publishes nothing). A maximum does not depend on the order it is taken in: the
-// same launch leaves the same bits.
-inline __host__ __device__ void publishAmax(float* amax, float running) {
-#ifdef __CUDA_ARCH__
-    const unsigned int bits = floatBits(running);
-    if (bits > *reinterpret_cast<const volatile unsigned int*>(amax)) atomicMax(reinterpret_cast<unsigned int*>(amax), bits);
-#else
-    if (running > *amax) *amax = running;
-#endif
-}
-
 // ---- Block scales: a power of 2 a block, as a UE8M0 byte ----
 //
-// Under any scale shape but the tensorwide one an FP8 GEMM writes no FP8: its operands are written by the kernels before
-// it, which quantize them. For each block of 32 elements along the GEMM's K (cuBLASLt's
-// CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0, MXFP8's shape, the one Blackwell runs; the RTX 5090 takes it and refuses
-// the 128-element FP32 shapes, which are Hopper's): the block's amax on its FP32 values (amaxWith), the block's scale,
-// and the block's elements stored as toE4m3(x * (1 / scale)) (or toE5m2). The scale is the smallest power of 2 under
-// which the amax fits the format, which is cuBLAS's rule (the exponent of amax / largest, rounded up), held as a UE8M0
-// byte: 2^(byte - 127). A power of 2 multiplies exactly, so a block's stored values are its values rounded once.
+// An FP8 GEMM under block scales writes no FP8: its operands are written by the kernels before it, which quantize them.
+// For each block of 32 elements along the GEMM's K (cuBLASLt's CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0, MXFP8's shape,
+// the one Blackwell runs; the RTX 5090 takes it and refuses the 128-element FP32 shapes, which are Hopper's): the
+// block's amax on its FP32 values (amaxWith), the block's scale, and the block's elements stored as toE4m3(x * (1 /
+// scale)) (or toE5m2). The scale is the smallest power of 2 under which the amax fits the format, which is cuBLAS's
+// rule (the exponent of amax / largest, rounded up), held as a UE8M0 byte: 2^(byte - 127). A power of 2 multiplies
+// exactly, so a block's stored values are its values rounded once.
 // A matrix's scales lie in cuBLAS's tiles (ue8m0ScaleOffset). Rule and layout are checked against cuBLASLt by
 // thor_library_support_probe (--case=vec32_ue8m0; an RTX 5090, cuBLASLt 13.1.0).
 

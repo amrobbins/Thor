@@ -129,7 +129,6 @@ TrainingRun train(bool copies, SecondReader second = SecondReader::None, bool fc
                          .network(network)
                          .predictions(predictions)
                          .labels(labels.getFeatureOutput().value())
-                         .lossDataType(fp32)
                          .build();
     Thor::NetworkOutput::Builder().network(network).name("loss").inputTensor(loss.getLoss()).dataType(fp32).build();
     (void)Thor::Sgd::Builder().network(network).initialLearningRate(1.0e-2f).decay(0.0f).momentum(0.0f).build();
@@ -318,7 +317,6 @@ Bf16Run trainBf16(const std::optional<Impl::Expression::Fp8MatmulRecipe>& recipe
                          .network(network)
                          .predictions(fc.getFeatureOutput().value())
                          .labels(labels.getFeatureOutput().value())
-                         .lossDataType(Impl::DataType::FP32)
                          .build();
     Thor::NetworkOutput::Builder().network(network).name("loss").inputTensor(loss.getLoss()).dataType(Impl::DataType::FP32).build();
     if (optimizer == WeightsOptimizer::Muon)

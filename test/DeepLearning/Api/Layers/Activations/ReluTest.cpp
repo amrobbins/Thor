@@ -232,8 +232,32 @@ TEST(Activations, ReluBuilds) {
     ASSERT_EQ(cloneOutput.value().getDataType(), dataType);
     ASSERT_EQ(cloneOutput.value().getDimensions(), dimensions);
 
-    ASSERT_NE(relu->getId(), clone->getId());
+    ASSERT_EQ(relu->getId(), clone->getId());
     ASSERT_GT(relu->getId(), 1u);
+}
+
+// A template applied twice is two layers of the network, each with an id of its own, and the template keeps its id.
+TEST(Activations, ReluTemplateAppliedTwiceIsTwoLayers) {
+    Network network("reluTemplateTwice");
+    const Tensor a =
+        NetworkInput::Builder().network(network).name("a").dimensions({4}).dataType(DataType::FP32).build().getFeatureOutput().value();
+    const Tensor b =
+        NetworkInput::Builder().network(network).name("b").dimensions({4}).dataType(DataType::FP32).build().getFeatureOutput().value();
+    shared_ptr<Activation> relu = Relu::Builder().build();
+    const uint64_t templateId = relu->getId();
+    const uint32_t layersBefore = network.getNumLayers();
+
+    const Tensor outA = relu->addToNetwork(a, &network);
+    const Tensor outB = relu->addToNetwork(b, &network);
+
+    EXPECT_EQ(network.getNumLayers(), layersBefore + 2);
+    EXPECT_FALSE(outA == outB);
+    EXPECT_EQ(relu->getId(), templateId);
+    const uint64_t firstId = network.getLayer(layersBefore)->getId();
+    const uint64_t secondId = network.getLayer(layersBefore + 1)->getId();
+    EXPECT_NE(firstId, secondId);
+    EXPECT_NE(firstId, templateId);
+    EXPECT_NE(secondId, templateId);
 }
 
 TEST(Activations, ReluSerializeDeserialize) {

@@ -967,12 +967,47 @@ void StampedExecutionPlan::runStageForDiagnostics(size_t stage_index,
     }
 }
 
-void StampedExecutionPlan::runOn(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const {
-    if (uses_stream_plan_temporaries && run_stream != stream) {
-        throw std::runtime_error(
-            "StampedExecutionPlan whose temporaries live in its stamping stream's plan-temporary arena must run on that "
-            "stream: plans on other streams could overwrite them while it runs.");
-    }
+namespace {
+
+bool anyInMemoryOf(const std::vector<StageTensorDiagnostic>& accesses, const Tensor& tensor) {
+    const uintptr_t first = reinterpret_cast<uintptr_t>(tensor.getMemPtr<void>());
+    const uintptr_t end = first + tensor.getArraySizeInBytes();
+    return std::any_of(accesses.begin(), accesses.end(), [&](const StageTensorDiagnostic& access) { return access.address >= first && access.address < end; });
+}
+
+StampedExecutionPlan::StageAccess accessOf(const StampedExecutionStage& step, std::vector<StageTensorDiagnostic> StageIoDiagnostic::*accesses, const Tensor& tensor) {
+    if (step.kind == StampedStageKind::DependencyBarrier) return StampedExecutionPlan::StageAccess::No;
+    const StageIoDiagnostic io = step.stage->ioDiagnostic();
+    if (io.reads.empty() && io.writes.empty()) return StampedExecutionPlan::StageAccess::Unknown;
+    return anyInMemoryOf(io.*accesses, tensor) ? StampedExecutionPlan::StageAccess::Yes : StampedExecutionPlan::StageAccess::No;
+}
+
+}  // namespace
+
+StampedExecutionPlan::StageAccess StampedExecutionPlan::stageReads(size_t stage_index, const Tensor& tensor) const {
+    return accessOf(steps.at(stage_index), &StageIoDiagnostic::reads, tensor);
+}
+
+StampedExecutionPlan::StageAccess StampedExecutionPlan::stageWrites(size_t stage_index, const Tensor& tensor) const {
+    return accessOf(steps.at(stage_index), &StageIoDiagnostic::writes, tensor);
+}
+
+bool StampedExecutionPlan::isOutput(const Tensor& tensor) const {
+    return std::any_of(final_outputs.begin(), final_outputs.end(), [&](const auto& output) { return output.second.template getMemPtr<void>() == tensor.getMemPtr<void>(); });
+}
+
+bool StampedExecutionPlan::outputCopiesRead(const Tensor& tensor) const {
+    const std::vector<StageIoDiagnostic> copies = outputCopyIoDiagnostics();
+    return std::any_of(copies.begin(), copies.end(), [&](const StageIoDiagnostic& copy) { return anyInMemoryOf(copy.reads, tensor); });
+}
+
+bool StampedExecutionPlan::mayRead(const Tensor& tensor) const {
+    for (size_t stage_index = 0; stage_index < steps.size(); ++stage_index)
+        if (stageReads(stage_index, tensor) != StageAccess::No) return true;
+    return outputCopiesRead(tensor);
+}
+
+void StampedExecutionPlan::poisonBeforeRunOn(Stream& run_stream) const {
     // THOR_RAGGED_POISON_TAILS: before the stages, on the run stream (stages on helper lanes start after the caller
     // stream's ready event, which is recorded later on it).
     for (const Tensor& poisoned : poisoned_before_run) {
@@ -998,6 +1033,23 @@ void StampedExecutionPlan::runOn(Stream& run_stream, const std::unordered_map<st
                                    active_values.value() * elements_per_value,
                                    (tail.max_values - active_values.value()) * elements_per_value);
     }
+}
+
+void StampedExecutionPlan::runFused(const PlanFusion& fusion, const std::unordered_map<std::string, float>& runtime_scalars) {
+    if (fusion.stages.size() != steps.size()) {
+        throw std::logic_error("StampedExecutionPlan::runFused: this plan was not fused that way.");
+    }
+    poisonBeforeRunOn(stream);
+    runScheduledOn(stream, runtime_scalars, &fusion);
+}
+
+void StampedExecutionPlan::runOn(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const {
+    if (uses_stream_plan_temporaries && run_stream != stream) {
+        throw std::runtime_error(
+            "StampedExecutionPlan whose temporaries live in its stamping stream's plan-temporary arena must run on that "
+            "stream: plans on other streams could overwrite them while it runs.");
+    }
+    poisonBeforeRunOn(run_stream);
     if (steps.empty()) {
         materializeOutputsOn(run_stream);
         return;
@@ -1036,6 +1088,28 @@ void StampedExecutionPlan::runOn(Stream& run_stream, const std::unordered_map<st
         }
     }
 
+    runScheduledOn(run_stream, runtime_scalars, nullptr);
+}
+
+void StampedExecutionPlan::runScheduledOn(Stream& run_stream,
+                                          const std::unordered_map<std::string, float>& runtime_scalars,
+                                          const PlanFusion* fusion) const {
+    const auto launchStage = [&](size_t stage_index, Stream& launch_stream, const std::unordered_map<std::string, float>& stage_runtime_scalars) {
+        const StampedExecutionStage& stage = steps[stage_index];
+        const PlanFusion::Launches launches = fusion == nullptr ? PlanFusion::Launches::AsStamped : fusion->stages[stage_index];
+        if (launches == PlanFusion::Launches::AsStamped) {
+            if (stage_runtime_scalars.empty())
+                stage.runOn(launch_stream);
+            else
+                stage.runOn(launch_stream, stage_runtime_scalars);
+            return;
+        }
+        if (launches == PlanFusion::Launches::TheRest) stage.stage->runRestOn(launch_stream);
+        if (launches == PlanFusion::Launches::Nothing) stage.stage->ranFused();
+        if (const auto group = fusion->launched_at.find(stage_index); group != fusion->launched_at.end()) group->second->run(launch_stream);
+        if (launches == PlanFusion::Launches::TheFinish) stage.stage->runRestOn(launch_stream);
+    };
+
     std::optional<detail::StampedExecutionSchedule> alternate_schedule;
     const detail::StampedExecutionSchedule* schedule_ptr = &execution_schedule;
     if (run_stream.getGpuNum() != stream.getGpuNum()) {
@@ -1048,7 +1122,8 @@ void StampedExecutionPlan::runOn(Stream& run_stream, const std::unordered_map<st
     // for a linear multi-stage expression and intentionally performs no helper-stream lookup or event bookkeeping.
     if (schedule.lane_gpu_nums.size() == 1) {
         std::unordered_set<std::string> consumed_runtime_scalar_names;
-        for (const StampedExecutionStage& stage : steps) {
+        for (size_t stage_index = 0; stage_index < steps.size(); ++stage_index) {
+            const StampedExecutionStage& stage = steps[stage_index];
             std::unordered_map<std::string, float> stage_runtime_scalars;
             if (!runtime_scalars.empty()) {
                 std::unordered_set<std::string> needed_names = stage.runtimeScalarNames();
@@ -1067,10 +1142,7 @@ void StampedExecutionPlan::runOn(Stream& run_stream, const std::unordered_map<st
                 }
             }
 
-            if (stage_runtime_scalars.empty())
-                stage.runOn(run_stream);
-            else
-                stage.runOn(run_stream, stage_runtime_scalars);
+            launchStage(stage_index, run_stream, stage_runtime_scalars);
         }
 
         for (const auto& [name, _] : runtime_scalars) {
@@ -1141,10 +1213,7 @@ void StampedExecutionPlan::runOn(Stream& run_stream, const std::unordered_map<st
             }
         }
 
-        if (stage_runtime_scalars.empty())
-            stage.runOn(launch_stream_ref);
-        else
-            stage.runOn(launch_stream_ref, stage_runtime_scalars);
+        launchStage(stage_idx, launch_stream_ref, stage_runtime_scalars);
 
         if (schedule.stage_needs_completion_event[stage_idx]) {
             completion_events[stage_idx] = event_leases.acquire(stage.gpu_num);

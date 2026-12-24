@@ -89,18 +89,14 @@ class ListwiseSoftmaxCrossEntropyLoss::Builder {
 
         if (!_lossShape.has_value())
             _lossShape = LossShape::BATCH;
-        if (!_lossDataType.has_value())
-            _lossDataType = _predictions.value().getDataType();
 
         float temperature = _temperature.value_or(1.0f);
         ListwiseLossCommon::validateFixedSizeListwiseTensors("ListwiseSoftmaxCrossEntropyLoss", _predictions.value(), _labels.value(), _mask);
-        ListwiseLossCommon::validateLossDataType("ListwiseSoftmaxCrossEntropyLoss", _lossDataType.value());
         ListwiseLossCommon::validatePositiveTemperature("ListwiseSoftmaxCrossEntropyLoss", "temperature", temperature);
 
         ListwiseSoftmaxCrossEntropyLoss listwiseSoftmaxCrossEntropyLoss;
         listwiseSoftmaxCrossEntropyLoss.predictionsTensor = _predictions.value();
         listwiseSoftmaxCrossEntropyLoss.labelsTensor = _labels.value();
-        listwiseSoftmaxCrossEntropyLoss.lossDataType = _lossDataType.value();
 
         listwiseSoftmaxCrossEntropyLoss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         listwiseSoftmaxCrossEntropyLoss.lossShape = _lossShape.value();
@@ -185,19 +181,11 @@ class ListwiseSoftmaxCrossEntropyLoss::Builder {
         return *this;
     }
 
-    virtual ListwiseSoftmaxCrossEntropyLoss::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP16 || _lossDataType == DataType::FP32);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _predictions;
     std::optional<Tensor> _labels;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
     std::optional<float> _temperature;
     std::optional<Tensor> _mask;

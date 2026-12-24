@@ -114,9 +114,9 @@ struct StampedReductionStageDiagnostic {
 // not synchronize or launch work; they describe the tail-preparation requirement
 // implied by the current host-published row-partition extent and stamped bucket
 // policy. Multiple consumers may share one explicit SANITIZE_PACKED_TAIL stage.
+// The norms read their active rows only and need no prepared tail, so a matmul is the one consumer.
 enum class PackedRowConsumerKind : uint8_t {
     Matmul = 0,
-    RmsNorm = 1,
 };
 
 struct PackedRowConsumerDiagnostic {

@@ -12,11 +12,8 @@
 //                                [--pass=forward|dx|gradient] [--form=window|parts] [--parts=N] [--part-axis=N]
 //                                [--window=M] [--window-block=T]
 //                                [--packet=1|2|4|8] [--lane-steps=K] [--set-rows=R] [--sum-parts=N] [--max-instances=64]
-//                                [--dx-kernels=rule|one|classes] [--ragged=full|uniform|short] [--output=e4m3|e5m2]
+//                                [--dx-kernels=rule|one|classes] [--ragged=full|uniform|short]
 //
-// --output=e4m3 or =e5m2 (the forward pass only) stores y in FP8 under a scale of 1 with its amax, x and the filter
-// in the row's dtype (DirectConvFp8Store; thor/Rounding.h, "The scaled store and its amax"): the row's dtype then
-// reads bf16>e4m3, to set beside the same case without it.
 // --cases keeps the cases whose name holds one of the texts. --pass=dx times the gradient of x from dZ in place of
 // the forward (no epilogue; DirectConvNd::inputGradientSpecs. It is one window kernel, and the kernel flags below
 // are its: the forward on the flipped filter at stride 1, the kernel of every class of dX's elements with a stride,
@@ -257,8 +254,6 @@ int main(int argc, char** argv) {
     std::vector<std::string> dtype_names = {"bf16", "fp32"};
     std::string csv_path;
     bool activation = true;
-    std::optional<DataType> fp8_output;  // --output
-    std::string fp8_output_name;
     bool gradient = false;   // --pass=dx
     bool sums_pass = false;  // --pass=gradient, and --pass=backward
     bool with_dx = false;    // --pass=backward: dX's kernels after the gradient kernel
@@ -282,13 +277,6 @@ int main(int argc, char** argv) {
             dtype_names = splitList(arg.substr(9), ',');
         } else if (arg.rfind("--csv=", 0) == 0) {
             csv_path = arg.substr(6);
-        } else if (arg.rfind("--output=", 0) == 0) {
-            fp8_output_name = arg.substr(9);
-            if (fp8_output_name != "e4m3" && fp8_output_name != "e5m2") {
-                std::fprintf(stderr, "--output takes e4m3 or e5m2\n");
-                return 2;
-            }
-            fp8_output = fp8_output_name == "e4m3" ? DataType::FP8_E4M3 : DataType::FP8_E5M2;
         } else if (arg.rfind("--epilogue=", 0) == 0) {
             const std::string name = arg.substr(11);
             if (name != "bias_relu" && name != "bias") {
@@ -466,8 +454,6 @@ int main(int argc, char** argv) {
             // Same padding, the smaller half before, as the layer resolves it.
             DirectConvNd::ForwardSpec spec;
             spec.input_dtype = spec.filter_dtype = spec.output_dtype = dtype;
-            // An FP8 y is the forward's (the other passes' kernels refuse it, which is a line of theirs).
-            if (fp8_output.has_value()) spec.output_dtype = fp8_output.value();
             // The spec's channels are the outputs', and a group has shape.c / groups of the inputs'.
             spec.channels = shape.outputChannels();
             spec.channels_per_group = static_cast<uint32_t>(shape.c / shape.groupCount());
@@ -546,7 +532,7 @@ int main(int argc, char** argv) {
 
             Row row;
             row.name = shape.name;
-            row.dtype = fp8_output.has_value() ? dtype_name + ">" + fp8_output_name : dtype_name;
+            row.dtype = dtype_name;
             row.shape = shape;
             row.active_values = ragged ? items : 0;
             try {
@@ -555,7 +541,7 @@ int main(int argc, char** argv) {
                 const uint64_t x_channels = strided_dx ? forward_spec.channels : DirectConvNd::inputChannels(spec);
                 const uint64_t y_channels = strided_dx ? DirectConvNd::inputChannels(forward_spec) : spec.channels;
                 const uint64_t x_bytes = items * in_positions * x_channels * element_bytes;
-                const uint64_t y_bytes = items * out_positions * y_channels * (fp8_output.has_value() ? 1 : element_bytes);
+                const uint64_t y_bytes = items * out_positions * y_channels * element_bytes;
                 // (With --derivative=result the result is read with them, and the filter is not.)
                 // (With --pass=backward dX is written as well: x's bytes again.)
                 const uint64_t set_bytes = x_bytes + y_bytes + (sums_pass && activation ? y_bytes : 0) + (from_result ? y_bytes : 0) + (with_dx ? x_bytes : 0);
@@ -729,21 +715,7 @@ int main(int argc, char** argv) {
                 }
                 row.kernels = static_cast<uint32_t>(conv.earlierParts().size() + 1);
                 std::vector<Set> sets;
-                for (size_t i = 0; i < row.instances; ++i) {
-                    // An FP8 y is written, not read: allocated, as it comes.
-                    sets.push_back(Set{randomTensor(dtype, x_dims, stream),
-                                       fp8_output.has_value() ? Tensor(TensorPlacement(TensorPlacement::MemDevices::GPU, gpu), TensorDescriptor(spec.output_dtype, y_dims))
-                                                              : randomTensor(dtype, y_dims, stream)});
-                }
-                // Its scale (1) and its amax, one of each for every run, as a stage's would be.
-                DirectConvFp8Store fp8_store;
-                if (fp8_output.has_value()) {
-                    fp8_store.scale = Tensor(TensorPlacement(TensorPlacement::MemDevices::GPU, gpu), TensorDescriptor(DataType::FP32, {1}));
-                    fp8_store.amax = Tensor(TensorPlacement(TensorPlacement::MemDevices::GPU, gpu), TensorDescriptor(DataType::FP32, {1}));
-                    fp8_store.scale.fill(1.0, stream);
-                    fp8_store.amax.fill(0.0, stream);
-                }
-                const DirectConvFp8Store* const fp8_pointer = fp8_output.has_value() ? &fp8_store : nullptr;
+                for (size_t i = 0; i < row.instances; ++i) sets.push_back(Set{randomTensor(dtype, x_dims, stream), randomTensor(dtype, y_dims, stream)});
                 Tensor filter = randomTensor(dtype, filter_dims, stream);
                 std::vector<Tensor> operands;
                 if (!gradient) operands.push_back(randomTensor(dtype, {spec.channels}, stream));
@@ -757,9 +729,9 @@ int main(int argc, char** argv) {
                 size_t next = 0;
                 const auto runOn = [&](Set& set) {
                     if (ragged) {
-                        conv.runRagged(set.x, offsets, filter, operands, set.y, items, shape.n, stream, partial_pointer, nullptr, fp8_pointer);
+                        conv.runRagged(set.x, offsets, filter, operands, set.y, items, shape.n, stream, partial_pointer);
                     } else {
-                        conv.run(set.x, filter, operands, set.y, shape.n, stream, partial_pointer, nullptr, fp8_pointer);
+                        conv.run(set.x, filter, operands, set.y, shape.n, stream, partial_pointer);
                     }
                 };
                 const auto cold = [&]() { runOn(sets[next++ % sets.size()]); };

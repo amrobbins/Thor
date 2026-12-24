@@ -32,6 +32,7 @@ void bind_finite_check(nb::module_ &m);
 void bind_embedding(nb::module_ &m);
 void bind_einsum(nb::module_ &m);
 void bind_fully_connected(nb::module_ &m);
+void bind_group_norm(nb::module_ &m);
 void bind_instance_norm(nb::module_ &m);
 void bind_layer_norm(nb::module_ &m);
 void bind_rms_norm(nb::module_ &m);
@@ -94,6 +95,7 @@ void bind_layers(nb::module_ &layers) {
     bind_embedding(layers);
     bind_einsum(layers);
     bind_fully_connected(layers);
+    bind_group_norm(layers);
     bind_instance_norm(layers);
     bind_layer_norm(layers);
     bind_rms_norm(layers);

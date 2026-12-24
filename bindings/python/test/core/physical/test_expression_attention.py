@@ -2576,7 +2576,7 @@ def test_attention_rejects_fp32_qkv_without_explicit_cast_before_cudnn_stage():
     }
 
     with pytest.raises(RuntimeError,
-                       match="non-FP8 attention requires q/k/v/output to use the same FP16 or BF16 dtype"):
+                       match="Attention requires q/k/v/output to use the same FP16 or BF16 dtype"):
         eq.output_shape(inputs_gpu)
 
 

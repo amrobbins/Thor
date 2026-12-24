@@ -35,7 +35,9 @@
 #include "Utilities/Expression/ReductionStage.h"
 #include "Utilities/Expression/SoftmaxStage.h"
 #include "Utilities/Expression/ConvolutionStage.h"
+#include "Utilities/Expression/Fp8ConvolutionStage.h"
 #include "Utilities/Expression/NormStage.h"
+#include "Utilities/Expression/PlanFusion.h"
 #include "Utilities/Expression/PreparationStage.h"
 #include "Utilities/Expression/ExecutionDiagnostics.h"
 #include "Utilities/TensorOperations/Copy/StridedCopy.h"
@@ -260,6 +262,9 @@ struct StampedExecutionStage {
     // The stamped operation, of class T where kind == T::kStageKind (stageAs<T>()). Never null.
     const std::shared_ptr<StampedStage> stage;
 
+    // What asking the stage for its kernels takes, to fuse them (PlanFusion.h). Null where the stamp kept none.
+    std::shared_ptr<const StageFusionOffer> fusion_offer;
+
     explicit StampedExecutionStage(
         const std::shared_ptr<StampedEquation>& fused,
         std::vector<uint32_t> dependency_stage_indices = {},
@@ -470,6 +475,26 @@ class StampedExecutionPlan {
     void run(const std::unordered_map<std::string, float>& runtime_scalars);
     void runOn(Stream& run_stream) const;
     void runOn(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const;
+    // The plan on its stamping stream with some of its work fused with other plans' (NetworkKernelFusion), by a
+    // PlanFusion of its own. runtime_scalars: run's.
+    void runFused(const PlanFusion& fusion, const std::unordered_map<std::string, float>& runtime_scalars = {});
+    // Whether the plan's stages run one after another on one stream.
+    [[nodiscard]] bool runsInOrder() const { return execution_schedule.lane_gpu_nums.size() <= 1; }
+    [[nodiscard]] bool stageTakesRuntimeScalars(size_t stage_index) const { return !steps.at(stage_index).runtimeScalarNames().empty(); }
+    [[nodiscard]] size_t stageCount() const { return steps.size(); }
+    // Whether a stage reads, or writes, some of the tensor's memory. Unknown: the kind of stage does not describe itself
+    // (StampedStage::ioDiagnostic).
+    enum class StageAccess { No, Yes, Unknown };
+    [[nodiscard]] StageAccess stageReads(size_t stage_index, const Tensor& tensor) const;
+    [[nodiscard]] StageAccess stageWrites(size_t stage_index, const Tensor& tensor) const;
+    // Whether it is one of the plan's outputs.
+    [[nodiscard]] bool isOutput(const Tensor& tensor) const;
+    // Whether an output is copied from it after the stages.
+    [[nodiscard]] bool outputCopiesRead(const Tensor& tensor) const;
+    // Whether anything the plan runs reads it, or may.
+    [[nodiscard]] bool mayRead(const Tensor& tensor) const;
+    // Null where the stage's stamp kept none.
+    [[nodiscard]] const StageFusionOffer* fusionOffer(size_t stage_index) const { return steps.at(stage_index).fusion_offer.get(); }
 
     // The plan's temporaries live in its stamping stream's PlanTemporaryArena, which the stream's other plans reuse,
     // so it runs only on that stream.
@@ -693,6 +718,17 @@ class StampedExecutionPlan {
         return out;
     }
 
+    // The plan's FP8 convolutions (Fp8ConvolutionStage.h).
+    [[nodiscard]] std::vector<const StampedFp8Convolution*> fp8Convolutions() const {
+        std::vector<const StampedFp8Convolution*> out;
+        for (const StampedExecutionStage& step : steps) {
+            if (const StampedFp8Convolution* const convolution = step.stageAs<StampedFp8Convolution>(); convolution != nullptr) {
+                out.push_back(convolution);
+            }
+        }
+        return out;
+    }
+
     [[nodiscard]] std::vector<StampedMatmulStageDiagnostic> matmulStageDiagnostics() const {
         std::vector<StampedMatmulStageDiagnostic> out;
         for (size_t stage_index = 0; stage_index < steps.size(); ++stage_index) {
@@ -718,8 +754,6 @@ class StampedExecutionPlan {
             std::optional<PackedRowConsumerDiagnostic> diagnostic;
             if (StampedMatmul* const matmul = step.stageAs<StampedMatmul>(); matmul != nullptr) {
                 diagnostic = matmul->packedRowConsumerDiagnostic();
-            } else if (StampedRmsNorm* const rms_norm = step.stageAs<StampedRmsNorm>(); rms_norm != nullptr) {
-                diagnostic = rms_norm->packedRowConsumerDiagnostic();
             }
             if (diagnostic.has_value()) {
                 diagnostic->stage_index = static_cast<uint32_t>(stage_index);
@@ -835,6 +869,9 @@ class StampedExecutionPlan {
    private:
     friend struct detail::ConditionalGraphCaptureAccess;
 
+    void poisonBeforeRunOn(Stream& run_stream) const;
+    // The stages by the schedule and the outputs' copies; fusion: runFused's, else null.
+    void runScheduledOn(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars, const PlanFusion* fusion) const;
     void materializeOutputsOn(Stream& run_stream) const;
 
     const std::vector<StampedExecutionStage> steps;

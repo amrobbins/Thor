@@ -35,6 +35,19 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "imagenet100_cv5_integration: heavyweight training integration")
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _strict_fp32_gemms():
+    # Thor's FP32 GEMMs run TF32 unless strict FP32 is set. The suite holds FP32 results to FP32 references, so it runs
+    # strict; tests of the TF32 default set the switch themselves (test_expression_matmul.py).
+    try:
+        import thor
+    except Exception:
+        yield
+        return
+    thor.runtime.set_strict_fp32(True)
+    yield
+
+
 def pytest_runtest_setup(item):
     if item.get_closest_marker("cuda") and not has_cuda_gpu():
         pytest.skip("CUDA GPU not available")

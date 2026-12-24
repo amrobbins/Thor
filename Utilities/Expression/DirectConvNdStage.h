@@ -201,6 +201,10 @@ struct CompiledDirectConvNd : public CompiledStagePayload {
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     void stampStage(StageStampRequest& request) const override;
     [[nodiscard]] uint64_t stageLogicalBytes(StageLogicalByteTally& tally) const override;
+    // Opts in with DirectConvNdForward::fusable: the forwards of one kernel that keep no pre-activation.
+    [[nodiscard]] StageFusion stageFusion(const CompiledExecutionStage& stage,
+                                          const std::vector<StageFusionTensor>& inputs,
+                                          const std::vector<StageFusionTensor>& outputs) const override;
 };
 
 // expr: a stage's expression whose output node is a DIRECT_CONVND over local INPUT nodes (x, the filter, and the bias
@@ -304,6 +308,12 @@ struct CompiledDirectConvNdBackward : public CompiledStagePayload {
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     void stampStage(StageStampRequest& request) const override;
     [[nodiscard]] uint64_t stageLogicalBytes(StageLogicalByteTally& tally) const override;
+    // dX's kernel, where that is one and dZ is dY (no derivative): a forward kernel on the filter reversed, fused as a
+    // forward is. The gradients of the filter and the bias stay the stage's.
+    [[nodiscard]] StageFusion stageFusion(const CompiledExecutionStage& stage,
+                                          const std::vector<StageFusionTensor>& inputs,
+                                          const std::vector<StageFusionTensor>& outputs) const override;
+    [[nodiscard]] std::optional<size_t> onlyFusedOutput(const CompiledExecutionStage& stage) const override;
 };
 
 // From a DirectConvNdBackward stage's expression (buildDirectConvNdBackwardStage's layout, every route of the forward
@@ -340,7 +350,9 @@ class StampedDirectConvNdBackward final : public StampedStage {
                                 std::optional<Tensor> result = std::nullopt);  // the forward's stored value: with reads_result
 
     void run() { runOn(stream); }
-    void runOn(Stream& run_stream) const override;
+    void runOn(Stream& run_stream) const override { launchOn(run_stream, true); }
+    // Without dX's kernels.
+    void runRestOn(Stream& run_stream) const override { launchOn(run_stream, false); }
 
     [[nodiscard]] uint32_t gpuNum() const override { return grad_output.getPlacement().getDeviceNum(); }
     [[nodiscard]] const CompiledDirectConvNdBackward& compiled() const { return *compiled_stage; }
@@ -369,6 +381,8 @@ class StampedDirectConvNdBackward final : public StampedStage {
     }
 
    private:
+    void launchOn(Stream& run_stream, bool with_input_gradient) const;
+
     std::shared_ptr<const CompiledDirectConvNdBackward> compiled_stage;
     Tensor input;
     Tensor filter;

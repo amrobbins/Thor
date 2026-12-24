@@ -1,5 +1,6 @@
 #include "Utilities/Expression/AutoDiff.h"
 #include "test/Utilities/Expression/AutoDiffTestSupport.h"
+#include "test/Utilities/Expression/PlanningTestSupport.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 
@@ -19,7 +20,9 @@ PhysicalOutputs backwardForLayerNorm(const std::vector<std::string>& targets,
                                      bool packed = false,
                                      uint64_t hidden = 5,
                                      double epsilon = 0.00031,
-                                     RaggedRuntimeExtentSource source = RaggedRuntimeExtentSource::HOST_EXTENT) {
+                                     RaggedRuntimeExtentSource source = RaggedRuntimeExtentSource::HOST_EXTENT,
+                                     std::vector<uint64_t> affine_dims = {}) {
+    if (affine_dims.empty()) affine_dims = {hidden};
     Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
     const Expression gamma = Expression::input("gamma", DataType::FP32, DataType::FP32);
     const Expression beta = Expression::input("beta", DataType::FP32, DataType::FP32);
@@ -43,8 +46,8 @@ PhysicalOutputs backwardForLayerNorm(const std::vector<std::string>& targets,
         std::unordered_map<std::string, DataType>{{"y", DataType::FP32}},
         std::unordered_map<std::string, std::vector<uint64_t>>{
             {"x", {packed ? 14u : 3u, hidden}},
-            {"gamma", {hidden}},
-            {"beta", {hidden}},
+            {"gamma", affine_dims},
+            {"beta", affine_dims},
             {"extent", {packed ? 3u : 1u}},
         });
     std::vector<DataType> backward_dtypes(backward.expr->inputs.size(), DataType::FP32);
@@ -159,6 +162,16 @@ TEST(LayerNormAutoDiffGraph, DenseCreatesThreeIndependentAffineAndValueRoutes) {
     ASSERT_EQ(backward.outputs.size(), 3u);
 }
 
+// A row of scale and bias a sample: 3 rows of x are 3 samples or 1.
+TEST(LayerNormAutoDiffGraph, ScaleAndBiasMayBeOneRowASample) {
+    for (const uint64_t samples : {3u, 1u}) {
+        const PhysicalOutputs backward = backwardForLayerNorm({"x", "gamma", "beta"}, false, 5, 0.00031, RaggedRuntimeExtentSource::HOST_EXTENT, {samples, 5});
+        for (const ExprOp op : {ExprOp::LAYERNORM_BACKWARD_X, ExprOp::LAYERNORM_BACKWARD_SCALE, ExprOp::LAYERNORM_BACKWARD_BIAS}) EXPECT_NE(findRoute(backward, op), nullptr);
+    }
+    for (const std::vector<uint64_t>& affine_dims : std::vector<std::vector<uint64_t>>{{2, 5}, {3, 4}, {1, 3, 5}, {4}})
+        EXPECT_THROW((void)backwardForLayerNorm({"x"}, false, 5, 0.00031, RaggedRuntimeExtentSource::HOST_EXTENT, affine_dims), std::runtime_error);
+}
+
 TEST(LayerNormAutoDiffGraph, RequestedGradientSubsetsDoNotInventOtherRoutes) {
     for (const auto& target : {"x", "gamma", "beta"}) {
         const PhysicalOutputs backward = backwardForLayerNorm({target});
@@ -222,4 +235,39 @@ TEST(LayerNormAutoDiffGraph, BackwardRoutesSerializeAndRoundTripWithoutPhysicalP
     EXPECT_EQ(routes, 3u);
     const ExpressionDefinition loaded = ExpressionDefinition::deserialize(payload);
     EXPECT_EQ(loaded.architectureJson(), payload);
+}
+
+// The norm layers flatten [batch, tokens, features] to rows and back. Their backward is the norm's one stage: the gradient
+// they are given has the dtype the norm wants, so no kernel is compiled to convert it first.
+TEST(LayerNormAutoDiffGraph, TheBackwardOfReshapedRowsIsOneStage) {
+    constexpr uint64_t batch = 2, tokens = 4, hidden = 16;
+    const DataType fp32 = DataType::FP32;
+    for (const DataType dtype : {DataType::BF16, DataType::FP16, DataType::FP32}) {
+        for (const bool rms : {false, true}) {
+            SCOPED_TRACE(std::string(rms ? "RMSNorm" : "LayerNorm") + ", dtype " + std::to_string(static_cast<int>(dtype)));
+            const Expression x = Expression::input("x", dtype, dtype).reshape({batch * tokens, hidden});
+            const Expression scale = Expression::input("scale", fp32, fp32), bias = Expression::input("bias", fp32, fp32);
+            const Expression rows = rms ? Expression::rmsNorm(x, scale, hidden, 1.0e-5, fp32, dtype) : Expression::layerNorm(x, scale, bias, hidden, 1.0e-5, fp32, dtype);
+            const PhysicalOutputs forward = resolvedForPlanningTest(Expression::outputs({{"y", rows.reshape({batch, tokens, hidden})}}).physicalOutputs());
+            EXPECT_EQ(planStagesForTest(forward).size(), 1u);
+
+            std::vector<std::string> targets = {"x", "scale"};
+            std::unordered_map<std::string, std::vector<uint64_t>> dims = {{"x", {batch, tokens, hidden}}, {"scale", {hidden}}};
+            if (!rms) {
+                targets.push_back("bias");
+                dims.emplace("bias", std::vector<uint64_t>{hidden});
+            }
+            const BackwardBuildResult backward = buildBackwardOutputsWithForwardValueRequirements(
+                forward, targets, std::unordered_map<std::string, std::string>{{"y", "dy"}}, std::unordered_map<std::string, DataType>{{"y", dtype}}, dims);
+            const std::vector<PhysicalExecutionStage> stages = planStagesForTest(backward.outputs);
+            ASSERT_EQ(stages.size(), 1u);
+            EXPECT_EQ(stages.front().kind, rms ? PhysicalExecutionStage::Kind::RmsNormBackward : PhysicalExecutionStage::Kind::LayerNormBackward);
+            EXPECT_EQ(stages.front().outputs.size(), targets.size());
+            // A gradient of another dtype is still converted.
+            const DataType other = dtype == fp32 ? DataType::BF16 : fp32;
+            const BackwardBuildResult converted = buildBackwardOutputsWithForwardValueRequirements(
+                forward, targets, std::unordered_map<std::string, std::string>{{"y", "dy"}}, std::unordered_map<std::string, DataType>{{"y", other}}, dims);
+            EXPECT_EQ(planStagesForTest(converted.outputs).size(), 2u);
+        }
+    }
 }

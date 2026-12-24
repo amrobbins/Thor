@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "Utilities/Expression/Expression.h"
@@ -94,6 +95,40 @@ struct EmbeddingTableGradientRoute {
 // For each node of expr, whether a gradient of one of `wrt_names` flows through it: an INPUT bound to one of them, or a
 // node with an operand whose role is Value or Scale (ExprOperandRole, exprOperandRole) through which one flows.
 [[nodiscard]] std::vector<bool> computeGradientReach(const PhysicalExpression& expr, const std::vector<std::string>& wrt_names);
+
+// An activation of several operations (or of one whose rule reads its operand) whose result y gives its derivative by its
+// operand x. Its constants are as y's dtype stores them: what a y at a bound is compared with.
+struct GradientAtResult {
+    // Bounds that take no gradient themselves (ExprNode::tie_passes_no_gradient): 1 where lower < y < upper, else 0. ReLU
+    // (0 and none), ReLU6 (0 and 6), hard tanh.
+    struct Bounded {
+        std::optional<double> lower, upper;
+        bool operator==(const Bounded&) const = default;
+    };
+    // slope * max(x, 0) + alpha * expm1(min(x, 0)): slope where y > 0, else alpha * exp(x) = y + alpha. ELU (slope 1), SELU.
+    struct Exponential {
+        double slope = 1.0, alpha = 1.0;
+        bool operator==(const Exponential&) const = default;
+    };
+    uint32_t operand = UINT32_MAX;  // x's node
+    std::variant<Bounded, Exponential> derivative;
+    bool operator==(const GradientAtResult&) const = default;
+};
+// Of the value `node_index` where it is stored in `stored_dtype`; nothing for any other value, and where that dtype does
+// not hold the constants (or tell the bounds apart).
+[[nodiscard]] std::optional<GradientAtResult> gradientAtResult(const PhysicalExpression& expr,
+                                                               uint32_t node_index,
+                                                               std::optional<DataType> stored_dtype);
+
+// For a caller whose backward runs beside the real forward: names for the outputs whose gradient is taken at the result
+// (GradientAtResult), to pass as saved_forward_value_input_names. The forward keeps its outputs anyway, and nothing then
+// reads the operand for the gradient: a forward that fuses what makes the operand with the activation need not store it.
+// It is the gradient at the operand but for what the result's rounding hides: an operand that rounds to a bound is at it,
+// and ELU's below 0 is off by up to half a step of y (in BF16 0.002 where alpha is 1), as tanh's is. At exactly 0 ELU's is
+// alpha, where the operand's rules split the tie: (slope + alpha) / 2.
+// Without the names it is taken at the operand, so that a backward that has only the forward's inputs needs no more.
+// An output the forward does not write (forward_unwritten_outputs) gets no name. Empty for a conditional.
+[[nodiscard]] SavedForwardValueInputNames gradientAtResultInputNames(const PhysicalOutputs& forward_outputs);
 
 struct BackwardBuildResult {
     PhysicalOutputs outputs;

@@ -1010,7 +1010,10 @@ void CustomLayer::setActiveTrainingExecutionVariant(DynamicExpressionVariantId v
         }
     }
 
-    activeTrainingVariantId = variantId;
+    if (activeTrainingVariantId != variantId) {
+        activeTrainingVariantId = variantId;
+        ++plansChanged;
+    }
 }
 
 void CustomLayer::recordEffectiveParameterBatchSizeForApplication(uint32_t applicationIndex, uint32_t batchSize) {
@@ -1338,6 +1341,45 @@ BackwardBuildResult CustomLayer::buildBackwardOutputsForApplication(
     DynamicExpressionVariantId variantId,
     const std::vector<std::string>& wrtNames,
     const GradientAccumulationTargets& accumulateWrtNames) {
+    BackwardBuildResult build = buildBackwardOutputsForApplicationImpl(applicationIndex, variantId, wrtNames, accumulateWrtNames);
+    releaseDistinctStorageOfSharedInputGradients(build.outputs, applicationIndex);
+    return build;
+}
+
+void CustomLayer::releaseDistinctStorageOfSharedInputGradients(PhysicalOutputs& outputs, uint32_t applicationIndex) const {
+    if (outputs.conditional) {
+        releaseDistinctStorageOfSharedInputGradients(outputs.conditional->then_branch, applicationIndex);
+        releaseDistinctStorageOfSharedInputGradients(outputs.conditional->else_branch, applicationIndex);
+    }
+    // Each input gradient output's tensor (the upstream layer's error input).
+    std::unordered_map<std::string, uint64_t> tensorIdByOutputName;
+    for (uint32_t inputPort = 0; inputPort < inputNames.size(); ++inputPort) {
+        const uint32_t flat = inputFlatIndex(applicationIndex, inputPort);
+        if (flat < errorOutputs.size() && errorOutputs[flat].has_value()) {
+            tensorIdByOutputName.emplace(errorOutputNameForInput(inputPort), errorOutputs[flat].value().getTensorId());
+        }
+    }
+    // Outputs of one node into one tensor.
+    std::map<std::pair<uint32_t, uint64_t>, uint32_t> outputsByNodeAndTensor;
+    for (const NamedOutput& output : outputs.outputs) {
+        auto tensorIt = tensorIdByOutputName.find(output.name);
+        if (tensorIt != tensorIdByOutputName.end()) {
+            ++outputsByNodeAndTensor[{output.node_idx, tensorIt->second}];
+        }
+    }
+    for (NamedOutput& output : outputs.outputs) {
+        auto tensorIt = tensorIdByOutputName.find(output.name);
+        if (tensorIt != tensorIdByOutputName.end() && outputsByNodeAndTensor[{output.node_idx, tensorIt->second}] > 1) {
+            output.materialization.require_distinct_storage = false;
+        }
+    }
+}
+
+BackwardBuildResult CustomLayer::buildBackwardOutputsForApplicationImpl(
+    uint32_t applicationIndex,
+    DynamicExpressionVariantId variantId,
+    const std::vector<std::string>& wrtNames,
+    const GradientAccumulationTargets& accumulateWrtNames) {
     ApplicationState& app = applications[applicationIndex];
 
     PreparedDynamicExpression::ShapeMap forwardInputDims;
@@ -1386,6 +1428,10 @@ BackwardBuildResult CustomLayer::buildBackwardOutputsForApplication(
         forwardOutputs,
         parameterGradientDataTypesOf(app.forwardPrepared->equationForVariant(kPrimaryDynamicExpressionVariant).physicalOutputs(), parameters));
 
+    // The forward's outputs are kept until this backward has run: where one gives its activation's gradient (ReLU, ReLU6,
+    // hard tanh, ELU, SELU), it is taken there.
+    const SavedForwardValueInputNames gradientsAtResults = gradientAtResultInputNames(forwardOutputs);
+
     if (app.fusedCustomLossGradientsByOutput.empty()) {
         if (!embeddingTableParameterNames.empty()) {
             // A table's gradient comes back as the route to the embedding backward, not as a dense `<table>_grad`.
@@ -1401,7 +1447,8 @@ BackwardBuildResult CustomLayer::buildBackwardOutputsForApplication(
                                                                 app.upstreamInputNamesByOutput,
                                                                 upstreamInputDTypesByOutput,
                                                                 forwardInputDims,
-                                                                accumulateWrtNames);
+                                                                accumulateWrtNames,
+                                                                gradientsAtResults);
     }
 
     if (!forwardOutputs.expr) {
@@ -1429,7 +1476,8 @@ BackwardBuildResult CustomLayer::buildBackwardOutputsForApplication(
         upstreamInputNamesByOutput,
         upstreamInputDTypesByOutput,
         forwardInputDims,
-        accumulateWrtNames);
+        accumulateWrtNames,
+        gradientsAtResults);
     PhysicalOutputs& seededBackwardOutputs = seededBackwardBuild.outputs;
     if (!seededBackwardOutputs.expr) {
         throw runtime_error("CustomLayer fused CustomLoss backward produced a null backward expression.");
@@ -1613,60 +1661,9 @@ BackwardBuildResult CustomLayer::buildBackwardOutputsForApplication(
         backwardInputReplacements.emplace(input.name, inputNodeIt->second);
     }
 
-    std::unordered_map<std::string, std::string> inputNameByGradOutputName;
-    for (const std::string& inputName : inputNames) {
-        inputNameByGradOutputName.emplace(inputName + "_grad", inputName);
-    }
-
-    uint32_t numInputGradientOutputs = 0;
-    for (const NamedOutput& output : seededBackwardOutputs.outputs) {
-        if (inputNameByGradOutputName.contains(output.name)) {
-            ++numInputGradientOutputs;
-        }
-    }
-    const bool disambiguateInputGradientOutputs = numInputGradientOutputs > 1;
-
-    auto makeInputSpecificTerminalGradientNode = [&](const std::string& outputName, uint32_t gradNode) -> uint32_t {
-        auto inputNameIt = inputNameByGradOutputName.find(outputName);
-        if (inputNameIt == inputNameByGradOutputName.end() || !disambiguateInputGradientOutputs) {
-            return gradNode;
-        }
-
-        auto inputNodeIt = fusedExprInputNodeByName.find(inputNameIt->second);
-        if (inputNodeIt == fusedExprInputNodeByName.end()) {
-            throw runtime_error("CustomLayer fused CustomLoss backward missing input node for terminal gradient: " + inputNameIt->second);
-        }
-
-        // The expression compiler is allowed to coalesce equivalent final outputs onto one physical output tensor.
-        // That is normally valid, but graph-level input-error outputs are already connected to distinct upstream
-        // ports before this backward equation is stamped.  When one fused-loss backward stamp writes multiple input
-        // gradients, make each terminal input gradient structurally depend on its corresponding input through an
-        // input-specific zero term, so equivalent derivatives such as d((x + y) * scale)/dx and
-        // d((x + y) * scale)/dy still materialize into their own preconnected tensors.
-        ExprNode zeroNode{};
-        zeroNode.op = ExprOp::SUB;
-        zeroNode.lhs = inputNodeIt->second;
-        zeroNode.rhs = inputNodeIt->second;
-        const uint32_t zeroNodeIndex = static_cast<uint32_t>(fusedExpr.nodes.size());
-        fusedExpr.nodes.push_back(std::move(zeroNode));
-
-        ExprNode terminalNode{};
-        terminalNode.op = ExprOp::ADD;
-        terminalNode.lhs = gradNode;
-        terminalNode.rhs = zeroNodeIndex;
-
-        const auto logicalInputIt = app.forwardPrepared->stampInputs().find(inputNameIt->second);
-        if (logicalInputIt != app.forwardPrepared->stampInputs().end()) {
-            const DataType dtype = logicalInputIt->second.getDescriptor().getDataType();
-            terminalNode.output_dtype = dtype;
-            terminalNode.backward_output_dtype = dtype;
-        }
-
-        const uint32_t terminalNodeIndex = static_cast<uint32_t>(fusedExpr.nodes.size());
-        fusedExpr.nodes.push_back(std::move(terminalNode));
-        return terminalNodeIndex;
-    };
-
+    // Equal input gradients are one node here, as AutoDiff made them, with its distinct-storage contract on the later
+    // ones. Where one tensor holds them, releaseDistinctStorageOfSharedInputGradients clears it and the stamp writes the
+    // value once; where each has its own tensor, the planner has their launch store the value into each.
     std::unordered_map<uint32_t, uint32_t> clonedBackwardNodes;
     fusedBackwardOutputs.outputs.reserve(seededBackwardOutputs.outputs.size());
     for (const NamedOutput& output : seededBackwardOutputs.outputs) {
@@ -1677,10 +1674,9 @@ BackwardBuildResult CustomLayer::buildBackwardOutputsForApplication(
                                                                                    inputBySlot(*seededBackwardOutputs.expr),
                                                                                    backwardCudaKernelExpressionOffset,
                                                                                    clonedBackwardNodes);
-        const uint32_t terminalOutputNode = makeInputSpecificTerminalGradientNode(output.name, clonedOutputNode);
         fusedBackwardOutputs.outputs.push_back(NamedOutput{
             .name = output.name,
-            .node_idx = terminalOutputNode,
+            .node_idx = clonedOutputNode,
             .materialization = output.materialization,
         });
     }
@@ -2104,6 +2100,12 @@ PreparedDynamicExpression::TensorMap CustomLayer::buildForwardInputs(uint32_t ap
         THOR_THROW_IF_FALSE(paramStorage.has_value());
         inputs[param->getName()] = paramStorage.value();
     }
+    // What is derived from parameters, in place of a parameter's storage or beside them.
+    if (derivedInputs != nullptr) {
+        for (const auto& [name, tensor] : derivedInputs->tensors()) {
+            inputs[name] = tensor;
+        }
+    }
 
     if (batchValidityMaskEnabled) {
         const uint32_t primaryFlat = primaryInputFlatIndex(applicationIndex);
@@ -2248,6 +2250,14 @@ void CustomLayer::validatePreparedExpressionInputs(const PreparedDynamicExpressi
     }
     for (const auto& param : parameters) {
         expectedInputNames.insert(param->getName());
+    }
+    // What is derived from parameters is an input of the layer's too, under a parameter's name or one of its own (a
+    // folded convolution's bias, where the convolution has none).
+    if (derivedInputs != nullptr) {
+        for (const auto& [name, tensor] : derivedInputs->tensors()) {
+            (void)tensor;
+            expectedInputNames.insert(name);
+        }
     }
 
     std::set<std::string> actualInputNames;
@@ -2478,6 +2488,8 @@ void CustomLayer::compileImpl() {
     // Census labels: allocations while compiling that no narrower label claims are "layer_compile".
     ScopedGpuAllocationContext allocationLabel("layer_compile: " + getLayerType());
     TrainableLayer::compileImpl();
+    fusions.clear();
+    ++plansChanged;
 
     THOR_THROW_IF_FALSE(placement.getMemDevice() == TensorPlacement::MemDevices::GPU);
 
@@ -3604,6 +3616,14 @@ void CustomLayer::compileImpl() {
     if (applications.size() == 1) {
         stampFp8WeightQuantization();
     }
+    keepFp8ConvolutionFilters();
+    // What is derived from parameters is written on the forward's stream.
+    if (derivedInputs != nullptr) {
+        if (applications.size() != 1) {
+            throw runtime_error("CustomLayer: derived inputs are a layer of one application's.");
+        }
+        derivedInputs->compile(computeStream(0));
+    }
 
     // An output no layer reads the values of (its FP8 copies are written in its place, on the tensor) is no part of the
     // network: no plan writes or reads it, so its memory goes back. The tensor stays the edge's handle, with its copies.
@@ -4096,10 +4116,168 @@ void collectLayersReadingTensor(Layer* next, std::vector<Layer*>& readers) {
         }
         return;
     }
+    // A layer that only hands the tensor on (a folded batch normalization) reads nothing: the layers after it do.
+    if (next->handsFeatureInputOn()) {
+        if (auto* multi = dynamic_cast<MultiConnectionLayer*>(next)) {
+            for (const std::optional<Layer*>& after : multi->getNextLayers()) {
+                if (after.has_value() && after.value() != nullptr) {
+                    collectLayersReadingTensor(after.value(), readers);
+                }
+            }
+        } else if (const std::optional<Layer*> after = next->getNextLayer(); after.has_value() && after.value() != nullptr) {
+            collectLayersReadingTensor(after.value(), readers);
+        }
+        return;
+    }
     readers.push_back(next);
 }
 
 }  // namespace
+
+std::shared_ptr<StampedExecutionPlan> CustomLayer::planIn(Pass pass) const {
+    if (applications.size() != 1) {
+        return nullptr;
+    }
+    const ApplicationState& app = applications.front();
+    const DynamicExpressionVariantId wanted =
+        pass == Pass::Evaluation ? app.evaluationVariantId.value_or(activeTrainingVariantId) : activeTrainingVariantId;
+    const auto found = app.stampedVariants.find(wanted);
+    if (found == app.stampedVariants.end()) {
+        return nullptr;
+    }
+    const StampedExecutionVariant& variant = found->second;
+    if (pass != Pass::Backward) {
+        return variant.forward;
+    }
+    // What backward() runs for the one application.
+    if (!variant.supportsBackward || !variant.embeddingTableTrainings.empty()) {
+        return nullptr;
+    }
+    if (executesNativeSharedBackwardPlan()) {
+        return variant.nativeSharedBackward;
+    }
+    return variant.genericSharedBackwardClear != nullptr ? variant.genericSharedBackwardClear : variant.backwardError;
+}
+
+std::vector<Layer*> CustomLayer::layersReadingGradient(Layer* previous, const Tensor& gradient) {
+    if (auto* const fanout = dynamic_cast<TensorFanout*>(previous); fanout != nullptr) {
+        const std::vector<std::optional<Tensor>> handedOn = fanout->getErrorOutputs();
+        const std::optional<Layer*> before = fanout->getPreviousLayers().at(0);
+        if (handedOn.at(0).has_value() && handedOn.at(0).value() == gradient && before.has_value() && before.value() != nullptr) {
+            return layersReadingGradient(before.value(), gradient);
+        }
+    }
+    std::vector<Layer*> readers = {previous};
+    const auto* const custom = dynamic_cast<const CustomLayer*>(previous);
+    if (custom != nullptr && custom->passesErrorTensorThrough(gradient)) {
+        const std::vector<Layer*> further = custom->layersReadingErrorOutput(gradient);
+        readers.insert(readers.end(), further.begin(), further.end());
+    }
+    return readers;
+}
+
+std::vector<Layer*> CustomLayer::layersReadingErrorOutput(const Tensor& tensor) const {
+    std::vector<Layer*> readers;
+    for (uint32_t flat = 0; flat < errorOutputs.size() && flat < previousLayers.size(); ++flat) {
+        if (errorOutputs[flat].has_value() && errorOutputs[flat]->isInitialized() && errorOutputs[flat]->getMemPtr<void>() == tensor.getMemPtr<void>() &&
+            previousLayers[flat].has_value() && previousLayers[flat].value() != nullptr) {
+            const std::vector<Layer*> some = layersReadingGradient(previousLayers[flat].value(), errorOutputs[flat].value());
+            readers.insert(readers.end(), some.begin(), some.end());
+        }
+    }
+    return readers;
+}
+
+bool CustomLayer::poisonsErrorInputs() { return backwardPoolPoisonEnabled(); }
+
+std::vector<std::shared_ptr<const PhysicalExpression>> CustomLayer::forwardExpressionsBeforeCompile() {
+    constexpr uint32_t applicationIndex = 0;
+    std::vector<std::shared_ptr<const PhysicalExpression>> expressions;
+    if (isCompiled() || applications.size() != 1 || !applicationHasAllInputPortsConnected(applicationIndex)) {
+        return expressions;
+    }
+    try {
+        if (preparedBeforeCompile == nullptr) {
+            preparedBeforeCompileInputs = buildForwardInputs(applicationIndex);
+            preparedBeforeCompileOutputs = buildForwardOutputs(applicationIndex);
+            preparedBeforeCompile = std::make_shared<PreparedDynamicExpression>(layerDefinitionExpression.prepare(
+                preparedBeforeCompileInputs, preparedBeforeCompileOutputs, computeStream(applicationIndex)));
+        }
+        for (DynamicExpressionVariantId variantId : preparedBeforeCompile->executionVariantIds()) {
+            const PhysicalOutputs& outputs = preparedBeforeCompile->equationForVariant(variantId).physicalOutputs();
+            if (outputs.isConditional() || outputs.expr == nullptr) {
+                return {};
+            }
+            expressions.push_back(outputs.expr);
+        }
+    } catch (const std::exception&) {
+        preparedBeforeCompile.reset();  // compile prepares it again, and reports what is wrong
+        return {};
+    }
+    return expressions;
+}
+
+bool CustomLayer::isDirectConvolutionBeforeCompile() {
+    const std::vector<std::shared_ptr<const PhysicalExpression>> expressions = forwardExpressionsBeforeCompile();
+    return std::any_of(expressions.begin(), expressions.end(), [](const auto& expression) {
+        return std::any_of(expression->nodes.begin(), expression->nodes.end(), [](const auto& node) { return isDirectConvNdForwardOp(node.op); });
+    });
+}
+
+bool CustomLayer::isPointwiseBeforeCompile() {
+    const std::vector<std::shared_ptr<const PhysicalExpression>> expressions = forwardExpressionsBeforeCompile();
+    return !expressions.empty() && std::all_of(expressions.begin(), expressions.end(), [](const auto& expression) {
+        return std::all_of(expression->nodes.begin(), expression->nodes.end(), [](const auto& node) { return isPointwiseOp(node.op); });
+    });
+}
+
+std::vector<Layer*> CustomLayer::layersReadingFeatureOutput(const Tensor& tensor) const {
+    std::vector<Layer*> readers;
+    for (uint32_t flat = 0; flat < featureOutputs.size() && flat < nextLayers.size(); ++flat) {
+        if (featureOutputs[flat].has_value() && featureOutputs[flat]->isInitialized() && !featureOutputs[flat]->valuesReleased() &&
+            featureOutputs[flat]->getMemPtr<void>() == tensor.getMemPtr<void>() && nextLayers[flat].has_value() && nextLayers[flat].value() != nullptr) {
+            collectLayersReadingTensor(nextLayers[flat].value(), readers);
+        }
+    }
+    return readers;
+}
+
+bool CustomLayer::backwardMayRead(const Tensor& tensor) const {
+    for (const ApplicationState& app : applications) {
+        for (const auto& [variantId, variant] : app.stampedVariants) {
+            (void)variantId;
+            // An embedding table's backward runs kernels of its own, beside the plans.
+            if (!variant.embeddingTableTrainings.empty()) {
+                return true;
+            }
+            for (const std::shared_ptr<StampedExecutionPlan>& backward :
+                 {variant.backwardError, variant.nativeSharedBackward, variant.genericSharedBackwardClear, variant.genericSharedBackwardAccumulate}) {
+                if (backward != nullptr && backward->mayRead(tensor)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+void CustomLayer::setFusion(Pass pass, const std::shared_ptr<StampedExecutionPlan>& plan, std::shared_ptr<const PlanFusion> fusion) {
+    THOR_THROW_IF_FALSE(plan != nullptr && plan == planIn(pass));
+    if (fusion == nullptr) {
+        fusions.erase(pass);
+    } else {
+        fusions[pass] = Fusion{plan, std::move(fusion)};
+    }
+}
+
+void CustomLayer::runInPass(Pass pass, const std::shared_ptr<StampedExecutionPlan>& plan, const std::unordered_map<std::string, float>& runtimeScalars) {
+    const auto fused = fusions.find(pass);
+    if (fused != fusions.end() && fused->second.plan == plan) {
+        plan->runFused(*fused->second.fusion, runtimeScalars);
+    } else {
+        plan->run(runtimeScalars);
+    }
+}
 
 void CustomLayer::leaveOutputsOnlyReadAsFp8CopiesUnwrittenBeforeCompile(const Fp8BlockCopyNote& note) {
     if (fp8BlockCopies == nullptr || isCompiled() || applications.size() != 1) {
@@ -4257,11 +4435,14 @@ uint32_t CustomLayer::quantizeFp8WeightsOnceBeforeCompile(const Fp8BlockCopyNote
         }
     }
 
-    // A parameter read only as a quantized matmul operand: a dense FP32, BF16 or FP16 matrix on the GPU, bound as it is.
+    // A parameter read only as a quantized matmul operand: a dense FP32, BF16 or FP16 matrix on the GPU, bound as it is
+    // (not one the forward reads through a derived input: the copies would be the parameter's, not what is read).
+    const PreparedDynamicExpression::TensorMap derived =
+        derivedInputs != nullptr ? derivedInputs->tensors() : PreparedDynamicExpression::TensorMap{};
     std::vector<std::pair<std::shared_ptr<PhysicalParameter>, std::set<Fp8BlockCopyKey>>> found;
     for (const std::shared_ptr<PhysicalParameter>& parameter : parameters) {
         const std::optional<Tensor> storage = parameter->getStorage();
-        if (!storage.has_value()) {
+        if (!storage.has_value() || derived.contains(parameter->getName())) {
             continue;
         }
         const Tensor& weights = storage.value();
@@ -4349,6 +4530,59 @@ void CustomLayer::stampFp8WeightQuantization() {
     fp8WeightCopies->plan = std::make_shared<StampedExecutionPlan>(equation.stamp(inputs, computeStream(0), {}, written));
 }
 
+void CustomLayer::keepFp8ConvolutionFilters() {
+    keptFp8Filters.clear();
+    const char* const setting = std::getenv("THOR_FP8_WEIGHT_COPIES");
+    if (!isInferenceOnly() || (setting != nullptr && std::string(setting) == "0")) {
+        return;
+    }
+    for (const ApplicationState& application : applications) {
+        for (const auto& [variantId, variant] : application.stampedVariants) {
+            (void)variantId;
+            if (variant.forward == nullptr) {
+                continue;
+            }
+            for (const StampedFp8Convolution* convolution : variant.forward->fp8Convolutions()) {
+                if (!convolution->spec().forward()) {
+                    continue;
+                }
+                bool kept = false;
+                for (const std::shared_ptr<PhysicalParameter>& parameter : parameters) {
+                    const std::optional<Tensor> storage = parameter->getStorage();
+                    if (storage.has_value() && storage->getMemPtr<void>() == convolution->filterTensor().getMemPtr<void>()) {
+                        convolution->keepFilter();
+                        keptFp8Filters.push_back({parameter, variant.forward, convolution, std::nullopt});
+                        kept = true;
+                        break;
+                    }
+                }
+                if (kept || derivedInputs == nullptr) {
+                    continue;
+                }
+                // A filter derived from parameters: quantized again after each time it is written.
+                for (const auto& [name, tensor] : derivedInputs->tensors()) {
+                    (void)name;
+                    if (tensor.getMemPtr<void>() == convolution->filterTensor().getMemPtr<void>()) {
+                        convolution->keepFilter();
+                        keptFp8Filters.push_back({nullptr, variant.forward, convolution, std::nullopt});
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+void CustomLayer::setDerivedInputs(std::shared_ptr<DerivedInputs> derived) {
+    if (derived != nullptr && !isInferenceOnly()) {
+        throw runtime_error("CustomLayer: derived inputs are an inference-only layer's (a layer that trains reads its parameters).");
+    }
+    if (isCompiled() || preparedBeforeCompile != nullptr || !applications.empty()) {
+        throw runtime_error("CustomLayer: derived inputs are set before the layer connects.");
+    }
+    derivedInputs = std::move(derived);
+}
+
 void CustomLayer::quantizeFp8WeightsIfChanged() {
     bool changed = false;
     for (const auto& [name, kept] : fp8WeightCopies->parameters) {
@@ -4427,6 +4661,8 @@ uint32_t CustomLayer::shareIdentityGradientsBeforeCompile() {
         noteAll("not shared: batch-validity mask");
         return 0;
     }
+    // The shared tensor would be the incoming gradient, and a fused loss computes that inside this layer's backward
+    // without writing it (shareEqualGradientsBeforeCompile still lets such inputs share one tensor).
     if (!fusedCustomLossGradientByOutputFlatIndex.empty()) {
         noteAll("not shared: a fused loss gradient");
         return 0;
@@ -4638,10 +4874,10 @@ uint32_t CustomLayer::shareEqualGradientsBeforeCompile() {
         noteAll("not shared: batch-validity mask");
         return 0;
     }
-    if (!fusedCustomLossGradientByOutputFlatIndex.empty()) {
-        noteAll("not shared: a fused loss gradient");
-        return 0;
-    }
+    // A fused loss gradient does not stop it (unlike identity gradients, whose shared tensor is the incoming gradient,
+    // which a fused loss never writes). Two inputs have one gradient whatever seeds the output's: the backward computes
+    // the loss's gradient inline and writes the one value once, into the first input's tensor. Without this a residual
+    // add feeding a loss wrote the loss's gradient twice.
 
     auto upstreamTakesNewErrorInput = [](Layer* upstream) {
         return !upstream->isCompiled() || dynamic_cast<TensorFanout*>(upstream) != nullptr ||
@@ -4828,10 +5064,7 @@ std::vector<PackedRowsLayout> CustomLayer::getPackedRowsLayoutsOfInput(const Ten
     return packedRowsLayoutsOfPorts(featureInputs, static_cast<uint32_t>(inputNames.size()), packedRowsInputPorts, input);
 }
 
-void CustomLayer::forward(std::optional<Tensor> featureInput, bool validationPass, uint32_t batchSize) {
-    THOR_THROW_IF_FALSE(running);
-    THOR_THROW_IF_FALSE(featureInput.has_value());
-
+void CustomLayer::compileAgainIfPending() {
     // If training was enabled or disabled, expression will need to be recompiled
     // because the set of gradients changed. So will it if an error input was replaced after the last compile
     // (replaceErrorInput()).
@@ -4844,6 +5077,13 @@ void CustomLayer::forward(std::optional<Tensor> featureInput, bool validationPas
     }
     if (needsRecompile)
         compileImpl();
+}
+
+void CustomLayer::forward(std::optional<Tensor> featureInput, bool validationPass, uint32_t batchSize) {
+    THOR_THROW_IF_FALSE(running);
+    THOR_THROW_IF_FALSE(featureInput.has_value());
+
+    compileAgainIfPending();
 
     const bool singleApplicationSingleInputFastPath =
         applications.size() == 1 && inputNames.size() == 1 && featureInputs.size() == 1 && featureInputs[0].has_value() &&
@@ -5011,7 +5251,7 @@ void CustomLayer::forward(std::optional<Tensor> featureInput, bool validationPas
                                             computeStream(applicationIndex),
                                             app.batchValidityMaskWritten);
         }
-        computeFeatureOutForPass(inputFlatIndex(applicationIndex, 0), validationPass);
+        computeFeatureOutForPass(inputFlatIndex(applicationIndex, 0), validationPass, /*inNetwork=*/true);
         prepareApplicationOutputsForDownstream(applicationIndex);
         if (emitLayerDiagnostics) {
             computeMicros = layerSubmitDiagnosticElapsedMicros(computeStart, layerSubmitDiagnosticNow());
@@ -5212,7 +5452,7 @@ void CustomLayer::backward(std::optional<Tensor> errorInput, uint32_t batchSize)
         bool genericSharedWroteParameterGradient = false;
         if (useNativeSharedBackward) {
             const auto errorComputeStart = emitLayerDiagnostics ? layerSubmitDiagnosticNow() : LayerSubmitDiagnosticTimePoint();
-            variant.nativeSharedBackward->run();
+            runInPass(Pass::Backward, variant.nativeSharedBackward);
             Stream& backwardProducerStream = computeStream(applicationIndex);
             backwardProducerStream.putEvent(app.backwardErrorReadyEvent);
             errorOutHasBeenComputedEvent = detail::ProducerCompletionEvent{
@@ -5268,9 +5508,9 @@ void CustomLayer::backward(std::optional<Tensor> errorInput, uint32_t batchSize)
                 }
 #endif
                 if (runClearSharedPlan && !variant.optimizerUpdateFusedParameterNames.empty()) {
-                    sharedPlan->run(updateFusedOptimizerRuntimeScalars(applicationIndex, variantId, batchSize));
+                    runInPass(Pass::Backward, sharedPlan, updateFusedOptimizerRuntimeScalars(applicationIndex, variantId, batchSize));
                 } else {
-                    sharedPlan->run();
+                    runInPass(Pass::Backward, sharedPlan);
                 }
                 // One recurring completion event is sufficient for both consumers:
                 // upstream dInput readers and the next application's serialized dW
@@ -5610,10 +5850,10 @@ void CustomLayer::backward(std::optional<Tensor> errorInput, uint32_t batchSize)
 }
 
 void CustomLayer::computeFeatureOut(uint32_t connectionNumber) {
-    computeFeatureOutForPass(connectionNumber, false);
+    computeFeatureOutForPass(connectionNumber, /*validationPass=*/false, /*inNetwork=*/false);
 }
 
-void CustomLayer::computeFeatureOutForPass(uint32_t connectionNumber, bool validationPass) {
+void CustomLayer::computeFeatureOutForPass(uint32_t connectionNumber, bool validationPass, bool inNetwork) {
     const bool emitDiagnostics = layerSubmitDiagnosticsActive();
     const auto totalStart = emitDiagnostics ? layerSubmitDiagnosticNow() : LayerSubmitDiagnosticTimePoint();
     uint64_t preRunHookMicros = 0;
@@ -5638,9 +5878,26 @@ void CustomLayer::computeFeatureOutForPass(uint32_t connectionNumber, bool valid
     application.forwardVariantThisPass = variantId;
     const std::function<void(Stream&)>& preRunHook = variant.preForwardHook;
     StampedExecutionPlan& executionPlan = *variant.forward;
+    // What is derived from parameters, written again first if a value it derives from changed.
+    if (derivedInputs != nullptr && derivedInputs->refresh()) {
+        ++derivedInputRefreshes;
+    }
     // The weights' FP8 copies, where they are quantized once: written again first if the weights changed.
     if (fp8WeightCopies != nullptr && fp8WeightCopies->plan != nullptr) {
         quantizeFp8WeightsIfChanged();
+    }
+    // And its FP8 convolutions' filters, which each quantizes for itself at its next run.
+    bool filterChanged = false;
+    for (KeptFp8Filter& kept : keptFp8Filters) {
+        const uint64_t generation = kept.parameter != nullptr ? kept.parameter->getValuesGeneration() : derivedInputRefreshes;
+        if (kept.plan == variant.forward && kept.quantizedGeneration != generation) {
+            kept.convolution->filterChanged();
+            kept.quantizedGeneration = generation;
+            filterChanged = true;
+        }
+    }
+    if (filterChanged) {
+        ++fp8WeightQuantizations;
     }
 
     if (preRunHook) {
@@ -5651,7 +5908,11 @@ void CustomLayer::computeFeatureOutForPass(uint32_t connectionNumber, bool valid
         }
     }
     const auto runStart = emitDiagnostics ? layerSubmitDiagnosticNow() : LayerSubmitDiagnosticTimePoint();
-    executionPlan.run();
+    if (inNetwork) {
+        runInPass(validationPass || isInferenceOnly() ? Pass::Evaluation : Pass::Training, variant.forward);
+    } else {
+        executionPlan.run();
+    }
     if (emitDiagnostics) {
         runMicros = layerSubmitDiagnosticElapsedMicros(runStart, layerSubmitDiagnosticNow());
         emitLayerSubmitDiagnostic("custom_forward_compute",
@@ -5690,7 +5951,7 @@ std::optional<detail::ProducerCompletionEvent> CustomLayer::computeErrorOut(uint
         return std::nullopt;
     }
     const auto runStart = emitDiagnostics ? layerSubmitDiagnosticNow() : LayerSubmitDiagnosticTimePoint();
-    variant.backwardError->run();
+    runInPass(Pass::Backward, variant.backwardError);
     if (emitDiagnostics) {
         runMicros = layerSubmitDiagnosticElapsedMicros(runStart, layerSubmitDiagnosticNow());
     }

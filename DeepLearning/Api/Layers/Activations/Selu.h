@@ -13,9 +13,8 @@ class Selu : public Activation {
     ~Selu() override {}
 
     std::shared_ptr<Layer> clone() const override {
-        std::shared_ptr<Selu> myClone = std::make_shared<Selu>(*this);
-        myClone->id = getUnusedId();
-        return myClone;
+        // The clone keeps the id, as every layer's clone does, so the network's copy is named by the layer build() returned.
+        return std::make_shared<Selu>(*this);
     }
 
     ThorImplementation::Expression toExpression(const ThorImplementation::Expression& input) const override {

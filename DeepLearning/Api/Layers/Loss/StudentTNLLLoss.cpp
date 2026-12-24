@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/StudentTNLLLoss.h"
 #include "DeepLearning/Api/Layers/Loss/RaggedCustomLoss.h"
@@ -26,7 +27,7 @@ constexpr const char* kLossName = "loss";
 constexpr double kLogPi = 1.1447298858494001741434273513531;
 
 void validateFloatingDType(const char* tensorName, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error(string("Unsupported StudentTNLLLoss ") + tensorName + " dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
@@ -92,13 +93,11 @@ ThorImplementation::Expression studentTNLL(const ThorImplementation::Expression&
            halfDegreesOfFreedomPlusOne * (residualSquared / degreesOfFreedom).log1p();
 }
 
-ThorImplementation::DynamicExpression makeStudentTNLLLossExpression(DataType lossDataType,
-                                                                    bool learnedDegreesOfFreedom,
+ThorImplementation::DynamicExpression makeStudentTNLLLossExpression(bool learnedDegreesOfFreedom,
                                                                     float fixedDegreesOfFreedom,
                                                                     float minimumDegreesOfFreedom,
                                                                     bool weighted,
                                                                     optional<vector<uint64_t>> raggedValueDimensions = nullopt) {
-    validateFloatingDType("loss", lossDataType);
     ThorImplementation::Expression location = ThorImplementation::Expression::input(kLocationName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression logScale = ThorImplementation::Expression::input(kLogScaleName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression target = ThorImplementation::Expression::input(kTargetName, DataType::FP32, DataType::FP32);
@@ -116,7 +115,7 @@ ThorImplementation::DynamicExpression makeStudentTNLLLossExpression(DataType los
             exampleWeights = exampleWeights.reshape(raggedPackedScalarWeightBroadcastDimensions(raggedValueDimensions.value()));
         loss = loss * exampleWeights;
     }
-    loss = loss.withOutputDType(lossDataType);
+    loss = loss.withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
@@ -170,8 +169,7 @@ void StudentTNLLLoss::buildSupportLayersAndAddToNetwork() {
             .predictions(raggedPredictionsTensor.value())
             .labels(raggedLabelsTensor.value())
             .secondaryInput(raggedLogScaleTensor.value(), kLogScaleName)
-            .lossExpression(makeStudentTNLLLossExpression(lossDataType,
-                                                          logDegreesOfFreedomTensor.has_value(),
+            .lossExpression(makeStudentTNLLLossExpression(logDegreesOfFreedomTensor.has_value(),
                                                           degreesOfFreedom,
                                                           minimumDegreesOfFreedom,
                                                           broadcastWeights.has_value(),
@@ -179,7 +177,6 @@ void StudentTNLLLoss::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kLocationName)
             .labelsName(kTargetName)
             .lossName(kLossName)
-            .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
         if (raggedLogDegreesOfFreedomTensor.has_value())
             builder.secondaryInput(raggedLogDegreesOfFreedomTensor.value(), kLogDegreesOfFreedomName);
@@ -216,8 +213,7 @@ void StudentTNLLLoss::buildSupportLayersAndAddToNetwork() {
 
     MultiInputCustomLoss::Builder builder;
     builder.network(*network)
-        .lossExpression(makeStudentTNLLLossExpression(lossDataType,
-                                                      logDegreesOfFreedomTensor.has_value(),
+        .lossExpression(makeStudentTNLLLossExpression(logDegreesOfFreedomTensor.has_value(),
                                                       degreesOfFreedom,
                                                       minimumDegreesOfFreedom,
                                                       exampleWeightsTensor.has_value()))
@@ -228,7 +224,6 @@ void StudentTNLLLoss::buildSupportLayersAndAddToNetwork() {
     }
     builder.auxiliaryInput(kTargetName, labelsTensor)
         .lossName(kLossName)
-        .lossDataType(lossDataType)
         .lossWeight(lossWeight.value_or(1.0f))
         .reportsRawLoss();
     if (exampleWeightsTensor.has_value())
@@ -272,7 +267,6 @@ void StudentTNLLLoss::deserialize(const json& j, Network* network) {
             .target(target)
             .logScale(logScale)
             .minimumDegreesOfFreedom(j.at("minimum_degrees_of_freedom").get<float>())
-            .lossDataType(j.at("loss_data_type").get<DataType>())
             .lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         if (j.contains("log_degrees_of_freedom_tensor")) {
             builder.logDegreesOfFreedom(SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("log_degrees_of_freedom_tensor"), *partition, network, "StudentTNLLLoss"));
@@ -301,7 +295,6 @@ void StudentTNLLLoss::deserialize(const json& j, Network* network) {
 
     StudentTNLLLoss loss;
     loss.lossShape = j.at("loss_shape").get<LossShape>();
-    loss.lossDataType = j.at("loss_data_type").get<DataType>();
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     loss.predictionsTensor = location;
     loss.labelsTensor = target;

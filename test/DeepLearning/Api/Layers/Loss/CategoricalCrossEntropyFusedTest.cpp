@@ -185,15 +185,23 @@ TEST(CategoricalCrossEntropyFused, DenseLabelsBuildOneLossOnTheLogitsWithItsProb
             EXPECT_EQ(network.drivingLayerTypeForTest(d.loss->getPredictions()), "Softmax");
         }
     }
-    // BF16 logits have no per-class form.
-    {
-        Network network("cce_per_class_bf16");
-        Tensor logits = NetworkInput::Builder().network(network).name("logits").dimensions({kClasses}).dataType(DataType::BF16).build()
+    // The per-class form takes logits of any floating type (the expression reads them in FP32), not integer ones.
+    for (DataType logitsDataType : {DataType::FP8_E4M3, DataType::FP8_E5M2, DataType::BF16}) {
+        Network network("cce_per_class_narrow");
+        Tensor logits = NetworkInput::Builder().network(network).name("logits").dimensions({kClasses}).dataType(logitsDataType).build()
                             .getFeatureOutput().value();
-        Tensor labels = NetworkInput::Builder().network(network).name("labels").dimensions({kClasses}).dataType(DataType::BF16).build()
+        Tensor labels = NetworkInput::Builder().network(network).name("labels").dimensions({kClasses}).dataType(logitsDataType).build()
+                            .getFeatureOutput().value();
+        EXPECT_NO_THROW((void)CategoricalCrossEntropy::Builder().network(network).predictions(logits).labels(labels).reportsRawLoss().build());
+    }
+    {
+        Network network("cce_per_class_int32");
+        Tensor logits = NetworkInput::Builder().network(network).name("logits").dimensions({kClasses}).dataType(DataType::INT32).build()
+                            .getFeatureOutput().value();
+        Tensor labels = NetworkInput::Builder().network(network).name("labels").dimensions({kClasses}).dataType(DataType::FP32).build()
                             .getFeatureOutput().value();
         EXPECT_THROW((void)CategoricalCrossEntropy::Builder().network(network).predictions(logits).labels(labels).reportsRawLoss().build(),
-                     invalid_argument);
+                     runtime_error);
     }
 }
 

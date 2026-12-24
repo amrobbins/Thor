@@ -9,6 +9,7 @@
 #include "DeepLearning/Implementation/Layers/DistinctProducerStreamJoin.h"
 #include "DeepLearning/Implementation/Layers/DistinctTargetStreamFanout.h"
 #include "Utilities/Expression/CudaHelpers.h"
+#include "Utilities/Expression/PlanFusion.h"
 #include "DeepLearning/Implementation/Layers/CustomLayer.h"
 #include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionDescriptor.h"
@@ -186,6 +187,7 @@ class TensorFanout : public MultiConnectionLayer {
             allErrorInputTensorIds.erase(oldErrorInput.value().getTensorId());
             stillWaitingForErrorInputTensors.erase(oldErrorInput.value().getTensorId());
             errorInputs[i] = newErrorInput;
+            ++gradientsChanged;
             if (newErrorInput.has_value()) {
                 allErrorInputTensorIds.insert(newErrorInput.value().getTensorId());
                 if (running)
@@ -289,7 +291,13 @@ class TensorFanout : public MultiConnectionLayer {
 
         detail::waitForDistinctProducerStreams(streams[0], streams, backwardInputReadyEvents, 1);
 
-        sumErrorInputsByDType();
+        if (sumFusion != nullptr) {
+            // The sum is in a fused kernel, launched here or before.
+            if (const auto group = sumFusion->launched_at.find(0); group != sumFusion->launched_at.end())
+                group->second->run(streams[0]);
+        } else {
+            sumErrorInputsByDType();
+        }
 
         // Expecting to get tail-recursion optimization of -O3 so that stack space does not build up here.
         previousLayers[0].value()->backward(errorOutputs[0], batchSize);
@@ -309,12 +317,28 @@ class TensorFanout : public MultiConnectionLayer {
         return multiplier;
     }
 
+    // Fusing kernels across layers (NetworkKernelFusion, which calls these). The backward's sum as a stage of an
+    // expression; null where it launches none, sums a batch's active rows only, or cannot be fused (sumFusionOffer).
+    [[nodiscard]] std::shared_ptr<const StageFusionOffer> sumOffer() const {
+        if (errorOutputs.empty() || !errorOutputs[0].has_value() || sumsActivePackedRowsOnly()) return nullptr;
+        std::vector<Tensor> gradients;
+        for (const std::optional<Tensor> &errorInput : errorInputs)
+            if (errorInput.has_value()) gradients.push_back(errorInput.value());
+        return sumFusionOffer(gradients, errorOutputs[0].value());
+    }
+    // From now on the backward runs the sum as `fusion` says, a plan of one stage (null: by itself).
+    void setSumFusion(std::shared_ptr<const PlanFusion> fusion) { sumFusion = std::move(fusion); }
+    // Counts the changes of the gradients it sums.
+    [[nodiscard]] uint64_t gradientsGeneration() const { return gradientsChanged; }
+
     // Packed ragged rows of this fanout's tensor as its gradient-sending consumers read it: when every one of them
     // answers getPackedRowsLayoutsOfInput, backward sums only the active rows. Empty carriers: the whole tensor.
     [[nodiscard]] bool sumsActivePackedRowsOnly() const { return !packedRowsCarriers.empty(); }
     [[nodiscard]] uint64_t getPackedRowsElementsPerRow() const { return packedRowsElementsPerRow; }
 
    private:
+    std::shared_ptr<const PlanFusion> sumFusion;
+    uint64_t gradientsChanged = 0;
     std::optional<RowPartitionDescriptor> rowPartitionDescriptorForStamp;
     std::vector<Tensor> packedRowsCarriers;  // one per distinct structural carrier the consumers read
     uint64_t packedRowsCapacity = 0;

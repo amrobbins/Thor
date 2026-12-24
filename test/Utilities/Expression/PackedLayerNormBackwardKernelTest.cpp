@@ -15,6 +15,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -23,6 +24,22 @@
 using namespace ThorImplementation;
 
 namespace {
+
+// The plans of this file, whose kernels stay compiled: a plan's own are there while it is, and most plans here share theirs.
+void keepKernels(const PackedLayerNormBackwardPlan& plan) {
+    static std::vector<std::shared_ptr<const PackedLayerNormBackwardKernels>> kept;
+    kept.push_back(plan.kernels);
+}
+PackedLayerNormBackwardPlan layerNormPlan(DataType dtype, uint64_t rows, uint64_t hidden, int gpu, PackedLayerNormBackwardTuning tuning = {}) {
+    PackedLayerNormBackwardPlan plan = planPackedLayerNormBackward(dtype, rows, hidden, gpu, tuning);
+    keepKernels(plan);
+    return plan;
+}
+PackedLayerNormBackwardPlan normPlan(DataType dtype, uint64_t samples, uint64_t rows, uint64_t hidden, int gpu, PackedLayerNormBackwardTuning tuning = {}) {
+    PackedLayerNormBackwardPlan plan = planPackedNormBackward(dtype, samples, rows, hidden, gpu, tuning);
+    keepKernels(plan);
+    return plan;
+}
 
 bool hasCudaPlnb() {
     int count = 0;
@@ -158,7 +175,7 @@ Outputs run(const Case& c, uint64_t active, PackedLayerNormBackwardTuning tuning
     Tensor dx = upload(c.dtype, dims, std::vector<float>(c.capacity * c.hidden, dxSentinel), stream);
     Tensor dgamma = upload(DataType::FP32, {c.hidden}, std::vector<float>(c.hidden, -123.0f), stream);
     Tensor dbeta = upload(DataType::FP32, {c.hidden}, std::vector<float>(c.hidden, -123.0f), stream);
-    const PackedLayerNormBackwardPlan plan = planPackedLayerNormBackward(c.dtype, c.capacity, c.hidden, 0, tuning);
+    const PackedLayerNormBackwardPlan plan = layerNormPlan(c.dtype, c.capacity, c.hidden, 0, tuning);
     Tensor workspace(TensorPlacement(TensorPlacement::MemDevices::GPU, 0),
                      TensorDescriptor(DataType::UINT8, {plan.workspaceBytes}), 256);
     if (workspaceStart == 1) initializePackedLayerNormBackwardWorkspace(workspace, stream.getStream());
@@ -261,75 +278,128 @@ const DataType kDtypes[] = {DataType::FP32, DataType::FP16, DataType::BF16};
 
 TEST(PackedLayerNormBackwardKernel, PlanLayouts) {
     if (!hasCudaPlnb()) GTEST_SKIP() << "CUDA device required";
-    // bf16: 16-byte vectors of 8; one warp at 256, a group of warps above, chunked 1024-thread rows above 8192, strips
-    // above 16384.
-    PackedLayerNormBackwardPlan p = planPackedLayerNormBackward(DataType::BF16, 64, 64, 0);
+    // bf16: 16-byte vectors of 8; one a thread under 24 vectors (192) and past 384 (3072), two between but from 257
+    // to 320 (2560); chunked 512-thread rows above 8192, strips above 16384.
+    PackedLayerNormBackwardPlan p = layerNormPlan(DataType::BF16, 64, 64, 0);
     EXPECT_EQ(p.vecWidth, 8U);
+    EXPECT_EQ(p.vecs, 1U);
     EXPECT_EQ(p.threadsPerRow, 8U);
     EXPECT_EQ(p.groups, 32U);
-    p = planPackedLayerNormBackward(DataType::BF16, 64, 256, 0);
+    EXPECT_EQ(layerNormPlan(DataType::BF16, 64, 184, 0).vecs, 1U);  // 23 vectors
+    p = layerNormPlan(DataType::BF16, 64, 256, 0);
+    EXPECT_EQ(p.vecs, 2U);
+    EXPECT_EQ(p.threadsPerRow, 16U);
+    EXPECT_EQ(p.groups, 16U);
+    p = layerNormPlan(DataType::BF16, 64, 512, 0);
     EXPECT_EQ(p.threadsPerRow, 32U);
     EXPECT_EQ(p.groups, 8U);
-    p = planPackedLayerNormBackward(DataType::BF16, 64, 512, 0);  // a few rows a block up to 128 threads a row
+    EXPECT_EQ(p.blockThreads, 256U);
+    p = layerNormPlan(DataType::BF16, 64, 768, 0);  // 48 threads' worth: a row on 64
     EXPECT_EQ(p.threadsPerRow, 64U);
     EXPECT_EQ(p.groups, 4U);
     EXPECT_EQ(p.blockThreads, 256U);
-    p = planPackedLayerNormBackward(DataType::BF16, 64, 768, 0);
-    EXPECT_EQ(p.threadsPerRow, 96U);
+    p = layerNormPlan(DataType::BF16, 64, 2048, 0);
+    EXPECT_EQ(p.vecs, 2U);
+    EXPECT_EQ(p.threadsPerRow, 128U);
     EXPECT_EQ(p.groups, 2U);
-    EXPECT_EQ(p.blockThreads, 192U);
-    p = planPackedLayerNormBackward(DataType::BF16, 64, 4096, 0);
+    p = layerNormPlan(DataType::FP16, 64, 3072, 0);
+    EXPECT_EQ(p.vecs, 2U);
+    EXPECT_EQ(p.threadsPerRow, 192U);
+    EXPECT_EQ(p.groups, 1U);
+    EXPECT_EQ(layerNormPlan(DataType::BF16, 64, 3080, 0).vecs, 1U);  // 385 vectors
+    for (const DataType dtype : {DataType::BF16, DataType::FP16}) {
+        p = layerNormPlan(dtype, 64, 2560, 0);  // 320 vectors: two were 20% slower (the 2417 variants run)
+        EXPECT_EQ(p.vecs, 1U);
+        EXPECT_EQ(p.threadsPerRow, 320U);
+        EXPECT_EQ(p.launchBound, 768U);
+        EXPECT_EQ(layerNormPlan(dtype, 64, 2056, 0).vecs, 1U);  // 257: two would be the same 160 threads a row
+        EXPECT_EQ(layerNormPlan(dtype, 64, 2568, 0).vecs, 2U);  // 321: 192 threads a row
+    }
+    // Many samples: 16-bit rows of 385 to 512 vectors take two vectors a thread from 64 samples (256-thread blocks, two
+    // an SM, where one vector's are 512 threads and one an SM), while the rows at capacity are under 256 MiB of x, dY
+    // and dX.
+    for (const DataType dtype : {DataType::BF16, DataType::FP16}) {
+        p = normPlan(dtype, 64, 61, 4096, 0);
+        EXPECT_EQ(p.vecs, 2U);
+        EXPECT_EQ(p.threadsPerRow, 256U);
+        EXPECT_EQ(p.groups, 1U);
+        EXPECT_EQ(p.launchBound, 512U);
+        EXPECT_EQ(normPlan(dtype, 1024, 3, 3080, 0).vecs, 2U);  // 385 vectors
+        p = normPlan(dtype, 63, 61, 4096, 0);
+        EXPECT_EQ(p.vecs, 1U);
+        EXPECT_EQ(p.threadsPerRow, 512U);
+        EXPECT_EQ(p.launchBound, 768U);
+        EXPECT_EQ(normPlan(dtype, 1, 4096, 4096, 0).vecs, 1U);
+        EXPECT_EQ(normPlan(dtype, 64, 170, 4096, 0).vecs, 2U);  // 255 MiB
+        EXPECT_EQ(normPlan(dtype, 64, 171, 4096, 0).vecs, 1U);  // 256.5 MiB: from DRAM one vector is the faster
+        EXPECT_EQ(layerNormPlan(dtype, 4096, 4096, 0).vecs, 1U);  // not a sampled plan
+        EXPECT_EQ(normPlan(dtype, 64, 61, 4104, 0).vecs, 2U);     // 513 vectors: two as ever
+    }
+    EXPECT_EQ(normPlan(DataType::FP32, 64, 61, 2048, 0).vecs, 1U);  // FP32 keeps its rule
+    p = layerNormPlan(DataType::BF16, 64, 4096, 0);
     EXPECT_EQ(p.vecs, 1U);
     EXPECT_EQ(p.threadsPerRow, 512U);
     EXPECT_EQ(p.groups, 1U);
-    p = planPackedLayerNormBackward(DataType::BF16, 64, 8192, 0);
+    // fp32: two vectors of 4 a thread from 48 to 256 vectors (192 to 1024).
+    EXPECT_EQ(layerNormPlan(DataType::FP32, 64, 128, 0).vecs, 1U);
+    p = layerNormPlan(DataType::FP32, 64, 192, 0);
+    EXPECT_EQ(p.vecs, 2U);
+    EXPECT_EQ(p.threadsPerRow, 32U);
+    EXPECT_EQ(p.groups, 8U);
+    EXPECT_EQ(layerNormPlan(DataType::FP32, 64, 1024, 0).vecs, 2U);
+    p = layerNormPlan(DataType::FP32, 64, 1028, 0);
+    EXPECT_EQ(p.vecs, 1U);
+    EXPECT_EQ(p.threadsPerRow, 288U);
+    EXPECT_EQ(layerNormPlan(DataType::FP32, 64, 2048, 0).vecs, 1U);
+    p = layerNormPlan(DataType::BF16, 64, 8192, 0);
     EXPECT_EQ(p.vecs, 2U);
     EXPECT_EQ(p.threadsPerRow, 512U);
-    p = planPackedLayerNormBackward(DataType::FP32, 64, 8192, 0);
+    p = layerNormPlan(DataType::FP32, 64, 8192, 0);
     EXPECT_EQ(p.vecs, 4U);
     EXPECT_EQ(p.chunks, 1U);
     EXPECT_EQ(p.threadsPerRow, 512U);
-    p = planPackedLayerNormBackward(DataType::FP32, 64, 16384, 0);  // 32 columns a thread: 512 threads
+    p = layerNormPlan(DataType::FP32, 64, 16384, 0);  // 32 columns a thread: 512 threads
     EXPECT_EQ(p.vecs, 2U);
     EXPECT_EQ(p.chunks, 4U);
     EXPECT_EQ(p.threadsPerRow, 512U);
     EXPECT_EQ(p.strips, 1U);
-    p = planPackedLayerNormBackward(DataType::FP32, 64, 20000, 0);
+    p = layerNormPlan(DataType::FP32, 64, 20000, 0);
     EXPECT_EQ(p.vecs, 1U);
     EXPECT_EQ(p.strips, 2U);
-    p = planPackedLayerNormBackward(DataType::BF16, 64, 16384, 0);
+    p = layerNormPlan(DataType::BF16, 64, 16384, 0);
     EXPECT_EQ(p.chunks, 4U);
     EXPECT_EQ(p.threadsPerRow, 512U);
     EXPECT_EQ(p.strips, 1U);
-    p = planPackedLayerNormBackward(DataType::BF16, 64, 20000, 0);
+    p = layerNormPlan(DataType::BF16, 64, 20000, 0);
     EXPECT_EQ(p.chunks, 2U);
     EXPECT_EQ(p.strips, 2U);
     EXPECT_EQ(p.stripColumns, 16384U);
-    p = planPackedLayerNormBackward(DataType::BF16, 64, 1001, 0);
+    p = layerNormPlan(DataType::BF16, 64, 1001, 0);
     EXPECT_EQ(p.vecWidth, 1U);
-    p = planPackedLayerNormBackward(DataType::FP32, 64, 1000, 0);
+    p = layerNormPlan(DataType::FP32, 64, 1000, 0);
     EXPECT_EQ(p.vecWidth, 4U);
     // Configurations that do not exist, or that cannot hold a row and may not strip.
-    EXPECT_THROW((void)planPackedLayerNormBackward(DataType::BF16, 64, 256, 0, {4, 1, 0}), std::invalid_argument);
-    EXPECT_THROW((void)planPackedLayerNormBackward(DataType::BF16, 64, 16384, 0, {1, 1, 0}), std::invalid_argument);
-    EXPECT_THROW((void)planPackedLayerNormBackward(DataType::BF16, 64, 256, 0, {1, 2, 0}), std::invalid_argument);  // strips only
+    EXPECT_THROW((void)layerNormPlan(DataType::BF16, 64, 256, 0, {4, 1, 0}), std::invalid_argument);
+    EXPECT_THROW((void)layerNormPlan(DataType::BF16, 64, 16384, 0, {1, 1, 0}), std::invalid_argument);
+    EXPECT_THROW((void)layerNormPlan(DataType::BF16, 64, 256, 0, {1, 2, 0}), std::invalid_argument);  // strips only
     // Finalize: the fewest columns a block (8, 16, 32) whose blocks are at most one an SM.
-    p = planPackedLayerNormBackward(DataType::BF16, 64, 8, 0);
+    p = layerNormPlan(DataType::BF16, 64, 8, 0);
     EXPECT_EQ(p.finalizeColumns, 8U);
     const uint64_t sms = p.multiprocessors;
-    EXPECT_EQ(planPackedLayerNormBackward(DataType::BF16, 64, 8 * sms, 0).finalizeColumns, 8U);
-    EXPECT_EQ(planPackedLayerNormBackward(DataType::BF16, 64, 8 * sms + 8, 0).finalizeColumns, 16U);
-    EXPECT_EQ(planPackedLayerNormBackward(DataType::BF16, 64, 16 * sms + 16, 0).finalizeColumns, 32U);
-    EXPECT_THROW((void)planPackedLayerNormBackward(DataType::INT32, 64, 256, 0), std::invalid_argument);
+    EXPECT_EQ(layerNormPlan(DataType::BF16, 64, 8 * sms, 0).finalizeColumns, 8U);
+    EXPECT_EQ(layerNormPlan(DataType::BF16, 64, 8 * sms + 8, 0).finalizeColumns, 16U);
+    EXPECT_EQ(layerNormPlan(DataType::BF16, 64, 16 * sms + 16, 0).finalizeColumns, 32U);
+    EXPECT_THROW((void)layerNormPlan(DataType::INT32, 64, 256, 0), std::invalid_argument);
     // The grid: no more blocks than the rows' groups; an override is taken as given.
-    p = planPackedLayerNormBackward(DataType::BF16, 1 << 20, 256, 0);
+    p = layerNormPlan(DataType::BF16, 1 << 20, 256, 0);
     EXPECT_EQ(packedLayerNormBackwardGridBlocks(p, 0), 0U);
     EXPECT_EQ(packedLayerNormBackwardGridBlocks(p, 1), 1U);
-    EXPECT_LE(packedLayerNormBackwardGridBlocks(p, 1000), 125U);  // 8 rows a round
-    // Default: chosen a launch. Few rounds a block: one contiguous run each. From 7 rounds a block: claimed one-round
-    // slices over at most one wave, each block the same number of slices to one.
+    EXPECT_LE(packedLayerNormBackwardGridBlocks(p, 1000), 63U);  // 16 rows a round
+    // Default: chosen a launch. Few rounds a block: one contiguous run each. From 7 rounds a block: one-round slices
+    // over at most one wave, each block the same number of slices to one -- claimed from
+    // kPackedLayerNormBackwardClaimFromBytes of x, dY and dX in the active rows, in a fixed order (interleaved) below.
     EXPECT_EQ(p.schedule, PackedLayerNormBackwardSchedule::Auto);
-    PackedLayerNormBackwardLaunchShape shape = packedLayerNormBackwardLaunchShape(p, 1 << 20);
+    PackedLayerNormBackwardLaunchShape shape = packedLayerNormBackwardLaunchShape(p, 1 << 20);  // 1.5 GB of them
     EXPECT_TRUE(shape.claimed);
     EXPECT_EQ(shape.sliceRounds, 1U);
     EXPECT_EQ(static_cast<uint64_t>(shape.slices), (uint64_t{1} << 20) / p.groups);
@@ -344,49 +414,64 @@ TEST(PackedLayerNormBackwardKernel, PlanLayouts) {
         EXPECT_LT(static_cast<uint64_t>(shape.slices - 1) * shape.sliceRounds * p.groups, rows);
         EXPECT_LT(static_cast<uint64_t>(each - 1) * shape.blocks, shape.slices) << rows;  // no block without a slice
         EXPECT_LE(shape.blocks, p.maxPartials);
+        const bool pastTheCache = rows * 256 * 2 * 3 >= kPackedLayerNormBackwardClaimFromBytes;
         if (shape.claimed) {
+            EXPECT_TRUE(pastTheCache) << rows;
             EXPECT_EQ(shape.sliceRounds, 1U) << rows;
-        } else {
-            EXPECT_EQ(shape.slices, shape.blocks) << rows;  // contiguous
+        } else if (shape.slices == shape.blocks) {  // contiguous
             EXPECT_LT(shape.sliceRounds, 7U) << rows;
+        } else {  // interleaved
+            EXPECT_FALSE(pastTheCache) << rows;
+            EXPECT_EQ(shape.sliceRounds, 1U) << rows;
+            EXPECT_GE(each, 7U) << rows;
         }
     }
+    EXPECT_FALSE(packedLayerNormBackwardLaunchShape(p, 99999).claimed);  // 154 MB: long, in the cache
+    EXPECT_GT(packedLayerNormBackwardLaunchShape(p, 99999).slices, packedLayerNormBackwardLaunchShape(p, 99999).blocks);
+    // The second kernel: none for one block, the class form for one sample's partial rows.
+    EXPECT_EQ(packedLayerNormBackwardFinalize(p, packedLayerNormBackwardLaunchShape(p, 8)), PackedLayerNormBackwardFinalize::None);
+    EXPECT_EQ(packedLayerNormBackwardFinalize(p, packedLayerNormBackwardLaunchShape(p, 1 << 20)), PackedLayerNormBackwardFinalize::Classes);
     // Striped rows never claim.
-    EXPECT_FALSE(packedLayerNormBackwardLaunchShape(planPackedLayerNormBackward(DataType::BF16, 1 << 16, 20000, 0), 1 << 16).claimed);
+    EXPECT_FALSE(packedLayerNormBackwardLaunchShape(layerNormPlan(DataType::BF16, 1 << 16, 20000, 0), 1 << 16).claimed);
     // Contiguous: one slice a block over at most one wave.
-    p = planPackedLayerNormBackward(DataType::BF16, 1 << 20, 256, 0, {0, 0, 0, PackedLayerNormBackwardSchedule::Contiguous});
+    p = layerNormPlan(DataType::BF16, 1 << 20, 256, 0, {0, 0, 0, PackedLayerNormBackwardSchedule::Contiguous});
     shape = packedLayerNormBackwardLaunchShape(p, 1 << 20);
     EXPECT_FALSE(shape.claimed);
     EXPECT_GE(static_cast<uint64_t>(shape.slices) * shape.sliceRounds * p.groups, uint64_t{1} << 20);
     EXPECT_EQ(shape.slices, shape.blocks);
     EXPECT_LE(shape.blocks, p.residentBlocks);
-    p = planPackedLayerNormBackward(DataType::BF16, 1 << 20, 256, 0, {0, 0, 5});
+    p = layerNormPlan(DataType::BF16, 1 << 20, 256, 0, {0, 0, 5});
     EXPECT_EQ(packedLayerNormBackwardGridBlocks(p, 1000), 5U);
     EXPECT_EQ(packedLayerNormBackwardGridBlocks(p, 1 << 20), 5U);
-    // Slices: 1000 rows of 8 a round = 125 rounds = 42 slices of 3, over a given grid or one wave (42 at most).
-    p = planPackedLayerNormBackward(DataType::BF16, 1 << 20, 256, 0, {0, 0, 5, PackedLayerNormBackwardSchedule::Interleaved, 3});
+    // Slices (one vector a thread: 8 rows a round): 1000 rows = 125 rounds = 42 slices of 3, over a given grid or one
+    // wave (42 at most).
+    p = layerNormPlan(DataType::BF16, 1 << 20, 256, 0, {1, 1, 5, PackedLayerNormBackwardSchedule::Interleaved, 3});
     PackedLayerNormBackwardLaunchShape sliced = packedLayerNormBackwardLaunchShape(p, 1000);
     EXPECT_EQ(sliced.blocks, 5U);
     EXPECT_EQ(sliced.sliceRounds, 3U);
     EXPECT_EQ(sliced.slices, 42U);
-    p = planPackedLayerNormBackward(DataType::BF16, 1 << 20, 256, 0, {0, 0, 0, PackedLayerNormBackwardSchedule::Claimed, 3});
+    p = layerNormPlan(DataType::BF16, 1 << 20, 256, 0, {1, 1, 0, PackedLayerNormBackwardSchedule::Claimed, 3});
     sliced = packedLayerNormBackwardLaunchShape(p, 1000);
     EXPECT_TRUE(sliced.claimed);
     EXPECT_LE(sliced.blocks, 42U);
     EXPECT_EQ(sliced.slices, 42U);
     // Claimed slices need rows that are not striped; a contiguous schedule takes no slice length.
-    EXPECT_THROW((void)planPackedLayerNormBackward(DataType::BF16, 64, 20000, 0, {0, 0, 0, PackedLayerNormBackwardSchedule::Claimed}),
+    EXPECT_THROW((void)layerNormPlan(DataType::BF16, 64, 20000, 0, {0, 0, 0, PackedLayerNormBackwardSchedule::Claimed}),
                  std::invalid_argument);
-    EXPECT_THROW((void)planPackedLayerNormBackward(DataType::BF16, 64, 256, 0, {0, 0, 0, PackedLayerNormBackwardSchedule::Contiguous, 2}),
+    EXPECT_THROW((void)layerNormPlan(DataType::BF16, 64, 256, 0, {0, 0, 0, PackedLayerNormBackwardSchedule::Contiguous, 2}),
                  std::invalid_argument);
-    // Launch bound: 768 for the 16-bit one-vector kernel with several rows a block, 512 with one; 768 exists only there.
-    EXPECT_EQ(planPackedLayerNormBackward(DataType::BF16, 64, 1024, 0).launchBound, 768U);
-    EXPECT_EQ(planPackedLayerNormBackward(DataType::FP16, 64, 2048, 0).launchBound, 512U);
-    EXPECT_EQ(planPackedLayerNormBackward(DataType::FP32, 64, 256, 0).launchBound, 512U);
-    EXPECT_EQ(planPackedLayerNormBackward(DataType::BF16, 64, 2048, 0, {0, 0, 0, PackedLayerNormBackwardSchedule::Auto, 0, 768}).launchBound, 768U);
-    EXPECT_THROW((void)planPackedLayerNormBackward(DataType::FP32, 64, 256, 0, {0, 0, 0, PackedLayerNormBackwardSchedule::Auto, 0, 768}),
+    // Launch bound: 768 for the 16-bit one-vector kernel, which also exists at 512; 512 for every other kernel.
+    EXPECT_EQ(layerNormPlan(DataType::BF16, 64, 64, 0).launchBound, 768U);
+    EXPECT_EQ(layerNormPlan(DataType::FP16, 64, 4096, 0).launchBound, 768U);
+    EXPECT_EQ(layerNormPlan(DataType::BF16, 64, 1024, 0).launchBound, 512U);  // two vectors a thread
+    EXPECT_EQ(layerNormPlan(DataType::FP32, 64, 256, 0).launchBound, 512U);
+    EXPECT_EQ(layerNormPlan(DataType::BF16, 64, 4096, 0, {0, 0, 0, PackedLayerNormBackwardSchedule::Auto, 0, 512}).launchBound, 512U);
+    EXPECT_EQ(layerNormPlan(DataType::BF16, 64, 2048, 0, {1, 1, 0, PackedLayerNormBackwardSchedule::Auto, 0, 768}).launchBound, 768U);
+    EXPECT_THROW((void)layerNormPlan(DataType::BF16, 64, 2048, 0, {0, 0, 0, PackedLayerNormBackwardSchedule::Auto, 0, 768}),
+                 std::invalid_argument);  // the plan's two-vector kernel has no 768
+    EXPECT_THROW((void)layerNormPlan(DataType::FP32, 64, 256, 0, {0, 0, 0, PackedLayerNormBackwardSchedule::Auto, 0, 768}),
                  std::invalid_argument);
-    EXPECT_THROW((void)planPackedLayerNormBackward(DataType::BF16, 64, 8192, 0, {0, 0, 0, PackedLayerNormBackwardSchedule::Auto, 0, 768}),
+    EXPECT_THROW((void)layerNormPlan(DataType::BF16, 64, 8192, 0, {0, 0, 0, PackedLayerNormBackwardSchedule::Auto, 0, 768}),
                  std::invalid_argument);
 }
 
@@ -439,25 +524,28 @@ TEST(PackedLayerNormBackwardKernel, EveryConfigurationAndGrid) {
     }
 }
 
-// Enough rows that the plan's own launch claims its slices (13 rounds a block), with the fixed schedules over the same
-// rows.
+// Enough rows for slices (13 rounds a block): the plan's own launch, which at these sizes (in the cache) takes them in
+// a fixed order, and each schedule asked for over the same rows.
 TEST(PackedLayerNormBackwardKernel, ManyRows) {
     if (!hasCudaPlnb()) GTEST_SKIP() << "CUDA device required";
     Stream stream(0);
     for (const DataType dtype : kDtypes) {
         for (const uint64_t hidden : {uint64_t{64}, uint64_t{256}}) {
-            const PackedLayerNormBackwardPlan p = planPackedLayerNormBackward(dtype, 1, hidden, 0);
+            const PackedLayerNormBackwardPlan p = layerNormPlan(dtype, 1, hidden, 0);
             const uint64_t rows = 12ull * p.residentBlocks * p.groups + 7;
             if (rows * hidden > (uint64_t{1} << 25)) continue;  // a GPU with very many SMs: keep the test small
-            const PackedLayerNormBackwardPlan q = planPackedLayerNormBackward(dtype, rows, hidden, 0);
+            const PackedLayerNormBackwardPlan q = layerNormPlan(dtype, rows, hidden, 0);
             const PackedLayerNormBackwardLaunchShape shape = packedLayerNormBackwardLaunchShape(q, rows);
-            EXPECT_TRUE(shape.claimed);
+            EXPECT_FALSE(shape.claimed);
+            EXPECT_GT(shape.slices, shape.blocks);
             EXPECT_EQ(shape.sliceRounds, 1U);
             const Case c = makeCase(dtype, rows, hidden, rows);
             check(c, rows, {}, stream);
             check(c, rows - 5, {}, stream);
             check(c, rows, {0, 0, 0, PackedLayerNormBackwardSchedule::Contiguous}, stream);
             check(c, rows, {0, 0, 0, PackedLayerNormBackwardSchedule::Interleaved}, stream);
+            check(c, rows, {0, 0, 0, PackedLayerNormBackwardSchedule::Claimed}, stream);
+            check(c, rows - 5, {0, 0, 0, PackedLayerNormBackwardSchedule::Claimed}, stream);
         }
     }
 }
@@ -467,7 +555,7 @@ TEST(PackedLayerNormBackwardKernel, ManyRows) {
 TEST(PackedLayerNormBackwardKernel, FinalizeLayoutsAndManyPartialRows) {
     if (!hasCudaPlnb()) GTEST_SKIP() << "CUDA device required";
     Stream stream(0);
-    const uint64_t sms = planPackedLayerNormBackward(DataType::BF16, 1, 64, 0).multiprocessors;
+    const uint64_t sms = layerNormPlan(DataType::BF16, 1, 64, 0).multiprocessors;
     for (const DataType dtype : kDtypes) {
         // Narrow rows: thousands of small blocks. Wider ones: a row a block.
         for (const uint64_t hidden : {uint64_t{64}, uint64_t{71}}) {
@@ -515,8 +603,9 @@ TEST(PackedLayerNormBackwardKernel, ActivePrefixesAndZeroRows) {
     }
 }
 
-// The claim state: every launch leaves it ready, whether it started ready, all zero (no tags: the first launch hands
-// out its slices statically) or as allocated; the results are right in every case.
+// The claim state: every launch that runs a finalize leaves it ready, whether it started ready, all zero (no tags: the
+// first launch hands out its slices statically) or as allocated; the results are right in every case. A launch of one
+// block writes dScale / dBias itself, runs no finalize and leaves the state as it found it.
 TEST(PackedLayerNormBackwardKernel, ClaimStateAndFallback) {
     if (!hasCudaPlnb()) GTEST_SKIP() << "CUDA device required";
     Stream stream(0);
@@ -534,6 +623,13 @@ TEST(PackedLayerNormBackwardKernel, ClaimStateAndFallback) {
                 (void)run(c, rows, {0, 0, 0, PackedLayerNormBackwardSchedule::Contiguous}, stream, 0.0f, start, &state);
                 EXPECT_EQ(state, (std::vector<uint32_t>{0, kPackedLayerNormBackwardClaimTagA, kPackedLayerNormBackwardClaimTagB}));
             }
+            // One block (one round of rows): no finalize.
+            const PackedLayerNormBackwardPlan one = layerNormPlan(dtype, rows, hidden, 0);
+            ASSERT_EQ(packedLayerNormBackwardFinalize(one, packedLayerNormBackwardLaunchShape(one, 1)), PackedLayerNormBackwardFinalize::None);
+            check(c, 1, {}, stream, 2);
+            std::vector<uint32_t> untouched;
+            (void)run(c, 1, {}, stream, 0.0f, 2, &untouched);  // a workspace of zeros
+            EXPECT_EQ(untouched, (std::vector<uint32_t>{0, 0, 0}));
         }
     }
 }

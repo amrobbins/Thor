@@ -71,7 +71,6 @@ WassersteinGANLossNetworkParts addWassersteinGANLosses(Network& network) {
                                               .realScores(realScores.getFeatureOutput().value())
                                               .fakeScores(fakeScoresForCritic.getFeatureOutput().value())
                                               .reportsPerExampleLoss()
-                                              .lossDataType(DataType::FP32)
                                               .build();
     consumeLoss(network, "wasserstein_gan_critic_loss", criticLoss.getLoss());
 
@@ -80,7 +79,6 @@ WassersteinGANLossNetworkParts addWassersteinGANLosses(Network& network) {
                                                    .network(network)
                                                    .fakeScores(fakeScoresForGenerator.getFeatureOutput().value())
                                                    .reportsPerOutputLoss()
-                                                   .lossDataType(DataType::FP32)
                                                    .build();
     consumeLoss(network, "wasserstein_gan_generator_loss", generatorLoss.getLoss());
 
@@ -96,7 +94,6 @@ WassersteinGANLossNetworkParts addWassersteinGANLosses(Network& network) {
                                                                      .targetGradientNorm(1.25f)
                                                                      .epsilon(1.0e-8f)
                                                                      .reportsRawLoss()
-                                                                     .lossDataType(DataType::FP32)
                                                                      .build();
     consumeLoss(network, "wasserstein_gan_gp_loss", gradientPenaltyLoss.getLoss());
 
@@ -119,7 +116,7 @@ TEST(WassersteinGANLossSerialization, PublicArchitectureJsonIncludesRoundTripFie
     EXPECT_EQ(criticJson.at("factory").get<string>(), Layer::Factory::Loss.value());
     EXPECT_EQ(criticJson.at("layer_type").get<string>(), "wasserstein_gan_critic_loss");
     EXPECT_EQ(criticJson.at("loss_shape").get<Loss::LossShape>(), Loss::LossShape::PER_EXAMPLE);
-    EXPECT_EQ(criticJson.at("loss_data_type").get<DataType>(), DataType::FP32);
+    EXPECT_FALSE(criticJson.contains("loss_data_type"));
     expectTensorJsonMatches(criticJson.at("real_scores_tensor"), losses.criticLoss.getRealScores());
     expectTensorJsonMatches(criticJson.at("fake_scores_tensor"), losses.criticLoss.getFakeScores());
     expectTensorJsonMatches(criticJson.at("loss_tensor"), losses.criticLoss.getLoss());
@@ -128,7 +125,7 @@ TEST(WassersteinGANLossSerialization, PublicArchitectureJsonIncludesRoundTripFie
     EXPECT_EQ(generatorJson.at("factory").get<string>(), Layer::Factory::Loss.value());
     EXPECT_EQ(generatorJson.at("layer_type").get<string>(), "wasserstein_gan_generator_loss");
     EXPECT_EQ(generatorJson.at("loss_shape").get<Loss::LossShape>(), Loss::LossShape::PER_OUTPUT);
-    EXPECT_EQ(generatorJson.at("loss_data_type").get<DataType>(), DataType::FP32);
+    EXPECT_FALSE(generatorJson.contains("loss_data_type"));
     expectTensorJsonMatches(generatorJson.at("fake_scores_tensor"), losses.generatorLoss.getFakeScores());
     expectTensorJsonMatches(generatorJson.at("loss_tensor"), losses.generatorLoss.getLoss());
 
@@ -136,7 +133,7 @@ TEST(WassersteinGANLossSerialization, PublicArchitectureJsonIncludesRoundTripFie
     EXPECT_EQ(gpJson.at("factory").get<string>(), Layer::Factory::Loss.value());
     EXPECT_EQ(gpJson.at("layer_type").get<string>(), "wasserstein_gan_critic_gradient_penalty_loss");
     EXPECT_EQ(gpJson.at("loss_shape").get<Loss::LossShape>(), Loss::LossShape::RAW);
-    EXPECT_EQ(gpJson.at("loss_data_type").get<DataType>(), DataType::FP32);
+    EXPECT_FALSE(gpJson.contains("loss_data_type"));
     EXPECT_FLOAT_EQ(gpJson.at("gradient_penalty_weight").get<float>(), 7.5f);
     EXPECT_FLOAT_EQ(gpJson.at("target_gradient_norm").get<float>(), 1.25f);
     EXPECT_FLOAT_EQ(gpJson.at("eps").get<float>(), 1.0e-8f);

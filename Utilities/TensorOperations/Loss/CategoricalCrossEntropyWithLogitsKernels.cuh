@@ -44,14 +44,13 @@ struct DenseRowsParams {
     const void* logits;
     const void* labels;  // [rows, classes] of the kernel's L
     void* gradient;      // null: the loss alone
-    void* loss;          // one value a row
+    float* loss;          // one value a row
     uint64_t rows;
     uint32_t classes;
     float gradientScale;
     float lossScale;
     uint32_t threadsPerRow;
     uint32_t groups;
-    uint8_t lossIsHalf;
     void* probabilities;  // kProbabilities kernels: [rows, classes] of the logits' type
     const void* activeRows;  // device scalar capping rows (ragged values with no host count); null: every row
     uint8_t activeRowsIs64;
@@ -476,7 +475,7 @@ __global__ void __launch_bounds__(kBound) denseCrossEntropyRows(const DenseRowsP
                     }
                 }
             }
-            if (t == 0) storeLoss(p.loss, row, (Y * logf(S) - D) * p.lossScale, p.lossIsHalf);
+            if (t == 0) storeLoss(p.loss, row, (Y * logf(S) - D) * p.lossScale);
         }
     }
 }

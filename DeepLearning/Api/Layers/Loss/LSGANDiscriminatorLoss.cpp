@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/LSGANDiscriminatorLoss.h"
 
@@ -16,7 +17,7 @@ constexpr const char* kFakeScoresName = "fake_scores";
 constexpr const char* kLossName = "loss";
 
 void validateScoreDType(const char* tensorName, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error(string("Unsupported LSGANDiscriminatorLoss ") + tensorName + " dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
@@ -29,15 +30,13 @@ void validateLSGANDiscriminatorDTypes(DataType realScoresDType, DataType fakeSco
         throw runtime_error("LSGANDiscriminatorLoss real_scores and fake_scores tensors must have the same dtype.");
 }
 
-ThorImplementation::DynamicExpression makeLSGANDiscriminatorLossExpression(DataType lossDataType, float realTarget, float fakeTarget) {
-    validateScoreDType("loss", lossDataType);
-
+ThorImplementation::DynamicExpression makeLSGANDiscriminatorLossExpression(float realTarget, float fakeTarget) {
     ThorImplementation::Expression realScores = ThorImplementation::Expression::input(kRealScoresName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression fakeScores = ThorImplementation::Expression::input(kFakeScoresName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression half(0.5);
     ThorImplementation::Expression realDiff = realScores - ThorImplementation::Expression(realTarget);
     ThorImplementation::Expression fakeDiff = fakeScores - ThorImplementation::Expression(fakeTarget);
-    ThorImplementation::Expression loss = (half * ((realDiff * realDiff) + (fakeDiff * fakeDiff))).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = (half * ((realDiff * realDiff) + (fakeDiff * fakeDiff))).withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
@@ -54,11 +53,10 @@ void LSGANDiscriminatorLoss::buildSupportLayersAndAddToNetwork() {
     MultiInputCustomLoss rawLSGANDiscriminatorLoss = MultiInputCustomLoss::Builder()
                                                          .network(*network)
                                                          .lossExpression(makeLSGANDiscriminatorLossExpression(
-                                                             lossDataType, realTarget, fakeTarget))
+                                                             realTarget, fakeTarget))
                                                          .input(kRealScoresName, realScoresTensor)
                                                          .input(kFakeScoresName, fakeScoresTensor)
                                                          .lossName(kLossName)
-                                                         .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
                                                          .reportsRawLoss()
                                                          .build();
@@ -75,7 +73,6 @@ json LSGANDiscriminatorLoss::architectureJson() const {
     j["layer_type"] = "lsgan_discriminator_loss";
     j["layer_name"] = string("layer") + to_string(getId());
     j["loss_shape"] = lossShape;
-    j["loss_data_type"] = lossDataType;
     j["real_target"] = realTarget;
     j["fake_target"] = fakeTarget;
     j["real_scores_tensor"] = realScoresTensor.architectureJson();
@@ -99,7 +96,6 @@ void LSGANDiscriminatorLoss::deserialize(const json& j, Network* network) {
 
     LSGANDiscriminatorLoss loss;
     loss.lossShape = j.at("loss_shape").get<LossShape>();
-    loss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     loss.realTarget = j.at("real_target").get<float>();

@@ -22,9 +22,14 @@
 // 32 values.
 //   - A block (a row's 32 columns, or a column's 32 rows) is spread over lanes. Each lane writes the amax of its part
 //     of each block it holds to shared memory; lane L, the owner of the tile's row L and column L, puts the parts
-//     together, stores those two blocks' scales, and leaves what their values are multiplied by in shared memory;
+//     together, and leaves those two blocks' scales, and what their values are multiplied by, in shared memory;
 //     every lane reads that for its blocks and stores its bytes, P at a time. Two warp barriers, about 2 KB of shared
 //     memory a warp, no shuffles and no atomics; every shared access a bank a lane.
+//   - The scales are stored last, after a barrier, by one warp for the kernel block's 8 tiles: 2 tiles of rows by 4 of
+//     columns (4 by 2 for a tensor along columns alone), so that a lane stores 8 bytes at once where 4 blocks of K are
+//     the kernel block's, 2 bytes where 2 are. One byte at a time they were what the kernel's time was: on an RTX
+//     5090, 19 of 20 launches (this kernel's and the unfold's, warm) took 2 us and 34 ps for each 32-byte sector that an
+//     instruction wrote in part, to within 12%, whatever the bytes of the tensors (Log 218).
 //   - The grid covers the rows and the columns each to the next multiple of 128, so every scale of both tensors' tiles
 //     is written by exactly one lane, the padding's as the scale of no values, 0 (cuBLASLt reads the scales of K's
 //     padding). Values outside the matrix are 0 in a block's amax and are not stored.

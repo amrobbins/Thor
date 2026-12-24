@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <nanobind/stl/optional.h>
 #include <optional>
 
@@ -44,7 +45,6 @@ void validateInfoNCELossArguments(const string &loss_name,
                                   Tensor predictions,
                                   Tensor labels,
                                   float temperature,
-                                  optional<DataType> loss_data_type,
                                   LossShape reported_loss_shape) {
     if (predictions.getDimensions().size() != 1 || predictions.getDimensions()[0] <= 1) {
         string error_message = loss_name + ": predictions must be a 1 dimensional logits tensor with more than one candidate but predictions is " +
@@ -56,21 +56,16 @@ void validateInfoNCELossArguments(const string &loss_name,
                                " must match predictions dimensions " + predictions.getDescriptorString();
         throw nb::value_error(error_message.c_str());
     }
-    if (predictions.getDataType() != DataType::FP16 && predictions.getDataType() != DataType::FP32) {
-        string error_message = loss_name + ": predictions must use fp16 or fp32 dtype";
+    if (!ThorImplementation::LossDType::isFloatingDType(predictions.getDataType())) {
+        string error_message = loss_name + ": predictions must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
-    if (labels.getDataType() != DataType::FP16 && labels.getDataType() != DataType::FP32) {
-        string error_message = loss_name + ": labels must use fp16 or fp32 dtype";
+    if (!ThorImplementation::LossDType::isFloatingDType(labels.getDataType())) {
+        string error_message = loss_name + ": labels must use fp8_e4m3, fp8_e5m2, fp16, bf16, or fp32 dtype";
         throw nb::value_error(error_message.c_str());
     }
     if (temperature <= 0.0f) {
         string error_message = loss_name + ": temperature must be greater than zero";
-        throw nb::value_error(error_message.c_str());
-    }
-    DataType effectiveLossDataType = loss_data_type.value_or(predictions.getDataType());
-    if (effectiveLossDataType != DataType::FP16 && effectiveLossDataType != DataType::FP32) {
-        string error_message = loss_name + ": loss_data_type must be fp16 or fp32";
         throw nb::value_error(error_message.c_str());
     }
     validateReportedLossShape(reported_loss_shape, loss_name);
@@ -88,19 +83,16 @@ void bind_info_nce_loss(nb::module_ &losses) {
            Tensor predictions,
            Tensor labels,
            float temperature,
-           std::optional<DataType> loss_data_type,
            LossShape reported_loss_shape,
            std::optional<float> loss_weight) {
             const string loss_name = "InfoNCELoss instance";
-            validateInfoNCELossArguments(loss_name, predictions, labels, temperature, loss_data_type, reported_loss_shape);
+            validateInfoNCELossArguments(loss_name, predictions, labels, temperature, reported_loss_shape);
 
-            DataType effectiveLossDataType = loss_data_type.value_or(predictions.getDataType());
             InfoNCELoss::Builder builder;
             builder.network(network)
                 .predictions(predictions)
                 .labels(labels)
                 .temperature(temperature)
-                .lossDataType(effectiveLossDataType)
                 .lossWeight(loss_weight.value_or(1.0f));
             setReportedLossShape(builder, reported_loss_shape);
             InfoNCELoss built = builder.build();
@@ -111,7 +103,6 @@ void bind_info_nce_loss(nb::module_ &losses) {
         "predictions"_a,
         "labels"_a,
         "temperature"_a = 1.0f,
-        "loss_data_type"_a.none() = nb::none(),
         "reported_loss_shape"_a = LossShape::BATCH,
         nb::kw_only(),
         "loss_weight"_a.none() = nb::none(),

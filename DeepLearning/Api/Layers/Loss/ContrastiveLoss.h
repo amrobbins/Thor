@@ -75,9 +75,6 @@ class ContrastiveLoss::Builder {
 
         if (!_lossShape.has_value())
             _lossShape = LossShape::BATCH;
-        if (!_lossDataType.has_value())
-            _lossDataType = _predictions.value().getDataType();
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
 
         float margin = _margin.value_or(1.0f);
         THOR_THROW_IF_FALSE(margin > 0.0f);
@@ -85,7 +82,6 @@ class ContrastiveLoss::Builder {
         ContrastiveLoss contrastiveLoss;
         contrastiveLoss.predictionsTensor = _predictions.value();
         contrastiveLoss.labelsTensor = _labels.value();
-        contrastiveLoss.lossDataType = _lossDataType.value();
 
         contrastiveLoss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         contrastiveLoss.lossShape = _lossShape.value();
@@ -162,19 +158,11 @@ class ContrastiveLoss::Builder {
         return *this;
     }
 
-    virtual ContrastiveLoss::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP16 || _lossDataType == DataType::FP32);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _predictions;
     std::optional<Tensor> _labels;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
     std::optional<float> _margin;
 };

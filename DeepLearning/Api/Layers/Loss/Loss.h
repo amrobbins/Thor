@@ -145,7 +145,6 @@ class Loss : public Layer {
     std::optional<Tensor> exampleWeightsTensor;
     std::optional<Tensor> probabilitiesTensor;
 
-    DataType lossDataType;
     std::optional<float> lossWeight;
 
     Network *network;

@@ -25,7 +25,6 @@
 #include "Utilities/Expression/ExprOp.h"
 #include "Utilities/Expression/LogicalExpressionFwd.h"
 #include "Utilities/TensorOperations/GpuAttention/CudnnAttention.h"
-#include "Utilities/TensorOperations/DeepLearning/CudnnRmsNorm.h"
 #include "Utilities/Expression/CudaKernelSecurity.h"
 
 namespace ThorImplementation {
@@ -121,8 +120,7 @@ enum class ScanMode : uint8_t {
     X(uint64_t, ragged_kv_max_sequence_length, 0) \
     X(bool, use_paged_kv_cache, false) \
     X(int64_t, paged_kv_max_sequence_length, 0) \
-    X(float, dropout_probability, 0.0f) \
-    X(bool, use_fp8_forward_scaling, false)
+    X(float, dropout_probability, 0.0f)
 
 #define THOR_ATTENTION_ATTRIBUTE_FIELDS(X) \
     THOR_ATTENTION_OPTION_FIELDS(X) \
@@ -200,7 +198,7 @@ struct RotaryPositionEmbeddingOptions {
     X(uint32_t, rhs, UINT32_MAX, NodeReference, Any) /* unused for unary/scalar ops */ \
     X(uint32_t, aux, UINT32_MAX, NodeReference, Any) /* third input for ternary ops like GEMM */ \
     X(uint32_t, input_slot, UINT32_MAX, Value, Any) \
-    /* MIN / MAX: at a tie neither operand takes the gradient (ReLU's: relu'(0) = 0). Without it a tie splits the */ \
+    /* MIN / MAX: at a tie neither operand takes the gradient (ReLU's, ReLU6's, hard tanh's). Without it a tie splits the */ \
     /* gradient between the two, which keeps compositions such as softplus's max(x, 0) + log1p(exp(-|x|)) exact. */ \
     X(bool, tie_passes_no_gradient, false, Value, MinMax) \
     X(double, scalar_fp, 0.0, Value, Any) \
@@ -230,6 +228,12 @@ struct RotaryPositionEmbeddingOptions {
     X(ConvolutionSpatial2d, conv_spatial_2d, {}, Value, Convolution) \
     X(ConvolutionSpatial3d, conv_spatial_3d, {}, Value, Convolution) \
     X(uint64_t, conv_groups, 1, Value, Convolution) \
+    /* A CONV2D, CONV2D_BACKWARD_DATA or CONV2D_BACKWARD_FILTER that may run block-scaled FP8 (Fp8ConvolutionStage.h): */ \
+    /* its stage does where Thor's FP8 GEMMs cover it and are faster than cuDNN when it is stamped. */ \
+    X(bool, conv_fp8, false, Value, Convolution) \
+    /* A CONV2D whose input's / filter's gradient may (Expression::conv2d's recipe): its VJP sets conv_fp8 on them. */ \
+    X(bool, conv_fp8_input_gradient, false, Value, Convolution) \
+    X(bool, conv_fp8_filter_gradient, false, Value, Convolution) \
     /* DIRECT_CONV1D and its routes. A dense DIRECT_CONV1D leaves the channel counts 0 (they come from the */ \
     /* operands' dimensions). */ \
     X(ConvolutionSpatial1d, ragged_conv_spatial_1d, {}, Value, DirectConv1d) \
@@ -285,14 +289,6 @@ struct RotaryPositionEmbeddingOptions {
     X(uint32_t, attention_page_table_v_node, UINT32_MAX, NodeReference, Attention) \
     X(uint32_t, attention_dropout_seed_node, UINT32_MAX, NodeReference, Attention) \
     X(uint32_t, attention_dropout_offset_node, UINT32_MAX, NodeReference, Attention) \
-    X(uint32_t, attention_descale_q_node, UINT32_MAX, NodeReference, Attention) \
-    X(uint32_t, attention_descale_k_node, UINT32_MAX, NodeReference, Attention) \
-    X(uint32_t, attention_descale_v_node, UINT32_MAX, NodeReference, Attention) \
-    X(uint32_t, attention_descale_s_node, UINT32_MAX, NodeReference, Attention) \
-    X(uint32_t, attention_scale_s_node, UINT32_MAX, NodeReference, Attention) \
-    X(uint32_t, attention_scale_o_node, UINT32_MAX, NodeReference, Attention) \
-    X(uint32_t, attention_amax_s_node, UINT32_MAX, NodeReference, Attention) \
-    X(uint32_t, attention_amax_o_node, UINT32_MAX, NodeReference, Attention) \
     /* A block-scaled FP8 MATMUL's operand scales: the UINT8 scales (FP8_BLOCK_SCALES_ALONG_*) of the FP8 copy its */ \
     /* lhs / rhs reads. Set only by the planner's lowering of FP8_QUANTIZE_BLOCKS (Fp8BlockLowering.h), never by an */ \
     /* authored expression; UINT32_MAX on every other matmul. */ \
@@ -329,7 +325,6 @@ struct RotaryPositionEmbeddingOptions {
     \
     X(uint64_t, rms_norm_normalized_feature_count, 0, Value, RmsNorm) \
     X(double, rms_norm_epsilon, 1.0e-5, Value, RmsNorm) \
-    X(CudnnRmsNormFusedActivation, rms_norm_fused_activation, CudnnRmsNormFusedActivation::NONE, Value, RmsNorm) \
     /* Non-zero only for packed ragged values. This is the number of packed */ \
     /* ragged rows represented by the flattened RMSNorm outer dimension; runtime */ \
     /* execution selects a cached row-capacity bucket from that domain. */ \
@@ -415,7 +410,7 @@ struct ExprNode {
 // Every field of ExprNode that names another node of the same expression, in this order. An operand list
 // (operand_list_nodes: a custom kernel's inputs, an einsum's operands) names nodes too and follows these. LogicalDependencyKind's order is this array's. Not
 // direct_conv1d_fold_preactivation_node: it names a node of the forward expression a retained value belongs to.
-inline constexpr std::array<uint32_t ExprNode::*, 29> kExprNodeReferenceFields = {{
+inline constexpr std::array<uint32_t ExprNode::*, 21> kExprNodeReferenceFields = {{
     &ExprNode::lhs,
     &ExprNode::rhs,
     &ExprNode::aux,
@@ -431,14 +426,6 @@ inline constexpr std::array<uint32_t ExprNode::*, 29> kExprNodeReferenceFields =
     &ExprNode::attention_page_table_v_node,
     &ExprNode::attention_dropout_seed_node,
     &ExprNode::attention_dropout_offset_node,
-    &ExprNode::attention_descale_q_node,
-    &ExprNode::attention_descale_k_node,
-    &ExprNode::attention_descale_v_node,
-    &ExprNode::attention_descale_s_node,
-    &ExprNode::attention_scale_s_node,
-    &ExprNode::attention_scale_o_node,
-    &ExprNode::attention_amax_s_node,
-    &ExprNode::attention_amax_o_node,
     &ExprNode::matmul_block_scales_lhs_node,
     &ExprNode::matmul_block_scales_rhs_node,
     &ExprNode::fp8_stored_rows_node,
@@ -737,6 +724,8 @@ struct PhysicalOutputs {
     // through the FP8 copies the layer stores (CustomLayer::shareFp8BlockCopiesBeforeCompile). Set at stamping, never
     // saved; a backward retaining the value keeps it as it keeps any retained value.
     std::set<std::string> forward_unwritten_outputs;
+    // Outputs::withoutKernelFusion. Saved with the definition, and no part of its hash: it changes no value.
+    bool kernel_fusion_opted_out = false;
 
     [[nodiscard]] bool isConditional() const { return static_cast<bool>(conditional); }
 };
@@ -801,9 +790,15 @@ class Outputs {
     // compiler/runtime packaging concern rather than an Expression DAG node.
     [[nodiscard]] static Outputs fromPhysicalOutputs(PhysicalOutputs physicalOutputs);
 
+    // The same outputs, opted out of fusing: the kernels Thor emits for them, and for their gradients, are never made one
+    // with another layer's (NetworkKernelFusion), however well they would fit. The operations of these outputs are fused
+    // with each other as always. Every emitted expression has opted in unless it says this; the switch for a whole network
+    // is Network::setKernelFusionEnabled.
+    [[nodiscard]] Outputs withoutKernelFusion() const;
+
     // Every named root of `parts`, in order, as one Outputs: lowered and compiled together, so outputs of the same
     // shape come out of one kernel. Each output keeps its materialization contract. The parts must be ordinary (not
-    // conditional) and their output names distinct.
+    // conditional) and their output names distinct. Opted out of fusing where any part is.
     [[nodiscard]] static Outputs combine(const std::vector<Outputs>& parts);
 
     [[nodiscard]] static Outputs conditional(const Expression& predicate, const Outputs& then_outputs, const Outputs& else_outputs);
@@ -823,6 +818,8 @@ class Outputs {
     std::shared_ptr<PhysicalExpression> conditional_expr;
     std::vector<NamedOutput> conditional_named_outputs;
     std::shared_ptr<PhysicalConditionalOutputs> conditional_outputs;
+
+    bool kernel_fusion_opted_out = false;
 
     explicit Outputs(std::vector<LogicalNamedOutput> logical_outputs)
         : logical_outputs(std::move(logical_outputs)) {}
@@ -1171,6 +1168,7 @@ class Expression {
         return rmsNorm(*this, scale, normalized_feature_count, epsilon, compute_dtype, output_dtype, packed_row_capacity);
     }
 
+    // input: [rows, hidden]. scale and bias: [hidden], or [samples, hidden], each row of them for the next rows / samples rows.
     [[nodiscard]] static Expression layerNorm(const Expression& input,
                                               const Expression& scale,
                                               const Expression& bias,
@@ -1229,32 +1227,6 @@ class Expression {
                                                               const Expression& q_seq_len,
                                                               const Expression& kv_seq_len,
                                                               AttentionOptions options);
-    [[nodiscard]] static Expression scaledDotProductAttentionFp8Forward(const Expression& q,
-                                                                        const Expression& k,
-                                                                        const Expression& v,
-                                                                        const Expression& descale_q,
-                                                                        const Expression& descale_k,
-                                                                        const Expression& descale_v,
-                                                                        const Expression& descale_s,
-                                                                        const Expression& scale_s,
-                                                                        const Expression& scale_o,
-                                                                        const Expression& amax_s,
-                                                                        const Expression& amax_o,
-                                                                        AttentionOptions options);
-    [[nodiscard]] static Expression scaledDotProductAttentionFp8Forward(const Expression& q,
-                                                                        const Expression& k,
-                                                                        const Expression& v,
-                                                                        const Expression& q_seq_len,
-                                                                        const Expression& kv_seq_len,
-                                                                        const Expression& descale_q,
-                                                                        const Expression& descale_k,
-                                                                        const Expression& descale_v,
-                                                                        const Expression& descale_s,
-                                                                        const Expression& scale_s,
-                                                                        const Expression& scale_o,
-                                                                        const Expression& amax_s,
-                                                                        const Expression& amax_o,
-                                                                        AttentionOptions options);
     [[nodiscard]] static Expression scaledDotProductAttentionPagedKv(const Expression& q,
                                                                      const Expression& k,
                                                                      const Expression& v,
@@ -1388,6 +1360,18 @@ class Expression {
                                            std::optional<DataType> compute_dtype = std::nullopt,
                                            std::optional<DataType> output_dtype = std::nullopt,
                                            uint64_t groups = 1);
+    // conv2d where the passes the recipe names may run block-scaled FP8 (E4M3): the forward, the input's gradient (lhs)
+    // and the filter's (rhs). Each does where Thor's FP8 GEMMs cover it (one group, channels in 16s, a GPU of compute
+    // capability 10; stride 1 with "same" padding, or for the forward and the filter's gradient other strides and paddings:
+    // fp8ConvolutionSpec) and are the faster when it is stamped; else it is conv2d's. The value and the
+    // gradients are the same but for FP8's rounding (Fp8ConvolutionStage.h).
+    [[nodiscard]] static Expression fp8Conv2d(const Expression& input,
+                                              const Expression& filter,
+                                              ConvolutionSpatial2d spatial,
+                                              std::optional<DataType> compute_dtype,
+                                              std::optional<DataType> output_dtype,
+                                              uint64_t groups,
+                                              Fp8MatmulRecipe recipe);
     [[nodiscard]] static Expression conv3d(const Expression& input,
                                            const Expression& filter,
                                            ConvolutionSpatial3d spatial,
@@ -1496,6 +1480,7 @@ class Expression {
     // attribute before construction; these helpers bind only the operand edges.
     [[nodiscard]] static Expression binaryOp(const Expression& lhsExpr, const Expression& rhsExpr, ExprOp op);
     [[nodiscard]] static Expression binaryOp(const Expression& lhsExpr, const Expression& rhsExpr, ExprNode semantics);
+    [[nodiscard]] Expression boundedWithoutGradientAt(ExprOp op, double bound) const;
     [[nodiscard]] static Expression segmentedScanWithRaggedMetadata(const Expression& input,
                                                                     const Expression& offsets,
                                                                     ScanOp op,
@@ -1541,15 +1526,7 @@ class Expression {
                                                                   const Expression* page_table_v,
                                                                   const Expression* dropout_seed,
                                                                   const Expression* dropout_offset,
-                                                                  AttentionOptions options,
-                                                                  const Expression* descale_q = nullptr,
-                                                                  const Expression* descale_k = nullptr,
-                                                                  const Expression* descale_v = nullptr,
-                                                                  const Expression* descale_s = nullptr,
-                                                                  const Expression* scale_s = nullptr,
-                                                                  const Expression* scale_o = nullptr,
-                                                                  const Expression* amax_s = nullptr,
-                                                                  const Expression* amax_o = nullptr);
+                                                                  AttentionOptions options);
 
     friend class CudaKernelExpression;
 };

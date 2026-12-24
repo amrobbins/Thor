@@ -137,6 +137,12 @@ class PlacedNetwork {
     // from a previous placement of the same API network.  This lets Trainer.fit
     // rebuild a fresh physical graph after phase mutations without resetting
     // learned weights.
+    //
+    // This call and the three after it take every parameter, those no optimizer
+    // trains included (a BatchNormalization's running mean and variance), and
+    // with a layer's parameters what else its placed layer keeps between
+    // batches (Layer::copyPlacedState, loadPlacedState: the batches a
+    // BatchNormalization's running statistics average).
     void copyTrainingStateFrom(PlacedNetwork& source);
 
     // Copy parameter/optimizer state for layers that share a stable clone-source

@@ -31,21 +31,6 @@ def test_mape_constructs_vector_width_100():
     assert isinstance(loss, thor.losses.MAPE)
 
 
-def test_mape_constructs_with_loss_data_type():
-    n = _net()
-    preds = _tensor_1d(1, thor.DataType.fp16)
-    labels = _tensor_1d(1, thor.DataType.fp16)
-
-    loss = thor.losses.MAPE(
-        n,
-        preds,
-        labels,
-        thor.DataType.fp32,  # explicitly override builder.lossDataType(...)
-        thor.losses.LossShape.batch,
-    )
-    assert isinstance(loss, thor.losses.MAPE)
-
-
 def test_mape_constructs_reports_per_example():
     n = _net()
     preds = _tensor_1d(1, thor.DataType.fp32)
@@ -55,7 +40,6 @@ def test_mape_constructs_reports_per_example():
         n,
         preds,
         labels,
-        None,
         thor.losses.LossShape.per_example,
     )
     assert isinstance(loss, thor.losses.MAPE)
@@ -117,7 +101,7 @@ def test_mape_rejects_wrong_arity():
         thor.losses.MAPE(n, preds)  # missing labels
 
     with pytest.raises(TypeError):
-        thor.losses.MAPE(n, preds, labels, None, thor.losses.LossShape.batch, 123, 456)  # extra arg
+        thor.losses.MAPE(n, preds, labels, thor.losses.LossShape.batch, 123, 456)  # extra arg
 
 
 def _ragged_pair_mape(network):
@@ -131,7 +115,7 @@ def _ragged_pair_mape(network):
 def test_mape_constructs_ragged_and_rejects_per_output():
     n = _net()
     predictions, labels = _ragged_pair_mape(n)
-    loss = thor.losses.MAPE(n, predictions, labels, thor.DataType.fp32, thor.losses.LossShape.raw)
+    loss = thor.losses.MAPE(n, predictions, labels, thor.losses.LossShape.raw)
     assert loss.is_ragged
     assert loss.get_predictions() == predictions
     assert loss.get_labels() == labels

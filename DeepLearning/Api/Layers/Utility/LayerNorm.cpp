@@ -1,7 +1,9 @@
 #include "DeepLearning/Api/Layers/Utility/LayerNorm.h"
 
+#include "DeepLearning/Api/Layers/Utility/DenseLayerNormExpression.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitivePlacement.h"
+#include "DeepLearning/Implementation/Layers/CustomLayer.h"
 #include "DeepLearning/Implementation/Layers/RaggedCustomLayer.h"
 #include "Utilities/Expression/DynamicExpression.h"
 #include "Utilities/Expression/RaggedExpression.h"
@@ -260,7 +262,7 @@ void LayerNorm::Builder::verifyConfig() const {
         throw invalid_argument("LayerNorm epsilon must be > 0.");
     }
     if (_parameterDataType.value() != DataType::FP32) {
-        throw invalid_argument("LayerNorm currently requires fp32 weights/biases for cuDNN Frontend LayerNorm.");
+        throw invalid_argument("LayerNorm requires fp32 weights/biases.");
     }
     const DataType inputDataType = _featureInputs.front().getDataType();
     if (!LayerNorm::isLayerNormInputDataType(inputDataType)) {
@@ -321,8 +323,15 @@ shared_ptr<ThorImplementation::Layer> LayerNorm::stamp(ThorImplementation::Tenso
     }
 
     if (raggedFeatureInputs.empty()) {
-        return make_shared<ThorImplementation::LayerNorm>(
-            placement, inferenceOnly, normalizedShape, epsilon, parameterDataType, physicalParameters, getId());
+        auto dense = make_shared<ThorImplementation::CustomLayer>(denseLayerNormExpression("weights", "biases", checkedFeatureCount(normalizedShape, "normalizedShape"), epsilon),
+                                                                  vector<string>{"feature_input"},
+                                                                  vector<string>{"feature_output"},
+                                                                  placement,
+                                                                  physicalParameters,
+                                                                  inferenceOnly,
+                                                                  getId());
+        dense->setLayerName(getLayerType());
+        return dense;
     }
 
     const RaggedTensor& ragged = raggedFeatureInputs.front();
@@ -351,8 +360,8 @@ shared_ptr<ThorImplementation::Layer> LayerNorm::stamp(ThorImplementation::Tenso
         }
     }
 
-    // LayerNorm is a HOST_EXTENT consumer: its cuDNN stage chooses the packed
-    // execution bucket from authoritative host partition metadata and never reads
+    // LayerNorm is a HOST_EXTENT consumer: its stage takes the active rows
+    // from authoritative host partition metadata and never reads
     // the structural carrier payload on device. Build the marker explicitly with
     // HOST_EXTENT rather than using RaggedExpression::input()'s conservative
     // DEVICE_OFFSETS default; placement may legitimately route this port through

@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/HingeGANGeneratorLoss.h"
 
@@ -15,17 +16,15 @@ constexpr const char* kFakeScoresName = "fake_scores";
 constexpr const char* kLossName = "loss";
 
 void validateScoreDType(const char* tensorName, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error(string("Unsupported HingeGANGeneratorLoss ") + tensorName + " dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
 }
 
-ThorImplementation::DynamicExpression makeHingeGANGeneratorLossExpression(DataType lossDataType) {
-    validateScoreDType("loss", lossDataType);
-
+ThorImplementation::DynamicExpression makeHingeGANGeneratorLossExpression() {
     ThorImplementation::Expression fakeScores = ThorImplementation::Expression::input(kFakeScoresName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression loss = (-fakeScores).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = (-fakeScores).withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
@@ -40,10 +39,9 @@ void HingeGANGeneratorLoss::buildSupportLayersAndAddToNetwork() {
 
     MultiInputCustomLoss rawHingeGANGeneratorLoss = MultiInputCustomLoss::Builder()
                                                         .network(*network)
-                                                        .lossExpression(makeHingeGANGeneratorLossExpression(lossDataType))
+                                                        .lossExpression(makeHingeGANGeneratorLossExpression())
                                                         .input(kFakeScoresName, fakeScoresTensor)
                                                         .lossName(kLossName)
-                                                        .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
                                                         .reportsRawLoss()
                                                         .build();
@@ -60,7 +58,6 @@ json HingeGANGeneratorLoss::architectureJson() const {
     j["layer_type"] = "hinge_gan_generator_loss";
     j["layer_name"] = string("layer") + to_string(getId());
     j["loss_shape"] = lossShape;
-    j["loss_data_type"] = lossDataType;
     j["fake_scores_tensor"] = fakeScoresTensor.architectureJson();
     j["loss_shaper_input_tensor"] = lossShaperInput.architectureJson();
     j["loss_tensor"] = lossTensor.architectureJson();
@@ -79,7 +76,6 @@ void HingeGANGeneratorLoss::deserialize(const json& j, Network* network) {
 
     HingeGANGeneratorLoss hingeGANGeneratorLoss;
     hingeGANGeneratorLoss.lossShape = j.at("loss_shape").get<LossShape>();
-    hingeGANGeneratorLoss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     hingeGANGeneratorLoss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     hingeGANGeneratorLoss.fakeScoresTensor = fakeScores;

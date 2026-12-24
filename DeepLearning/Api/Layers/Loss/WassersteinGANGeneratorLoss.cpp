@@ -1,4 +1,5 @@
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/WassersteinGANGeneratorLoss.h"
 
@@ -15,17 +16,15 @@ constexpr const char* kFakeScoresName = "fake_scores";
 constexpr const char* kLossName = "loss";
 
 void validateScoreDType(const char* tensorName, DataType dtype) {
-    if (dtype != DataType::FP16 && dtype != DataType::FP32) {
+    if (!ThorImplementation::LossDType::isFloatingDType(dtype)) {
         throw runtime_error(string("Unsupported WassersteinGANGeneratorLoss ") + tensorName + " dtype: " +
                             ThorImplementation::TensorDescriptor::getElementTypeName(dtype));
     }
 }
 
-ThorImplementation::DynamicExpression makeWassersteinGANGeneratorLossExpression(DataType lossDataType) {
-    validateScoreDType("loss", lossDataType);
-
+ThorImplementation::DynamicExpression makeWassersteinGANGeneratorLossExpression() {
     ThorImplementation::Expression fakeScores = ThorImplementation::Expression::input(kFakeScoresName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression loss = (-fakeScores).withOutputDType(lossDataType);
+    ThorImplementation::Expression loss = (-fakeScores).withOutputDType(DataType::FP32);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
@@ -40,10 +39,9 @@ void WassersteinGANGeneratorLoss::buildSupportLayersAndAddToNetwork() {
 
     MultiInputCustomLoss rawWassersteinGANGeneratorLoss = MultiInputCustomLoss::Builder()
                                                               .network(*network)
-                                                              .lossExpression(makeWassersteinGANGeneratorLossExpression(lossDataType))
+                                                              .lossExpression(makeWassersteinGANGeneratorLossExpression())
                                                               .input(kFakeScoresName, fakeScoresTensor)
                                                               .lossName(kLossName)
-                                                              .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
                                                               .reportsRawLoss()
                                                               .build();
@@ -60,7 +58,6 @@ json WassersteinGANGeneratorLoss::architectureJson() const {
     j["layer_type"] = "wasserstein_gan_generator_loss";
     j["layer_name"] = string("layer") + to_string(getId());
     j["loss_shape"] = lossShape;
-    j["loss_data_type"] = lossDataType;
     j["fake_scores_tensor"] = fakeScoresTensor.architectureJson();
     j["loss_shaper_input_tensor"] = lossShaperInput.architectureJson();
     j["loss_tensor"] = lossTensor.architectureJson();
@@ -79,7 +76,6 @@ void WassersteinGANGeneratorLoss::deserialize(const json& j, Network* network) {
 
     WassersteinGANGeneratorLoss loss;
     loss.lossShape = j.at("loss_shape").get<LossShape>();
-    loss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
     loss.fakeScoresTensor = fakeScores;

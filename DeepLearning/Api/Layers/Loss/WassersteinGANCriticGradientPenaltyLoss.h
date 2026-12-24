@@ -100,8 +100,6 @@ class WassersteinGANCriticGradientPenaltyLoss::Builder {
 
         if (!_lossShape.has_value())
             _lossShape = LossShape::BATCH;
-        if (!_lossDataType.has_value())
-            _lossDataType = _realScores.value().getDataType();
         if (!_gradientPenaltyWeight.has_value())
             _gradientPenaltyWeight = 10.0f;
         if (!_targetGradientNorm.has_value())
@@ -109,7 +107,6 @@ class WassersteinGANCriticGradientPenaltyLoss::Builder {
         if (!_eps.has_value())
             _eps = 1.0e-12f;
 
-        THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
         THOR_THROW_IF_FALSE(_gradientPenaltyWeight.value() >= 0.0f);
         THOR_THROW_IF_FALSE(_targetGradientNorm.value() > 0.0f);
         THOR_THROW_IF_FALSE(_eps.value() > 0.0f);
@@ -121,7 +118,6 @@ class WassersteinGANCriticGradientPenaltyLoss::Builder {
         loss.gradientPenaltyWeight = _gradientPenaltyWeight.value();
         loss.targetGradientNorm = _targetGradientNorm.value();
         loss.eps = _eps.value();
-        loss.lossDataType = _lossDataType.value();
 
         loss.lossWeight = ThorImplementation::normalizeLossWeight(_lossWeight);
         loss.lossShape = _lossShape.value();
@@ -220,13 +216,6 @@ class WassersteinGANCriticGradientPenaltyLoss::Builder {
         return *this;
     }
 
-    virtual WassersteinGANCriticGradientPenaltyLoss::Builder &lossDataType(DataType _lossDataType) {
-        THOR_THROW_IF_FALSE(!this->_lossDataType.has_value());
-        THOR_THROW_IF_FALSE(_lossDataType == DataType::FP16 || _lossDataType == DataType::FP32);
-        this->_lossDataType = _lossDataType;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _realScores;
@@ -236,7 +225,6 @@ class WassersteinGANCriticGradientPenaltyLoss::Builder {
     std::optional<float> _targetGradientNorm;
     std::optional<float> _eps;
     std::optional<LossShape> _lossShape;
-    std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
 };
 

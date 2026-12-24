@@ -221,7 +221,6 @@ RawLossRunResult runMapeRawLossNetwork(const vector<float>& predictions, const v
                                  .network(network)
                                  .predictions(predictionsTensor)
                                  .labels(labelsTensor)
-                                 .lossDataType(Api::DataType::FP32)
                                  .reportsRawLoss()
                                  .build();
             return loss.getLoss();
@@ -267,7 +266,6 @@ SharedPredictionDualLossRunResult runSharedPredictionMaeAndQuantileLossNetwork(c
                            .network(network)
                            .predictions(sharedPredictions)
                            .labels(sharedLabels)
-                           .lossDataType(Api::DataType::FP32)
                            .lossWeight(maeWeight)
                            .reportsRawLoss()
                            .build();
@@ -276,7 +274,6 @@ SharedPredictionDualLossRunResult runSharedPredictionMaeAndQuantileLossNetwork(c
                                          .predictions(sharedPredictions)
                                          .labels(sharedLabels)
                                          .quantile(quantile)
-                                         .lossDataType(Api::DataType::FP32)
                                          .lossWeight(quantileWeight)
                                          .reportsRawLoss()
                                          .build();
@@ -522,7 +519,6 @@ TEST(RegressionVectorLossApi, Width100RawMAEForwardAndBackwardMatchNumericalRefe
                                 .network(network)
                                 .predictions(predictionsTensor)
                                 .labels(labelsTensor)
-                                .lossDataType(Api::DataType::FP32)
                                 .reportsRawLoss()
                                 .build();
             return loss.getLoss();
@@ -547,7 +543,6 @@ TEST(RegressionVectorLossApi, Width100RawMSEForwardAndBackwardMatchNumericalRefe
                                 .network(network)
                                 .predictions(predictionsTensor)
                                 .labels(labelsTensor)
-                                .lossDataType(Api::DataType::FP32)
                                 .reportsRawLoss()
                                 .build();
             return loss.getLoss();
@@ -577,7 +572,6 @@ TEST(RegressionVectorLossApi, Width100RawExpectileForwardAndBackwardMatchNumeric
                                            .predictions(predictionsTensor)
                                            .labels(labelsTensor)
                                            .expectile(expectile)
-                                           .lossDataType(Api::DataType::FP32)
                                            .reportsRawLoss()
                                            .build();
             return loss.getLoss();
@@ -619,7 +613,6 @@ TEST(RegressionVectorLossApi, Width100RawAsymmetricPowerForwardAndBackwardMatchN
                                                 .labels(labelsTensor)
                                                 .level(level)
                                                 .exponent(exponent)
-                                                .lossDataType(Api::DataType::FP32)
                                                 .reportsRawLoss()
                                                 .build();
             return loss.getLoss();
@@ -669,7 +662,6 @@ TEST(RegressionVectorLossApi, Width100RawBCEForwardAndBackwardMatchNumericalRefe
                                                .network(network)
                                                .predictions(predictionsTensor)
                                                .labels(labelsTensor)
-                                               .lossDataType(Api::DataType::FP32)
                                                .reportsRawLoss()
                                                .build();
             return loss.getLoss();
@@ -770,7 +762,7 @@ TEST(RegressionVectorLossApi, DenseMAPEBuildsForEveryLabelAndPredictionType) {
             Api::Tensor predictionsTensor(predictionType, {kWidth});
             Api::Tensor labelsTensor(labelType, {kWidth});
             Api::MAPE loss = Api::MAPE::Builder().network(network).predictions(predictionsTensor).labels(labelsTensor).reportsRawLoss().build();
-            EXPECT_EQ(loss.getLoss().getDataType(), predictionType);
+            EXPECT_EQ(loss.getLoss().getDataType(), Api::DataType::FP32);
             EXPECT_EQ(loss.getLoss().getDimensions(), vector<uint64_t>({kWidth}));
         }
     }
@@ -788,7 +780,6 @@ TEST(RegressionVectorLossApi, Width100RawQuantileForwardAndBackwardMatchNumerica
                                          .predictions(predictionsTensor)
                                          .labels(labelsTensor)
                                          .quantile(quantile)
-                                         .lossDataType(Api::DataType::FP32)
                                          .reportsRawLoss()
                                          .build();
             return loss.getLoss();
@@ -875,7 +866,6 @@ RawLossRunResult runMixedRegression(PointwiseRegression kind,
                     .network(network)
                     .predictions(predictionsTensor)
                     .labels(labelsTensor)
-                    .lossDataType(dtypes.loss)
                     .reportsRawLoss()
                     .build()
                     .getLoss();
@@ -884,7 +874,6 @@ RawLossRunResult runMixedRegression(PointwiseRegression kind,
                 .network(network)
                 .predictions(predictionsTensor)
                 .labels(labelsTensor)
-                .lossDataType(dtypes.loss)
                 .reportsRawLoss()
                 .build()
                 .getLoss();
@@ -943,7 +932,6 @@ TEST(RegressionVectorLossApi, BCEWithFp16LogitsAndBooleanLabelsMatchesReference)
                 .network(network)
                 .predictions(predictionsTensor)
                 .labels(labelsTensor)
-                .lossDataType(Api::DataType::FP32)
                 .reportsRawLoss()
                 .build()
                 .getLoss();
@@ -983,7 +971,6 @@ Api::Tensor buildBatchReportedMse(Api::Network& network, Api::Tensor predictions
         .network(network)
         .predictions(predictionsTensor)
         .labels(labelsTensor)
-        .lossDataType(Api::DataType::FP32)
         .reportsBatchLoss()
         .build()
         .getLoss();

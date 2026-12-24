@@ -404,8 +404,8 @@ vector<char> EquationCompiler::compileToLtoIr(const string& src, const string& k
         fflush(stdout);
     }
 
-    // Every JIT program can #include "thor/Rounding.h" and "thor/Math.h": the compiled kernels' rounding rules and
-    // device math functions, embedded at build time.
+    // Every JIT program can #include "thor/Rounding.h" and "thor/Math.h": the compiled kernels' rounding rules and device
+    // math functions, embedded at build time.
     nvrtcProgram prog;
     const char* headerSources[] = {thor::rounding::kHeaderSource, thor::math::kHeaderSource};
     const char* headerNames[] = {thor::rounding::kHeaderIncludeName, thor::math::kHeaderIncludeName};
