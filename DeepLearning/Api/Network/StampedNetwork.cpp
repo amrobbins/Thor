@@ -5,6 +5,7 @@
 #include <tuple>
 #include "DeepLearning/Implementation/Layers/TrainableLayer.h"
 #include "DeepLearning/Implementation/Layers/Loss.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossShaper.h"
 #include "DeepLearning/Implementation/Layers/TrainingDropoutControllable.h"
 #include "DeepLearning/Implementation/Diagnostics/TrainingDiagnostics.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
@@ -13,6 +14,7 @@
 #include "Utilities/Common/GpuMemoryDiagnostics.h"
 #include "DeepLearning/Implementation/Layers/CustomLayer.h"
 #include "DeepLearning/Implementation/Layers/NetworkKernelFusion.h"
+#include "DeepLearning/Implementation/Layers/NeuralNetwork/FusableNormApply.h"
 #include "DeepLearning/Implementation/Layers/MultiConnectionLayer.h"
 #include "DeepLearning/Implementation/Layers/Utility/Flatten.h"
 #include "DeepLearning/Implementation/Layers/Utility/Reshape.h"
@@ -571,10 +573,26 @@ std::vector<ThorImplementation::MemoryTimeline::Use> memoryOf(std::initializer_l
 std::vector<NetworkKernelFusion::NetworkLayer> networkOf(const std::vector<Layer*>& owned) {
     const ViewedLayers all = withLayersAfter(owned);
     const std::vector<size_t> order = forwardOrder(all);
-    std::unordered_map<uint64_t, std::vector<size_t>> writersOf;  // by the gradient's tensor id
-    for (size_t place = 0; place < order.size(); ++place)
-        for (const Tensor& gradient : all.views[order[place]].errorOutputs)
-            writersOf[gradient.getTensorId()].push_back(place);
+    // What layers wait for: the tensors `read` of a layer, with those that have each among their `written`.
+    const auto awaited = [&](std::vector<Tensor> LayerView::* read, std::vector<Tensor> LayerView::* written) {
+        std::unordered_map<uint64_t, std::vector<size_t>> writersOf;  // by tensor id
+        for (size_t place = 0; place < order.size(); ++place)
+            for (const Tensor& tensor : all.views[order[place]].*written)
+                writersOf[tensor.getTensorId()].push_back(place);
+        std::vector<std::vector<NetworkKernelFusion::Awaited>> ofLayers;
+        for (size_t place = 0; place < order.size(); ++place) {
+            std::vector<NetworkKernelFusion::Awaited>& ofLayer = ofLayers.emplace_back();
+            for (const Tensor& tensor : all.views[order[place]].*read) {
+                NetworkKernelFusion::Awaited& one = ofLayer.emplace_back(NetworkKernelFusion::Awaited{tensor, {}});
+                for (size_t writer : writersOf[tensor.getTensorId()])
+                    if (writer != place)
+                        one.written_by.push_back(writer);
+            }
+        }
+        return ofLayers;
+    };
+    std::vector<std::vector<NetworkKernelFusion::Awaited>> features = awaited(&LayerView::featureInputs, &LayerView::featureOutputs);
+    std::vector<std::vector<NetworkKernelFusion::Awaited>> gradients = awaited(&LayerView::errorInputs, &LayerView::errorOutputs);
     std::vector<NetworkKernelFusion::NetworkLayer> network;
     for (size_t place = 0; place < order.size(); ++place) {
         const LayerView& view = all.views[order[place]];
@@ -584,12 +602,8 @@ std::vector<NetworkKernelFusion::NetworkLayer> networkOf(const std::vector<Layer
         layer.loads = input != nullptr && !input->isPassThrough();
         layer.forward = memoryOf({&view.featureInputs, &view.featureOutputs}, layer.loads);
         layer.backward = memoryOf({&view.errorInputs, &view.errorOutputs}, false);
-        for (const Tensor& tensor : view.errorInputs) {
-            NetworkKernelFusion::Gradient& gradient = layer.gradients.emplace_back(NetworkKernelFusion::Gradient{tensor, {}});
-            for (size_t writer : writersOf[tensor.getTensorId()])
-                if (writer != place)
-                    gradient.written_by.push_back(writer);
-        }
+        layer.features = std::move(features[place]);
+        layer.gradients = std::move(gradients[place]);
     }
     return network;
 }
@@ -790,11 +804,11 @@ void StampedNetwork::poolBackwardTensors(const std::string& context) {
         return a.first != b.first ? a.first > b.first : a.second < b.second;
     });
 
-    // Where kernels are fused (NetworkKernelFusion), a convolution's gradient of x, its sum with a skip's gradient (a
-    // TensorFanout's) and the gradient of the pointwise layer before them can be one kernel, which reads the
-    // convolution's error input while it writes the pointwise layer's error output: the pointwise unit counts as a
-    // reader of the former, so the two never share a buffer. A chain of convolutions with activations between them takes
-    // one buffer more for it.
+    // Where kernels are fused (NetworkKernelFusion), the gradient of x of a convolution, or of a normalization that runs
+    // its own kernels, its sum with a skip's gradient (a TensorFanout's) and the gradient of the pointwise layer before them
+    // can be one kernel, which reads the first layer's error input while it writes the pointwise layer's error output: the
+    // pointwise unit counts as a reader of the former, so the two never share a buffer. A chain of convolutions with
+    // activations between them takes one buffer more for it.
     std::map<uint64_t, std::set<size_t>> fusedReadersOf;
     if (ThorImplementation::ScopedKernelFusion::active()) {
         // The one unit that reads the tensor, a fanout that only hands it on aside.
@@ -811,8 +825,10 @@ void StampedNetwork::poolBackwardTensors(const std::string& context) {
         };
         for (const auto& [id, entry] : errorTensors) {
             for (size_t writer : entry.writers) {
-                auto* convolution = dynamic_cast<CustomLayer*>(layers[unitLayer[writer]]);
-                if (convolution == nullptr || !convolution->isDirectConvolutionBeforeCompile())
+                Layer* const layer = layers[unitLayer[writer]];
+                auto* convolution = dynamic_cast<CustomLayer*>(layer);
+                const bool isNorm = dynamic_cast<ThorImplementation::FusableNormApply*>(layer) != nullptr;
+                if (!isNorm && (convolution == nullptr || !convolution->isDirectConvolutionBeforeCompile()))
                     continue;
                 std::optional<size_t> reader = onlyReader(id);
                 if (reader.has_value() && dynamic_cast<TensorFanout*>(layers[unitLayer[*reader]]) != nullptr) {
@@ -932,6 +948,8 @@ void StampedNetwork::poolBackwardTensors(const std::string& context) {
 }
 
 void StampedNetwork::fuseKernels(bool inferenceOnly) {
+    for (Layer* const layer : ownedLayers())
+        if (auto* const shaper = dynamic_cast<ThorImplementation::LossShaper*>(layer); shaper != nullptr) shaper->sumWithLoss();
     kernelFusion = std::make_shared<NetworkKernelFusion>([owned = ownedLayers()]() { return networkOf(owned); }, inferenceOnly);
 }
 
@@ -1209,6 +1227,62 @@ Event StampedNetwork::sendBatch(const Batch& batchInputs,
     };
 
     std::map<RowPartitionId, std::vector<uint64_t>> submittedHostOffsetsByPartition;
+    // One ragged input's packed values, with its batch's authoritative host partition. Inputs that share a partition must
+    // agree on it; the owning input's values also carry it, and feed the Thor-managed device representations.
+    auto submitRaggedInput = [&](const std::string& name,
+                                 const RaggedInputBinding& binding,
+                                 const std::vector<uint64_t>& hostOffsets,
+                                 PhysicalBatchInput valuesInput) {
+        const RowPartitionDescriptor partitionDescriptor = binding.descriptor.getRowPartition();
+        THOR_THROW_IF_FALSE(binding.rowPartitionId != 0);
+        auto [it, inserted] = submittedHostOffsetsByPartition.emplace(binding.rowPartitionId, hostOffsets);
+        if (!inserted && it->second != hostOffsets) {
+            throw std::runtime_error(
+                "StampedNetwork::sendBatch ragged inputs sharing logical partition " +
+                std::to_string(binding.rowPartitionId) +
+                " were submitted with different authoritative host offsets.");
+        }
+        if (binding.ownsPartition()) {
+            // The owning packed-values input is also the host-state carrier.
+            // Publishing metadata here costs no device partition allocation and
+            // lets HOST_EXTENT consumers route to an ordinary values tensor.
+            valuesInput.rowPartitionHostState = RowPartitionHostState{
+                partitionDescriptor, binding.rowPartitionId, hostOffsets};
+        }
+        THOR_THROW_IF_FALSE(
+            physicalBatchInputs.emplace(binding.valuesInputName, std::move(valuesInput)).second);
+        if (binding.ownsPartition()) {
+            // The physical offsets input is hidden from the user-visible input
+            // map. Thor populates it from the authoritative host partition
+            // using the same managed NetworkInput ring as the other managed partition inputs.
+            auto physicalizationIt = externalRowPartitions.find(binding.rowPartitionId);
+            THOR_THROW_IF_FALSE(physicalizationIt != externalRowPartitions.end());
+            if (physicalizationIt->second.activeCountInput != nullptr) {
+                const std::string& physicalInputName =
+                    physicalizationIt->second.activeCountInput->getName();
+                THOR_THROW_IF_FALSE(
+                    physicalBatchInputs.emplace(
+                        physicalInputName,
+                        PhysicalBatchInput{ManagedRowPartitionOffsetsInput{
+                            partitionDescriptor,
+                            hostOffsets,
+                            binding.rowPartitionId,
+                            /*activeCountOnly=*/true}}).second);
+            }
+            if (physicalizationIt->second.offsetsInput != nullptr) {
+                const std::string& physicalInputName = physicalizationIt->second.offsetsInput->getName();
+                THOR_THROW_IF_FALSE(
+                    physicalBatchInputs.emplace(
+                        physicalInputName,
+                        PhysicalBatchInput{ManagedRowPartitionOffsetsInput{
+                            partitionDescriptor,
+                            hostOffsets,
+                            binding.rowPartitionId,
+                            /*activeCountOnly=*/false}}).second);
+            }
+        }
+    };
+
     for (const auto& [name, value] : batchInputs.values()) {
         const std::optional<Thor::BatchSourceReference> sourceReference =
             batchInputs.getSourceReference(name);
@@ -1297,64 +1371,30 @@ Event StampedNetwork::sendBatch(const Batch& batchInputs,
                     "StampedNetwork::sendBatch ragged input '" + name +
                     "' has no authoritative host row partition. GPU-only offsets cannot establish ragged semantics without an implicit device-to-host synchronization.");
             }
-            const std::vector<uint64_t>& hostOffsets = maybeHostOffsets.value();
-            THOR_THROW_IF_FALSE(binding.rowPartitionId != 0);
-            auto [it, inserted] = submittedHostOffsetsByPartition.emplace(binding.rowPartitionId, hostOffsets);
-            if (!inserted && it->second != hostOffsets) {
-                throw std::runtime_error(
-                    "StampedNetwork::sendBatch ragged inputs sharing logical partition " +
-                    std::to_string(binding.rowPartitionId) +
-                    " were submitted with different authoritative host offsets.");
-            }
-            PhysicalBatchInput valuesInput{raggedTensor.getValues(), sourceReference};
-            if (binding.ownsPartition()) {
-                // The owning packed-values input is also the host-state carrier.
-                // Publishing metadata here costs no device partition allocation and
-                // lets HOST_EXTENT consumers route to an ordinary values tensor.
-                valuesInput.rowPartitionHostState = RowPartitionHostState{
-                    raggedTensor.getRowPartitionRuntime().getDescriptor(), binding.rowPartitionId, hostOffsets};
-            }
-            THOR_THROW_IF_FALSE(
-                physicalBatchInputs.emplace(binding.valuesInputName, std::move(valuesInput)).second);
-            if (binding.ownsPartition()) {
-                // The physical offsets input is hidden from the user-visible input
-                // map. Thor populates it from the authoritative host partition
-                // using the same managed NetworkInput ring as the other managed partition inputs.
-                auto physicalizationIt = externalRowPartitions.find(binding.rowPartitionId);
-                THOR_THROW_IF_FALSE(physicalizationIt != externalRowPartitions.end());
-                if (physicalizationIt->second.activeCountInput != nullptr) {
-                    const std::string& physicalInputName =
-                        physicalizationIt->second.activeCountInput->getName();
-                    THOR_THROW_IF_FALSE(
-                        physicalBatchInputs.emplace(
-                            physicalInputName,
-                            PhysicalBatchInput{ManagedRowPartitionOffsetsInput{
-                                raggedTensor.getRowPartitionRuntime().getDescriptor(),
-                                hostOffsets,
-                                binding.rowPartitionId,
-                                /*activeCountOnly=*/true}}).second);
-                }
-                if (physicalizationIt->second.offsetsInput != nullptr) {
-                    const std::string& physicalInputName = physicalizationIt->second.offsetsInput->getName();
-                    THOR_THROW_IF_FALSE(
-                        physicalBatchInputs.emplace(
-                            physicalInputName,
-                            PhysicalBatchInput{ManagedRowPartitionOffsetsInput{
-                                raggedTensor.getRowPartitionRuntime().getDescriptor(),
-                                hostOffsets,
-                                binding.rowPartitionId,
-                                /*activeCountOnly=*/false}}).second);
-                }
-            }
+            submitRaggedInput(name,
+                              binding,
+                              maybeHostOffsets.value(),
+                              PhysicalBatchInput{raggedTensor.getValues(), sourceReference});
         } else if (std::holds_alternative<Thor::DeviceBatchReference>(value)) {
             Thor::DeviceBatchReference reference = std::get<Thor::DeviceBatchReference>(value);
             auto raggedIt = raggedInputNamed.find(name);
             if (raggedIt != raggedInputNamed.end()) {
                 const RaggedInputBinding& binding = raggedIt->second;
+                if (reference.isRagged()) {
+                    if (reference.getRaggedDescriptor() != binding.descriptor) {
+                        throw std::runtime_error(
+                            "StampedNetwork::sendBatch ragged input '" + name +
+                            "' device-reference descriptor mismatch: received=" + reference.getRaggedDescriptor().toString() +
+                            " expected=" + binding.descriptor.toString() + ".");
+                    }
+                    requireConsistentBatchCapacity(binding.descriptor.getBatchSize());
+                    submitRaggedInput(name, binding, reference.getHostOffsets(), PhysicalBatchInput{reference, sourceReference});
+                    continue;
+                }
                 if (binding.ownsPartition()) {
                     throw std::runtime_error(
                         "StampedNetwork::sendBatch partition-owning ragged input '" + name +
-                        "' requires a PhysicalRaggedTensor; only shared-partition ragged inputs may be supplied as packed DeviceBatchReference values.");
+                        "' requires a PhysicalRaggedTensor or a ragged DeviceBatchReference; only shared-partition ragged inputs may be supplied as packed DeviceBatchReference values.");
                 }
                 if (reference.getOutputDescriptor() != binding.descriptor.getValuesDescriptor()) {
                     throw std::runtime_error(
@@ -1368,6 +1408,10 @@ Event StampedNetwork::sendBatch(const Batch& batchInputs,
                         binding.valuesInputName,
                         PhysicalBatchInput{std::move(reference), sourceReference}).second);
             } else {
+                if (reference.isRagged()) {
+                    throw std::runtime_error(
+                        "StampedNetwork::sendBatch dense input '" + name + "' was given a ragged DeviceBatchReference.");
+                }
                 requireConsistentBatchCapacity(reference.getBatchCapacity());
                 THOR_THROW_IF_FALSE(
                     physicalBatchInputs.emplace(
@@ -1602,7 +1646,6 @@ Event StampedNetwork::sendPhysicalBatch(std::map<std::string, PhysicalBatchInput
             continue;
         }
         if (input.rowPartitionHostState.has_value()) {
-            THOR_THROW_IF_FALSE(std::holds_alternative<Tensor>(input.value));
             THOR_THROW_IF_FALSE(input.rowPartitionHostState->logicalRowPartitionId != 0);
         }
     }
@@ -1691,11 +1734,24 @@ Event StampedNetwork::sendPhysicalBatch(std::map<std::string, PhysicalBatchInput
                     it->second.sourceReference);
             }
         } else if (std::holds_alternative<Thor::DeviceBatchReference>(it->second.value)) {
-            input->forward(
-                std::get<Thor::DeviceBatchReference>(it->second.value),
-                isInferenceOnly,
-                validExampleCount,
-                it->second.sourceReference);
+            const Thor::DeviceBatchReference& reference = std::get<Thor::DeviceBatchReference>(it->second.value);
+            if (it->second.rowPartitionHostState.has_value()) {
+                RowPartitionHostState& hostState = it->second.rowPartitionHostState.value();
+                input->forwardWithRowPartitionHostState(
+                    reference,
+                    isInferenceOnly,
+                    validExampleCount,
+                    hostState.descriptor,
+                    hostState.logicalRowPartitionId,
+                    std::move(hostState.hostOffsets),
+                    it->second.sourceReference);
+            } else {
+                input->forward(
+                    reference,
+                    isInferenceOnly,
+                    validExampleCount,
+                    it->second.sourceReference);
+            }
         } else if (std::holds_alternative<ManagedRowPartitionOffsetsInput>(it->second.value)) {
             THOR_THROW_IF_FALSE(!it->second.sourceReference.has_value());
             ManagedRowPartitionOffsetsInput managed =

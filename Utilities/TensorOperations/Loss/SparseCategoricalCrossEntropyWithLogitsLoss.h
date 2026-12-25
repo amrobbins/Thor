@@ -46,13 +46,17 @@ inline constexpr RaggedPartitionRequirement kRaggedSparseCategoricalCrossEntropy
 //   rows: not the register-capped one); epsilon 0 runs the kernels as they were before smoothing existed.
 // - The same bits run to run for one GPU and launch (fixed reduction order, no atomics).
 //
-// logits, gradient and probabilities: FP16, BF16 or FP32 (the same type), cudaMalloc-aligned like every Thor tensor (the kernel needs
-// them at the same offset from a 16-byte boundary). classes: 2 .. 2^31 - 1. rows x classes may exceed 2^32.
+// logits and gradient: FP8 (E4M3, E5M2), FP16, BF16 or FP32 (the same type), cudaMalloc-aligned like every Thor tensor (the
+// kernel needs them at the same offset from a 16-byte boundary). probabilities: of the logits' type, FP16 for FP8 logits,
+// at the logits' offset in elements from a vector of 16 / (logits' element size) elements (Thor tensors: both at 0).
+// FP8 logits: the gradient rounded to FP8 once (satfinite: E4M3 saturates at 448); no label smoothing (refused) and no
+// short-row form; a thread holds the elements the 16-bit kernels' threads hold (one or two vectors of 16 in one pass,
+// one a step in two). classes: 2 .. 2^31 - 1. rows x classes may exceed 2^32.
 struct SparseCategoricalCrossEntropyWithLogitsArgs {
     const void* logits = nullptr;  // [rows, classes]
     DataType logitsDataType = DataType::FP32;
     void* gradient = nullptr;  // [rows, classes] of the logits' type; null: the loss alone
-    void* probabilities = nullptr;  // [rows, classes] of the logits' type; null: not written
+    void* probabilities = nullptr;  // [rows, classes] of the logits' type (FP16 for FP8 logits); null: not written
     const void* labels = nullptr;  // [rows]
     DataType labelsDataType = DataType::UINT32;  // UINT8, UINT16, UINT32
     float* loss = nullptr;  // [rows], FP32
@@ -111,9 +115,10 @@ void launchSparseCategoricalCrossEntropyWithLogits(const SparseCategoricalCrossE
 // for a block's registers are read twice (the second time from L2: the launch keeps the rows in flight to a quarter of
 // it, as above). activeRowCount as above: rows from it on are neither read nor written.
 struct SoftmaxOfLogitsArgs {
-    const void* logits = nullptr;  // [rows, classes]: FP16, BF16 or FP32
+    const void* logits = nullptr;  // [rows, classes]: FP8 (E4M3, E5M2), FP16, BF16 or FP32
     DataType logitsDataType = DataType::FP32;
-    void* probabilities = nullptr;  // [rows, classes] of the logits' type, at their offset from a 16-byte boundary
+    // [rows, classes] of the logits' type (FP16 for FP8 logits), at their element offset from a vector boundary
+    void* probabilities = nullptr;
     const void* activeRowCount = nullptr;  // device [1], optional
     DataType activeRowCountDataType = DataType::UINT32;  // UINT32, UINT64
     uint64_t rows = 0;

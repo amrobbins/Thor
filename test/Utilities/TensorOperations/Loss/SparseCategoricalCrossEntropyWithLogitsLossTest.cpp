@@ -4,13 +4,16 @@
 // non-finite logits (-inf is a probability of 0; NaN, +inf or no finite logit make the row NaN), active prefixes with
 // poisoned inactive rows, the loss alone, the probabilities output (every row before the active count, skipped rows
 // included; with and without a gradient), label smoothing, the softmax alone (launchSoftmaxOfLogits: the same probabilities, bit for
-// bit), and bit-for-bit repeats.
+// bit), and bit-for-bit repeats. FP8 logits (E4M3, E5M2; no label smoothing): the gradient in FP8, the probabilities in
+// FP16.
 
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
+#include "Utilities/Common/LowPrecisionFloat.h"
 #include "Utilities/TensorOperations/Loss/SparseCategoricalCrossEntropyWithLogitsLoss.h"
 
 #include "cuda_bf16.h"
 #include "cuda_fp16.h"
+#include "cuda_fp8.h"
 #include "cuda_runtime.h"
 #include "gtest/gtest.h"
 
@@ -51,14 +54,28 @@ uint32_t bytesOf(DataType t) {
     }
 }
 // Half a unit in the last place of a stored value, relative; and half the spacing of the smallest stored values.
-double storageRelative(DataType t) { return t == DataType::FP32 ? 0.0 : (t == DataType::FP16 ? 0x1p-11 : 0x1p-8); }
-double storageFloor(DataType t) { return t == DataType::FP16 ? 0x1p-25 : 1e-37; }
+double storageRelative(DataType t) {
+    if (t == DataType::FP8_E4M3) return 0x1p-4;
+    if (t == DataType::FP8_E5M2) return 0x1p-3;
+    return t == DataType::FP32 ? 0.0 : (t == DataType::FP16 ? 0x1p-11 : 0x1p-8);
+}
+double storageFloor(DataType t) {
+    if (t == DataType::FP8_E4M3) return 0x1p-10;
+    if (t == DataType::FP8_E5M2) return 0x1p-17;
+    return t == DataType::FP16 ? 0x1p-25 : 1e-37;
+}
+// The probabilities' type: the logits', FP16 for FP8 logits.
+DataType probabilityTypeOf(DataType logits) { return logits == DataType::FP8_E4M3 || logits == DataType::FP8_E5M2 ? DataType::FP16 : logits; }
 
 void storeFloat(DataType t, void* out, size_t i, float v) {
     if (t == DataType::FP32) {
         static_cast<float*>(out)[i] = v;
     } else if (t == DataType::FP16) {
         static_cast<__half*>(out)[i] = __float2half_rn(v);
+    } else if (t == DataType::FP8_E4M3) {
+        static_cast<__nv_fp8_e4m3*>(out)[i] = ThorLowPrecision::castToStorage<__nv_fp8_e4m3>(v);  // +-inf saturates to +-448
+    } else if (t == DataType::FP8_E5M2) {
+        static_cast<__nv_fp8_e5m2*>(out)[i] = ThorLowPrecision::castToStorage<__nv_fp8_e5m2>(v);
     } else {
         static_cast<__nv_bfloat16*>(out)[i] = __float2bfloat16_rn(v);
     }
@@ -66,6 +83,8 @@ void storeFloat(DataType t, void* out, size_t i, float v) {
 float loadFloat(DataType t, const void* in, size_t i) {
     if (t == DataType::FP32) return static_cast<const float*>(in)[i];
     if (t == DataType::FP16) return __half2float(static_cast<const __half*>(in)[i]);
+    if (t == DataType::FP8_E4M3) return static_cast<float>(static_cast<const __nv_fp8_e4m3*>(in)[i]);
+    if (t == DataType::FP8_E5M2) return static_cast<float>(static_cast<const __nv_fp8_e5m2*>(in)[i]);
     return __bfloat162float(static_cast<const __nv_bfloat16*>(in)[i]);
 }
 
@@ -117,6 +136,10 @@ const char* nameOf(DataType t) {
             return "fp16";
         case DataType::BF16:
             return "bf16";
+        case DataType::FP8_E4M3:
+            return "fp8_e4m3";
+        case DataType::FP8_E5M2:
+            return "fp8_e5m2";
         case DataType::UINT8:
             return "uint8";
         case DataType::UINT16:
@@ -152,6 +175,8 @@ Outcome runAndCheck(const Spec& s) {
     const uint64_t rows = s.rows;
     const uint32_t C = s.classes;
     const uint32_t logitBytes = bytesOf(s.logitsType);
+    const DataType probabilityType = probabilityTypeOf(s.logitsType);
+    const uint32_t probabilityBytes = bytesOf(probabilityType);
     const uint32_t labelBytes = bytesOf(s.labelsType);
     const uint32_t lossBytes = sizeof(float);  // the loss is FP32
     const uint64_t active = s.activeRows.has_value() ? std::min<uint64_t>(rows, s.activeRows.value()) : rows;
@@ -234,7 +259,7 @@ Outcome runAndCheck(const Spec& s) {
     const uint64_t logitElements = rows * C + s.baseOffsetElements;
     Tensor logitsD(gpu, TensorDescriptor(s.logitsType, std::vector<uint64_t>{logitElements}));
     Tensor gradientD(gpu, TensorDescriptor(s.logitsType, std::vector<uint64_t>{logitElements}));
-    Tensor probabilitiesD(gpu, TensorDescriptor(s.logitsType, std::vector<uint64_t>{logitElements}));
+    Tensor probabilitiesD(gpu, TensorDescriptor(probabilityType, std::vector<uint64_t>{logitElements}));
     Tensor labelsD(gpu, TensorDescriptor(DataType::UINT8, std::vector<uint64_t>{rows * labelBytes}));
     Tensor lossD(gpu, TensorDescriptor(DataType::UINT8, std::vector<uint64_t>{rows * lossBytes}));
     Tensor maskD(gpu, TensorDescriptor(DataType::UINT8, std::vector<uint64_t>{rows * maskBytes}));
@@ -244,7 +269,7 @@ Outcome runAndCheck(const Spec& s) {
     EXPECT_EQ(cudaMemcpyAsync(labelsD.getMemPtr(), labelStorage.data(), labelStorage.size(), cudaMemcpyHostToDevice, cs), cudaSuccess);
     EXPECT_EQ(cudaMemcpyAsync(maskD.getMemPtr(), maskStorage.data(), maskStorage.size(), cudaMemcpyHostToDevice, cs), cudaSuccess);
     EXPECT_EQ(cudaMemsetAsync(gradientD.getMemPtr(), kUntouched, logitElements * logitBytes, cs), cudaSuccess);
-    EXPECT_EQ(cudaMemsetAsync(probabilitiesD.getMemPtr(), kUntouched, logitElements * logitBytes, cs), cudaSuccess);
+    EXPECT_EQ(cudaMemsetAsync(probabilitiesD.getMemPtr(), kUntouched, logitElements * probabilityBytes, cs), cudaSuccess);
     EXPECT_EQ(cudaMemsetAsync(lossD.getMemPtr(), kUntouched, rows * lossBytes, cs), cudaSuccess);
     uint64_t activeStorage = 0;
     if (s.activeRows.has_value()) {
@@ -263,7 +288,7 @@ Outcome runAndCheck(const Spec& s) {
     args.logitsDataType = s.logitsType;
     args.gradient = s.gradient ? static_cast<uint8_t*>(gradientD.getMemPtr()) + static_cast<size_t>(s.baseOffsetElements) * logitBytes : nullptr;
     args.probabilities =
-        s.probabilities ? static_cast<uint8_t*>(probabilitiesD.getMemPtr()) + static_cast<size_t>(s.baseOffsetElements) * logitBytes : nullptr;
+        s.probabilities ? static_cast<uint8_t*>(probabilitiesD.getMemPtr()) + static_cast<size_t>(s.baseOffsetElements) * probabilityBytes : nullptr;
     args.labels = labelsD.getMemPtr();
     args.labelsDataType = s.labelsType;
     args.loss = static_cast<float*>(lossD.getMemPtr());
@@ -286,7 +311,7 @@ Outcome runAndCheck(const Spec& s) {
     SoftmaxOfLogitsArgs softmaxArgs;
     softmaxArgs.logits = args.logits;
     softmaxArgs.logitsDataType = s.logitsType;
-    softmaxArgs.probabilities = static_cast<uint8_t*>(probabilitiesD.getMemPtr()) + static_cast<size_t>(s.baseOffsetElements) * logitBytes;
+    softmaxArgs.probabilities = static_cast<uint8_t*>(probabilitiesD.getMemPtr()) + static_cast<size_t>(s.baseOffsetElements) * probabilityBytes;
     softmaxArgs.activeRowCount = args.activeRowCount;
     softmaxArgs.activeRowCountDataType = args.activeRowCountDataType;
     softmaxArgs.rows = rows;
@@ -303,7 +328,7 @@ Outcome runAndCheck(const Spec& s) {
 
     outcome.gradientBytes.resize(logitElements * logitBytes);
     outcome.lossBytes.resize(rows * lossBytes);
-    outcome.probabilityBytes.resize(logitElements * logitBytes);
+    outcome.probabilityBytes.resize(logitElements * probabilityBytes);
     EXPECT_EQ(cudaMemcpyAsync(outcome.probabilityBytes.data(), probabilitiesD.getMemPtr(), outcome.probabilityBytes.size(), cudaMemcpyDeviceToHost, stream.getStream()),
               cudaSuccess);
     EXPECT_EQ(cudaMemcpyAsync(outcome.gradientBytes.data(), gradientD.getMemPtr(), outcome.gradientBytes.size(), cudaMemcpyDeviceToHost, stream.getStream()), cudaSuccess);
@@ -316,7 +341,7 @@ Outcome runAndCheck(const Spec& s) {
         return true;
     };
     const uint8_t* const gradientBase = outcome.gradientBytes.data() + static_cast<size_t>(s.baseOffsetElements) * logitBytes;
-    const uint8_t* const probabilityBase = outcome.probabilityBytes.data() + static_cast<size_t>(s.baseOffsetElements) * logitBytes;
+    const uint8_t* const probabilityBase = outcome.probabilityBytes.data() + static_cast<size_t>(s.baseOffsetElements) * probabilityBytes;
     // Tolerances: the kernel's float arithmetic (expf within 2 ulp, sums of up to a few thousand terms) plus the
     // storage rounding.
     const double arithmetic = 2e-5;
@@ -325,7 +350,7 @@ Outcome runAndCheck(const Spec& s) {
         if (failures++ < 5) ADD_FAILURE() << kind << " at row " << r << " class " << c << " (label " << labels[r] << "): got " << got << ", want " << want << "\n  " << what;
     };
     EXPECT_TRUE(untouched(outcome.gradientBytes.data(), static_cast<size_t>(s.baseOffsetElements) * logitBytes)) << "bytes before the gradient written\n  " << what;
-    EXPECT_TRUE(untouched(outcome.probabilityBytes.data(), static_cast<size_t>(s.baseOffsetElements) * logitBytes))
+    EXPECT_TRUE(untouched(outcome.probabilityBytes.data(), static_cast<size_t>(s.baseOffsetElements) * probabilityBytes))
         << "bytes before the probabilities written\n  " << what;
     if (!s.probabilities && !s.softmaxOnly) {
         EXPECT_TRUE(untouched(outcome.probabilityBytes.data(), outcome.probabilityBytes.size())) << "probabilities written unasked\n  " << what;
@@ -337,7 +362,7 @@ Outcome runAndCheck(const Spec& s) {
     // The probabilities of a row: softmax of its logits whatever its label; NaN for a row with a NaN or +inf logit or
     // with no finite logit.
     auto checkProbabilities = [&](uint64_t r) {
-        const uint8_t* const q = probabilityBase + r * C * logitBytes;
+        const uint8_t* const q = probabilityBase + r * C * probabilityBytes;
         const float* z = logits.data() + r * C;
         double M = -std::numeric_limits<double>::infinity();
         bool poisoned = false;
@@ -347,8 +372,8 @@ Outcome runAndCheck(const Spec& s) {
         }
         if (poisoned || !(M > -std::numeric_limits<double>::infinity())) {
             for (uint32_t c = 0; c < C; ++c) {
-                if (!std::isnan(loadFloat(s.logitsType, q, c))) {
-                    fail("row with a NaN / +inf / no finite logit: probability not NaN", r, c, loadFloat(s.logitsType, q, c), nan);
+                if (!std::isnan(loadFloat(probabilityType, q, c))) {
+                    fail("row with a NaN / +inf / no finite logit: probability not NaN", r, c, loadFloat(probabilityType, q, c), nan);
                     return;
                 }
             }
@@ -358,8 +383,8 @@ Outcome runAndCheck(const Spec& s) {
         for (uint32_t c = 0; c < C; ++c) S += std::exp(static_cast<double>(z[c]) - M);
         for (uint32_t c = 0; c < C; ++c) {
             const double want = std::exp(static_cast<double>(z[c]) - M) / S;
-            const double got = loadFloat(s.logitsType, q, c);
-            if (!(std::abs(got - want) <= want * (storageRelative(s.logitsType) * 1.05 + arithmetic) + storageFloor(s.logitsType) * 1.05)) {
+            const double got = loadFloat(probabilityType, q, c);
+            if (!(std::abs(got - want) <= want * (storageRelative(probabilityType) * 1.05 + arithmetic) + storageFloor(probabilityType) * 1.05)) {
                 fail("probability", r, c, got, want);
             }
         }
@@ -370,7 +395,7 @@ Outcome runAndCheck(const Spec& s) {
         if (r >= active) {
             if (!untouched(g, static_cast<size_t>(C) * logitBytes)) fail("inactive gradient row written", r, 0, 0, 0);
             if (!untouched(l, lossBytes)) fail("inactive loss written", r, 0, 0, 0);
-            if (!untouched(probabilityBase + r * C * logitBytes, static_cast<size_t>(C) * logitBytes)) fail("inactive probability row written", r, 0, 0, 0);
+            if (!untouched(probabilityBase + r * C * probabilityBytes, static_cast<size_t>(C) * probabilityBytes)) fail("inactive probability row written", r, 0, 0, 0);
             continue;
         }
         if (s.softmaxOnly) {
@@ -480,6 +505,8 @@ std::optional<DataType> maskTypeFor(uint64_t i) {
 }
 
 const DataType kLogitTypes[] = {DataType::FP32, DataType::FP16, DataType::BF16};
+// FP8 logits have no label-smoothing kernels: their tests are their own.
+const DataType kFp8LogitTypes[] = {DataType::FP8_E4M3, DataType::FP8_E5M2};
 
 }  // namespace
 
@@ -1510,5 +1537,203 @@ TEST(SparseCategoricalCrossEntropyWithLogitsLoss, RejectsBadArguments) {
     b = softmax;
     b.rows = 0;
     EXPECT_NO_THROW(launchSoftmaxOfLogits(b, stream));
+    stream.synchronize();
+}
+
+TEST(SparseCategoricalCrossEntropyWithLogitsLoss, Fp8LogitsMatchReference) {
+    // FP8 logits (E4M3: +-inf stored as +-448; E5M2 has infinities): rows within a vector of 16, around one, of a warp,
+    // of 256 and 512 threads and two-pass; bases off a vector boundary; labels, masks, the ignore index, scales, active
+    // prefixes, the loss alone and the probabilities (FP16).
+    uint64_t i = 2000;
+    uint64_t nanRows = 0, skipped = 0, skippedWithProbabilities = 0;
+    for (const DataType logitsType : kFp8LogitTypes) {
+        for (const uint32_t classes :
+             {2u, 3u, 15u, 16u, 17u, 31u, 33u, 64u, 100u, 255u, 256u, 257u, 1000u, 1023u, 1025u, 4096u, 4097u, 8192u, 8193u, 16384u, 16385u, 20011u}) {
+            for (const uint64_t rows : classes > 4000 ? std::vector<uint64_t>{1, 9} : std::vector<uint64_t>{1, 7, 41}) {
+                Spec s;
+                s.logitsType = logitsType;
+                s.classes = classes;
+                s.rows = rows;
+                s.seed = ++i;
+                s.labelsType = labelTypeFor(classes, i);
+                s.maskType = maskTypeFor(i);
+                s.ignore = i % 3 == 0;
+                s.gradient = i % 4 != 0;
+                s.probabilities = i % 7 < 3;
+                if (i % 5 == 0) {
+                    s.gradientScale = 32.0f;
+                    s.lossScale = 0.5f;
+                }
+                s.baseOffsetElements = static_cast<uint32_t>(i % 3 == 1 ? 1 + i % 15 : 0);
+                if (i % 6 == 2) s.activeRows = i % (rows + 2);
+                const Outcome o = runAndCheck(s);
+                nanRows += o.nanRows;
+                skipped += o.skippedRows;
+                skippedWithProbabilities += o.skippedRowsWithProbabilities;
+            }
+        }
+    }
+    EXPECT_GT(nanRows, 20u);
+    EXPECT_GT(skipped, 50u);
+    EXPECT_GT(skippedWithProbabilities, 10u);
+}
+
+TEST(SparseCategoricalCrossEntropyWithLogitsLoss, Fp8EveryKernelFormMatchesReferenceAndTheSoftmaxBitForBit) {
+    // Each FP8 form (single pass 1 and 2 vectors a thread, two-pass 1 a step; narrow and wide groups, few blocks
+    // looping) against the reference, with and without the probabilities; the softmax alone stores the loss launch's
+    // probability bits; and the same bits run to run.
+    auto sameProbabilities = [](const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t at = 0; at < a.size(); at += 2) {
+            if (std::memcmp(a.data() + at, b.data() + at, 2) == 0) continue;
+            if (!(std::isnan(loadFloat(DataType::FP16, a.data() + at, 0)) && std::isnan(loadFloat(DataType::FP16, b.data() + at, 0)))) return false;
+        }
+        return true;
+    };
+    struct Form {
+        Tuning tuning;
+        bool gradient;
+    };
+    std::vector<Form> forms;
+    auto add = [&](uint32_t vecs, uint32_t threadsPerRow, uint32_t blockThreads, uint32_t grid, bool twoPass, bool gradient = true) {
+        Tuning t;
+        t.vecs = vecs;
+        t.threadsPerRow = threadsPerRow;
+        t.blockThreads = blockThreads;
+        t.gridBlocks = grid;
+        t.twoPass = twoPass;
+        forms.push_back({t, gradient});
+    };
+    add(0, 0, 0, 0, false);
+    add(1, 0, 0, 0, false);
+    add(1, 0, 64, 3, false, false);
+    add(2, 0, 0, 1, false);
+    add(2, 0, 512, 0, false, false);
+    add(0, 0, 0, 0, true);
+    add(1, 8, 0, 0, true);
+    add(1, 64, 128, 2, true);
+    add(0, 96, 0, 7, true, false);
+    add(1, 1024, 1024, 0, true);
+    uint64_t i = 3000;
+    uint32_t singleRan = 0, twoPassRan = 0;
+    for (const DataType logitsType : kFp8LogitTypes) {
+        for (const uint32_t classes : {5u, 130u, 257u, 1025u, 2049u, 8200u, 16400u}) {
+            for (const Form& form : forms) {
+                Spec s;
+                s.logitsType = logitsType;
+                s.classes = classes;
+                s.rows = classes > 4000 ? 7 : 29;
+                s.seed = ++i;
+                s.tuning = form.tuning;
+                s.gradient = form.gradient;
+                s.maskType = maskTypeFor(i);
+                s.ignore = true;
+                s.baseOffsetElements = static_cast<uint32_t>(i % 16);
+                s.activeRows = i % 3 == 0 ? std::optional<uint64_t>(i % (s.rows + 2)) : std::nullopt;
+                s.activeType = i % 2 == 0 ? DataType::UINT64 : DataType::UINT32;
+                Args probe;
+                probe.logitsDataType = logitsType;
+                probe.rows = s.rows;
+                probe.classes = classes;
+                Shape shape;
+                try {
+                    shape = sparseCategoricalCrossEntropyWithLogitsLaunchShape(probe, 0, s.tuning);
+                } catch (const std::invalid_argument&) {
+                    continue;  // a single-pass form too small for the row
+                }
+                EXPECT_LE(shape.vecs, 2u);
+                if (!shape.singlePass) EXPECT_EQ(shape.vecs, 1u);
+                if (form.tuning.twoPass) EXPECT_FALSE(shape.singlePass);
+                if (form.tuning.vecs != 0) EXPECT_EQ(shape.vecs, form.tuning.vecs);
+                (shape.singlePass ? singleRan : twoPassRan) += 1;
+                runAndCheck(s);
+                s.probabilities = true;
+                const Outcome withLoss = runAndCheck(s);
+                const Outcome again = runAndCheck(s);
+                EXPECT_EQ(withLoss.gradientBytes, again.gradientBytes);
+                EXPECT_EQ(withLoss.lossBytes, again.lossBytes);
+                EXPECT_EQ(withLoss.probabilityBytes, again.probabilityBytes);
+                s.softmaxOnly = true;
+                s.probabilities = false;
+                const Outcome alone = runAndCheck(s);
+                EXPECT_EQ(alone.shape.vecs, withLoss.shape.vecs);
+                EXPECT_EQ(alone.shape.threadsPerRow, withLoss.shape.threadsPerRow);
+                EXPECT_TRUE(sameProbabilities(alone.probabilityBytes, withLoss.probabilityBytes))
+                    << nameOf(logitsType) << " classes " << classes << " seed " << s.seed;
+            }
+        }
+    }
+    EXPECT_GT(singleRan, 30u);
+    EXPECT_GT(twoPassRan, 30u);
+}
+
+TEST(SparseCategoricalCrossEntropyWithLogitsLoss, Fp8LaunchShapesAndRefusals) {
+    // FP8 rows hold the 16-bit kernels' elements a thread: single pass 1 or 2 vectors of 16 (no 4), two-pass 1 a step.
+    auto shapeOf = [](uint64_t rows, uint64_t classes, bool gradient) {
+        Args args;
+        args.logitsDataType = DataType::FP8_E4M3;
+        args.rows = rows;
+        args.classes = classes;
+        int marker = 0;
+        if (gradient) args.gradient = &marker;
+        return sparseCategoricalCrossEntropyWithLogitsLaunchShape(args, 0);
+    };
+    struct Expect {
+        uint64_t rows, classes;
+        bool gradient, single;
+        uint32_t vecs, threads;
+    };
+    const Expect cases[] = {
+        {2048, 256, true, true, 1, 16},      {2048, 1000, true, true, 2, 32},    {2048, 4096, true, true, 1, 256},
+        {256, 8192, true, true, 2, 256},     {256, 16384, true, true, 2, 512},   {256, 16385, true, false, 1, 1024},
+        {65536, 100, true, true, 2, 4},      {65536, 100, false, false, 1, 1},  // narrow rows (narrowRowWidthFor)
+    };
+    for (const Expect& e : cases) {
+        const Shape s = shapeOf(e.rows, e.classes, e.gradient);
+        EXPECT_EQ(s.singlePass, e.single) << e.classes;
+        EXPECT_EQ(s.vecs, e.vecs) << e.classes;
+        EXPECT_EQ(s.threadsPerRow, e.threads) << e.classes;
+        EXPECT_FALSE(s.shortRows) << e.classes;
+        EXPECT_FALSE(s.registerCapped) << e.classes;
+    }
+    Args args;
+    args.logitsDataType = DataType::FP8_E5M2;
+    args.rows = 4;
+    args.classes = 64;
+    Tuning t;
+    t.vecs = 4;
+    EXPECT_THROW(sparseCategoricalCrossEntropyWithLogitsLaunchShape(args, 0, t), std::invalid_argument) << "4 vectors a thread";
+    t = {};
+    t.shortRows = 1;  // forced, but no FP8 short-row form: the row kernel
+    EXPECT_FALSE(sparseCategoricalCrossEntropyWithLogitsLaunchShape(args, 0, t).shortRows);
+    args.labelSmoothing = 0.1f;
+    EXPECT_THROW(sparseCategoricalCrossEntropyWithLogitsLaunchShape(args, 0), std::invalid_argument) << "no smoothed FP8 kernels";
+
+    // The probabilities (FP16) at the logits' element offset from a vector of 16: element-aligned and offset alike.
+    const TensorPlacement gpu(TensorPlacement::MemDevices::GPU, 0);
+    Stream stream(0);
+    Tensor logits(gpu, TensorDescriptor(DataType::FP8_E4M3, std::vector<uint64_t>{4, 64}));
+    Tensor probabilities(gpu, TensorDescriptor(DataType::FP16, std::vector<uint64_t>{4, 64}));
+    Tensor labels(gpu, TensorDescriptor(DataType::UINT32, std::vector<uint64_t>{4}));
+    Tensor loss(gpu, TensorDescriptor(DataType::FP32, std::vector<uint64_t>{4}));
+    ASSERT_EQ(cudaMemsetAsync(logits.getMemPtr(), 0, 4 * 64, stream.getStream()), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(labels.getMemPtr(), 0, 4 * 4, stream.getStream()), cudaSuccess);
+    Args good;
+    good.logits = logits.getMemPtr();
+    good.logitsDataType = DataType::FP8_E4M3;
+    good.probabilities = probabilities.getMemPtr();
+    good.labels = labels.getMemPtr();
+    good.loss = static_cast<float*>(loss.getMemPtr());
+    good.rows = 4;
+    good.classes = 60;
+    EXPECT_NO_THROW(launchSparseCategoricalCrossEntropyWithLogits(good, stream));
+    Args a = good;
+    a.logits = static_cast<const uint8_t*>(logits.getMemPtr()) + 3;
+    a.probabilities = static_cast<uint8_t*>(probabilities.getMemPtr()) + 6;  // the same element offset: fine
+    EXPECT_NO_THROW(launchSparseCategoricalCrossEntropyWithLogits(a, stream));
+    a.probabilities = static_cast<uint8_t*>(probabilities.getMemPtr()) + 3;  // the same byte offset: not element-aligned
+    EXPECT_ANY_THROW(launchSparseCategoricalCrossEntropyWithLogits(a, stream));
+    a.probabilities = static_cast<uint8_t*>(probabilities.getMemPtr()) + 8;  // element 4, against the logits' 3
+    EXPECT_ANY_THROW(launchSparseCategoricalCrossEntropyWithLogits(a, stream));
     stream.synchronize();
 }

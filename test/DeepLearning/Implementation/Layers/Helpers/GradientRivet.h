@@ -11,9 +11,14 @@ class GradientRivet : public Layer {
 
     GradientRivet() {}
 
+    // passThrough: the output is the input tensor itself, and forward copies nothing (a benchmark's rivet, where a copy
+    // in front of an operation that runs at copy speed would be a whole operation of its own). Otherwise the output is
+    // a tensor of its own, a copy of the input.
+    explicit GradientRivet(bool passThrough) : passThrough(passThrough) {}
+
     virtual std::optional<Tensor> createFeatureOutputTensor() {
         assert(featureInput.has_value());
-        featureOutput = featureInput.value().clone();
+        featureOutput = passThrough ? featureInput.value() : featureInput.value().clone();
         return featureOutput;
     }
 
@@ -47,6 +52,10 @@ class GradientRivet : public Layer {
     virtual void infer(std::optional<Tensor> inputTensor, std::optional<Tensor> outputTensor, Stream stream) {
         assert(inputTensor.has_value());
         assert(outputTensor.has_value());
+        if (passThrough) {
+            assert(outputTensor.value() == inputTensor.value());
+            return;
+        }
         outputTensor.value().copyFromAsync(inputTensor.value(), stream);
     }
 
@@ -55,6 +64,9 @@ class GradientRivet : public Layer {
         if (errorOut.has_value())
             errorOut.value().copyFromAsync(errorIn.value(), stream);
     }
+
+   private:
+    bool passThrough = false;
 };
 
 }  // namespace ThorImplementation

@@ -2,6 +2,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -63,8 +64,11 @@ uint32_t denseLogitBytes(DataType dataType) {
         case DataType::FP16:
         case DataType::BF16:
             return 2;
+        case DataType::FP8_E4M3:
+        case DataType::FP8_E5M2:
+            return 1;
         default:
-            throw std::invalid_argument("Cross-entropy with logits: logits are FP16, BF16 or FP32.");
+            throw std::invalid_argument("Cross-entropy with logits: logits are FP8 (E4M3, E5M2), FP16, BF16 or FP32.");
     }
 }
 
@@ -73,17 +77,29 @@ uint32_t denseLabelBytes(DataType logitsDataType, DataType labelsDataType) {
     if (labelsDataType != logitsDataType && labelsDataType != DataType::FP32) {
         throw std::invalid_argument("Cross-entropy with logits: labels are in the logits' type or FP32.");
     }
-    return labelsDataType == DataType::FP32 ? 4 : 2;
+    return labelsDataType == DataType::FP32 ? 4 : denseLogitBytes(logitsDataType);
 }
+
+// The probabilities' element size: the logits', FP16 for FP8 logits (ProbabilityOf).
+uint32_t denseProbabilityBytes(DataType dataType) { return denseLogitBytes(dataType) == 1 ? 2 : denseLogitBytes(dataType); }
 
 template <typename T, typename L, bool kProbabilities>
 DenseRowsKernel denseKernelOf(const Layout& layout) {
-    if (layout.single) {
-        if (layout.vecs == 1) return denseCrossEntropyRows<T, L, 1, true, kSingleBound, kProbabilities>;
-        if (layout.vecs == 2) return denseCrossEntropyRows<T, L, 2, true, kSingleBound, kProbabilities>;
-        return denseCrossEntropyRows<T, L, 4, true, kSingleBound, kProbabilities>;
+    if constexpr (kIsFp8<T>) {
+        // FP8: single pass 1 or 2 vectors a thread, two-pass 1 a step (layoutFor).
+        if (layout.single) {
+            if (layout.vecs == 1) return denseCrossEntropyRows<T, L, 1, true, kSingleBound, kProbabilities>;
+            return denseCrossEntropyRows<T, L, 2, true, kSingleBound, kProbabilities>;
+        }
+        return denseCrossEntropyRows<T, L, 1, false, kMultiBound, kProbabilities>;
+    } else {
+        if (layout.single) {
+            if (layout.vecs == 1) return denseCrossEntropyRows<T, L, 1, true, kSingleBound, kProbabilities>;
+            if (layout.vecs == 2) return denseCrossEntropyRows<T, L, 2, true, kSingleBound, kProbabilities>;
+            return denseCrossEntropyRows<T, L, 4, true, kSingleBound, kProbabilities>;
+        }
+        return denseCrossEntropyRows<T, L, 2, false, kMultiBound, kProbabilities>;
     }
-    return denseCrossEntropyRows<T, L, 2, false, kMultiBound, kProbabilities>;
 }
 
 template <typename T, typename L>
@@ -91,7 +107,7 @@ DenseRowsKernel denseKernelWithLabelsOf(const Layout& layout, bool probabilities
     return probabilities ? denseKernelOf<T, L, true>(layout) : denseKernelOf<T, L, false>(layout);
 }
 
-// Labels in the logits' type, or FP32 (for 16-bit logits a kernel of its own).
+// Labels in the logits' type, or FP32 (for 16-bit and FP8 logits a kernel of its own).
 template <typename T>
 DenseRowsKernel denseKernelWithLogitsOf(DataType labelsDataType, const Layout& layout, bool probabilities) {
     if constexpr (!std::is_same_v<T, float>) {
@@ -109,8 +125,12 @@ DenseRowsKernel denseKernelFor(DataType dataType, DataType labelsDataType, const
             return denseKernelWithLogitsOf<__half>(labelsDataType, layout, probabilities);
         case DataType::BF16:
             return denseKernelWithLogitsOf<__nv_bfloat16>(labelsDataType, layout, probabilities);
+        case DataType::FP8_E4M3:
+            return denseKernelWithLogitsOf<__nv_fp8_e4m3>(labelsDataType, layout, probabilities);
+        case DataType::FP8_E5M2:
+            return denseKernelWithLogitsOf<__nv_fp8_e5m2>(labelsDataType, layout, probabilities);
         default:
-            throw std::invalid_argument("Cross-entropy with logits: logits are FP16, BF16 or FP32.");
+            throw std::invalid_argument("Cross-entropy with logits: logits are FP8 (E4M3, E5M2), FP16, BF16 or FP32.");
     }
 }
 
@@ -162,8 +182,9 @@ DenseLaunch densePlanOf(const CategoricalCrossEntropyWithLogitsArgs& args, int g
     if (args.classes < 2 || args.classes > 0x7FFFFFFFull) {
         throw std::invalid_argument("Cross-entropy with logits: classes must be 2 .. 2^31 - 1, got " + std::to_string(args.classes) + ".");
     }
-    if (tuning.vecs != 0 && tuning.vecs != 1 && tuning.vecs != 2 && tuning.vecs != 4) {
-        throw std::invalid_argument("Cross-entropy with logits tuning: vecs is 1, 2 or 4.");
+    if (tuning.vecs != 0 && tuning.vecs != 1 && tuning.vecs != 2 && (tuning.vecs != 4 || bytes == 1)) {
+        throw std::invalid_argument(bytes == 1 ? "Cross-entropy with logits tuning: vecs is 1 or 2 for FP8 logits."
+                                               : "Cross-entropy with logits tuning: vecs is 1, 2 or 4.");
     }
     const uint32_t width = tuning.threadsPerRow;
     if (width != 0 && (width > kMultiBound || (width <= 32 ? (width & (width - 1)) != 0 : width % 32 != 0))) {
@@ -208,7 +229,7 @@ DenseLaunch densePlanOf(const CategoricalCrossEntropyWithLogitsArgs& args, int g
     // sparse-label launch and the softmax alone take the same lanes, so the probabilities keep their bits).
     const uint32_t ruleWidth = rowKernelAsked ? 0 : narrowRowWidthFor(bytes, args.classes, args.rows, stores, false);
     const Layout layout = layoutFor(bytes, args.classes, tuning.vecs, ruleWidth != 0 ? ruleWidth : width, tuning.blockThreads, tuning.twoPass);
-    if (tuning.vecs != 0 && layout.vecs != tuning.vecs) {  // the two-pass kernel reads two vectors a step
+    if (tuning.vecs != 0 && layout.vecs != tuning.vecs) {  // the two-pass kernel reads two vectors a step (FP8 one)
         throw std::invalid_argument("Cross-entropy with logits tuning: " + std::to_string(tuning.vecs) +
                                     " vector(s) a thread is a single-pass choice, and this launch is two-pass (" + std::to_string(args.classes) +
                                     " classes).");
@@ -280,10 +301,14 @@ void launchCategoricalCrossEntropyWithLogits(const CategoricalCrossEntropyWithLo
     // A logit vector's labels are one chunk of (16 / bytes) x labelBytes bytes, at the logits' element offset.
     const uint64_t vectorWidth = 16 / bytes;
     const bool labelsAligned = labelsAddress % labelBytes == 0 && (labelsAddress / labelBytes) % vectorWidth == (logitsAddress / bytes) % vectorWidth;
+    // The probabilities (FP16 for FP8 logits) likewise.
+    const uint32_t pBytes = denseProbabilityBytes(args.logitsDataType);
+    const bool probabilitiesAligned =
+        probabilitiesAddress % pBytes == 0 && (probabilitiesAddress / pBytes) % vectorWidth == (logitsAddress / bytes) % vectorWidth;
     if (logitsAddress % bytes != 0 || !labelsAligned || (args.gradient != nullptr && gradientAddress % 16 != logitsAddress % 16) ||
-        (args.probabilities != nullptr && probabilitiesAddress % 16 != logitsAddress % 16)) {
-        throw std::invalid_argument("Cross-entropy with logits: logits, gradient and probabilities must be element-aligned and at the same offset from a "
-                                    "16-byte boundary, and the labels element-aligned at the logits' element offset from a vector boundary.");
+        (args.probabilities != nullptr && !probabilitiesAligned)) {
+        throw std::invalid_argument("Cross-entropy with logits: logits and gradient must be element-aligned and at the same offset from a 16-byte "
+                                    "boundary, and the labels and probabilities element-aligned at the logits' element offset from a vector boundary.");
     }
     if (args.rows == 0) return;
 

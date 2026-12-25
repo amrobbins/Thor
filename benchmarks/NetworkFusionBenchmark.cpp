@@ -3,13 +3,18 @@
 //
 //   blocks   four residual blocks, each conv -> relu -> conv -> + the block's input -> relu, every layer an API layer of its
 //            own and no normalization. "3x3 dw": depthwise 3x3 (Thor's kernels, so the convolutions join the groups);
-//            "3x3 mix": a full 3x3, which may run on cuDNN: then only [add relu] is fused. In training the backward too: a
+//            "3x3 mix": a full 3x3, which may run on cuDNN: then [add relu] is fused, without the convolution. In training the backward too: a
 //            block's convolutions' gradients of x with the gradients of the ReLUs before them, the first's with the sum of
 //            it and the skip's gradient between (the first block's input takes no gradient). "relu6", "elu": with that
 //            activation in place of ReLU
 //   post-norm  four of + the network's input -> LayerNorm -> relu, on [batch, channels] rows: a LayerNorm between pointwise
 //            layers, as after a residual sum. "rms": an RMSNorm in its place;
 //            "ada": an AdaptiveLayerNorm on [batch, tokens, features], whose scales and biases are the network's inputs
+//            "bn": a BatchNormalization, "gn": a GroupNorm of 32 groups, on [batch, height, width, channels] images
+//   resnet   four blocks conv -> BatchNormalization with ReLU -> conv -> BatchNormalization -> + the block's input -> relu, full 3x3
+//            convolutions. In inference the convolutions take the normalizations: [bias add relu], behind cuDNN's sums
+//   preact   four blocks BatchNormalization with ReLU -> conv, twice -> + the block's input, full 3x3 convolutions
+//   unet     four blocks GroupNorm -> swish -> conv -> + the block's input, full 3x3 convolutions
 //   chain    four of tanh -> + the network's input -> relu -> + the network's input: pointwise layers only, nothing timed
 //
 // us/batch   the GPU's time, the host out of it: PlacedNetworkTiming::Runner::gated, median of --samples
@@ -27,11 +32,14 @@
 #include "DeepLearning/Api/Layers/Activations/Elu.h"
 #include "DeepLearning/Api/Layers/Activations/Relu.h"
 #include "DeepLearning/Api/Layers/Activations/Relu6.h"
+#include "DeepLearning/Api/Layers/Activations/Swish.h"
 #include "DeepLearning/Api/Layers/Activations/Tanh.h"
 #include "DeepLearning/Api/Layers/Learning/Convolution2d.h"
 #include "DeepLearning/Api/Layers/Loss/MeanSquaredError.h"
 #include "DeepLearning/Api/Layers/Utility/AdaptiveLayerNorm.h"
 #include "DeepLearning/Api/Layers/Utility/Add.h"
+#include "DeepLearning/Api/Layers/Utility/BatchNormalization.h"
+#include "DeepLearning/Api/Layers/Utility/GroupNorm.h"
 #include "DeepLearning/Api/Layers/Utility/LayerNorm.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
@@ -57,11 +65,12 @@ struct Case {
     uint32_t filter;  // 0: the chain of pointwise layers
     bool depthwise;
     Act activation = Act::Relu;
-    enum class Norm { None, Layer, Rms, Adaptive };
-    Norm norm = Norm::None;  // one in each block, no filter; [batch, channels], or Adaptive [batch, size, channels]
+    enum class Norm { None, Layer, Rms, Adaptive, Batch, Group };
+    bool norm_first = false;  // the blocks start with their normalization
+    Norm norm = Norm::None;   // in each block; without a filter [batch, channels], Adaptive [batch, size, channels], Batch and Group images
 
     [[nodiscard]] std::vector<uint64_t> dims() const {
-        if (norm == Norm::None) return {size, size, channels};
+        if (norm == Norm::None || norm == Norm::Batch || norm == Norm::Group) return {size, size, channels};
         return norm == Norm::Adaptive ? std::vector<uint64_t>{size, channels} : std::vector<uint64_t>{channels};
     }
 };
@@ -100,7 +109,13 @@ std::shared_ptr<Thor::PlacedNetwork> place(const Case& c, bool fused, bool infer
     const auto add = [&](Thor::Tensor left, Thor::Tensor right) {
         return Thor::Add::Builder().network(network).left(left).right(right).build().getFeatureOutput().value();
     };
-    const auto norm = [&](Thor::Tensor in) {
+    const auto norm = [&](Thor::Tensor in, bool with_relu = false) {
+        if (c.norm == Case::Norm::Batch) {
+            Thor::BatchNormalization::Builder builder;
+            if (with_relu) builder.activation(Thor::Relu::Builder().build());
+            return builder.network(network).featureInput(in).build().getFeatureOutput().value();
+        }
+        if (c.norm == Case::Norm::Group) return Thor::GroupNorm::Builder().network(network).featureInput(in).groups(32).build().getFeatureOutput().value();
         if (c.norm == Case::Norm::Adaptive)
             return Thor::AdaptiveLayerNorm::Builder().network(network).featureInput(in).scaleInput(*scales).biasInput(*biases).build().getFeatureOutput().value();
         return c.norm == Case::Norm::Rms ? Thor::RMSNorm::Builder().network(network).featureInput(in).build().getFeatureOutput().value()
@@ -123,9 +138,23 @@ std::shared_ptr<Thor::PlacedNetwork> place(const Case& c, bool fused, bool infer
             .getFeatureOutput()
             .value();
     };
-    const bool normed = c.norm != Case::Norm::None;
+    const auto swish = [&](Thor::Tensor in) { return Thor::Swish::Builder().network(network).featureInput(in).build()->getFeatureOutput().value(); };
+    const bool normed = c.norm != Case::Norm::None && c.filter == 0;
     Thor::Tensor y = normed ? tanh(x) : x;  // no sum of a tensor with itself
-    for (int block = 0; block < 4; ++block) y = normed ? activation(norm(add(y, x))) : c.filter == 0 ? add(activation(add(tanh(y), x)), x) : activation(add(y, conv(activation(conv(y)))));
+    for (int block = 0; block < 4; ++block) {
+        if (normed)
+            y = activation(norm(add(y, x)));
+        else if (c.filter == 0)
+            y = add(activation(add(tanh(y), x)), x);
+        else if (c.norm == Case::Norm::Batch && c.norm_first)
+            y = add(y, conv(norm(conv(norm(y, true)), true)));
+        else if (c.norm == Case::Norm::Batch)
+            y = activation(add(y, norm(conv(norm(conv(y), true)))));
+        else if (c.norm == Case::Norm::Group)
+            y = add(y, conv(swish(norm(y))));
+        else
+            y = activation(add(y, conv(activation(conv(y)))));
+    }
     if (inference) {
         Thor::NetworkOutput::Builder().network(network).name("y").inputTensor(y).dataType(bf16).build();
     } else {
@@ -270,17 +299,26 @@ int main(int argc, char** argv) {
         {"blocks 7x7 dw 64x56x56x96", 64, 56, 96, 7, true},   {"blocks 3x3 mix 64x56x56x64", 64, 56, 64, 3, false},
         {"blocks 3x3 dw relu6 64x56x56x64", 64, 56, 64, 3, true, Act::Relu6},
         {"blocks 3x3 dw elu 64x56x56x64", 64, 56, 64, 3, true, Act::Elu},
-        {"post-norm 16384x384", 16384, 0, 384, 0, false, Act::Relu, Case::Norm::Layer},
-        {"post-norm 16384x768", 16384, 0, 768, 0, false, Act::Relu, Case::Norm::Layer},
-        {"post-norm 65536x768", 65536, 0, 768, 0, false, Act::Relu, Case::Norm::Layer},
-        {"post-norm 16384x2048", 16384, 0, 2048, 0, false, Act::Relu, Case::Norm::Layer},
-        {"post-norm 4096x4096", 4096, 0, 4096, 0, false, Act::Relu, Case::Norm::Layer},
-        {"post-norm rms 16384x768", 16384, 0, 768, 0, false, Act::Relu, Case::Norm::Rms},
-        {"post-norm rms 65536x768", 65536, 0, 768, 0, false, Act::Relu, Case::Norm::Rms},
-        {"post-norm rms 16384x2048", 16384, 0, 2048, 0, false, Act::Relu, Case::Norm::Rms},
-        {"post-norm ada 64x256x1152", 64, 256, 1152, 0, false, Act::Relu, Case::Norm::Adaptive},
-        {"post-norm ada 256x64x1152", 256, 64, 1152, 0, false, Act::Relu, Case::Norm::Adaptive},
-        {"post-norm ada 32x1024x1152", 32, 1024, 1152, 0, false, Act::Relu, Case::Norm::Adaptive},
+        {"post-norm 16384x384", 16384, 0, 384, 0, false, Act::Relu, false, Case::Norm::Layer},
+        {"post-norm 16384x768", 16384, 0, 768, 0, false, Act::Relu, false, Case::Norm::Layer},
+        {"post-norm 65536x768", 65536, 0, 768, 0, false, Act::Relu, false, Case::Norm::Layer},
+        {"post-norm 16384x2048", 16384, 0, 2048, 0, false, Act::Relu, false, Case::Norm::Layer},
+        {"post-norm 4096x4096", 4096, 0, 4096, 0, false, Act::Relu, false, Case::Norm::Layer},
+        {"post-norm rms 16384x768", 16384, 0, 768, 0, false, Act::Relu, false, Case::Norm::Rms},
+        {"post-norm rms 65536x768", 65536, 0, 768, 0, false, Act::Relu, false, Case::Norm::Rms},
+        {"post-norm rms 16384x2048", 16384, 0, 2048, 0, false, Act::Relu, false, Case::Norm::Rms},
+        {"post-norm ada 64x256x1152", 64, 256, 1152, 0, false, Act::Relu, false, Case::Norm::Adaptive},
+        {"post-norm ada 256x64x1152", 256, 64, 1152, 0, false, Act::Relu, false, Case::Norm::Adaptive},
+        {"post-norm ada 32x1024x1152", 32, 1024, 1152, 0, false, Act::Relu, false, Case::Norm::Adaptive},
+        {"post-norm bn 64x56x56x64", 64, 56, 64, 0, false, Act::Relu, false, Case::Norm::Batch},
+        {"post-norm bn 64x56x56x256", 64, 56, 256, 0, false, Act::Relu, false, Case::Norm::Batch},
+        {"post-norm bn 64x14x14x1024", 64, 14, 1024, 0, false, Act::Relu, false, Case::Norm::Batch},
+        {"post-norm gn 64x56x56x64", 64, 56, 64, 0, false, Act::Relu, false, Case::Norm::Group},
+        {"post-norm gn 32x64x64x320", 32, 64, 320, 0, false, Act::Relu, false, Case::Norm::Group},
+        {"resnet 64x56x56x64", 64, 56, 64, 3, false, Act::Relu, false, Case::Norm::Batch},
+        {"resnet 64x28x28x128", 64, 28, 128, 3, false, Act::Relu, false, Case::Norm::Batch},
+        {"preact 64x56x56x64", 64, 56, 64, 3, false, Act::Relu, true, Case::Norm::Batch},
+        {"unet 16x64x64x128", 16, 64, 128, 3, false, Act::Relu, true, Case::Norm::Group},
         {"chain 64x56x56x64", 64, 56, 64, 0, false},          {"chain 64x112x112x128", 64, 112, 128, 0, false},
     };
     std::printf("%-31s %-9s %9s %9s %9s   %-10s %-17s %s\n", "network", "", "apart us", "fused us", "saved", "groups", "fuse ms 1st/again", "differ");

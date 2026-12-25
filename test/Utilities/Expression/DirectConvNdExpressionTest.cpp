@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <optional>
 #include <random>
@@ -422,10 +423,22 @@ TEST(DirectConvNdExpression, PlansOneStageAndRoundTripsThroughSerialization) {
     EXPECT_EQ(plannedKinds(elsewhere), (std::vector<Kind>{Kind::Convolution, Kind::FusedKernel}));
     EXPECT_EQ(plannedKinds(elsewhere), plannedKinds(library));
     EXPECT_EQ(exprOperandRole(ExprOp::DIRECT_CONVND, LogicalDependencyKind::Beta), ExprOperandRole::ForwardValue);
+    // As the library's rank 3 convolution's (Expression::conv3d's `forward`); its rank 2 convolution has none.
+    EXPECT_EQ(exprOperandRole(ExprOp::CONV3D, LogicalDependencyKind::Beta), ExprOperandRole::ForwardValue);
+    EXPECT_EQ(exprOperandRole(ExprOp::CONV2D, LogicalDependencyKind::Beta), ExprOperandRole::None);
     EXPECT_FALSE(isDifferentiableOperandRole(ExprOperandRole::ForwardValue));
     EXPECT_EQ(exprOperandRole(ExprOp::DIRECT_CONV1D, LogicalDependencyKind::Beta), ExprOperandRole::None);
 
-    for (const Expression& y : {y2, y3, elsewhere}) {
+    // The library's rank 3 convolution's value computed another way is planned the same way: that expression's stages
+    // (the backward-data pass of the convolution the other way round, as Convolution3d passes it) and none of its own.
+    const Expression plain3 = Expression::conv3d(x, w, spatial3d(1, 1, 1), std::nullopt, std::nullopt, 8);
+    const Expression pass = Expression::conv3dBackwardData(
+        Expression::input("w_other_way", DataType::FP32, DataType::FP32), x, spatial3d(1, 1, 1), std::nullopt, std::nullopt, 8);
+    const Expression by_the_pass = Expression::conv3d(x, w, spatial3d(1, 1, 1), std::nullopt, std::nullopt, 8, pass);
+    EXPECT_EQ(plannedKinds(plain3), std::vector<Kind>{Kind::Convolution});
+    EXPECT_EQ(plannedKinds(by_the_pass), std::vector<Kind>{Kind::ConvolutionBackward});
+
+    for (const Expression& y : {y2, y3, elsewhere, by_the_pass}) {
         const ExpressionDefinition definition = ExpressionDefinition::fromOutputs(Expression::outputs({{"y", y}}));
         const ExpressionDefinition loaded = ExpressionDefinition::deserialize(definition.architectureJson());
         EXPECT_EQ(loaded.architectureJson(), definition.architectureJson());
@@ -439,6 +452,7 @@ TEST(DirectConvNdExpression, PlansOneStageAndRoundTripsThroughSerialization) {
     EXPECT_NE(canonical(Expression::directConv2d(x, w, std::nullopt, spatial2d(2, 1, 1, 1, 1, 1), 8, relu)), canonical(y2));
     EXPECT_NE(canonical(elsewhere), canonical(y2));
     EXPECT_NE(canonical(elsewhere), canonical(library));
+    EXPECT_NE(canonical(by_the_pass), canonical(plain3));
 
     // What the builders refuse.
     EXPECT_THROW((void)Expression::directConv2d(x, w, b, spatial2d(0, 1, 0, 0, 0, 0), 8), std::invalid_argument);
@@ -1632,18 +1646,29 @@ TEST(DirectConvNdExpression, TheLayersContestTimesBothEnginesAndKeepsItsResult) 
             EXPECT_GE(result.slots, 1U);
             // Never the direct kernels' forward with cuDNN's backward.
             EXPECT_FALSE(result.forward == ConvNdLayerEngine::DIRECT && result.backward == ConvNdLayerEngine::CUDNN);
+            // An engine the screen took out on its first slot (convNdLayerContestScreens) was stamped on that one only,
+            // and is not among what the layer can run: its times are of one slot's warm operands. Never both.
+            const bool direct_in = result.direct_slots == result.slots, cudnn_in = result.cudnn_slots == result.slots;
+            EXPECT_TRUE(direct_in || cudnn_in);
+            EXPECT_TRUE(direct_in || result.direct_slots == 1U) << result.direct_slots;
+            EXPECT_TRUE(cudnn_in || result.cudnn_slots == 1U) << result.cudnn_slots;
             if (!training) {
                 // The faster forward's (within a percent either may be it: a tie is the direct kernels').
                 EXPECT_EQ(result.backward, result.forward);
-                if (result.direct_forward_us < 0.99 * result.cudnn_forward_us) EXPECT_EQ(result.forward, ConvNdLayerEngine::DIRECT);
-                if (result.cudnn_forward_us < 0.99 * result.direct_forward_us) EXPECT_EQ(result.forward, ConvNdLayerEngine::CUDNN);
+                if (!direct_in) EXPECT_EQ(result.forward, ConvNdLayerEngine::CUDNN);
+                if (!cudnn_in) EXPECT_EQ(result.forward, ConvNdLayerEngine::DIRECT);
+                if (direct_in && cudnn_in) {
+                    if (result.direct_forward_us < 0.99 * result.cudnn_forward_us) EXPECT_EQ(result.forward, ConvNdLayerEngine::DIRECT);
+                    if (result.cudnn_forward_us < 0.99 * result.direct_forward_us) EXPECT_EQ(result.forward, ConvNdLayerEngine::CUDNN);
+                }
             } else {
                 // The least forward + backward of the three a layer can run.
                 EXPECT_GT(result.direct_backward_us, 0.0);
                 EXPECT_GT(result.cudnn_backward_us, 0.0);
-                const double both_direct = result.direct_forward_us + result.direct_backward_us;
-                const double mixed = result.cudnn_forward_us + result.direct_backward_us;
-                const double both_cudnn = result.cudnn_forward_us + result.cudnn_backward_us;
+                const double infinity = std::numeric_limits<double>::infinity();
+                const double both_direct = direct_in ? result.direct_forward_us + result.direct_backward_us : infinity;
+                const double mixed = direct_in && cudnn_in ? result.cudnn_forward_us + result.direct_backward_us : infinity;
+                const double both_cudnn = cudnn_in ? result.cudnn_forward_us + result.cudnn_backward_us : infinity;
                 const double chosen = result.forward == ConvNdLayerEngine::DIRECT    ? both_direct
                                       : result.backward == ConvNdLayerEngine::DIRECT ? mixed
                                                                                      : both_cudnn;
@@ -1670,10 +1695,79 @@ TEST(DirectConvNdExpression, TheLayersContestTimesBothEnginesAndKeepsItsResult) 
                      std::invalid_argument);
         EXPECT_THROW((void)convNdLayerContest(direct_outputs, library_outputs, inputs, "x", {"x", "b"}, "y", "test", false, stream),
                      std::invalid_argument);
-        // Not the direct kernels' expression in their place.
-        EXPECT_THROW((void)convNdLayerContest(library_outputs, library_outputs, inputs, "x", {"w", "b"}, "y", "test", false, stream),
-                     std::invalid_argument);
+        // The library's expression in the direct kernels' place: two forms of the library's convolution (Convolution3d's
+        // forward and that forward as a backward-data pass) are timed against each other, an inference contest's by
+        // their forwards and a training contest's each as a whole: one form's forward never runs with the other's
+        // backward, as cuDNN's forward does with the direct kernels' backward.
+        for (const bool training : {false, true}) {
+            SCOPED_TRACE(g.name + (training ? " two forms, training" : " two forms, inference"));
+            const ConvNdLayerContestResult forms =
+                convNdLayerContest(library_outputs, library_outputs, inputs, "x", {"w", "b"}, "y", "two forms", training, stream);
+            EXPECT_EQ(forms.training, training);
+            EXPECT_TRUE(forms.direct_failure.empty()) << forms.direct_failure;
+            EXPECT_TRUE(forms.cudnn_failure.empty()) << forms.cudnn_failure;
+            EXPECT_TRUE(std::isfinite(forms.direct_forward_us) && std::isfinite(forms.cudnn_forward_us));
+            EXPECT_EQ(std::isfinite(forms.direct_backward_us) && std::isfinite(forms.cudnn_backward_us), training);
+            EXPECT_EQ(forms.forward, forms.backward);
+        }
     }
     clearConvNdLayerContestsForTests();
     EXPECT_FALSE(lastConvNdLayerContest().has_value());
+}
+
+// Rule: the contest stamps each engine on its first slot and runs it there before it stamps the other slots, and an
+// engine far behind (the best the layer could run with it over 1.5 times the best without it) is not stamped on them
+// and is not what the layer runs. A stamp is not always cheap: cuDNN builds a grouped 3x3x3 forward's plan in 228 ms
+// each time (plans/Thor_Convolution_Performance_Log244). Two forms of one layer here, the slow one four convolutions
+// where the other is one, in either place, in an inference contest and a training one; and the same contests with the
+// screen off, which stamp every slot of both.
+TEST(DirectConvNdExpression, TheLayersContestScreensAnEngineFarBehindOnItsFirstSlot) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(2489);
+    struct Screen {
+        explicit Screen(bool on) { setConvNdLayerContestScreenForTests(on); }
+        ~Screen() { setConvNdLayerContestScreenForTests(std::nullopt); }
+    };
+    // A small layer, so that the contest has several slots: a 3x3x3 of 16 channels in 4 groups.
+    const std::vector<uint64_t> input_dims = {2, 5, 7, 8, 16}, filter_dims = {16, 3, 3, 3, 4};
+    const Expression x = Expression::input("x"), w = Expression::input("w");
+    const auto convolution = [&](const Expression& filter) {
+        return Expression::conv3d(x, filter, spatial3d(1, 1, 1), std::nullopt, std::nullopt, 4);
+    };
+    const PhysicalOutputs once = Expression::outputs({{"y", convolution(w)}}).physicalOutputs();
+    const PhysicalOutputs four_times =
+        Expression::outputs({{"y", convolution(w) + convolution(w * Expression(2.0)) + convolution(w * Expression(3.0)) +
+                                       convolution(w * Expression(4.0))}})
+            .physicalOutputs();
+    const std::unordered_map<std::string, Tensor> inputs = {
+        {"x", toGpu(DataType::FP32, input_dims, randomValues(countOf(input_dims), rng), stream)},
+        {"w", toGpu(DataType::FP32, filter_dims, randomValues(countOf(filter_dims), rng), stream)},
+    };
+    for (const bool training : {false, true}) {
+        for (const bool slow_first : {false, true}) {
+            SCOPED_TRACE(std::string(training ? "training" : "inference") + (slow_first ? ", the slow form first" : ", the slow form second"));
+            const PhysicalOutputs& first = slow_first ? four_times : once;
+            const PhysicalOutputs& second = slow_first ? once : four_times;
+            const ConvNdLayerEngine fast = slow_first ? ConvNdLayerEngine::CUDNN : ConvNdLayerEngine::DIRECT;
+            for (const bool screens : {true, false}) {
+                SCOPED_TRACE(screens ? "screened" : "not screened");
+                const Screen screen(screens);
+                clearConvNdLayerContestsForTests();
+                const ConvNdLayerContestResult result = convNdLayerContest(first, second, inputs, "x", {"w"}, "y", "the screen", training, stream);
+                ASSERT_GT(result.slots, 1U);
+                // The slow form is stamped on one slot where the contest screens, the other on all of them.
+                EXPECT_EQ(slow_first ? result.direct_slots : result.cudnn_slots, screens ? 1U : result.slots);
+                EXPECT_EQ(slow_first ? result.cudnn_slots : result.direct_slots, result.slots);
+                // The layer runs the other, both ways; the one screened out ran and has its times all the same.
+                EXPECT_EQ(result.forward, fast);
+                EXPECT_EQ(result.backward, fast);
+                EXPECT_TRUE(result.direct_failure.empty()) << result.direct_failure;
+                EXPECT_TRUE(result.cudnn_failure.empty()) << result.cudnn_failure;
+                EXPECT_TRUE(std::isfinite(result.direct_forward_us) && std::isfinite(result.cudnn_forward_us));
+                EXPECT_EQ(std::isfinite(result.direct_backward_us) && std::isfinite(result.cudnn_backward_us), training);
+            }
+        }
+    }
+    clearConvNdLayerContestsForTests();
 }

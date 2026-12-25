@@ -40,6 +40,12 @@ LossShaper::LossShaper(OutputLossType outputLossType) {
 
 LossShaper::~LossShaper() {}
 
+void LossShaper::cleanup() {
+    sumMadeByLoss.reset();
+    sumPartials = Tensor();
+    Layer::cleanup();
+}
+
 std::optional<Tensor> LossShaper::createFeatureOutputTensor() {
     THOR_THROW_IF_FALSE(featureInput.has_value());
 
@@ -74,6 +80,25 @@ void LossShaper::compileImpl() {
     uninitialized = false;
 }
 
+float LossShaper::outputScaleFor(uint32_t validExamples) const {
+    return outputLossType == OutputLossType::PER_EXAMPLE ? 1.0f : 1.0f / static_cast<float>(validExamples);
+}
+
+void LossShaper::sumWithLoss() {
+    THOR_THROW_IF_FALSE(!uninitialized);
+    if (reduction == nullptr || !previousLayer.has_value()) return;
+    auto* const loss = dynamic_cast<Loss*>(previousLayer.value());
+    const std::optional<StampedReducer::FusableSum> sum = reduction->fusableSum();
+    // On one stream, what orders this layer's output against its readers orders the loss's launch too.
+    if (loss == nullptr || !sum.has_value() || loss->getStream() != stream) return;
+    const bool split = sum->shape.staged();
+    if (split) sumPartials = reduction->fusedSumPartials();
+    // Only a full batch is summed so, and its scale is known here.
+    const uint32_t capacity = static_cast<uint32_t>(featureInput.value().getDimensions().front());
+    sumMadeByLoss = loss->fuseSum(*reduction, split ? sumPartials : featureOutput.value(), outputScaleFor(capacity));
+    if (sumMadeByLoss == nullptr) sumPartials = Tensor();
+}
+
 void LossShaper::forward(std::optional<Tensor> inputTensor, bool validationPass, uint32_t validExampleCount) {
     THOR_THROW_IF_FALSE(featureInput.has_value());
     const vector<uint64_t> inputDimensions = featureInput.value().getDimensions();
@@ -99,10 +124,11 @@ void LossShaper::infer(std::optional<Tensor> inputTensor, std::optional<Tensor> 
         THOR_THROW_IF_FALSE(reduction != nullptr);
         THOR_THROW_IF_FALSE(inputTensor.value() == featureInput.value());
         THOR_THROW_IF_FALSE(outputTensor.value() == featureOutput.value());
-        const float outputScale = outputLossType == OutputLossType::PER_EXAMPLE
-                                      ? 1.0f
-                                      : 1.0f / static_cast<float>(currentValidExampleCount);
-        reduction->runOn(stream, outputScale);
+        const float outputScale = outputScaleFor(currentValidExampleCount);
+        if (sumMadeByLoss != nullptr && sumMadeByLoss->made)
+            reduction->finishFusedSumOn(sumPartials, stream, outputScale);
+        else
+            reduction->runOn(stream, outputScale);
     }
 }
 

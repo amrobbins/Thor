@@ -6,6 +6,7 @@
 #include "Utilities/Expression/ExprNodeFields.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/Fp8BlockLowering.h"
+#include "Utilities/Expression/Fp8BlockStoreStage.h"
 #include "Utilities/Expression/FusedEquation.h"
 #include "Utilities/Expression/InPlaceRopeStage.h"
 #include "Utilities/Expression/LogicalExpression.h"
@@ -760,14 +761,21 @@ static void fuseFp8BlockStoreProducers(PlannedExecution& planned) {
     for (size_t i = 0; i < stages.size(); ++i) {
         for (const CompiledStageOutput& output : stages[i].outputs) producer[output.value_id] = i;
     }
+    // Pointwise, or a sum of pointwise values scattered into column windows of the value (a GLU's gradient:
+    // fp8BlockStoreWindowsOf), every scatter of the stage one of them.
     const auto pointwise = [](const PhysicalExecutionStage& stage) {
-        for (const ExprNode& node : stage.expr.nodes) {
-            if (!isDirectKernelEpilogueOp(node.op)) return false;
-        }
         for (const NamedInput& input : stage.expr.inputs) {
             if (input.kind != NamedInput::Kind::Tensor) return false;
         }
-        return true;
+        size_t scatters = 0;
+        for (const ExprNode& node : stage.expr.nodes) {
+            if (node.op == ExprOp::STRIDED_VIEW_BACKWARD) {
+                ++scatters;
+            } else if (!isDirectKernelEpilogueOp(node.op)) {
+                return false;
+            }
+        }
+        return scatters == 0 || fp8BlockStoreWindowsOf(stage.expr, stage.outputs.at(0).local_node_idx).size() == scatters;
     };
 
     std::vector<bool> removed(stages.size(), false);
@@ -2390,24 +2398,25 @@ class ExecutionPlanner {
     // callers differ where noted: a requested output can pass an input straight through, expose a matmul bias gradient,
     // pair a scan only with a requested partner, and defer a plain fused region into a terminal group; a read node
     // materializes a pending terminal group it is already in and merges a plain region into a pending group at once.
-    // A direct N-d convolution whose value is computed another way (directConvNdForwardValueNode: cuDNN's convolution
-    // with the bias and the epilogue after it) has no stage: its value is that node's, under that node's id, as a
-    // HOST_EXTENT marker's is its source's. What reads the convolution (a plan output, a retained forward value its
+    // A convolution whose value is computed another way (convolutionForwardValueNode: a direct N-d convolution's by
+    // cuDNN's convolution with the bias and the epilogue after it, the library's rank 3 convolution's by its
+    // backward-data pass on the filter the other way round) has no stage: its value is that node's, under that node's
+    // id, as a HOST_EXTENT marker's is its source's. What reads the convolution (a plan output, a retained forward value its
     // gradient routes take the epilogue's derivative at) reads what those stages wrote. The two are one value, so
     // one dtype.
-    uint32_t emitDirectConvNdForwardValue(uint32_t node_idx) {
+    uint32_t emitConvolutionForwardValue(uint32_t node_idx) {
         auto existing_it = node_output_value_id.find(node_idx);
         if (existing_it != node_output_value_id.end()) {
             return existing_it->second;
         }
         const ExprNode& convolution = expr.nodes[node_idx];
-        const uint32_t forward_idx = directConvNdForwardValueNode(convolution);
+        const uint32_t forward_idx = convolutionForwardValueNode(convolution);
         if (forward_idx == UINT32_MAX || forward_idx >= expr.nodes.size()) {
-            throw std::runtime_error("emitDirectConvNdForwardValue called on a convolution without a forward value.");
+            throw std::runtime_error("emitConvolutionForwardValue called on a convolution without a forward value.");
         }
         const std::optional<DataType> forward_dtype = materializedValueStorageDType(expr, forward_idx);
         if (forward_dtype.value() != convolution.output_dtype.value()) {
-            throw std::runtime_error("A direct convNd's forward value is " + TensorDescriptor::getElementTypeName(forward_dtype.value()) +
+            throw std::runtime_error("A convolution's forward value is " + TensorDescriptor::getElementTypeName(forward_dtype.value()) +
                                      ", not the convolution's " + TensorDescriptor::getElementTypeName(convolution.output_dtype.value()) + ".");
         }
 
@@ -2419,7 +2428,7 @@ class ExecutionPlanner {
             emitForDependency(forward_idx);
             auto forward_it = node_output_value_id.find(forward_idx);
             if (forward_it == node_output_value_id.end()) {
-                throw std::runtime_error("A direct convNd's forward value was not materialized.");
+                throw std::runtime_error("A convolution's forward value was not materialized.");
             }
             forward_value_id = forward_it->second;
         }
@@ -2478,8 +2487,8 @@ class ExecutionPlanner {
             return;
         }
 
-        if (directConvNdForwardValueNode(root) != UINT32_MAX) {
-            const uint32_t value_id = emitDirectConvNdForwardValue(node_idx);
+        if (convolutionForwardValueNode(root) != UINT32_MAX) {
+            const uint32_t value_id = emitConvolutionForwardValue(node_idx);
             recordFinalOutput(value_id);
             return;
         }

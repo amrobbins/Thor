@@ -106,13 +106,14 @@ class DeviceResidentNamedDataset {
         uint64_t maxTotalValues,
         uint64_t maxValuesPerRow = 0) const;
 
-    // destination offsets must already contain the device representation of the
-    // authoritative host partition for this selected batch.
+    // Gathers the batch's packed values into `values`. offsets must already contain
+    // the device representation of the authoritative host partition for this batch.
     void enqueueCompactRaggedFieldMaterialization(
         const std::string &fieldName,
         const ThorImplementation::TensorSpan &rowIndicesDevice,
         uint64_t logicalRows,
-        ThorImplementation::RaggedTensor &destination,
+        ThorImplementation::Tensor &values,
+        const ThorImplementation::Tensor &offsets,
         Stream &stream) const;
 
     [[nodiscard]] RaggedBatchExtent validateSnapshotRaggedBatchCapacity(
@@ -122,13 +123,14 @@ class DeviceResidentNamedDataset {
         uint64_t maxTotalValues,
         uint64_t maxValuesPerRow = 0) const;
 
-    // destination offsets must already contain the device representation of the
-    // authoritative host partition for this selected batch.
+    // Gathers the batch's packed values into `values`. offsets must already contain
+    // the device representation of the authoritative host partition for this batch.
     void enqueueSnapshotRaggedFieldMaterialization(
         const std::string &fieldName,
         const ThorImplementation::TensorSpan &rowIndicesDevice,
         uint64_t logicalRows,
-        ThorImplementation::RaggedTensor &destination,
+        ThorImplementation::Tensor &values,
+        const ThorImplementation::Tensor &offsets,
         Stream &stream) const;
 
     [[nodiscard]] std::vector<std::string> compactWindowPlanNames() const;

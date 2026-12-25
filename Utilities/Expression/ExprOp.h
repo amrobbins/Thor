@@ -307,6 +307,11 @@ inline constexpr ExprOpOperandRoles kDirectConvBackwardRoles{.lhs = ExprOperandR
                                                              .rhs = ExprOperandRole::Value,
                                                              .aux = ExprOperandRole::Value,
                                                              .alpha = ExprOperandRole::Value};
+// The library's rank 3 convolution: x and the filter, and beta its value computed another way where it has one
+// (Expression::conv3d's `forward`: the same values from another of the library's passes, the gradients this node's).
+inline constexpr ExprOpOperandRoles kConvolutionWithForwardValueRoles{.lhs = ExprOperandRole::Value,
+                                                                      .rhs = ExprOperandRole::Value,
+                                                                      .beta = ExprOperandRole::ForwardValue};
 // A direct N-d convolution: x, the filter and the bias, and beta its value computed another way where it has one.
 inline constexpr ExprOpOperandRoles kDirectConvNdRoles{.lhs = ExprOperandRole::Value,
                                                        .rhs = ExprOperandRole::Value,
@@ -429,7 +434,7 @@ inline constexpr std::array<ExprOpInfo, 145> kExprOpInfo = {{
      ExprOpOperands::Binary, true, kBinaryValueRoles},
     {ExprOp::CONV2D_BACKWARD_FILTER, "CONV2D_BWD_FILTER", "conv2d_backward_filter", "CONV2D_BWD_FILTER",
      ExprOpOperands::Binary, true, kBinaryValueRoles},
-    {ExprOp::CONV3D, "CONV3D", "conv3d", "CONV3D", ExprOpOperands::Binary, true, kBinaryValueRoles},
+    {ExprOp::CONV3D, "CONV3D", "conv3d", "CONV3D", ExprOpOperands::Binary, true, kConvolutionWithForwardValueRoles},
     {ExprOp::CONV3D_BACKWARD_DATA, "CONV3D_BWD_DATA", "conv3d_backward_data", "CONV3D_BWD_DATA",
      ExprOpOperands::Binary, true, kBinaryValueRoles},
     {ExprOp::CONV3D_BACKWARD_FILTER, "CONV3D_BWD_FILTER", "conv3d_backward_filter", "CONV3D_BWD_FILTER",

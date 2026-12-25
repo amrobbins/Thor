@@ -39,14 +39,22 @@ class ScopedKernelFusion final {
 };
 
 // A stamped stage with the tensors it was stamped on: what asking it for its kernels takes. A stage has one where every
-// input and output of it is a dense tensor of its GPU and its stamp is one launch of its own.
+// input and output of it is a dense tensor of its GPU and its stamp is one launch of its own. Or a kernel that a layer
+// launches itself (OwnKernels.h), which no plan stamped.
 struct StageFusionOffer {
     std::shared_ptr<const CompiledExecutionStage> stage;
-    std::shared_ptr<const StampedStage> stamped;  // null for a layer's kernel that no plan stamped (sumFusionOffer)
+    std::shared_ptr<const StampedStage> stamped;  // null for a layer's own
+    // A layer's own kernel that its author wrote: gives it, as a stage's stageFusion does. There is no stage then.
+    std::function<StageFusion(const std::vector<StageFusionTensor>& reads, const std::vector<StageFusionTensor>& writes)> own_kernel;
     std::vector<Tensor> inputs, outputs;
     // One of the inputs, or of the outputs its kernels write (fusedOutputs), is a temporary of its plan, whose memory other stages, and the stream's other
     // plans, reuse: the stage cannot read or write it elsewhere than where it stands.
     bool reads_plan_temporary = false, writes_plan_temporary = false;
+    // It is fused only with a stage of its own plan (StampedExecutionPlan::fuseReductions): a reduction.
+    bool within_plan = false;
+    // Of a stage with one output, which is none of its plan's: the one stage that reads it. Null for any other. Of the same
+    // compiled plan as `stage`, which keeps it.
+    const CompiledExecutionStage* only_reader = nullptr;
     // The expression has opted out (Outputs::withoutKernelFusion): so have its kernels (KernelSource::opted_out).
     bool opted_out = false;
 

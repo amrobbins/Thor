@@ -34,9 +34,11 @@ inline constexpr RaggedPartitionRequirement kRaggedCategoricalCrossEntropyWithLo
 // - Rows that are not a whole number of vectors, up to 40 of them, where the launch stores: two vectors a lane, but a
 //   lane a vector for 16-bit two-vector rows on 8 bytes (narrowRowWidthFor in SparseCategoricalCrossEntropyWithLogitsKernels.cuh, as the sparse-label launch).
 //
-// logits, gradient and probabilities: FP16, BF16 or FP32, all the same type, cudaMalloc-aligned like every Thor tensor
-// (the kernel needs them at the same offset from a 16-byte boundary). labels: in the logits' type or FP32, at the
-// logits' offset in elements from a vector boundary of 16 / (logits' element size) elements (Thor tensors: both at 0).
+// logits and gradient: FP8 (E4M3, E5M2), FP16, BF16 or FP32, the same type, cudaMalloc-aligned like every Thor tensor
+// (the kernel needs them at the same offset from a 16-byte boundary). labels: in the logits' type or FP32, and the
+// probabilities: of the logits' type, FP16 for FP8 logits; both at the logits' offset in elements from a vector boundary
+// of 16 / (logits' element size) elements (Thor tensors: all at 0). FP8 logits: the gradient rounded to FP8 once
+// (satfinite: E4M3 saturates at 448), no short-row form, the elements a thread holds those of the 16-bit kernels.
 // classes: 2 .. 2^31 - 1. rows x classes may exceed 2^32.
 struct CategoricalCrossEntropyWithLogitsArgs {
     const void* logits = nullptr;  // [rows, classes]
@@ -44,7 +46,7 @@ struct CategoricalCrossEntropyWithLogitsArgs {
     const void* labels = nullptr;  // [rows, classes]
     DataType labelsDataType = DataType::FP32;  // the logits' type or FP32
     void* gradient = nullptr;  // [rows, classes] of the logits' type; null: the loss alone
-    void* probabilities = nullptr;  // [rows, classes] of the logits' type; null: not written
+    void* probabilities = nullptr;  // [rows, classes] of the logits' type (FP16 for FP8 logits); null: not written
     float* loss = nullptr;  // [rows], FP32
     uint64_t rows = 0;
     uint64_t classes = 0;

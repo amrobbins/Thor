@@ -56,6 +56,7 @@
 #if defined(__CUDACC__)
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 
 #include "Utilities/Common/LowPrecisionFloat.h"
 #include <math_constants.h>
@@ -97,36 +98,40 @@ inline uint32_t groupWidthFor(uint64_t need) {
     return need <= 32 ? pow2Ceil(static_cast<uint32_t>(need)) : static_cast<uint32_t>((need + 31) / 32 * 32);
 }
 
-// The layout for rows of `classes` elements of elementBytes. Tuning overrides: vecs (0: chosen here; single pass 1, 2, 4),
+// The layout for rows of `classes` elements of elementBytes. Tuning overrides: vecs (0: chosen here; single pass 1, 2, 4;
+// FP8 1, 2),
 // maxThreadsPerRow (0: the kernels' own limits; a power of two up to 32 or a multiple of 32), blockThreadTarget (0: 256;
 // a multiple of 32), twoPass (the two-pass kernel where the single-pass one would run). A single-pass row takes up to
 // 512 threads.
 inline Layout layoutFor(uint32_t elementBytes,
                         uint64_t classes,
-                        uint32_t vecs,  // a two-pass row always reads two a step: the caller refuses any other request
+                        uint32_t vecs,  // a two-pass row always reads two a step (FP8 one): the caller refuses any other request
                         uint32_t maxThreadsPerRow,
                         uint32_t blockThreadTarget,
                         bool twoPass) {
     const uint32_t vecWidth = 16 / elementBytes;
     const uint64_t vectors = (classes + vecWidth - 1) / vecWidth;
     const uint32_t target = blockThreadTarget != 0 ? blockThreadTarget : kBlockThreadTarget;
+    // FP8 (16 elements a vector): single pass 1 or 2 vectors a thread, two-pass 1 a step: the elements a thread holds
+    // are the 16-bit kernels' (1, 2, 4 vectors; 2 a step), and so are the rows each form takes.
+    const uint32_t mostVecs = elementBytes == 1 ? 2u : 4u;
     Layout l;
     if (!twoPass) {
         auto needOf = [&](uint32_t v) { return (vectors + v - 1) / v; };
         const uint32_t limit = maxThreadsPerRow != 0 && maxThreadsPerRow < kSingleBound ? maxThreadsPerRow : kSingleBound;
         uint32_t chosen = 0;
         if (vecs != 0) {
-            if (needOf(vecs) <= limit) chosen = vecs;
+            if (vecs <= mostVecs && needOf(vecs) <= limit) chosen = vecs;
         } else {
             // A row within a warp if four vectors a thread reach (no barrier); else up to 256 threads with one or two
             // vectors a thread; else four vectors a thread.
             for (const uint32_t v : {1u, 2u, 4u}) {
-                if (chosen == 0 && needOf(v) <= 32 && needOf(v) <= limit) chosen = v;
+                if (chosen == 0 && v <= mostVecs && needOf(v) <= 32 && needOf(v) <= limit) chosen = v;
             }
             for (const uint32_t v : {1u, 2u}) {
                 if (chosen == 0 && needOf(v) <= kBlockThreadTarget && needOf(v) <= limit) chosen = v;
             }
-            if (chosen == 0 && needOf(4) <= limit) chosen = 4;
+            if (chosen == 0 && needOf(mostVecs) <= limit) chosen = mostVecs;
         }
         if (chosen != 0) {
             l.single = true;
@@ -136,7 +141,7 @@ inline Layout layoutFor(uint32_t elementBytes,
         }
     }
     if (!l.single) {
-        l.vecs = 2;
+        l.vecs = elementBytes == 1 ? 1u : 2u;
         const uint32_t cap = maxThreadsPerRow != 0 && maxThreadsPerRow < kMultiBound ? maxThreadsPerRow : kMultiBound;
         const uint64_t need = (vectors + l.vecs - 1) / l.vecs;
         l.threadsPerRow = need <= cap ? groupWidthFor(need) : cap;
@@ -230,7 +235,7 @@ struct RowsParams {
     uint8_t maskKind;
     uint8_t hasIgnoreIndex;
     uint8_t activeRowsIs64;
-    void* probabilities;  // kProbabilities kernels: [rows, classes] of the logits' type
+    void* probabilities;  // kProbabilities kernels: [rows, classes] of ProbabilityOf (the logits' type; FP16 for FP8)
     // Label smoothing epsilon (0: none) and the targets it gives: labelOn at the label, (1 - epsilon) + epsilon / C;
     // labelOff elsewhere, epsilon / C. Read by the kSmooth kernels only.
     float labelSmoothing;
@@ -267,10 +272,33 @@ __device__ __forceinline__ uint4 packed(const Pack<T>& v) {
     return *reinterpret_cast<const uint4*>(&v);
 }
 
-// A vector of -inf elements: what a thread holds for a vector past the row's end.
+// FP8 logits (E4M3, E5M2): 16 elements a 16-byte vector, read as floats by floatsOf (eight paired conversions to FP16,
+// exact), the gradient written in the logits' type (rounded once, satfinite, two elements a conversion) and the
+// probabilities in FP16 (ProbabilityOf): a softmax in FP8 would keep 2 or 3 bits of a probability.
+template <typename T>
+inline constexpr bool kIsFp8 = std::is_same_v<T, __nv_fp8_e4m3> || std::is_same_v<T, __nv_fp8_e5m2>;
+
+// The type the kernels store the probabilities in: the logits' type, FP16 for FP8 logits.
+template <typename T>
+struct ProbabilityType {
+    using type = T;
+};
+template <>
+struct ProbabilityType<__nv_fp8_e4m3> {
+    using type = __half;
+};
+template <>
+struct ProbabilityType<__nv_fp8_e5m2> {
+    using type = __half;
+};
+template <typename T>
+using ProbabilityOf = typename ProbabilityType<T>::type;
+
+// A vector of -inf elements: what a thread holds for a vector past the row's end (FP8: any bits, floatsOf makes it
+// -inf; E4M3 has no -inf).
 template <typename T>
 __device__ __forceinline__ uint4 negativeInfinityVector() {
-    const uint32_t word = sizeof(T) == 4 ? 0xFF800000u : (std::is_same_v<T, __half> ? 0xFC00FC00u : 0xFF80FF80u);
+    const uint32_t word = sizeof(T) == 4 ? 0xFF800000u : (std::is_same_v<T, __half> ? 0xFC00FC00u : (sizeof(T) == 1 ? 0u : 0xFF80FF80u));
     uint4 v;
     v.x = word;
     v.y = word;
@@ -283,6 +311,91 @@ __device__ __forceinline__ uint4 negativeInfinityVector() {
 __device__ __forceinline__ uint4 loadCached(const uint4* p) { return *p; }
 __device__ __forceinline__ uint4 loadLast(const uint4* p) { return __ldcs(p); }
 __device__ __forceinline__ void storeVector(uint4* p, const uint4& v) { __stcg(p, v); }
+
+// An FP8 logit vector's 16 elements as floats. inRow false (a vector past the row's end): -inf at every element (the
+// 16-bit and FP32 kernels hold negativeInfinityVector<T>() for such a vector; E4M3 has no -inf).
+template <typename T>
+__device__ __forceinline__ void floatsOf(const uint4& u, bool inRow, float* z) {
+    static_assert(kIsFp8<T>, "FP8 logits");
+    constexpr __nv_fp8_interpretation_t kind = std::is_same_v<T, __nv_fp8_e4m3> ? __NV_E4M3 : __NV_E5M2;
+    const uint32_t words[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+    for (uint32_t i = 0; i < 4; ++i) {
+#pragma unroll
+        for (uint32_t h = 0; h < 2; ++h) {
+            // Bytes 2h, 2h + 1 of the word: elements 4i + 2h (the low byte, .x) and 4i + 2h + 1.
+            const __half2 pair(__nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(words[i] >> (16 * h)), kind));
+            const float2 f = __half22float2(pair);
+            z[4 * i + 2 * h] = inRow ? f.x : -THOR_SCE_INF;
+            z[4 * i + 2 * h + 1] = inRow ? f.y : -THOR_SCE_INF;
+        }
+    }
+}
+
+// A logit vector of the row (one past its end is never read through this), its elements read as floats by at(e): the
+// 16-bit and FP32 kernels convert each element where it is used, as they did before FP8 had kernels; FP8 converts the
+// vector at once (floatsOf).
+template <typename T>
+struct LogitVector {
+    Pack<T> x;
+    __device__ __forceinline__ explicit LogitVector(const uint4& u) : x(unpack<T>(u)) {}
+    __device__ __forceinline__ float at(uint32_t e) const { return toF(x.e[e]); }
+};
+template <typename F>
+struct Fp8LogitVector {
+    float z[16];
+    __device__ __forceinline__ explicit Fp8LogitVector(const uint4& u) { floatsOf<F>(u, true, z); }
+    __device__ __forceinline__ float at(uint32_t e) const { return z[e]; }
+};
+template <>
+struct LogitVector<__nv_fp8_e4m3> : Fp8LogitVector<__nv_fp8_e4m3> {
+    using Fp8LogitVector::Fp8LogitVector;
+};
+template <>
+struct LogitVector<__nv_fp8_e5m2> : Fp8LogitVector<__nv_fp8_e5m2> {
+    using Fp8LogitVector::Fp8LogitVector;
+};
+
+// One logit vector's N elements of an output of type S (the gradient: the logits' type; the probabilities:
+// ProbabilityOf), set as floats and rounded by castToStorage, stored as N x sizeof(S) / 16 whole vectors at vector j of
+// the row's body (in vectors of the logits). FP8 rounds four at a time, to the same bits.
+template <typename S, uint32_t N>
+struct Out {
+    S e[N];
+    __device__ __forceinline__ void set(uint32_t i, float v) { e[i] = ThorLowPrecision::castToStorage<S>(v); }
+    __device__ __forceinline__ void store(uint4* body, uint32_t j) const {
+        constexpr uint32_t kQuads = N * sizeof(S) / 16;
+        static_assert(kQuads * 16 == N * sizeof(S), "whole vectors");
+        const uint4* const quads = reinterpret_cast<const uint4*>(e);
+#pragma unroll
+        for (uint32_t q = 0; q < kQuads; ++q) storeVector(body + j * kQuads + q, quads[q]);
+    }
+};
+
+template <typename F, uint32_t N>
+struct Fp8Out {
+    float f[N];
+    __device__ __forceinline__ void set(uint32_t i, float v) { f[i] = v; }
+    __device__ __forceinline__ void store(uint4* body, uint32_t j) const {
+        static_assert(N == 16, "one vector");
+        uint32_t words[4];
+#pragma unroll
+        for (uint32_t w = 0; w < 4; ++w) {
+            if constexpr (std::is_same_v<F, __nv_fp8_e4m3>) words[w] = thor::rounding::toE4m3x4(f[4 * w], f[4 * w + 1], f[4 * w + 2], f[4 * w + 3]).__x;
+            else words[w] = thor::rounding::toE5m2x4(f[4 * w], f[4 * w + 1], f[4 * w + 2], f[4 * w + 3]).__x;
+        }
+        uint4 v;
+        v.x = words[0];
+        v.y = words[1];
+        v.z = words[2];
+        v.w = words[3];
+        storeVector(body + j, v);
+    }
+};
+template <uint32_t N>
+struct Out<__nv_fp8_e4m3, N> : Fp8Out<__nv_fp8_e4m3, N> {};
+template <uint32_t N>
+struct Out<__nv_fp8_e5m2, N> : Fp8Out<__nv_fp8_e5m2, N> {};
 
 __device__ __forceinline__ float butterflyMax(float v, uint32_t width) {
     for (uint32_t offset = width >> 1; offset > 0; offset >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, offset));
@@ -316,6 +429,7 @@ __device__ __forceinline__ void storeLoss(float* loss, uint64_t row, float value
 template <typename T, uint32_t kVecs, bool kSingle, uint32_t kBound, bool kProbabilities, bool kLabeled = true, bool kSmooth = false>
 __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
     constexpr uint32_t VW = 16 / sizeof(T);
+    using P = ProbabilityOf<T>;
     static_assert(kBound <= 1024, "the exchange slots hold 32 warps");
     static_assert(kLabeled || kProbabilities, "the label-less kernel stores the probabilities");
     static_assert(kLabeled || !kSmooth, "label smoothing needs labels");
@@ -408,11 +522,17 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
                 }
 #pragma unroll
                 for (uint32_t k = 0; k < kVecs; ++k) {
-                    const Pack<T> x = unpack<T>(v[k]);
+                    if constexpr (kIsFp8<T>) {
+                        floatsOf<T>(v[k], k * W + t < bodyVectors, held + k * VW);
 #pragma unroll
-                    for (uint32_t e = 0; e < VW; ++e) {
-                        held[k * VW + e] = toF(x.e[e]);
-                        m = fmaxf(m, held[k * VW + e]);
+                        for (uint32_t e = 0; e < VW; ++e) m = fmaxf(m, held[k * VW + e]);
+                    } else {
+                        const Pack<T> x = unpack<T>(v[k]);
+#pragma unroll
+                        for (uint32_t e = 0; e < VW; ++e) {
+                            held[k * VW + e] = toF(x.e[e]);
+                            m = fmaxf(m, held[k * VW + e]);
+                        }
                     }
                 }
                 if (t == 0) {
@@ -483,11 +603,17 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
                     float stepMax = -THOR_SCE_INF;
 #pragma unroll
                     for (uint32_t k = 0; k < kVecs; ++k) {
-                        const Pack<T> x = unpack<T>(v[k]);
+                        if constexpr (kIsFp8<T>) {
+                            floatsOf<T>(v[k], j0 + k * W < bodyVectors, z + k * VW);
 #pragma unroll
-                        for (uint32_t e = 0; e < VW; ++e) {
-                            z[k * VW + e] = toF(x.e[e]);
-                            stepMax = fmaxf(stepMax, z[k * VW + e]);
+                            for (uint32_t e = 0; e < VW; ++e) stepMax = fmaxf(stepMax, z[k * VW + e]);
+                        } else {
+                            const Pack<T> x = unpack<T>(v[k]);
+#pragma unroll
+                            for (uint32_t e = 0; e < VW; ++e) {
+                                z[k * VW + e] = toF(x.e[e]);
+                                stepMax = fmaxf(stepMax, z[k * VW + e]);
+                            }
                         }
                     }
                     const float raised = fmaxf(m, stepMax);
@@ -566,7 +692,7 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
             // One walk of the row stores its probabilities and, with a gradient, its gradient (zeros for a skipped row)
             // from the same exp(z - M).
             if (live) {
-                T* const rowProbabilities = static_cast<T*>(p.probabilities) + first;
+                P* const rowProbabilities = static_cast<P*>(p.probabilities) + first;
                 uint4* const probabilityBody = reinterpret_cast<uint4*>(rowProbabilities + shape.head);
                 T* const rowGradient = gradient + first;
                 uint4* const gradientBody = reinterpret_cast<uint4*>(rowGradient + shape.head);
@@ -589,16 +715,16 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
                     for (uint32_t k = 0; k < kVecs; ++k) {
                         const uint32_t j = k * W + t;
                         if (j < bodyVectors) {
-                            Pack<T> probability;
+                            Out<P, VW> probability;
 #pragma unroll
-                            for (uint32_t e = 0; e < VW; ++e) probability.e[e] = ThorLowPrecision::castToStorage<T>(held[k * VW + e] * inverse);
-                            storeVector(probabilityBody + j, packed<T>(probability));
+                            for (uint32_t e = 0; e < VW; ++e) probability.set(e, held[k * VW + e] * inverse);
+                            probability.store(probabilityBody, j);
                             if (writeGradient) {
                                 if (valid) {
-                                    Pack<T> out;
+                                    Out<T, VW> out;
 #pragma unroll
-                                    for (uint32_t e = 0; e < VW; ++e) out.e[e] = ThorLowPrecision::castToStorage<T>(bodyGradient(held[k * VW + e], factor));
-                                    storeVector(gradientBody + j, packed<T>(out));
+                                    for (uint32_t e = 0; e < VW; ++e) out.set(e, bodyGradient(held[k * VW + e], factor));
+                                    out.store(gradientBody, j);
                                     fixLabel(j);
                                 } else {
                                     storeVector(gradientBody + j, zero);
@@ -620,19 +746,19 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
                         for (uint32_t k = 0; k < kVecs; ++k) {
                             const uint32_t j = j0 + k * W;
                             if (j < bodyVectors) {
-                                const Pack<T> x = unpack<T>(v[k]);
-                                Pack<T> probability;
-                                Pack<T> out;
+                                const LogitVector<T> x(v[k]);
+                                Out<P, VW> probability;
+                                Out<T, VW> out;
 #pragma unroll
                                 for (uint32_t e = 0; e < VW; ++e) {
-                                    const float exponential = expf(toF(x.e[e]) - M);
-                                    probability.e[e] = ThorLowPrecision::castToStorage<T>(exponential * inverse);
-                                    out.e[e] = ThorLowPrecision::castToStorage<T>(bodyGradient(exponential, factor));
+                                    const float exponential = expf(x.at(e) - M);
+                                    probability.set(e, exponential * inverse);
+                                    out.set(e, bodyGradient(exponential, factor));
                                 }
-                                storeVector(probabilityBody + j, packed<T>(probability));
+                                probability.store(probabilityBody, j);
                                 if (writeGradient) {
                                     if (valid) {
-                                        storeVector(gradientBody + j, packed<T>(out));
+                                        out.store(gradientBody, j);
                                         fixLabel(j);
                                     } else {
                                         storeVector(gradientBody + j, zero);
@@ -648,7 +774,7 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
                         const float exponential = expf(toF(rowLogits[c]) - M);
                         // exp x 1 / S as at every other element (and in the dense-label kernel), so every launch that
                         // stores the probabilities stores the same bits.
-                        rowProbabilities[c] = ThorLowPrecision::castToStorage<T>(exponential * inverse);
+                        rowProbabilities[c] = ThorLowPrecision::castToStorage<P>(exponential * inverse);
                         if (writeGradient) {
                             rowGradient[c] = ThorLowPrecision::castToStorage<T>(valid ? (exponential / S - (c == label ? targetOn : targetOff)) * p.gradientScale : 0.0f);
                         }
@@ -675,10 +801,10 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
                     for (uint32_t k = 0; k < kVecs; ++k) {
                         const uint32_t j = k * W + t;
                         if (j < bodyVectors) {
-                            Pack<T> out;
+                            Out<T, VW> out;
 #pragma unroll
-                            for (uint32_t e = 0; e < VW; ++e) out.e[e] = ThorLowPrecision::castToStorage<T>(bodyGradient(held[k * VW + e], factor));
-                            storeVector(gradientBody + j, packed<T>(out));
+                            for (uint32_t e = 0; e < VW; ++e) out.set(e, bodyGradient(held[k * VW + e], factor));
+                            out.store(gradientBody, j);
                             fixLabel(j);
                         }
                     }
@@ -696,11 +822,11 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
                         for (uint32_t k = 0; k < kVecs; ++k) {
                             const uint32_t j = j0 + k * W;
                             if (j < bodyVectors) {
-                                const Pack<T> x = unpack<T>(v[k]);
-                                Pack<T> out;
+                                const LogitVector<T> x(v[k]);
+                                Out<T, VW> out;
 #pragma unroll
-                                for (uint32_t e = 0; e < VW; ++e) out.e[e] = ThorLowPrecision::castToStorage<T>(bodyGradient(expf(toF(x.e[e]) - M), factor));
-                                storeVector(gradientBody + j, packed<T>(out));
+                                for (uint32_t e = 0; e < VW; ++e) out.set(e, bodyGradient(expf(x.at(e) - M), factor));
+                                out.store(gradientBody, j);
                                 fixLabel(j);
                             }
                         }

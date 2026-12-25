@@ -13,6 +13,7 @@
 #include "DeepLearning/Implementation/Layers/Loss/SparseCategoricalCrossEntropyWithLogits.h"
 
 #include "gtest/gtest.h"
+#include "cuda_fp8.h"
 #include "cuda_runtime.h"
 
 #include <chrono>
@@ -577,5 +578,123 @@ TEST(CategoricalCrossEntropyFused, LoadedArtifactPlacedForInferenceKeepsThePredi
             }
         }
         filesystem::remove_all(archive);
+    }
+}
+
+// FP8 logits run the fused loss in FP8 (no converter: dense labels in the logits' type, sparse labels without
+// smoothing): the predictions (the probabilities) are FP16, the gradient FP8. Trained, saved, loaded and placed for
+// inference, where the predictions come from the loss-owned Softmax of the FP8 logits (FP16, the loss's kernel).
+TEST(CategoricalCrossEntropyFused, Fp8LogitsTrainSaveAndInferWithFp16Predictions) {
+    if (!cudaAvailable()) GTEST_SKIP() << "CUDA device unavailable";
+    for (DataType dtype : {DataType::FP8_E4M3, DataType::FP8_E5M2}) {
+        for (bool sparse : {false, true}) {
+            SCOPED_TRACE(string(dtype == DataType::FP8_E4M3 ? "e4m3 " : "e5m2 ") + (sparse ? "sparse labels" : "dense labels"));
+            Network network("ce_fused_fp8");
+            Tensor logits = NetworkInput::Builder().network(network).name("logits").dimensions({kClasses}).dataType(dtype).build()
+                                .getFeatureOutput().value();
+            Tensor predictionsTensor;
+            if (sparse) {
+                Tensor labels = NetworkInput::Builder().network(network).name("labels").dimensions({1}).dataType(DataType::UINT8).build()
+                                    .getFeatureOutput().value();
+                SparseCategoricalCrossEntropy loss =
+                    SparseCategoricalCrossEntropy::Builder().network(network).predictions(logits).labels(labels).numClasses(kClasses).reportsPerExampleLoss().build();
+                NetworkOutput::Builder().network(network).name("loss").inputTensor(loss.getLoss()).dataType(DataType::FP32).build();
+                predictionsTensor = loss.getPredictions();
+            } else {
+                Tensor labels = NetworkInput::Builder().network(network).name("labels").dimensions({kClasses}).dataType(dtype).build()
+                                    .getFeatureOutput().value();
+                CategoricalCrossEntropy loss =
+                    CategoricalCrossEntropy::Builder().network(network).predictions(logits).labels(labels).reportsPerExampleLoss().build();
+                NetworkOutput::Builder().network(network).name("loss").inputTensor(loss.getLoss()).dataType(DataType::FP32).build();
+                predictionsTensor = loss.getPredictions();
+            }
+            EXPECT_EQ(predictionsTensor.getDataType(), DataType::FP16);
+            EXPECT_EQ(countLayerType(network, "TypeConverter"), 0u);
+            NetworkOutput::Builder().network(network).name("predictions").inputTensor(predictionsTensor).dataType(DataType::FP32).build();
+
+            // The logits as FP8 stores them, and the floats they decode to.
+            vector<float> logitValues = testLogits();
+            Impl::Tensor logitsCpu = hostTensor(dtype, {kRows, kClasses});
+            for (uint64_t i = 0; i < logitValues.size(); ++i) {
+                if (dtype == DataType::FP8_E4M3) {
+                    logitsCpu.getMemPtr<__nv_fp8_e4m3>()[i] = __nv_fp8_e4m3(logitValues[i]);
+                    logitValues[i] = static_cast<float>(logitsCpu.getMemPtr<__nv_fp8_e4m3>()[i]);
+                } else {
+                    logitsCpu.getMemPtr<__nv_fp8_e5m2>()[i] = __nv_fp8_e5m2(logitValues[i]);
+                    logitValues[i] = static_cast<float>(logitsCpu.getMemPtr<__nv_fp8_e5m2>()[i]);
+                }
+            }
+            // One-hot labels: class (r * 3) % kClasses.
+            Impl::Tensor labelsCpu = sparse ? hostTensor(DataType::UINT8, {kRows, 1}) : hostTensor(dtype, {kRows, kClasses});
+            for (uint32_t r = 0; r < kRows; ++r) {
+                const uint32_t hot = (r * 3) % kClasses;
+                if (sparse) {
+                    labelsCpu.getMemPtr<uint8_t>()[r] = static_cast<uint8_t>(hot);
+                } else {
+                    for (uint32_t c = 0; c < kClasses; ++c) {
+                        const float y = c == hot ? 1.0f : 0.0f;
+                        if (dtype == DataType::FP8_E4M3) labelsCpu.getMemPtr<__nv_fp8_e4m3>()[r * kClasses + c] = __nv_fp8_e4m3(y);
+                        else labelsCpu.getMemPtr<__nv_fp8_e5m2>()[r * kClasses + c] = __nv_fp8_e5m2(y);
+                    }
+                }
+            }
+            auto expectPredictions = [&](const vector<float>& predictions) {
+                for (uint32_t r = 0; r < kRows; ++r) {
+                    const vector<double> p = softmaxRow(&logitValues[r * kClasses]);
+                    for (uint64_t c = 0; c < kClasses; ++c) EXPECT_NEAR(predictions[r * kClasses + c], p[c], p[c] * 0x1p-10 + 1e-7) << r << " " << c;
+                }
+            };
+
+            {
+                shared_ptr<PlacedNetwork> placed = network.place(kRows, /*inferenceOnly=*/false);
+                ASSERT_NE(placed, nullptr);
+                shared_ptr<Loss> fused = findLossOfType(network, sparse ? "SparseCategoricalCrossEntropy" : "CategoricalCrossEntropy");
+                ASSERT_NE(fused, nullptr);
+                shared_ptr<Impl::Loss> physical = dynamic_pointer_cast<Impl::Loss>(placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(fused->getId()));
+                ASSERT_NE(physical, nullptr);
+                Batch batch;
+                batch.insert("logits", logitsCpu);
+                batch.insert("labels", labelsCpu);
+                map<string, Impl::Tensor> outputs;
+                map<string, Event> ready;
+                Event done = placed->submitBatch(0, batch, outputs, ready, /*isInferenceOnly=*/false);
+                done.synchronize();
+                placed->synchronize();
+                const vector<float> loss = toHost(outputs.at("loss"));
+                ASSERT_EQ(loss.size(), kRows);
+                for (uint32_t r = 0; r < kRows; ++r) {
+                    const vector<double> p = softmaxRow(&logitValues[r * kClasses]);
+                    const double want = -log(p[(r * 3) % kClasses]);
+                    EXPECT_NEAR(loss[r], want, 1e-5 * (1.0 + want)) << "row " << r;
+                }
+                expectPredictions(toHost(outputs.at("predictions")));
+                ASSERT_TRUE(physical->getErrorOutput().has_value());
+                EXPECT_EQ(physical->getErrorOutput()->getDataType(), dtype);  // the gradient in FP8
+                ASSERT_TRUE(physical->getProbabilitiesOutput().has_value());
+                EXPECT_EQ(physical->getProbabilitiesOutput()->getDataType(), DataType::FP16);
+            }
+
+            const auto now = chrono::steady_clock::now().time_since_epoch().count();
+            const filesystem::path archive = filesystem::temp_directory_path() / (string("thor_ce_fused_fp8_") + to_string(now));
+            filesystem::remove_all(archive);
+            network.save(archive.string(), /*overwrite=*/true);
+            Network loaded("ce_fused_fp8");
+            ASSERT_NO_THROW(loaded.load(archive.string()));
+            {
+                shared_ptr<PlacedNetwork> placed = loaded.place(kRows, /*inferenceOnly=*/true);
+                ASSERT_NE(placed, nullptr);
+                Batch batch;
+                batch.insert("logits", logitsCpu);
+                map<string, Impl::Tensor> outputs;
+                map<string, Event> ready;
+                Event done = placed->submitBatch(0, batch, outputs, ready, /*isInferenceOnly=*/true);
+                done.synchronize();
+                placed->synchronize();
+                EXPECT_EQ(outputs.count("loss"), 0u);
+                ASSERT_EQ(outputs.count("predictions"), 1u);
+                expectPredictions(toHost(outputs.at("predictions")));
+            }
+            filesystem::remove_all(archive);
+        }
     }
 }

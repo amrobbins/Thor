@@ -4,14 +4,17 @@
 // several-hot, not summing to 1, all zero) in the logits' type and in FP32, loss dtypes, non-finite logits (-inf is a probability of 0; NaN, +inf or no
 // finite logit make the row NaN), rows past the launch's count left alone, the loss alone, the probabilities output
 // (with and without a gradient, and bit for bit the softmax alone, launchSoftmaxOfLogits, stores), bit-for-bit repeats,
-// and one-hot rows against the sparse-label kernel.
+// and one-hot rows against the sparse-label kernel. FP8 logits (E4M3, E5M2) with labels in their type or FP32: the
+// gradient in FP8, the probabilities in FP16.
 
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
+#include "Utilities/Common/LowPrecisionFloat.h"
 #include "Utilities/TensorOperations/Loss/CategoricalCrossEntropyWithLogitsLoss.h"
 #include "Utilities/TensorOperations/Loss/SparseCategoricalCrossEntropyWithLogitsLoss.h"
 
 #include "cuda_bf16.h"
 #include "cuda_fp16.h"
+#include "cuda_fp8.h"
 #include "cuda_runtime.h"
 #include "gtest/gtest.h"
 
@@ -35,16 +38,31 @@ using DenseShape = CategoricalCrossEntropyWithLogitsLaunchShape;
 
 constexpr uint8_t kDenseUntouched = 0xA5;
 
-uint32_t denseBytesOf(DataType t) { return t == DataType::FP32 ? 4 : 2; }
+bool denseIsFp8(DataType t) { return t == DataType::FP8_E4M3 || t == DataType::FP8_E5M2; }
+uint32_t denseBytesOf(DataType t) { return t == DataType::FP32 ? 4 : (denseIsFp8(t) ? 1 : 2); }
 // Half a unit in the last place of a stored value, relative; and half the spacing of the smallest stored values.
-double denseStorageRelative(DataType t) { return t == DataType::FP32 ? 0.0 : (t == DataType::FP16 ? 0x1p-11 : 0x1p-8); }
-double denseStorageFloor(DataType t) { return t == DataType::FP16 ? 0x1p-25 : 1e-37; }
+double denseStorageRelative(DataType t) {
+    if (t == DataType::FP8_E4M3) return 0x1p-4;
+    if (t == DataType::FP8_E5M2) return 0x1p-3;
+    return t == DataType::FP32 ? 0.0 : (t == DataType::FP16 ? 0x1p-11 : 0x1p-8);
+}
+double denseStorageFloor(DataType t) {
+    if (t == DataType::FP8_E4M3) return 0x1p-10;
+    if (t == DataType::FP8_E5M2) return 0x1p-17;
+    return t == DataType::FP16 ? 0x1p-25 : 1e-37;
+}
+// The probabilities' type: the logits', FP16 for FP8 logits.
+DataType denseProbabilityTypeOf(DataType logits) { return denseIsFp8(logits) ? DataType::FP16 : logits; }
 
 void denseStore(DataType t, void* out, size_t i, float v) {
     if (t == DataType::FP32) {
         static_cast<float*>(out)[i] = v;
     } else if (t == DataType::FP16) {
         static_cast<__half*>(out)[i] = __float2half_rn(v);
+    } else if (t == DataType::FP8_E4M3) {
+        static_cast<__nv_fp8_e4m3*>(out)[i] = ThorLowPrecision::castToStorage<__nv_fp8_e4m3>(v);  // +-inf saturates to +-448
+    } else if (t == DataType::FP8_E5M2) {
+        static_cast<__nv_fp8_e5m2*>(out)[i] = ThorLowPrecision::castToStorage<__nv_fp8_e5m2>(v);
     } else {
         static_cast<__nv_bfloat16*>(out)[i] = __float2bfloat16_rn(v);
     }
@@ -52,6 +70,8 @@ void denseStore(DataType t, void* out, size_t i, float v) {
 float denseLoad(DataType t, const void* in, size_t i) {
     if (t == DataType::FP32) return static_cast<const float*>(in)[i];
     if (t == DataType::FP16) return __half2float(static_cast<const __half*>(in)[i]);
+    if (t == DataType::FP8_E4M3) return static_cast<float>(static_cast<const __nv_fp8_e4m3*>(in)[i]);
+    if (t == DataType::FP8_E5M2) return static_cast<float>(static_cast<const __nv_fp8_e5m2*>(in)[i]);
     return __bfloat162float(static_cast<const __nv_bfloat16*>(in)[i]);
 }
 
@@ -102,6 +122,10 @@ const char* denseNameOf(DataType t) {
             return "fp16";
         case DataType::BF16:
             return "bf16";
+        case DataType::FP8_E4M3:
+            return "fp8_e4m3";
+        case DataType::FP8_E5M2:
+            return "fp8_e5m2";
         default:
             return "?";
     }
@@ -126,6 +150,9 @@ DenseOutcome runAndCheck(const DenseSpec& s) {
     const uint64_t allRows = rows + s.extraRows;
     const uint32_t C = s.classes;
     const uint32_t bytes = denseBytesOf(s.type);
+    const DataType probabilityType = denseProbabilityTypeOf(s.type);
+    const uint32_t probabilityBytes = denseBytesOf(probabilityType);
+    const size_t probabilityOffsetBytes = static_cast<size_t>(s.baseOffsetElements) * probabilityBytes;  // the same element offset
     const DataType labelsType = s.labelsType.value_or(s.type);
     const uint32_t labelBytes = denseBytesOf(labelsType);
     const size_t labelOffsetBytes = static_cast<size_t>(s.baseOffsetElements) * labelBytes;  // the same element offset
@@ -204,13 +231,13 @@ DenseOutcome runAndCheck(const DenseSpec& s) {
     Tensor logitsD(gpu, TensorDescriptor(s.type, std::vector<uint64_t>{elements}));
     Tensor labelsD(gpu, TensorDescriptor(labelsType, std::vector<uint64_t>{elements}));
     Tensor gradientD(gpu, TensorDescriptor(s.type, std::vector<uint64_t>{elements}));
-    Tensor probabilitiesD(gpu, TensorDescriptor(s.type, std::vector<uint64_t>{elements}));
+    Tensor probabilitiesD(gpu, TensorDescriptor(probabilityType, std::vector<uint64_t>{elements}));
     Tensor lossD(gpu, TensorDescriptor(DataType::UINT8, std::vector<uint64_t>{allRows * lossBytes}));
     cudaStream_t cs = stream.getStream();
     EXPECT_EQ(cudaMemcpyAsync(logitsD.getMemPtr(), logitStorage.data(), logitStorage.size(), cudaMemcpyHostToDevice, cs), cudaSuccess);
     EXPECT_EQ(cudaMemcpyAsync(labelsD.getMemPtr(), labelStorage.data(), labelStorage.size(), cudaMemcpyHostToDevice, cs), cudaSuccess);
     EXPECT_EQ(cudaMemsetAsync(gradientD.getMemPtr(), kDenseUntouched, elements * bytes, cs), cudaSuccess);
-    EXPECT_EQ(cudaMemsetAsync(probabilitiesD.getMemPtr(), kDenseUntouched, elements * bytes, cs), cudaSuccess);
+    EXPECT_EQ(cudaMemsetAsync(probabilitiesD.getMemPtr(), kDenseUntouched, elements * probabilityBytes, cs), cudaSuccess);
     EXPECT_EQ(cudaMemsetAsync(lossD.getMemPtr(), kDenseUntouched, allRows * lossBytes, cs), cudaSuccess);
 
     DenseArgs args;
@@ -219,7 +246,7 @@ DenseOutcome runAndCheck(const DenseSpec& s) {
     args.labels = static_cast<const uint8_t*>(labelsD.getMemPtr()) + labelOffsetBytes;
     args.labelsDataType = labelsType;
     args.gradient = s.gradient ? static_cast<uint8_t*>(gradientD.getMemPtr()) + offsetBytes : nullptr;
-    args.probabilities = s.probabilities ? static_cast<uint8_t*>(probabilitiesD.getMemPtr()) + offsetBytes : nullptr;
+    args.probabilities = s.probabilities ? static_cast<uint8_t*>(probabilitiesD.getMemPtr()) + probabilityOffsetBytes : nullptr;
     args.loss = static_cast<float*>(lossD.getMemPtr());
     args.rows = rows;
     args.classes = C;
@@ -246,7 +273,7 @@ DenseOutcome runAndCheck(const DenseSpec& s) {
 
     outcome.gradientBytes.resize(elements * bytes);
     outcome.lossBytes.resize(allRows * lossBytes);
-    outcome.probabilityBytes.resize(elements * bytes);
+    outcome.probabilityBytes.resize(elements * probabilityBytes);
     EXPECT_EQ(cudaMemcpyAsync(outcome.probabilityBytes.data(), probabilitiesD.getMemPtr(), outcome.probabilityBytes.size(), cudaMemcpyDeviceToHost, stream.getStream()),
               cudaSuccess);
     EXPECT_EQ(cudaMemcpyAsync(outcome.gradientBytes.data(), gradientD.getMemPtr(), outcome.gradientBytes.size(), cudaMemcpyDeviceToHost, stream.getStream()), cudaSuccess);
@@ -256,12 +283,12 @@ DenseOutcome runAndCheck(const DenseSpec& s) {
         // The softmax alone, on the same logits with the same tuning: the same bits at every element of a row that is
         // not NaN (the dense-label kernel and the label-less one differ only in how a NaN row comes out NaN), nothing
         // past the rows.
-        Tensor softmaxD(gpu, TensorDescriptor(s.type, std::vector<uint64_t>{elements}));
-        EXPECT_EQ(cudaMemsetAsync(softmaxD.getMemPtr(), kDenseUntouched, elements * bytes, cs), cudaSuccess);
+        Tensor softmaxD(gpu, TensorDescriptor(probabilityType, std::vector<uint64_t>{elements}));
+        EXPECT_EQ(cudaMemsetAsync(softmaxD.getMemPtr(), kDenseUntouched, elements * probabilityBytes, cs), cudaSuccess);
         SoftmaxOfLogitsArgs softmax;
         softmax.logits = args.logits;
         softmax.logitsDataType = s.type;
-        softmax.probabilities = static_cast<uint8_t*>(softmaxD.getMemPtr()) + offsetBytes;
+        softmax.probabilities = static_cast<uint8_t*>(softmaxD.getMemPtr()) + probabilityOffsetBytes;
         softmax.rows = rows;
         softmax.classes = C;
         SparseCategoricalCrossEntropyWithLogitsTuning tuning;
@@ -273,20 +300,20 @@ DenseOutcome runAndCheck(const DenseSpec& s) {
         tuning.shortRows = s.tuning.shortRows;
         launchSoftmaxOfLogits(softmax, stream, tuning);
         stream.synchronize();
-        std::vector<uint8_t> softmaxBytes(elements * bytes);
+        std::vector<uint8_t> softmaxBytes(elements * probabilityBytes);
         EXPECT_EQ(cudaMemcpyAsync(softmaxBytes.data(), softmaxD.getMemPtr(), softmaxBytes.size(), cudaMemcpyDeviceToHost, stream.getStream()), cudaSuccess);
         uint64_t differing = 0;
         uint64_t firstDiffering = 0;
         for (uint64_t e = 0; e < allRows * C; ++e) {
-            const size_t at = offsetBytes + e * bytes;
-            bool same = std::memcmp(softmaxBytes.data() + at, outcome.probabilityBytes.data() + at, bytes) == 0;
+            const size_t at = probabilityOffsetBytes + e * probabilityBytes;
+            bool same = std::memcmp(softmaxBytes.data() + at, outcome.probabilityBytes.data() + at, probabilityBytes) == 0;
             if (!same && e < rows * C) {
-                same = std::isnan(denseLoad(s.type, outcome.probabilityBytes.data() + offsetBytes, e)) &&
-                       std::isnan(denseLoad(s.type, softmaxBytes.data() + offsetBytes, e));
+                same = std::isnan(denseLoad(probabilityType, outcome.probabilityBytes.data() + probabilityOffsetBytes, e)) &&
+                       std::isnan(denseLoad(probabilityType, softmaxBytes.data() + probabilityOffsetBytes, e));
             }
             if (!same && differing++ == 0) firstDiffering = e;
         }
-        EXPECT_TRUE(std::all_of(softmaxBytes.begin(), softmaxBytes.begin() + offsetBytes, [](uint8_t b) { return b == kDenseUntouched; }));
+        EXPECT_TRUE(std::all_of(softmaxBytes.begin(), softmaxBytes.begin() + probabilityOffsetBytes, [](uint8_t b) { return b == kDenseUntouched; }));
         EXPECT_EQ(differing, 0u) << "softmax alone differs from the probabilities first at row " << firstDiffering / C << " class "
                                  << firstDiffering % C << "\n  " << describe(s, outcome.shape);
     }
@@ -298,7 +325,7 @@ DenseOutcome runAndCheck(const DenseSpec& s) {
         return true;
     };
     const uint8_t* const gradientBase = outcome.gradientBytes.data() + offsetBytes;
-    const uint8_t* const probabilityBase = outcome.probabilityBytes.data() + offsetBytes;
+    const uint8_t* const probabilityBase = outcome.probabilityBytes.data() + probabilityOffsetBytes;
     // Tolerances: the kernel's float arithmetic (expf within 2 ulp, sums of up to a few thousand terms) plus the
     // storage rounding.
     const double arithmetic = 2e-5;
@@ -307,16 +334,16 @@ DenseOutcome runAndCheck(const DenseSpec& s) {
         if (failures++ < 5) ADD_FAILURE() << kind << " at row " << r << " class " << c << ": got " << got << ", want " << want << "\n  " << what;
     };
     EXPECT_TRUE(untouched(outcome.gradientBytes.data(), offsetBytes)) << "bytes before the gradient written\n  " << what;
-    EXPECT_TRUE(untouched(outcome.probabilityBytes.data(), offsetBytes)) << "bytes before the probabilities written\n  " << what;
+    EXPECT_TRUE(untouched(outcome.probabilityBytes.data(), probabilityOffsetBytes)) << "bytes before the probabilities written\n  " << what;
     if (!s.probabilities) EXPECT_TRUE(untouched(outcome.probabilityBytes.data(), outcome.probabilityBytes.size())) << "probabilities written unasked\n  " << what;
     for (uint64_t r = 0; r < allRows; ++r) {
         const uint8_t* const g = gradientBase + r * C * bytes;
         const uint8_t* const l = outcome.lossBytes.data() + r * lossBytes;
-        const uint8_t* const q = probabilityBase + r * C * bytes;
+        const uint8_t* const q = probabilityBase + r * C * probabilityBytes;
         if (r >= rows) {
             if (!untouched(g, static_cast<size_t>(C) * bytes)) fail("gradient row past the launch's rows written", r, 0, 0, 0);
             if (!untouched(l, lossBytes)) fail("loss past the launch's rows written", r, 0, 0, 0);
-            if (!untouched(q, static_cast<size_t>(C) * bytes)) fail("probability row past the launch's rows written", r, 0, 0, 0);
+            if (!untouched(q, static_cast<size_t>(C) * probabilityBytes)) fail("probability row past the launch's rows written", r, 0, 0, 0);
             continue;
         }
         if (!s.gradient && !untouched(g, static_cast<size_t>(C) * bytes)) fail("gradient written by a loss-only launch", r, 0, 0, 0);
@@ -343,8 +370,8 @@ DenseOutcome runAndCheck(const DenseSpec& s) {
             }
             if (s.probabilities) {
                 for (uint32_t c = 0; c < C; ++c) {
-                    if (!std::isnan(denseLoad(s.type, q, c))) {
-                        fail("row with a NaN / +inf / no finite logit: probability not NaN", r, c, denseLoad(s.type, q, c), nan);
+                    if (!std::isnan(denseLoad(probabilityType, q, c))) {
+                        fail("row with a NaN / +inf / no finite logit: probability not NaN", r, c, denseLoad(probabilityType, q, c), nan);
                         break;
                     }
                 }
@@ -364,8 +391,8 @@ DenseOutcome runAndCheck(const DenseSpec& s) {
         if (s.probabilities) {  // softmax of the logits, whatever the labels (a row without label mass included)
             for (uint32_t c = 0; c < C; ++c) {
                 const double want = std::exp(static_cast<double>(z[c]) - M) / S;
-                const double got = denseLoad(s.type, q, c);
-                if (!(std::abs(got - want) <= want * (denseStorageRelative(s.type) * 1.05 + arithmetic) + denseStorageFloor(s.type) * 1.05)) {
+                const double got = denseLoad(probabilityType, q, c);
+                if (!(std::abs(got - want) <= want * (denseStorageRelative(probabilityType) * 1.05 + arithmetic) + denseStorageFloor(probabilityType) * 1.05)) {
                     fail("probability", r, c, got, want);
                 }
             }
@@ -382,7 +409,11 @@ DenseOutcome runAndCheck(const DenseSpec& s) {
         if (!s.gradient) continue;
         for (uint32_t c = 0; c < C; ++c) {
             const double soft = std::exp(static_cast<double>(z[c]) - M) / S * Y;
-            const double want = (soft - static_cast<double>(y[c])) * static_cast<double>(s.gradientScale);
+            double want = (soft - static_cast<double>(y[c])) * static_cast<double>(s.gradientScale);
+            // FP8 stores saturate (satfinite): label rows of a large mass (weights that do not sum to 1) can exceed
+            // E4M3's 448.
+            const double largest = s.type == DataType::FP8_E4M3 ? 448.0 : (s.type == DataType::FP8_E5M2 ? 57344.0 : HUGE_VAL);
+            want = std::max(-largest, std::min(largest, want));
             // softmax x Y - y: its error is that of its two terms.
             const double magnitude = (soft + std::abs(static_cast<double>(y[c]))) * std::abs(static_cast<double>(s.gradientScale));
             const double tolerance = magnitude * (denseStorageRelative(s.type) * 1.05 + arithmetic) + denseStorageFloor(s.type) * 1.05;
@@ -395,6 +426,7 @@ DenseOutcome runAndCheck(const DenseSpec& s) {
 }
 
 const DataType kDenseTypes[] = {DataType::FP32, DataType::FP16, DataType::BF16};
+const DataType kDenseFp8Types[] = {DataType::FP8_E4M3, DataType::FP8_E5M2};
 
 }  // namespace
 
@@ -1127,5 +1159,167 @@ TEST(CategoricalCrossEntropyWithLogitsLoss, RejectsBadArguments) {
     a = good;
     a.rows = 0;
     EXPECT_NO_THROW(launchCategoricalCrossEntropyWithLogits(a, stream));  // nothing to do
+    stream.synchronize();
+}
+
+TEST(CategoricalCrossEntropyWithLogitsLoss, Fp8LogitsMatchReference) {
+    // FP8 logits (E4M3: +-inf stored as +-448; E5M2 has infinities), labels in their type or FP32: rows within a vector
+    // of 16, around one, of a warp, of 256 and 512 threads and two-pass; bases off a vector boundary; scales; the loss
+    // alone; the probabilities (FP16, the softmax alone's bits); a device active count.
+    uint64_t i = 2000;
+    uint64_t nanRows = 0, zeroRows = 0;
+    for (const DataType type : kDenseFp8Types) {
+        for (const uint32_t classes :
+             {2u, 3u, 15u, 16u, 17u, 31u, 33u, 64u, 100u, 255u, 256u, 257u, 1000u, 1023u, 1025u, 4096u, 4097u, 8192u, 8193u, 16384u, 16385u, 20011u}) {
+            for (const uint64_t rows : classes > 4000 ? std::vector<uint64_t>{1, 9} : std::vector<uint64_t>{1, 7, 41}) {
+                DenseSpec s;
+                s.type = type;
+                s.classes = classes;
+                s.rows = rows;
+                s.seed = ++i;
+                s.gradient = i % 4 != 0;
+                s.probabilities = i % 7 < 3;
+                if (i % 5 == 0) {
+                    s.gradientScale = 32.0f;
+                    s.lossScale = 0.5f;
+                }
+                s.baseOffsetElements = static_cast<uint32_t>(i % 3 == 1 ? 1 + i % 15 : 0);
+                s.labelsType = i % 2 == 0 ? type : DataType::FP32;
+                if (i % 6 == 3) s.deviceActiveRowsType = i % 4 == 3 ? DataType::UINT64 : DataType::UINT32;
+                const DenseOutcome o = runAndCheck(s);
+                nanRows += o.nanRows;
+                zeroRows += o.zeroRows;
+            }
+        }
+    }
+    EXPECT_GT(nanRows, 20u);
+    EXPECT_GT(zeroRows, 20u);
+}
+
+TEST(CategoricalCrossEntropyWithLogitsLoss, Fp8EveryKernelFormMatchesReference) {
+    // Each FP8 form (single pass 1 and 2 vectors a thread, two-pass 1 a step; narrow and wide groups, few blocks
+    // looping), with and without the probabilities, labels in FP8 and FP32; the same bits run to run.
+    struct Form {
+        DenseTuning tuning;
+        bool gradient;
+    };
+    std::vector<Form> forms;
+    auto add = [&](uint32_t vecs, uint32_t threadsPerRow, uint32_t blockThreads, uint32_t grid, bool twoPass, bool gradient = true) {
+        DenseTuning t;
+        t.vecs = vecs;
+        t.threadsPerRow = threadsPerRow;
+        t.blockThreads = blockThreads;
+        t.gridBlocks = grid;
+        t.twoPass = twoPass;
+        forms.push_back({t, gradient});
+    };
+    add(0, 0, 0, 0, false);
+    add(1, 0, 0, 0, false);
+    add(1, 0, 64, 3, false, false);
+    add(2, 0, 0, 1, false);
+    add(2, 0, 512, 0, false, false);
+    add(0, 0, 0, 0, true);
+    add(1, 8, 0, 0, true);
+    add(1, 64, 128, 2, true);
+    add(0, 96, 0, 7, true, false);
+    add(1, 1024, 1024, 0, true);
+    uint64_t i = 3000;
+    uint32_t singleRan = 0, twoPassRan = 0;
+    for (const DataType type : kDenseFp8Types) {
+        for (const uint32_t classes : {5u, 130u, 257u, 1025u, 2049u, 8200u, 16400u}) {
+            for (const Form& form : forms) {
+                DenseSpec s;
+                s.type = type;
+                s.classes = classes;
+                s.rows = classes > 4000 ? 7 : 29;
+                s.seed = ++i;
+                s.tuning = form.tuning;
+                s.gradient = form.gradient;
+                s.labelsType = (i / 3) % 2 == 0 ? type : DataType::FP32;
+                s.baseOffsetElements = static_cast<uint32_t>(i % 16);
+                DenseArgs probe;
+                probe.logitsDataType = type;
+                probe.labelsDataType = type;
+                probe.rows = s.rows;
+                probe.classes = classes;
+                DenseShape shape;
+                try {
+                    shape = categoricalCrossEntropyWithLogitsLaunchShape(probe, 0, s.tuning);
+                } catch (const std::invalid_argument&) {
+                    continue;  // a single-pass form too small for the row
+                }
+                EXPECT_LE(shape.vecs, 2u);
+                if (!shape.singlePass) EXPECT_EQ(shape.vecs, 1u);
+                if (form.tuning.twoPass) EXPECT_FALSE(shape.singlePass);
+                if (form.tuning.vecs != 0) EXPECT_EQ(shape.vecs, form.tuning.vecs);
+                (shape.singlePass ? singleRan : twoPassRan) += 1;
+                runAndCheck(s);
+                s.probabilities = true;
+                const DenseOutcome first = runAndCheck(s);
+                const DenseOutcome second = runAndCheck(s);
+                EXPECT_EQ(first.gradientBytes, second.gradientBytes);
+                EXPECT_EQ(first.lossBytes, second.lossBytes);
+                EXPECT_EQ(first.probabilityBytes, second.probabilityBytes);
+            }
+        }
+    }
+    EXPECT_GT(singleRan, 30u);
+    EXPECT_GT(twoPassRan, 30u);
+}
+
+TEST(CategoricalCrossEntropyWithLogitsLoss, Fp8LaunchShapesAndRefusals) {
+    auto shapeOf = [](DataType labels, uint64_t rows, uint64_t classes, DenseTuning tuning = {}) {
+        DenseArgs args;
+        args.logitsDataType = DataType::FP8_E4M3;
+        args.labelsDataType = labels;
+        args.rows = rows;
+        args.classes = classes;
+        int marker = 0;
+        args.gradient = &marker;
+        return categoricalCrossEntropyWithLogitsLaunchShape(args, 0, tuning);
+    };
+    EXPECT_EQ(shapeOf(DataType::FP8_E4M3, 2048, 1000).vecs, 2u);
+    EXPECT_EQ(shapeOf(DataType::FP32, 2048, 1000).threadsPerRow, 32u);
+    EXPECT_TRUE(shapeOf(DataType::FP32, 256, 16384).singlePass);
+    EXPECT_FALSE(shapeOf(DataType::FP32, 256, 16385).singlePass);
+    EXPECT_EQ(shapeOf(DataType::FP32, 256, 16385).vecs, 1u);
+    DenseTuning t;
+    t.shortRows = 1;  // no FP8 short-row form
+    EXPECT_FALSE(shapeOf(DataType::FP8_E4M3, 64, 10, t).shortRows);
+    t = {};
+    t.vecs = 4;
+    EXPECT_THROW(shapeOf(DataType::FP8_E4M3, 4, 64, t), std::invalid_argument) << "4 vectors a thread";
+    EXPECT_THROW(shapeOf(DataType::FP16, 4, 64), std::invalid_argument) << "FP16 labels with FP8 logits";
+    EXPECT_THROW(shapeOf(DataType::FP8_E5M2, 4, 64), std::invalid_argument) << "labels of the other FP8 type";
+
+    // The probabilities (FP16) and FP32 labels at the logits' element offset from a vector of 16.
+    const TensorPlacement gpu(TensorPlacement::MemDevices::GPU, 0);
+    Stream stream(0);
+    Tensor logits(gpu, TensorDescriptor(DataType::FP8_E4M3, std::vector<uint64_t>{4, 64}));
+    Tensor labels(gpu, TensorDescriptor(DataType::FP32, std::vector<uint64_t>{4, 64}));
+    Tensor probabilities(gpu, TensorDescriptor(DataType::FP16, std::vector<uint64_t>{4, 64}));
+    Tensor loss(gpu, TensorDescriptor(DataType::FP32, std::vector<uint64_t>{4}));
+    ASSERT_EQ(cudaMemsetAsync(logits.getMemPtr(), 0, 4 * 64, stream.getStream()), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(labels.getMemPtr(), 0, 4 * 64 * 4, stream.getStream()), cudaSuccess);
+    DenseArgs good;
+    good.logits = logits.getMemPtr();
+    good.logitsDataType = DataType::FP8_E4M3;
+    good.labels = labels.getMemPtr();
+    good.labelsDataType = DataType::FP32;
+    good.probabilities = probabilities.getMemPtr();
+    good.loss = static_cast<float*>(loss.getMemPtr());
+    good.rows = 4;
+    good.classes = 60;
+    EXPECT_NO_THROW(launchCategoricalCrossEntropyWithLogits(good, stream));
+    DenseArgs a = good;
+    a.logits = static_cast<const uint8_t*>(logits.getMemPtr()) + 3;
+    a.labels = static_cast<const uint8_t*>(labels.getMemPtr()) + 12;
+    a.probabilities = static_cast<uint8_t*>(probabilities.getMemPtr()) + 6;  // all at element 3: fine
+    EXPECT_NO_THROW(launchCategoricalCrossEntropyWithLogits(a, stream));
+    a.probabilities = static_cast<uint8_t*>(probabilities.getMemPtr()) + 8;
+    EXPECT_ANY_THROW(launchCategoricalCrossEntropyWithLogits(a, stream)) << "probabilities at element 4";
+    a.probabilities = static_cast<uint8_t*>(probabilities.getMemPtr()) + 6;
+    a.labels = static_cast<const uint8_t*>(labels.getMemPtr()) + 16;
+    EXPECT_ANY_THROW(launchCategoricalCrossEntropyWithLogits(a, stream)) << "labels at element 4";
     stream.synchronize();
 }

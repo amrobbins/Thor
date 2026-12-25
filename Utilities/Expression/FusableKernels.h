@@ -18,6 +18,7 @@ struct FusableTensor {
     std::string tensor;  // its name in the sequence
     DataType dtype = DataType::FP32;
     uint64_t elements = 0;
+    bool by_row = false;  // an input that is one value a row: element i of the outputs reads its value i / (elements / its elements)
 };
 
 // Any pointwise expression of the inputs (isDirectKernelEpilogueOp's ops, in FP32), as a kernel that runs in any loop.

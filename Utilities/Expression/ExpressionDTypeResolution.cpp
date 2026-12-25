@@ -1158,16 +1158,16 @@ static void propagateMaterializedOutputComputeDTypes(PhysicalExpression& expr,
             seedRequiredComputeDType(required_compute_dtype[output_node_idx], output_node.output_dtype.value());
         }
     }
-    // A direct N-d convolution's value computed another way (directConvNdForwardValueNode) is materialized as the
+    // A convolution's value computed another way (convolutionForwardValueNode) is materialized as the
     // convolution's: its producers are seeded as a plan output's are, so they resolve as they do where that expression
     // is the plan's output itself. The convolution passes nothing down to it (below).
     for (const ExprNode& node : expr.nodes) {
-        const uint32_t forward_idx = directConvNdForwardValueNode(node);
+        const uint32_t forward_idx = convolutionForwardValueNode(node);
         if (forward_idx == UINT32_MAX) {
             continue;
         }
         if (forward_idx >= expr.nodes.size()) {
-            throw std::runtime_error("A direct convNd's forward value is out of range in propagateMaterializedOutputComputeDTypes.");
+            throw std::runtime_error("A convolution's forward value is out of range in propagateMaterializedOutputComputeDTypes.");
         }
         const ExprNode& forward_node = expr.nodes[forward_idx];
         if (forward_node.compute_dtype.has_value()) {

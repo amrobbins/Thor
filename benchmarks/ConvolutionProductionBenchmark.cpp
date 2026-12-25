@@ -114,7 +114,12 @@
 //            [--activations=gelu,relu[,swish][,none]] [--lengths=full,uniform[,short]] [--case=NAME[,NAME...]]
 //            [--modes=train,infer] [--samples=9] [--interval-us=1000] [--max-instances=64] [--no-stages] [--csv=FILE]
 //            [--depthwise] [--clear-timing] [--convnd-kernels=rule[,direct][,cudnn][,mixed]]
-//            [--ragged-mix=rule[,gemm]] [--network-input]
+//            [--ragged-mix=rule[,gemm]] [--network-input] [--forward-as-dgrad]
+// --forward-as-dgrad (nothing else runs): for each selected conv2d or conv3d case at stride 1 with same padding and odd
+// taps, cuDNN's forward, its backward-data pass, and the forward run as the backward-data pass of the convolution the
+// other way round (x in the place of dY, the filter with its taps reversed and each group's input and output channels
+// exchanged: CudnnConvNdPassProbe.h). Each a graph of its own timed by Thor's plan contest, operands cold; the third's
+// values against the first's.
 // A row whose layer timed its engines when it was placed is followed by "# contest" lines: each engine's samples a
 // direction in the order taken (us an execution), the host's queueing of an execution, the executions a sample, the
 // samples taken again, and the stage kinds of the plan the contest timed.
@@ -156,6 +161,7 @@
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Common/TimingContestHold.h"
 #include "Utilities/Expression/ConvNdLayerContest.h"
+#include "Utilities/Expression/CudnnConvNdPassProbe.h"
 #include "Utilities/Expression/DirectConv1dStage.h"
 #include "Utilities/Expression/DirectConvNdStage.h"
 #include "Utilities/Expression/RaggedMixConv1dDirect.h"
@@ -217,7 +223,8 @@ struct Shape {
 // conv2d: ResNet-50 stages (the 7x7 stem, with and without dX, 3x3 at each width, 1x1 projections, the strided 1x1
 // downsample), a strided 3x3, MobileNet depthwise and its 1x1 expand and project, ConvNeXt 7x7 depthwise, ResNeXt
 // groups, a wide U-Net decoder level, and batch 1. conv3d: video 3x3x3 at two sizes, a 1x1x1 projection and a
-// depthwise 3x3x3 at two sizes.
+// depthwise 3x3x3 at two sizes; a 3-d ResNeXt-101's grouped 3x3x3 at its four stages (32 groups of 4, 8, 16 and 32
+// channels, a 16-frame 112x112 clip: 8x28x28, 4x14x14, 2x7x7, 1x4x4).
 const std::vector<Shape> kShapes = {
     {"dw_c256_r3_causal", 1, 32, 256, {1024}, 256, {3}, 1, 1, 256, Padding::CAUSAL},
     {"dw_c1024_r4_causal", 1, 16, 1024, {2048}, 1024, {4}, 1, 1, 1024, Padding::CAUSAL},
@@ -268,6 +275,16 @@ const std::vector<Shape> kShapes = {
     {"vid_1x1x1_c256_c64_8x28", 3, 8, 256, {8, 28, 28}, 64, {1, 1, 1}, 1, 1, 1, Padding::VALID},
     {"vid_dw3x3x3_c128_8x28", 3, 8, 128, {8, 28, 28}, 128, {3, 3, 3}, 1, 1, 128, Padding::SAME},
     {"vid_dw3x3x3_c64_16x56", 3, 4, 64, {16, 56, 56}, 64, {3, 3, 3}, 1, 1, 64, Padding::SAME},
+    {"rnx3d_3x3x3_c128_g32_8x28", 3, 8, 128, {8, 28, 28}, 128, {3, 3, 3}, 1, 1, 32, Padding::SAME},
+    {"rnx3d_3x3x3_c256_g32_4x14", 3, 8, 256, {4, 14, 14}, 256, {3, 3, 3}, 1, 1, 32, Padding::SAME},
+    {"rnx3d_3x3x3_c512_g32_2x7", 3, 8, 512, {2, 7, 7}, 512, {3, 3, 3}, 1, 1, 32, Padding::SAME},
+    {"rnx3d_3x3x3_c1024_g32_1x4", 3, 8, 1024, {1, 4, 4}, 1024, {3, 3, 3}, 1, 1, 32, Padding::SAME},
+    // The same network's third and fourth stages (16 and 32 channels a group, which the direct kernels do not run) on
+    // larger inputs: a 64 frame clip at 112 x 112, and a 16 frame clip at 224 x 224.
+    {"rnx3d_3x3x3_c512_g32_8x7", 3, 8, 512, {8, 7, 7}, 512, {3, 3, 3}, 1, 1, 32, Padding::SAME},
+    {"rnx3d_3x3x3_c1024_g32_4x4", 3, 8, 1024, {4, 4, 4}, 1024, {3, 3, 3}, 1, 1, 32, Padding::SAME},
+    {"rnx3d_3x3x3_c512_g32_2x14", 3, 8, 512, {2, 14, 14}, 512, {3, 3, 3}, 1, 1, 32, Padding::SAME},
+    {"rnx3d_3x3x3_c1024_g32_1x7", 3, 8, 1024, {1, 7, 7}, 1024, {3, 3, 3}, 1, 1, 32, Padding::SAME},
 };
 
 const char* dtypeName(DataType dtype) {
@@ -1144,6 +1161,116 @@ struct Output {
     }
 };
 
+// A device tensor's values as floats, and a device tensor of floats' values: through FP32 on the device, since a copy
+// changes the type or the placement, not both.
+std::vector<float> valuesOf(const Tensor& device, Stream& stream) {
+    Tensor floats = device;
+    if (device.getDataType() != DataType::FP32) {
+        floats = Tensor(device.getPlacement(), TensorDescriptor(DataType::FP32, device.getDimensions()));
+        floats.copyFromAsync(device, stream);
+    }
+    Tensor host(TensorPlacement(TensorPlacement::MemDevices::CPU), floats.getDescriptor());
+    host.copyFromAsync(floats, stream);
+    stream.synchronize();
+    const auto* values = static_cast<const float*>(host.getMemPtr());
+    return std::vector<float>(values, values + host.getTotalNumElements());
+}
+
+Tensor deviceTensorOf(DataType dtype, const std::vector<uint64_t>& dims, const std::vector<float>& values, Stream& stream) {
+    Tensor host(TensorPlacement(TensorPlacement::MemDevices::CPU), TensorDescriptor(DataType::FP32, dims));
+    if (host.getTotalNumElements() != values.size())
+        throw std::runtime_error("deviceTensorOf: the values are not the tensor's.");
+    std::copy(values.begin(), values.end(), static_cast<float*>(host.getMemPtr()));
+    const TensorPlacement device_placement(TensorPlacement::MemDevices::GPU, stream.getGpuNum());
+    Tensor floats(device_placement, host.getDescriptor());
+    floats.copyFromAsync(host, stream);
+    Tensor device = floats;
+    if (dtype != DataType::FP32) {
+        device = Tensor(device_placement, TensorDescriptor(dtype, dims));
+        device.copyFromAsync(floats, stream);
+    }
+    stream.synchronize();
+    return device;
+}
+
+// --forward-as-dgrad: see the head.
+void runForwardAsBackwardData(const std::vector<const std::pair<std::string, Shape>*>& selected, const std::vector<DataType>& dtypes, Stream& stream) {
+    std::printf("Forward on cuDNN's backward-data engine: us a run by the plan contest (operands cold), the host's time to queue one, the winner\n");
+    for (const auto* entry : selected) {
+        const Shape& shape = entry->second;
+        bool odd_taps = true;
+        for (const uint32_t taps : shape.filter) odd_taps = odd_taps && taps % 2 == 1;
+        if (shape.rank < 2 || shape.stride != 1 || shape.padding != Padding::SAME || !odd_taps) {
+            std::printf("  %s: not a conv2d or conv3d at stride 1 with same padding and odd taps\n", shape.name.c_str());
+            continue;
+        }
+        const uint64_t group_inputs = shape.c_in / shape.groups, group_outputs = shape.c_out / shape.groups, taps = product(shape.filter);
+        // x and y [N, spatial..., C]; w [K, taps..., C / groups] and the transposed filter [C, taps..., K / groups].
+        std::vector<uint64_t> x_dims{shape.n}, y_dims{shape.n}, w_dims{shape.c_out}, wt_dims{shape.c_in};
+        x_dims.insert(x_dims.end(), shape.size.begin(), shape.size.end());
+        y_dims.insert(y_dims.end(), shape.size.begin(), shape.size.end());
+        w_dims.insert(w_dims.end(), shape.filter.begin(), shape.filter.end());
+        wt_dims.insert(wt_dims.end(), shape.filter.begin(), shape.filter.end());
+        x_dims.push_back(shape.c_in);
+        y_dims.push_back(shape.c_out);
+        w_dims.push_back(group_inputs);
+        wt_dims.push_back(group_outputs);
+        for (const DataType dtype : dtypes) {
+            std::printf("  %s %s: C %llu -> %llu in %u groups, %s, filter %s, dilation %u; the filter %.1f KB\n", shape.name.c_str(), dtypeName(dtype),
+                        static_cast<unsigned long long>(shape.c_in), static_cast<unsigned long long>(shape.c_out), shape.groups,
+                        joinDims(shape.size).c_str(), joinDims(shape.filter).c_str(), shape.dilation,
+                        static_cast<double>(shape.c_out * taps * group_inputs * elementBytes(dtype)) / 1.0e3);
+            try {
+                Impl::CudnnConvNdPassProbeSpec spec;
+                for (const uint32_t axis_taps : shape.filter) {
+                    spec.stride.push_back(1);
+                    spec.dilation.push_back(shape.dilation);
+                    spec.pre_padding.push_back(static_cast<int64_t>(shape.dilation) * (axis_taps - 1) / 2);
+                    spec.post_padding.push_back(static_cast<int64_t>(shape.dilation) * (axis_taps - 1) / 2);
+                }
+                spec.dtype = dtype;
+                Tensor x = randomGpuTensor(dtype, x_dims, stream), w = randomGpuTensor(dtype, w_dims, stream);
+                Tensor dy = randomGpuTensor(dtype, y_dims, stream);
+                Tensor y = randomGpuTensor(dtype, y_dims, stream), dx = randomGpuTensor(dtype, x_dims, stream);
+                Tensor y_again = randomGpuTensor(dtype, y_dims, stream);
+                Tensor w_transposed = deviceTensorOf(
+                    dtype, wt_dims, Impl::forwardAsBackwardDataFilter(valuesOf(w, stream), shape.c_out, taps, group_inputs, shape.groups), stream);
+                stream.synchronize();
+                const auto row = [&](const char* name, const Impl::CudnnFusedConv1dProbeResult& result) {
+                    if (!result.supported) {
+                        std::printf("    %-26s cuDNN does not run it: %s (%lld plans, %zu built)\n", name, result.message.c_str(),
+                                    static_cast<long long>(result.plans), result.candidates);
+                        return;
+                    }
+                    std::printf("    %-26s %9.1f us, host %6.1f us  (%lld plans, %zu built) %s\n", name, result.us, result.host_us,
+                                static_cast<long long>(result.plans), result.candidates, result.winner.c_str());
+                };
+                spec.pass = Impl::CudnnConv2dProbePass::FORWARD;
+                const Impl::CudnnFusedConv1dProbeResult forward = Impl::probeCudnnConvNdPass(spec, x, w, y, stream);
+                row("forward", forward);
+                spec.pass = Impl::CudnnConv2dProbePass::BACKWARD_DATA;
+                row("backward-data (dX)", Impl::probeCudnnConvNdPass(spec, dx, w, dy, stream));
+                // x where the transposed convolution's dY is, the result where its dX is.
+                const Impl::CudnnFusedConv1dProbeResult as_backward_data = Impl::probeCudnnConvNdPass(spec, y_again, w_transposed, x, stream);
+                row("forward as backward-data", as_backward_data);
+                if (forward.supported && as_backward_data.supported) {
+                    const std::vector<float> a = valuesOf(y, stream), b = valuesOf(y_again, stream);
+                    double difference = 0.0, largest = 0.0;
+                    for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+                        difference = std::max(difference, std::fabs(static_cast<double>(a[i]) - b[i]));
+                        largest = std::max(largest, std::fabs(static_cast<double>(a[i])));
+                    }
+                    std::printf("    forward as backward-data against the forward: %.2f of its time; largest difference %.3g of values up to %.3g\n",
+                                as_backward_data.us / forward.us, difference, largest);
+                }
+            } catch (const std::exception& e) {
+                std::printf("    failed: %s\n", e.what());
+            }
+            std::fflush(stdout);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1156,6 +1283,7 @@ int main(int argc, char** argv) {
     bool network_input = false;
     std::vector<std::string> only_cases;
     bool depthwise_only = false;
+    bool forward_as_dgrad = false;
     bool clear_timing = false;
     std::vector<std::string> convnd_kernels = {"rule"};
     std::vector<std::string> ragged_mix = {"rule"};
@@ -1204,6 +1332,8 @@ int main(int argc, char** argv) {
             clear_timing = true;
         } else if (arg == "--depthwise") {
             depthwise_only = true;
+        } else if (arg == "--forward-as-dgrad") {
+            forward_as_dgrad = true;
         } else if (arg.rfind("--convnd-kernels=", 0) == 0) {
             convnd_kernels = splitList(value("--convnd-kernels="));
             for (const std::string& kernels : convnd_kernels) {
@@ -1248,7 +1378,7 @@ int main(int argc, char** argv) {
                          "[--activations=gelu,relu[,swish][,none]] [--lengths=full,uniform[,short]] [--case=NAME[,NAME...]] "
                          "[--modes=train,infer] [--samples=9] [--interval-us=1000] [--max-instances=64] [--no-stages] "
                          "[--csv=FILE] [--depthwise] [--clear-timing] [--convnd-kernels=rule[,direct][,cudnn][,mixed]] "
-                         "[--ragged-mix=rule[,gemm]]\n",
+                         "[--ragged-mix=rule[,gemm]] [--network-input] [--forward-as-dgrad]\n",
                          argv[0]);
             return 2;
         }
@@ -1374,6 +1504,16 @@ int main(int argc, char** argv) {
     if (selected.empty()) {
         std::fprintf(stderr, "no cases selected\n");
         return 2;
+    }
+    if (forward_as_dgrad) {
+        try {
+            Stream probe_stream(gpu);
+            runForwardAsBackwardData(selected, dtypes, probe_stream);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "--forward-as-dgrad: %s\n", e.what());
+            return 1;
+        }
+        return 0;
     }
     const TensorPlacement gpu_placement(TensorPlacement::MemDevices::GPU, gpu);
     const uint64_t ring_bytes = std::max<uint64_t>(512 * Cold::MiB, 2 * Cold::Ring::span(max_moved / 2) + 256);

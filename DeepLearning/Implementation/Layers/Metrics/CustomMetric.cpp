@@ -2,6 +2,7 @@
 
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Expression/FusedEquation.h"
+#include "Utilities/Expression/PlanFusion.h"
 #include "Utilities/TensorOperations/Masking/BatchValidity.h"
 
 #include <algorithm>
@@ -237,6 +238,8 @@ void CustomMetric::compileImpl() {
     metricPrepared = std::make_shared<PreparedDynamicExpression>(metricExpression.prepare(inputs, outputs, stream));
     metricPreRunHook = metricPrepared->preForwardHook();
     metricStamped = std::make_shared<StampedExecutionPlan>(metricPrepared->stamp(outputs));
+    // A batch's values are made as they are added up, where the network fuses kernels (Network::setKernelFusionEnabled).
+    if (ScopedKernelFusion::active()) metricStamped->fuseReductions();
     validateMetricOutputNames(metricStamped->outputNames());
     if (isRatioMetric())
         allocateRatioStatisticSlots(1);

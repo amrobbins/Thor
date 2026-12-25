@@ -1,5 +1,7 @@
 #include "DeepLearning/Api/Layers/Learning/Convolution3d.h"
 #include "DeepLearning/Api/Layers/Activations/Gelu.h"
+#include "DeepLearning/Api/Layers/Activations/Relu.h"
+#include "DeepLearning/Api/Layers/Activations/Tanh.h"
 #include "DeepLearning/Api/Layers/Utility/BatchNormalization.h"
 #include "DeepLearning/Api/Layers/Utility/DropOut.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
@@ -11,7 +13,10 @@
 #include "DeepLearning/Implementation/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkOutput.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
+#include "Utilities/Expression/ConvNdLayerContest.h"
+#include "Utilities/Expression/DirectConvNdStage.h"
 #include "Utilities/Expression/ExecutionDiagnostics.h"
+#include "Utilities/Expression/StampedEquation.h"
 
 #include "cuda_bf16.h"
 #include "cuda_fp16.h"
@@ -1626,4 +1631,288 @@ TEST(Convolution3dApi, DepthwiseTrainsOnTheDirectKernel) {
             expectAllClose(readCpuTensor(biasesAfterHost), currentBiases, 1e-4f, 1e-4f, "pass " + to_string(pass) + " biases after");
         }
     }
+}
+
+namespace {
+
+// The forward's form for a test's scope (ConvNdLayerContest.h), the environment's after it.
+class ScopedForwardAsBackwardData {
+   public:
+    explicit ScopedForwardAsBackwardData(Impl::ConvForwardAsBackwardData setting) { Impl::setConvForwardAsBackwardDataForTests(setting); }
+    ~ScopedForwardAsBackwardData() { Impl::setConvForwardAsBackwardDataForTests(std::nullopt); }
+    ScopedForwardAsBackwardData(const ScopedForwardAsBackwardData&) = delete;
+    ScopedForwardAsBackwardData& operator=(const ScopedForwardAsBackwardData&) = delete;
+};
+
+// A grouped 3x3x3 with a bias on [N, D, H, W, C], NetworkInput -> the layer -> NetworkOutput: 8 channels to 12 in 2
+// groups (4 inputs and 6 outputs a group, so the two are not interchangeable), depth 2 as a 3-d ResNeXt's third stage.
+struct GroupedForwardCase {
+    static constexpr uint32_t batchSize = 2, C = 8, K = 12, groups = 2, D = 2, H = 3, W = 4, Z = 3, R = 3, S = 3;
+    static constexpr float learningRate = 0.1f;
+    // What follows the bias. No sum of the case is within 1e-3 of zero, ReLU's kink (the references on the host).
+    enum class After { NOTHING, RELU, TANH };
+    vector<float> weights = makeDeterministicValues(K * Z * R * S * (C / groups), 3);
+    vector<float> biases = makeDeterministicValues(K, 5);
+    vector<float> input = makeDeterministicValues(batchSize * D * H * W * C, 11);
+
+    vector<float> reference(uint32_t stride) const {
+        return conv3dForwardReference(input, weights, biases, batchSize, C, D, H, W, K, Z, R, S, stride, stride, stride, 1, 1, 1, true, groups);
+    }
+
+    // What a pass of the layer gave: its output and its forward plan's stage kinds, '|' between them; after a training
+    // step (an upstream gradient given) the gradient it hands back and its parameters after SGD's update too.
+    struct Pass {
+        vector<float> output, errorOutput, weightsAfter, biasesAfter;
+        string stages;
+    };
+
+    // The layer's output and its forward plan's stage kinds.
+    void run(uint32_t stride, bool inferenceOnly, vector<float>& output, string& stages) const {
+        Pass pass;
+        ASSERT_NO_FATAL_FAILURE(run(stride, inferenceOnly, After::NOTHING, nullptr, pass));
+        output = pass.output;
+        stages = pass.stages;
+    }
+
+    // A forward and, where upstream is given (a training placement's), a backward with that gradient of the output.
+    void run(uint32_t stride, bool inferenceOnly, After after, const vector<float>* upstream, Pass& pass) const {
+        Api::Network network("conv3dGroupedForward");
+        Api::NetworkInput networkInput =
+            Api::NetworkInput::Builder().network(network).name("input").dimensions({D, H, W, C}).dataType(DataType::FP32).build();
+        // A training placement wants optimizers, and gradients on both sides of the layer.
+        Api::Tensor layerInput = networkInput.getFeatureOutput().value();
+        if (!inferenceOnly) {
+            layerInput = Api::GradientRivet::Builder().network(network).tensor(layerInput).build().getFeatureOutput().value();
+        }
+        Api::Convolution3d::Builder builder;
+        builder.network(network)
+            .featureInput(layerInput)
+            .numOutputChannels(K)
+            .filterDepth(Z)
+            .filterHeight(R)
+            .filterWidth(S)
+            .depthStride(stride)
+            .verticalStride(stride)
+            .horizontalStride(stride)
+            .padding(1, 1, 1, 1, 1, 1)
+            .groups(groups)
+            .hasBias(true);
+        if (after == After::TANH) {
+            builder.activation(Api::Tanh::Builder().build());
+        } else if (after == After::RELU) {
+            builder.activation(Api::Relu::Builder().build());
+        } else {
+            builder.noActivation();
+        }
+        if (!inferenceOnly) {
+            builder.weightsOptimizer(Api::Sgd::Builder().initialLearningRate(learningRate).decay(0.0f).momentum(0.0f).build())
+                .biasesOptimizer(Api::Sgd::Builder().initialLearningRate(learningRate).decay(0.0f).momentum(0.0f).build());
+        }
+        Api::Convolution3d conv = builder.build();
+        Api::Tensor layerOutput = conv.getFeatureOutput().value();
+        if (!inferenceOnly) {
+            layerOutput = Api::GradientRivet::Builder().network(network).tensor(layerOutput).build().getFeatureOutput().value();
+        }
+        Api::NetworkOutput networkOutput =
+            Api::NetworkOutput::Builder().network(network).name("output").inputTensor(layerOutput).dataType(DataType::FP32).build();
+        PlacedConvolution3dFixture fixture = placeSingleConvolution3dNetwork(network, networkInput, networkOutput, conv, batchSize, inferenceOnly);
+        ASSERT_NE(fixture.physicalConvolution, nullptr);
+        Stream stream = fixture.physicalConvolution->getStreams()[0];
+        setParameterTensor(fixture.physicalConvolution->getParameter("weights"), weights, stream);
+        setParameterTensor(fixture.physicalConvolution->getParameter("biases"), biases, stream);
+        stream.synchronize();
+        Impl::Tensor featureInHost(cpuPlacement, Impl::TensorDescriptor(DataType::FP32, {batchSize, D, H, W, C}));
+        writeCpuTensor(featureInHost, input);
+        pass.output = runForward(*fixture.physicalInput, *fixture.physicalOutput, featureInHost, batchSize);
+        const std::shared_ptr<Impl::StampedExecutionPlan> plan = fixture.physicalConvolution->stampedPlansForDiagnostics(inferenceOnly).forward;
+        ASSERT_NE(plan, nullptr);
+        pass.stages.clear();
+        for (const std::string& kind : plan->stageKindNames()) pass.stages += (pass.stages.empty() ? "" : "|") + kind;
+        if (upstream == nullptr) return;
+
+        ASSERT_FALSE(inferenceOnly);
+        ASSERT_TRUE(fixture.physicalConvolution->getGradientUpdateStream().has_value());
+        Stream gradientStream = fixture.physicalConvolution->getGradientUpdateStream().value();
+        ASSERT_GT(fixture.physicalConvolution->getErrorInputs().size(), 0u);
+        ASSERT_TRUE(fixture.physicalConvolution->getErrorInputs()[0].has_value());
+        ASSERT_GT(fixture.physicalConvolution->getErrorOutputs().size(), 0u);
+        ASSERT_TRUE(fixture.physicalConvolution->getErrorOutputs()[0].has_value());
+        Impl::Tensor errorInput = fixture.physicalConvolution->getErrorInputs()[0].value();
+        Impl::Tensor errorInputHost = errorInput.clone(cpuPlacement);
+        writeCpuTensor(errorInputHost, *upstream);
+        errorInput.copyFromAsync(errorInputHost, stream);
+        fixture.physicalConvolution->backward(errorInput, batchSize);
+        Impl::Tensor errorOutputHost = copyTensorToCpu(fixture.physicalConvolution->getErrorOutputs()[0].value(), stream);
+        Impl::Tensor weightsAfterHost = copyTensorToCpu(fixture.physicalConvolution->getParameter("weights")->getStorage().value(), gradientStream);
+        Impl::Tensor biasesAfterHost = copyTensorToCpu(fixture.physicalConvolution->getParameter("biases")->getStorage().value(), gradientStream);
+        stream.synchronize();
+        gradientStream.synchronize();
+        pass.errorOutput = readCpuTensor(errorOutputHost);
+        pass.weightsAfter = readCpuTensor(weightsAfterHost);
+        pass.biasesAfter = readCpuTensor(biasesAfterHost);
+    }
+
+    // A training step's results at stride 1 by the references: the activation after the bias, SGD's update.
+    Pass trainingReference(After after, const vector<float>& upstream) const {
+        Pass expected;
+        expected.output = reference(1);
+        vector<float> delta = upstream;  // the gradient at the convolution's sums
+        for (uint64_t i = 0; i < expected.output.size(); ++i) {
+            if (after == After::TANH) {
+                expected.output[i] = std::tanh(expected.output[i]);
+                delta[i] *= 1.0f - expected.output[i] * expected.output[i];
+            } else if (after == After::RELU) {
+                delta[i] = expected.output[i] > 0.0f ? delta[i] : 0.0f;
+                expected.output[i] = std::max(expected.output[i], 0.0f);
+            }
+        }
+        expected.errorOutput = conv3dErrorReference(delta, weights, batchSize, C, D, H, W, K, Z, R, S, 1, 1, 1, 1, 1, 1, groups);
+        expected.weightsAfter = sgdUpdatedReference(
+            weights, conv3dWeightGradReference(input, delta, batchSize, C, D, H, W, K, Z, R, S, 1, 1, 1, 1, 1, 1, groups), batchSize, learningRate);
+        expected.biasesAfter = sgdUpdatedReference(biases, conv3dBiasGradReference(delta, batchSize, K, D, H, W), batchSize, learningRate);
+        return expected;
+    }
+};
+
+// Whether a plan's stage kinds ('|' between them) have that kind: "Convolution" is not "ConvolutionBackward".
+bool hasStage(const string& stages, const string& kind) { return ("|" + stages + "|").find("|" + kind + "|") != string::npos; }
+
+}  // namespace
+
+// The forward as the backward-data pass of the convolution the other way round gives the forward's values: the filter
+// gathered by the layer's index, cuDNN's backward-data engine, then the bias.
+TEST(Convolution3dApi, AGroupedInferenceForwardRunsAsABackwardDataPassWithTheForwardsValues) {
+    const Impl::ScopedConvNdLayerKernelsForTests library(Impl::ConvNdLayerKernels::CUDNN);  // the direct kernels would take these groups
+    const GroupedForwardCase layer;
+    vector<float> output;
+    string stages;
+    {
+        const ScopedForwardAsBackwardData always(Impl::ConvForwardAsBackwardData::ALWAYS);
+        ASSERT_NO_FATAL_FAILURE(layer.run(1, /*inferenceOnly=*/true, output, stages));
+        EXPECT_NE(stages.find("ConvolutionBackward"), string::npos) << stages;
+        expectAllClose(output, layer.reference(1), 1e-4f, 1e-4f, "as a backward-data pass");
+    }
+    {
+        const ScopedForwardAsBackwardData never(Impl::ConvForwardAsBackwardData::NEVER);
+        ASSERT_NO_FATAL_FAILURE(layer.run(1, /*inferenceOnly=*/true, output, stages));
+        EXPECT_EQ(stages.find("ConvolutionBackward"), string::npos) << stages;
+        expectAllClose(output, layer.reference(1), 1e-4f, 1e-4f, "cuDNN's forward");
+    }
+}
+
+// It is a layer's at stride 1: a strided one keeps cuDNN's forward whatever the setting.
+TEST(Convolution3dApi, OnlyALayerAtStrideOneTakesTheBackwardDataPass) {
+    const Impl::ScopedConvNdLayerKernelsForTests library(Impl::ConvNdLayerKernels::CUDNN);
+    const ScopedForwardAsBackwardData always(Impl::ConvForwardAsBackwardData::ALWAYS);
+    const GroupedForwardCase layer;
+    vector<float> output;
+    string stages;
+    for (const bool inferenceOnly : {true, false}) {
+        SCOPED_TRACE(inferenceOnly ? "inference" : "training");
+        ASSERT_NO_FATAL_FAILURE(layer.run(2, inferenceOnly, output, stages));
+        EXPECT_FALSE(hasStage(stages, "ConvolutionBackward")) << stages;
+        EXPECT_TRUE(hasStage(stages, "Convolution")) << stages;
+        expectAllClose(output, layer.reference(2), 1e-4f, 1e-4f, "stride 2");
+    }
+}
+
+// A training layer takes it too: its value from the backward-data pass, no forward convolution run, and its gradients
+// the convolution's own (Expression::conv3d's `forward`): the gradient it hands back and its parameters after the
+// update are those of the layer on cuDNN's forward. Without an activation, and with ReLU and tanh, whose derivatives
+// the backward takes at values the forward kept: values the pass wrote, or computed from them.
+TEST(Convolution3dApi, AGroupedTrainingLayerTakesItsValueFromTheBackwardDataPassAndKeepsItsGradients) {
+    const Impl::ScopedConvNdLayerKernelsForTests library(Impl::ConvNdLayerKernels::CUDNN);
+    const GroupedForwardCase layer;
+    const vector<float> upstream = makeDeterministicValues(layer.batchSize * layer.D * layer.H * layer.W * layer.K, 17);
+    using After = GroupedForwardCase::After;
+    for (const After after : {After::NOTHING, After::RELU, After::TANH}) {
+        SCOPED_TRACE(after == After::TANH ? "tanh after the bias" : after == After::RELU ? "ReLU after the bias" : "no activation");
+        const GroupedForwardCase::Pass expected = layer.trainingReference(after, upstream);
+        // The step moves the parameters by more than the comparison's tolerance, so the comparison is of the update.
+        float moved = 0.0f;
+        for (uint64_t i = 0; i < layer.weights.size(); ++i) moved = std::max(moved, std::fabs(expected.weightsAfter[i] - layer.weights[i]));
+        ASSERT_GT(moved, 1e-2f);
+
+        GroupedForwardCase::Pass asBackwardData, asForward;
+        {
+            const ScopedForwardAsBackwardData always(Impl::ConvForwardAsBackwardData::ALWAYS);
+            ASSERT_NO_FATAL_FAILURE(layer.run(1, /*inferenceOnly=*/false, after, &upstream, asBackwardData));
+        }
+        {
+            const ScopedForwardAsBackwardData never(Impl::ConvForwardAsBackwardData::NEVER);
+            ASSERT_NO_FATAL_FAILURE(layer.run(1, /*inferenceOnly=*/false, after, &upstream, asForward));
+        }
+        EXPECT_TRUE(hasStage(asBackwardData.stages, "ConvolutionBackward")) << asBackwardData.stages;
+        EXPECT_FALSE(hasStage(asBackwardData.stages, "Convolution")) << asBackwardData.stages;
+        EXPECT_FALSE(hasStage(asForward.stages, "ConvolutionBackward")) << asForward.stages;
+        EXPECT_TRUE(hasStage(asForward.stages, "Convolution")) << asForward.stages;
+        for (const GroupedForwardCase::Pass* pass : {&asBackwardData, &asForward}) {
+            const string form = pass == &asBackwardData ? "as a backward-data pass: " : "cuDNN's forward: ";
+            expectAllClose(pass->output, expected.output, 1e-4f, 1e-4f, form + "output");
+            expectAllClose(pass->errorOutput, expected.errorOutput, 1e-4f, 1e-4f, form + "error out");
+            expectAllClose(pass->weightsAfter, expected.weightsAfter, 1e-4f, 1e-4f, form + "weights after");
+            expectAllClose(pass->biasesAfter, expected.biasesAfter, 1e-4f, 1e-4f, form + "biases after");
+        }
+    }
+}
+
+// By the rule the two forms are timed when the layer is placed, once a configuration, and either gives the values.
+TEST(Convolution3dApi, AGroupedInferenceLayerTimesItsForwardAgainstTheBackwardDataPass) {
+    const Impl::ScopedConvNdLayerKernelsForTests library(Impl::ConvNdLayerKernels::CUDNN);
+    const ScopedForwardAsBackwardData rule(Impl::ConvForwardAsBackwardData::RULE);
+    Impl::clearConvNdLayerContestsForTests();
+    const uint64_t timedBefore = Impl::convNdLayerContestsTimed();
+    const GroupedForwardCase layer;
+    vector<float> output;
+    string stages;
+    ASSERT_NO_FATAL_FAILURE(layer.run(1, /*inferenceOnly=*/true, output, stages));
+    // Timed, and more than once: a layer builds its expression before its output's tensor is known and again with it,
+    // and the two are configurations of their own (as the direct kernels' contest's are).
+    const uint64_t timedAfter = Impl::convNdLayerContestsTimed();
+    EXPECT_GT(timedAfter, timedBefore);
+    const std::optional<Impl::ConvNdLayerContestResult> contest = Impl::lastConvNdLayerContest();
+    ASSERT_TRUE(contest.has_value());
+    EXPECT_NE(contest->key.find("forward-as-backward-data"), string::npos) << contest->key;
+    EXPECT_FALSE(contest->training);
+    EXPECT_TRUE(contest->direct_failure.empty()) << contest->direct_failure;  // cuDNN's forward: the contest's first engine
+    EXPECT_TRUE(contest->cudnn_failure.empty()) << contest->cudnn_failure;    // the backward-data pass: its second
+    // What the layer runs is what the contest chose.
+    EXPECT_EQ(stages.find("ConvolutionBackward") != string::npos, contest->forward == Impl::ConvNdLayerEngine::CUDNN) << stages;
+    expectAllClose(output, layer.reference(1), 1e-4f, 1e-4f, "by the rule");
+
+    // A second layer of the same configuration is not timed again.
+    ASSERT_NO_FATAL_FAILURE(layer.run(1, /*inferenceOnly=*/true, output, stages));
+    EXPECT_EQ(Impl::convNdLayerContestsTimed(), timedAfter);
+    expectAllClose(output, layer.reference(1), 1e-4f, 1e-4f, "by the rule, cached");
+}
+
+// A training layer's two forms are timed whole, each its forward with its own backward, in a contest of its own beside
+// the inference layer's; the layer runs the one chosen and trains as the references say either way.
+TEST(Convolution3dApi, AGroupedTrainingLayerTimesTheTwoFormsForwardAndBackward) {
+    const Impl::ScopedConvNdLayerKernelsForTests library(Impl::ConvNdLayerKernels::CUDNN);
+    const ScopedForwardAsBackwardData rule(Impl::ConvForwardAsBackwardData::RULE);
+    Impl::clearConvNdLayerContestsForTests();
+    const uint64_t timedBefore = Impl::convNdLayerContestsTimed();
+    const GroupedForwardCase layer;
+    const vector<float> upstream = makeDeterministicValues(layer.batchSize * layer.D * layer.H * layer.W * layer.K, 17);
+    const GroupedForwardCase::Pass expected = layer.trainingReference(GroupedForwardCase::After::RELU, upstream);
+    GroupedForwardCase::Pass pass;
+    ASSERT_NO_FATAL_FAILURE(layer.run(1, /*inferenceOnly=*/false, GroupedForwardCase::After::RELU, &upstream, pass));
+    EXPECT_GT(Impl::convNdLayerContestsTimed(), timedBefore);
+    const std::optional<Impl::ConvNdLayerContestResult> contest = Impl::lastConvNdLayerContest();
+    ASSERT_TRUE(contest.has_value());
+    EXPECT_NE(contest->key.find("forward-as-backward-data"), string::npos) << contest->key;
+    EXPECT_TRUE(contest->training);
+    EXPECT_TRUE(contest->direct_failure.empty()) << contest->direct_failure;  // cuDNN's forward: the contest's first form
+    EXPECT_TRUE(contest->cudnn_failure.empty()) << contest->cudnn_failure;    // the backward-data pass: its second
+    EXPECT_TRUE(std::isfinite(contest->direct_backward_us) && std::isfinite(contest->cudnn_backward_us));
+    // A form is a whole: never one's forward with the other's backward.
+    EXPECT_EQ(contest->forward, contest->backward);
+    // What the layer runs is what the contest chose.
+    EXPECT_EQ(hasStage(pass.stages, "ConvolutionBackward"), contest->forward == Impl::ConvNdLayerEngine::CUDNN) << pass.stages;
+    EXPECT_NE(hasStage(pass.stages, "Convolution"), contest->forward == Impl::ConvNdLayerEngine::CUDNN) << pass.stages;
+    expectAllClose(pass.output, expected.output, 1e-4f, 1e-4f, "by the rule: output");
+    expectAllClose(pass.errorOutput, expected.errorOutput, 1e-4f, 1e-4f, "by the rule: error out");
+    expectAllClose(pass.weightsAfter, expected.weightsAfter, 1e-4f, 1e-4f, "by the rule: weights after");
+    expectAllClose(pass.biasesAfter, expected.biasesAfter, 1e-4f, 1e-4f, "by the rule: biases after");
 }

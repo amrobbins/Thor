@@ -2,11 +2,13 @@
 
 #include "Utilities/TensorOperations/Reduction/Reducer.h"
 
+#include "Utilities/Common/GpuMemoryDiagnostics.h"
 #include "Utilities/Common/ScopedGpu.h"
 #include "Utilities/Exceptions.h"
 #include "Utilities/Common/TensorRequirements.h"
 #include "Utilities/TensorOperations/Reduction/FrontEnd.h"
 #include "Utilities/TensorOperations/Reduction/KR/KRPhysicalPlan.h"
+#include "Utilities/TensorOperations/Reduction/Kernels/KernelLaunchers.h"
 #include "Utilities/TensorOperations/Reduction/Kernels/StridedReduction.h"
 #include "Utilities/TensorOperations/Reduction/Planner/DensePhysicalPassExecution.h"
 #include "Utilities/TensorOperations/Reduction/Planner/DenseProductionPhysicalSelectionContext.h"
@@ -640,6 +642,37 @@ std::vector<std::vector<uint32_t>> StampedReducer::getComposedStageAxes() const 
         stage_axes.push_back(pass.geometry.axes);
     }
     return stage_axes;
+}
+
+std::optional<StampedReducer::FusableSum> StampedReducer::fusableSum() const {
+    if (op != ReductionOp::Sum || output.getDataType() != DataType::FP32 || !input.isDenseContiguous() || dense_executable_plan.passes.size() != 1) return std::nullopt;
+    const auto* const kr = dynamic_cast<const ReductionInternal::KRPhysicalPlan*>(dense_executable_plan.passes.front().physical_plan.get());
+    if (kr == nullptr) return std::nullopt;
+    return FusableSum{kr->shape, output_scale};
+}
+
+Tensor StampedReducer::fusedSumPartials() const {
+    const std::optional<FusableSum> sum = fusableSum();
+    if (!sum.has_value() || !sum->shape.staged()) throw std::logic_error("StampedReducer: this reduction has no partials that a fused kernel writes.");
+    const ScopedGpuAllocationContext allocation_context("reduction_fused_partials");
+    return Tensor(output.getPlacement(), TensorDescriptor(DataType::FP32, {ReductionInternal::KR::krScratchBytes(sum->shape, false) / sizeof(float)}));
+}
+
+void StampedReducer::finishFusedSumOn(const Tensor& partials, Stream& run_stream, float runtime_output_scale) const {
+    THOR_THROW_IF_FALSE(std::isfinite(runtime_output_scale));
+    const std::optional<FusableSum> sum = fusableSum();
+    if (!sum.has_value()) throw std::logic_error("StampedReducer: this reduction is not a sum that can be fused.");
+    if (sum->shape.family() != ReductionInternal::KR::KRFamily::Split) return;
+    ScopedGpu scoped_gpu(run_stream.getGpuNum());
+    const ReductionInternal::DenseExecutablePass& pass = dense_executable_plan.passes.front();
+    const ReductionInternal::ReductionStageSemantics semantics =
+        ReductionInternal::makeValueReductionStageSemantics(op, pass.role, semantic_total_reduction_size);
+    const auto launch = input.getDataType() == DataType::FP32 ? ReductionInternal::launchFp32KRValueSegments
+                        : input.getDataType() == DataType::FP16 || input.getDataType() == DataType::BF16
+                            ? ReductionInternal::launchF16KRValueSegments
+                            : ReductionInternal::launchFp8KRValueSegments;
+    launch(semantics, pass.input, pass.output_span, sum->shape, const_cast<void*>(partials.getMemPtr<void>()), partials.getArraySizeInBytes(), runtime_output_scale, run_stream,
+           ReductionInternal::KR::KRSplitStages::FinishOnly);
 }
 
 void StampedReducer::run() { runOn(stream, output_scale); }

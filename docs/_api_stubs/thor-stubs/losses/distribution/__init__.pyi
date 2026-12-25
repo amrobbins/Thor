@@ -23,7 +23,7 @@ class GammaNLLLoss(thor.losses.Loss):
     gradients before loss-shape reduction.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, eps: float = 9.999999974752427e-07, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None, dispersion: object | None = None, log_mean: bool = False, log_dispersion: bool = False, example_weights: thor.Tensor | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, eps: float = 9.999999974752427e-07, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, *, loss_weight: float | None = None, dispersion: object | None = None, log_mean: bool = False, log_dispersion: bool = False, example_weights: thor.Tensor | None = None) -> None:
         """Construct a dense or rank-1 ragged Gamma negative log-likelihood loss."""
 
     def get_predictions(self) -> object: ...
@@ -67,7 +67,7 @@ class GaussianNLLLoss(thor.losses.Loss):
     gradients before loss-shape reduction.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, variance: object, full: bool = False, eps: float = 9.999999974752427e-07, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None, log_variance: bool | None = False, example_weights: thor.Tensor | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, variance: object, full: bool = False, eps: float = 9.999999974752427e-07, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, *, loss_weight: float | None = None, log_variance: bool | None = False, example_weights: thor.Tensor | None = None) -> None:
         """
         Construct a dense or rank-1 ragged Gaussian negative log-likelihood loss.
         """
@@ -112,7 +112,7 @@ class LaplaceNLLLoss(thor.losses.Loss):
     gradients before loss-shape reduction.
     """
 
-    def __init__(self, network: thor.Network, location: object, scale: object, labels: object, log_scale: bool = True, eps: float = 9.99999993922529e-09, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
+    def __init__(self, network: thor.Network, location: object, scale: object, labels: object, log_scale: bool = True, eps: float = 9.99999993922529e-09, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
         """
         Construct a dense or rank-1 ragged Laplace negative log-likelihood loss.
         """
@@ -162,7 +162,7 @@ class NegativeBinomialNLLLoss(thor.losses.Loss):
     gradients before loss-shape reduction.
     """
 
-    def __init__(self, network: thor.Network, mean: object, dispersion: object, labels: object, log_mean: bool = True, log_dispersion: bool = True, eps: float = 9.99999993922529e-09, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
+    def __init__(self, network: thor.Network, mean: object, dispersion: object, labels: object, log_mean: bool = True, log_dispersion: bool = True, eps: float = 9.99999993922529e-09, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
         """
         Construct a dense or rank-1 ragged Negative Binomial negative log-likelihood loss.
         """
@@ -270,7 +270,7 @@ class PoissonNLLLoss(thor.losses.Loss):
     prediction gradient before loss-shape reduction.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, log_input: bool = True, full: bool = False, eps: float = 9.99999993922529e-09, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, log_input: bool = True, full: bool = False, eps: float = 9.99999993922529e-09, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
         """
         Construct a dense or rank-1 ragged Poisson negative log-likelihood loss.
         """
@@ -306,7 +306,7 @@ class TweedieLoss(thor.losses.Loss):
     cases.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, power: float = 1.5, eps: float = 9.999999974752427e-07, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, power: float = 1.5, eps: float = 9.999999974752427e-07, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, *, loss_weight: float | None = None, example_weights: thor.Tensor | None = None) -> None:
         """Construct a dense or rank-1 ragged Tweedie unit-deviance loss."""
 
     def get_predictions(self) -> object: ...

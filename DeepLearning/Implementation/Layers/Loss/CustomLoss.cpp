@@ -378,13 +378,19 @@ void CustomLoss::compileImpl() {
         validateExpressionOutputNames(gradientExpression.value(), gradientName, "gradient");
 
     TensorMap inputs = buildLossInputs();
-    // Always stamp the loss forward expression into featureOutput.  Fusing the loss gradient
+    // Stamp the loss forward expression into featureOutput.  Fusing the loss gradient
     // only changes the backward seed path; it must not redirect or duplicate the materialized
-    // loss tensor used by NetworkOutput/LossShaper/stat reporting.
+    // loss tensor used by NetworkOutput/LossShaper/stat reporting.  Where none of them reads it, no plan makes it.
+    const bool makesLoss = rawLossIsRead();
     TensorMap lossOutputs = buildLossOutputs();
-    lossPrepared = std::make_shared<PreparedDynamicExpression>(weightedLossExpression().prepare(inputs, lossOutputs, stream));
-    lossPreRunHook = lossPrepared->preForwardHook();
-    lossStamped = std::make_shared<StampedExecutionPlan>(lossPrepared->stamp(lossOutputs));
+    lossPrepared.reset();
+    lossStamped.reset();
+    lossPreRunHook = nullptr;
+    if (makesLoss) {
+        lossPrepared = std::make_shared<PreparedDynamicExpression>(weightedLossExpression().prepare(inputs, lossOutputs, stream));
+        lossPreRunHook = lossPrepared->preForwardHook();
+        lossStamped = std::make_shared<StampedExecutionPlan>(lossPrepared->stamp(lossOutputs));
+    }
     validateExpressionOutputNames(lossExpression, lossName, "loss");
 
     lossAndGradientPrepared.reset();
@@ -402,7 +408,8 @@ void CustomLoss::compileImpl() {
         TensorMap gradientOutputs = buildGradientOutputs();
         TensorMap trainingOutputs = lossOutputs;
         trainingOutputs.emplace(gradientName, errorOutput.value());
-        std::optional<DynamicExpressionBuild> combined = buildWeightedLossAndGradient(inputs, trainingOutputs);
+        std::optional<DynamicExpressionBuild> combined;
+        if (makesLoss) combined = buildWeightedLossAndGradient(inputs, trainingOutputs);
         if (combined.has_value()) {
             lossAndGradientPrepared = std::make_shared<PreparedDynamicExpression>(std::move(combined.value()), stream);
             lossAndGradientPreRunHook = lossAndGradientPrepared->preForwardHook();
@@ -436,23 +443,27 @@ void CustomLoss::infer(std::optional<Tensor> predictions, std::optional<Tensor> 
     THOR_THROW_IF_FALSE(predictions.value() == featureInput.value());
     THOR_THROW_IF_FALSE(loss.value() == featureOutput.value());
     THOR_THROW_IF_FALSE(labelsInput.has_value());
-    THOR_THROW_IF_FALSE(lossStamped != nullptr);
+    THOR_THROW_IF_FALSE(lossStamped != nullptr || !rawLossIsRead());
 
     if (gradientFusedIntoDrivingLayer || batchValidityMaskEnabled)
         writeBatchValidityMaskIfChanged(batchValidityMask, getValidExampleCount(), runStream, batchValidityMaskWritten);
+
+    const bool fullBatch = currentValidExampleCount == getPhysicalBatchCapacity();
 
     // The gradient is computed here only when a backward pass will read it (not in validation, and not for an inactive
     // loss); when the driving layer computes it, never here.
     if (gradientWantedThisPass && lossAndGradientStamped != nullptr) {
         if (lossAndGradientPreRunHook)
             lossAndGradientPreRunHook(this->stream);
-        lossAndGradientStamped->run();
+        runLossPlan(*lossAndGradientStamped, fullBatch);
         return;
     }
 
-    if (lossPreRunHook)
-        lossPreRunHook(this->stream);
-    lossStamped->run();
+    if (lossStamped != nullptr) {
+        if (lossPreRunHook)
+            lossPreRunHook(this->stream);
+        runLossPlan(*lossStamped, fullBatch);
+    }
 
     if (gradientWantedThisPass && gradientStamped != nullptr) {
         if (gradientPreRunHook)

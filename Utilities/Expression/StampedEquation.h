@@ -423,8 +423,11 @@ struct StampedExecutionSchedule {
     bool needs_caller_ready_event = false;
 };
 
+// in_order: every stage on lane 0, one after another in their order, where all are on the caller's GPU
+// (StampedExecutionPlan::runStagesInOrder).
 [[nodiscard]] StampedExecutionSchedule buildStampedExecutionSchedule(const std::vector<StampedExecutionStage>& steps,
-                                                                      uint32_t caller_gpu_num);
+                                                                      uint32_t caller_gpu_num,
+                                                                      bool in_order = false);
 
 }  // namespace detail
 
@@ -480,6 +483,10 @@ class StampedExecutionPlan {
     void runFused(const PlanFusion& fusion, const std::unordered_map<std::string, float>& runtime_scalars = {});
     // Whether the plan's stages run one after another on one stream.
     [[nodiscard]] bool runsInOrder() const { return execution_schedule.lane_gpu_nums.size() <= 1; }
+    // From now on the stages run one after another, in their order, on the stream the plan runs on: no helper streams
+    // (a layer's backward, where its network's gradient work is on its data streams: Network::setGradientStreamsEnabled).
+    // A plan with stages on another GPU keeps its lanes. The stages that ran on helper lanes keep their own scratch.
+    void runStagesInOrder();
     [[nodiscard]] bool stageTakesRuntimeScalars(size_t stage_index) const { return !steps.at(stage_index).runtimeScalarNames().empty(); }
     [[nodiscard]] size_t stageCount() const { return steps.size(); }
     // Whether a stage reads, or writes, some of the tensor's memory. Unknown: the kind of stage does not describe itself
@@ -493,8 +500,21 @@ class StampedExecutionPlan {
     [[nodiscard]] bool outputCopiesRead(const Tensor& tensor) const;
     // Whether anything the plan runs reads it, or may.
     [[nodiscard]] bool mayRead(const Tensor& tensor) const;
-    // Null where the stage's stamp kept none.
-    [[nodiscard]] const StageFusionOffer* fusionOffer(size_t stage_index) const { return steps.at(stage_index).fusion_offer.get(); }
+    // Null where the stage's stamp kept none, or one that is for its own plan only.
+    [[nodiscard]] const StageFusionOffer* fusionOffer(size_t stage_index) const {
+        const StageFusionOffer* const offer = steps.at(stage_index).fusion_offer.get();
+        return offer != nullptr && !offer->within_plan ? offer : nullptr;
+    }
+    // From now on each reduction runs as one kernel with the expression that makes its input, where the two can be fused
+    // (ReductionFusion.cpp): the input is then not written. Of a plan stamped under a ScopedKernelFusion, once, before it
+    // runs, and one that no other pass fuses (runFused): a metric's. Returns how many. THOR_EXPRESSION_PLAN_AUDIT says why
+    // one is not.
+    size_t fuseReductions();
+    // How the plan runs (runFused) where `sum`, a reduction of its output `values`, is made as they are: one kernel in place of
+    // the stage that makes them writes that stage's other outputs and `sums` (StampedReducer::fusableSum's, at `scale`), and
+    // not `values`. For a loss and its shaper (Loss::fuseSum). Null where the two cannot be fused;
+    // THOR_EXPRESSION_PLAN_AUDIT says why.
+    [[nodiscard]] std::shared_ptr<const PlanFusion> fusionWithSumOf(const Tensor& values, const StampedReducer& sum, const Tensor& sums, float scale) const;
 
     // The plan's temporaries live in its stamping stream's PlanTemporaryArena, which the stream's other plans reuse,
     // so it runs only on that stream.
@@ -870,9 +890,12 @@ class StampedExecutionPlan {
     friend struct detail::ConditionalGraphCaptureAccess;
 
     void poisonBeforeRunOn(Stream& run_stream) const;
-    // The stages by the schedule and the outputs' copies; fusion: runFused's, else null.
+    // The stages by the schedule and the outputs' copies; fusion: runFused's or own_fusion, else null.
     void runScheduledOn(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars, const PlanFusion* fusion) const;
     void materializeOutputsOn(Stream& run_stream) const;
+    // Fuses the reduction at `sum` with the stage that makes its input, into `fusion`. Returns why it cannot; empty: it did.
+    [[nodiscard]] std::string fuseReduction(size_t sum, PlanFusion& fusion) const;
+    [[nodiscard]] std::string fuseSumOf(const Tensor& values, const StampedReducer& sum, const Tensor& sums, float scale, PlanFusion& fusion) const;
 
     const std::vector<StampedExecutionStage> steps;
     std::unordered_map<std::string, Tensor> final_outputs;
@@ -883,7 +906,9 @@ class StampedExecutionPlan {
     bool uses_stream_plan_temporaries = false;
     std::vector<Tensor> poisoned_before_run;
     std::vector<PoisonedRaggedTail> poisoned_tails_before_run;
-    const detail::StampedExecutionSchedule execution_schedule;
+    detail::StampedExecutionSchedule execution_schedule;
+    bool stages_in_order = false;  // runStagesInOrder
+    std::shared_ptr<const PlanFusion> own_fusion;  // fuseReductions's; null where nothing is fused
 };
 
 }  // namespace ThorImplementation

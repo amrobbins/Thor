@@ -12,14 +12,18 @@
 //      the two as one kernel, and where nothing else of the pass reads what the earlier stage writes. A group is so a
 //      chain: each kernel's outputs are read by the next one alone. Of two stages it could join, it joins the one with
 //      the most stages before it (of an add, the block's branch rather than its skip, which has left the cache).
-//   2. A forward's group is launched where its last stage was, by that layer, on its stream; at the others' turns nothing
-//      is launched. All they read is still there: a layer waits on the streams of the layers before it, a feature tensor
-//      is written once a pass, and a stage that reads a temporary of its plan is not moved.
+//   2. A group is launched at the turn of one of its stages, by that layer, on its stream; at the others' turns nothing is
+//      launched. The stages before that one run later than before. All they read is still there: a layer waits on the
+//      streams of the layers before it, and a feature tensor is written once a pass. The stages after it run earlier.
+//      They join only where all they read is there by then: what the group makes, and what their layer waits for, if that
+//      has come before the launching layer starts.
+//      A forward's is launched where its last stage was, unless a stage before that reads a temporary of its plan: then it
+//      is that one's turn, for the temporary is there at no other. (The kernel that adds a bias to cuDNN's convolution, with
+//      the residual sum and the activation after it.)
 //      A backward's is launched where its first stage was, before what may write over that one's inputs: the layer's
-//      optimizer writes the filter, and a gradient's memory is another's later. All the others read is already there,
-//      for they read the forward's tensors and the gradient the group itself makes, and join only where what else their
-//      layer waits for has come before the first stage's layer starts. What is written earlier than before is written to free memory, which the backward tensor
-//      pool sees to (StampedNetwork::poolBackwardTensors).
+//      optimizer writes the filter, and a gradient's memory is another's later. What is written earlier than before is
+//      written to free memory, which the backward tensor pool sees to (StampedNetwork::poolBackwardTensors). A forward's
+//      tensors are in no pool.
 //   3. What only the group reads is not written. In a training forward a tensor that a backward reads, or may, is stored.
 //   4. A group with a sensitive kernel is timed (StitchedKernels.h), its operands where the network has them: as far back
 //      in the cache as what every layer uses, in the order the layers run, puts them (MemoryTimeline). Where its kernels
@@ -30,6 +34,8 @@
 // which makes the gradient of x and partial rows of its parameters' gradients, and at its own turn it adds these up
 // (restFinishesFused).
 //
+// A layer that launches its kernels itself takes part through OwnKernels.h: a fanout's sum, a normalization's apply.
+//
 // Launching later is safe from the next batch too: a batch begins once every processing stream has finished the one
 // before (StampedNetwork::joinProcessingDataStreams).
 //
@@ -37,6 +43,7 @@
 
 #include "DeepLearning/Implementation/Layers/CustomLayer.h"
 #include "DeepLearning/Implementation/Layers/MemoryTimeline.h"
+#include "DeepLearning/Implementation/Layers/OwnKernels.h"
 #include "Utilities/Expression/StitchedKernels.h"
 
 #include <cstdint>
@@ -47,21 +54,21 @@
 
 namespace ThorImplementation {
 
-class TensorFanout;
-
 class NetworkKernelFusion {
    public:
-    struct Gradient {
+    // A tensor a layer waits for before it starts.
+    struct Awaited {
         Tensor tensor;
-        std::vector<size_t> written_by;  // the layers (indexes in the network) whose backward writes it, or hands it on
+        std::vector<size_t> written_by;  // the layers (indexes in the network) that write it, or hand it on
     };
     // A layer of the network. For one that is no expression layer, the memory its kernels use in a forward and in a
     // backward (empty where it has none, as a reshape): an expression layer's plans say it.
     struct NetworkLayer {
         Layer* layer = nullptr;
         std::vector<MemoryTimeline::Use> forward, backward;
-        std::vector<Gradient> gradients;  // that its backward waits for
-        bool loads = false;               // its forward puts a batch in one of the network's inputs
+        std::vector<Awaited> features;   // that its forward waits for
+        std::vector<Awaited> gradients;  // that its backward waits for
+        bool loads = false;              // its forward puts a batch in one of the network's inputs
     };
     // What a group reads that it does not make.
     struct Operand {
@@ -102,7 +109,7 @@ class NetworkKernelFusion {
 
     std::function<std::vector<NetworkLayer>()> network_;
     std::vector<CustomLayer*> expressions_;
-    std::vector<TensorFanout*> fanouts_;
+    std::vector<OwnKernels*> own_kernels_;
     bool inference_only_;
     std::vector<uint64_t> generations_;  // when they were fused
     std::vector<Group> groups_;

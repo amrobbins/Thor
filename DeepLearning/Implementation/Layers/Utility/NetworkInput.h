@@ -394,6 +394,17 @@ class NetworkInput : public Layer {
     }
 
    protected:
+    // The network converts nothing at its inputs: an input of another type is the caller's to convert (or the graph's,
+    // with a TypeConverter layer after a NetworkInput of the input's type).
+    void requireContentDataType(DataType received) {
+        if (received == contentDataType.value()) return;
+        throw std::invalid_argument("NetworkInput '" + getName() + "' takes " +
+                                    TensorDescriptor::getElementTypeName(contentDataType.value()) +
+                                    " values and was given " + TensorDescriptor::getElementTypeName(received) +
+                                    "; convert the input, or declare the NetworkInput in the input's type and "
+                                    "add a TypeConverter layer after it");
+    }
+
     // THOR_RAGGED_POISON_TAILS (RaggedTailPoison.h): the copied-in batch's values past its active ones are undefined;
     // fill them with all-ones bytes on this input's stream, after the copy and before any consumer is driven, so a
     // consumer that reads them without zeroing them first reads NaN rather than an earlier batch's values.
@@ -425,16 +436,7 @@ class NetworkInput : public Layer {
 
             if (contentDimensions.has_value()) {
                 THOR_THROW_IF_FALSE(featureInput.value().getDescriptor().getDimensions() == contentDimensions.value());
-                // The network converts nothing at its inputs: an input of another type is the caller's to convert (or
-                // the graph's, with a TypeConverter layer after a NetworkInput of the input's type).
-                if (featureInput.value().getDataType() != contentDataType.value()) {
-                    throw std::invalid_argument("NetworkInput '" + getName() + "' takes " +
-                                                TensorDescriptor::getElementTypeName(contentDataType.value()) +
-                                                " values and was given " +
-                                                TensorDescriptor::getElementTypeName(featureInput.value().getDataType()) +
-                                                "; convert the input, or declare the NetworkInput in the input's type and "
-                                                "add a TypeConverter layer after it");
-                }
+                requireContentDataType(featureInput.value().getDataType());
             }
         }
 
@@ -569,10 +571,45 @@ class NetworkInput : public Layer {
         bool validationPass,
         uint32_t validExampleCount,
         std::optional<Thor::BatchSourceReference> sourceReference) {
+        forwardDeviceReference(deviceBatchReference, validationPass, validExampleCount, std::move(sourceReference));
+    }
+
+    // The packed values of a partition-owning ragged input: the materializer writes them into featureOutput, and the
+    // batch's authoritative host partition is published on it before any consumer is driven.
+    virtual void forwardWithRowPartitionHostState(
+        const Thor::DeviceBatchReference& deviceBatchReference,
+        bool validationPass,
+        uint32_t validExampleCount,
+        RowPartitionDescriptor descriptor,
+        RowPartitionId logicalRowPartitionId,
+        std::vector<uint64_t> hostOffsets,
+        std::optional<Thor::BatchSourceReference> sourceReference = std::nullopt) {
+        forwardDeviceReference(deviceBatchReference,
+                               validationPass,
+                               validExampleCount,
+                               std::move(sourceReference),
+                               descriptor,
+                               std::move(hostOffsets),
+                               logicalRowPartitionId);
+    }
+
+   protected:
+    // rowPartitionDescriptor, rowPartitionHostOffsets and logicalRowPartitionId: all three, or none.
+    void forwardDeviceReference(
+        const Thor::DeviceBatchReference& deviceBatchReference,
+        bool validationPass,
+        uint32_t validExampleCount,
+        std::optional<Thor::BatchSourceReference> sourceReference,
+        std::optional<RowPartitionDescriptor> rowPartitionDescriptor = std::nullopt,
+        std::optional<std::vector<uint64_t>> rowPartitionHostOffsets = std::nullopt,
+        std::optional<RowPartitionId> logicalRowPartitionId = std::nullopt) {
+        THOR_THROW_IF_FALSE(rowPartitionDescriptor.has_value() == rowPartitionHostOffsets.has_value());
+        THOR_THROW_IF_FALSE(rowPartitionDescriptor.has_value() == logicalRowPartitionId.has_value());
         THOR_THROW_IF_FALSE(isDeviceReferenceLoad());
         THOR_THROW_IF_FALSE(deviceBatchReference.isInitialized());
         THOR_THROW_IF_FALSE(contentDimensions.has_value());
         THOR_THROW_IF_FALSE(featureOutput.has_value());
+        requireContentDataType(deviceBatchReference.getOutputDescriptor().getDataType());
         THOR_THROW_IF_FALSE(deviceBatchReference.getOutputDescriptor() == featureOutput.value().getDescriptor());
         THOR_THROW_IF_FALSE(deviceBatchReference.getOutputPlacement() == networkPlacement);
         THOR_THROW_IF_FALSE(validExampleCount >= 1);
@@ -620,8 +657,16 @@ class NetworkInput : public Layer {
         }
 
         slot.deviceBatchReference.value().enqueueMaterialization(featureOutput.value(), stream);
-        fillPartialBatchTail(validExampleCount);
         if (sourceReference.has_value()) sourceReference->recordConsumption(stream);
+        if (rowPartitionDescriptor.has_value()) {
+            poisonInactiveValues(featureOutput.value(), rowPartitionDescriptor.value(), rowPartitionHostOffsets.value());
+            RowPartitionRuntime::publishHostState(featureOutput.value(),
+                                                  rowPartitionDescriptor.value(),
+                                                  logicalRowPartitionId.value(),
+                                                  std::move(rowPartitionHostOffsets.value()));
+        } else {
+            fillPartialBatchTail(validExampleCount);
+        }
 
         const uint64_t materializeMicros =
             emitDiagnostics ? layerSubmitDiagnosticElapsedMicros(materializeStart, layerSubmitDiagnosticNow()) : 0;
@@ -653,6 +698,7 @@ class NetworkInput : public Layer {
         }
     }
 
+   public:
     void backward(std::optional<Tensor> incomingErrorInput, uint32_t batchSize = 0) override {
         if (!isPassThrough()) {
             return;

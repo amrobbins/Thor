@@ -17,6 +17,8 @@
 #include "DeepLearning/Implementation/Data/Materialization/NamedDatasetMaterializer.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
+#include "DeepLearning/Api/Layers/Utility/RaggedNetworkInput.h"
+#include "DeepLearning/Api/Layers/Utility/RaggedNetworkOutput.h"
 #include "DeepLearning/Api/Network/Network.h"
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
 
@@ -305,7 +307,6 @@ vector<uint64_t> raggedOffsetsAsUint64(const RaggedTensor &ragged) {
         hostOffsets = Tensor(
             TensorPlacement(TensorPlacement::MemDevices::CPU),
             offsets.getDescriptor());
-        // Device-resident sessions gather asynchronously (the batch's producer-ready event): wait for all of it.
         Stream::deviceSynchronize(static_cast<int>(offsets.getPlacement().getDeviceNum()));
         Stream stream(offsets.getPlacement());
         hostOffsets.copyFromAsync(offsets, stream);
@@ -350,17 +351,6 @@ void expectRaggedInt32Equal(const RaggedTensor &actual, const RaggedTensor &expe
     EXPECT_EQ(raggedOffsetsAsUint64(actual), raggedOffsetsAsUint64(expected));
     EXPECT_EQ(activeRaggedInt32Values(actual), activeRaggedInt32Values(expected));
 }
-
-void waitForBatchFieldReady(const Batch &batch, const std::string &fieldName) {
-    const std::optional<Thor::BatchSourceReference> sourceReference =
-        batch.getSourceReference(fieldName);
-    ASSERT_TRUE(sourceReference.has_value());
-    const RaggedTensor &ragged = batch.getRaggedTensor(fieldName);
-    Stream stream(ragged.getPlacement());
-    sourceReference->waitUntilReady(stream);
-    stream.synchronize();
-}
-
 
 struct IndexedSessionArguments {
     std::shared_ptr<const Thor::FileDataset> dataset;
@@ -817,6 +807,35 @@ Tensor materializeDeviceBatchReference(const Thor::DeviceBatchReference &referen
     reference.enqueueMaterialization(destination, stream);
     stream.synchronize();
     return destination;
+}
+
+// A dense field of a device-resident batch, gathered into a tensor of the test's own.
+Tensor gatheredField(const Batch &batch, const std::string &fieldName) {
+    const Thor::DeviceBatchReference &reference = batch.getDeviceBatchReference(fieldName);
+    THOR_THROW_IF_FALSE(!reference.isRagged());
+    return materializeDeviceBatchReference(reference);
+}
+
+// A ragged field of a device-resident batch: its gathered values, with its authoritative host partition.
+RaggedTensor gatheredRaggedField(const Batch &batch, const std::string &fieldName) {
+    const Thor::DeviceBatchReference &reference = batch.getDeviceBatchReference(fieldName);
+    const RaggedTensorDescriptor &descriptor = reference.getRaggedDescriptor();
+    Tensor hostOffsets(TensorPlacement(TensorPlacement::MemDevices::CPU), descriptor.getOffsetsDescriptor());
+    const vector<uint64_t> &offsets = reference.getHostOffsets();
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        if (descriptor.getOffsetsDataType() == DataType::UINT32) {
+            hostOffsets.getMemPtr<uint32_t>()[i] = static_cast<uint32_t>(offsets[i]);
+        } else {
+            hostOffsets.getMemPtr<uint64_t>()[i] = offsets[i];
+        }
+    }
+    Tensor deviceOffsets(reference.getOutputPlacement(), descriptor.getOffsetsDescriptor());
+    Stream stream(reference.getOutputPlacement());
+    deviceOffsets.copyFromAsync(hostOffsets, stream);
+    stream.synchronize();
+    ThorImplementation::RowPartitionRuntime partition(deviceOffsets, descriptor.getRowPartition());
+    partition.setHostOffsets(offsets);
+    return RaggedTensor(materializeDeviceBatchReference(reference), partition);
 }
 
 void expectTensorValuesOnHost(const Tensor &tensor, const vector<float> &expected) {
@@ -3463,10 +3482,10 @@ TEST(DeviceDatasetStorageSelection, DenseMemoryDatasetUsesSharedResidencyPath) {
         batchNum);
     EXPECT_EQ(batchNum, 0u);
     expectTensorValuesOnHost(
-        batchLease.get().getTensor("features"),
+        gatheredField(batchLease.get(), "features"),
         {5.0f, 6.0f, 1.0f, 2.0f});
     expectTensorValuesOnHost(
-        batchLease.get().getTensor("labels"),
+        gatheredField(batchLease.get(), "labels"),
         {30.0f, 10.0f});
 
     std::shared_ptr<BatchSession> secondSourceSession = data.openSession(1);
@@ -3575,15 +3594,14 @@ TEST(DeviceResidentNamedBatchSessionTest, WindowedBatchesMatchSourceSession) {
         deviceSessionDescription(sourceSession),
         1);
 
-    ASSERT_TRUE(deviceSession.getBatchTensorPlacement("dense").has_value());
+    for (const char *field : {"dense", "history", "history_mask"}) {
+        const Thor::BatchFieldSourceDescription source = deviceSession.getBatchFieldSourceDescription(field);
+        EXPECT_EQ(source.kind, Thor::BatchFieldSourceKind::DEVICE_REFERENCE) << field;
+        EXPECT_EQ(source.placement, TensorPlacement(TensorPlacement::MemDevices::GPU, 0)) << field;
+    }
     EXPECT_EQ(
-        deviceSession.getBatchTensorPlacement("dense").value(),
-        TensorPlacement(TensorPlacement::MemDevices::GPU, 0));
-    ASSERT_TRUE(deviceSession.getBatchTensorPlacement("history").has_value());
-    EXPECT_EQ(
-        deviceSession.getBatchTensorPlacement("history").value(),
-        TensorPlacement(TensorPlacement::MemDevices::GPU, 0));
-    EXPECT_FALSE(deviceSession.getBatchTensorPlacement("missing").has_value());
+        deviceSession.getBatchFieldSourceDescription("missing").kind,
+        Thor::BatchFieldSourceKind::MATERIALIZED_TENSOR);
 
     uint64_t sourceBatchNum = 99;
     uint64_t deviceBatchNum = 99;
@@ -3595,13 +3613,13 @@ TEST(DeviceResidentNamedBatchSessionTest, WindowedBatchesMatchSourceSession) {
     const Batch& deviceBatch = deviceBatchLease.get();
     EXPECT_EQ(deviceBatchNum, sourceBatchNum);
     EXPECT_EQ(
-        tensorValuesOnHost(deviceBatch.getTensor("dense")),
+        tensorValuesOnHost(gatheredField(deviceBatch, "dense")),
         tensorValues(sourceBatch.getTensor("dense")));
     EXPECT_EQ(
-        tensorValuesOnHost(deviceBatch.getTensor("history")),
+        tensorValuesOnHost(gatheredField(deviceBatch, "history")),
         tensorValues(sourceBatch.getTensor("history")));
     EXPECT_EQ(
-        uint8TensorValuesOnHost(deviceBatch.getTensor("history_mask")),
+        uint8TensorValuesOnHost(gatheredField(deviceBatch, "history_mask")),
         uint8TensorValuesOnHost(sourceBatch.getTensor("history_mask")));
 
     sourceBatchLease.reset();
@@ -3855,9 +3873,8 @@ TEST(DeviceResidentFileNamedBatchSessionTest, RaggedWindowedSourceIsResidentOnce
         EXPECT_EQ(
             residentLease.get().getValidExampleCount(),
             sourceLease.get().getValidExampleCount());
-        waitForBatchFieldReady(residentLease.get(), "history");
         expectRaggedInt32Equal(
-            residentLease.get().getRaggedTensor("history"),
+            gatheredRaggedField(residentLease.get(), "history"),
             sourceLease.get().getRaggedTensor("history"));
     }
 
@@ -3865,9 +3882,8 @@ TEST(DeviceResidentFileNamedBatchSessionTest, RaggedWindowedSourceIsResidentOnce
     uint64_t residentValidationBatch = 99;
     BatchLease sourceValidation = source->leaseBatch(ExampleType::VALIDATE, sourceValidationBatch);
     BatchLease residentValidation = selection.session->leaseBatch(ExampleType::VALIDATE, residentValidationBatch);
-    waitForBatchFieldReady(residentValidation.get(), "history");
     expectRaggedInt32Equal(
-        residentValidation.get().getRaggedTensor("history"),
+        gatheredRaggedField(residentValidation.get(), "history"),
         sourceValidation.get().getRaggedTensor("history"));
 
     std::filesystem::remove_all(datasetPath);
@@ -3922,11 +3938,11 @@ TEST(DeviceResidentFileNamedBatchSessionTest, RaggedResidentBatchesMatchFileBack
         EXPECT_FALSE(
             residentSession->getDeviceDataset()->compactWindowSourceAccessForField("labels").has_value());
         EXPECT_EQ(
-            residentSession->getBatchTensorPlacement("labels"),
+            residentSession->getBatchFieldSourceDescription("labels").placement,
             TensorPlacement(TensorPlacement::MemDevices::GPU, 0));
         EXPECT_EQ(
             residentSession->getBatchFieldSourceDescription("labels").kind,
-            Thor::BatchFieldSourceKind::MATERIALIZED_TENSOR);
+            Thor::BatchFieldSourceKind::DEVICE_REFERENCE);
 
         const Thor::DatasetMaterializationDescription description =
             Thor::describeDatasetMaterialization(*dataset);
@@ -3950,8 +3966,7 @@ TEST(DeviceResidentFileNamedBatchSessionTest, RaggedResidentBatchesMatchFileBack
             EXPECT_EQ(residentLease.get().getValidExampleCount(),
                       sourceLease.get().getValidExampleCount());
             const RaggedTensor &sourceLabels = sourceLease.get().getRaggedTensor("labels");
-            waitForBatchFieldReady(residentLease.get(), "labels");
-            const RaggedTensor &residentLabels = residentLease.get().getRaggedTensor("labels");
+            const RaggedTensor &residentLabels = gatheredRaggedField(residentLease.get(), "labels");
             EXPECT_EQ(residentLabels.getPlacement(),
                       TensorPlacement(TensorPlacement::MemDevices::GPU, 0));
             ASSERT_TRUE(sourceLabels.getHostActiveValueCountIfAvailable().has_value());
@@ -3973,9 +3988,8 @@ TEST(DeviceResidentFileNamedBatchSessionTest, RaggedResidentBatchesMatchFileBack
         BatchLease sourceAgain = source->leaseBatch(ExampleType::TRAIN, sourceBatchNum);
         BatchLease residentAgain = selection.session->leaseBatch(ExampleType::TRAIN, residentBatchNum);
         EXPECT_EQ(residentBatchNum, 0u);
-        waitForBatchFieldReady(residentAgain.get(), "labels");
         expectRaggedInt32Equal(
-            residentAgain.get().getRaggedTensor("labels"),
+            gatheredRaggedField(residentAgain.get(), "labels"),
             sourceAgain.get().getRaggedTensor("labels"));
         sourceAgain.reset();
         residentAgain.reset();
@@ -3989,11 +4003,10 @@ TEST(DeviceResidentFileNamedBatchSessionTest, RaggedResidentBatchesMatchFileBack
             ExampleType::VALIDATE, residentValidateBatch);
         ASSERT_TRUE(residentValidation.get().getValidExampleCount().has_value());
         EXPECT_EQ(residentValidation.get().getValidExampleCount().value(), 1u);
-        waitForBatchFieldReady(residentValidation.get(), "labels");
         const RaggedTensor &sourceValidationLabels =
             sourceValidation.get().getRaggedTensor("labels");
         const RaggedTensor &residentValidationLabels =
-            residentValidation.get().getRaggedTensor("labels");
+            gatheredRaggedField(residentValidation.get(), "labels");
         EXPECT_EQ(
             residentValidationLabels.getRowPartitionRuntime().getHostActiveValueCountIfAvailable(),
             sourceValidationLabels.getHostActiveValueCountIfAvailable());
@@ -4045,16 +4058,16 @@ TEST(DeviceResidentFileNamedBatchSessionTest, MixedDenseAndRaggedFieldsUseOneCom
     BatchLease residentLease = selection.session->leaseBatch(ExampleType::TRAIN, residentBatchNum);
     ASSERT_EQ(residentBatchNum, sourceBatchNum);
     EXPECT_TRUE(residentLease.get().isDeviceBatchReference("features"));
-    EXPECT_TRUE(residentLease.get().isRaggedTensor("labels"));
+    ASSERT_TRUE(residentLease.get().isDeviceBatchReference("labels"));
+    EXPECT_TRUE(residentLease.get().getDeviceBatchReference("labels").isRagged());
 
     Tensor residentFeatures = materializeDeviceBatchReference(
         residentLease.get().getDeviceBatchReference("features"));
     EXPECT_EQ(
         tensorValuesOnHost(residentFeatures),
         tensorValues(sourceLease.get().getTensor("features")));
-    waitForBatchFieldReady(residentLease.get(), "labels");
     expectRaggedInt32Equal(
-        residentLease.get().getRaggedTensor("labels"),
+        gatheredRaggedField(residentLease.get(), "labels"),
         sourceLease.get().getRaggedTensor("labels"));
 
     sourceLease.reset();
@@ -4093,9 +4106,8 @@ TEST(DeviceResidentFileNamedBatchSessionTest, RaggedResidentRandomizedSplitMatch
         EXPECT_EQ(residentBatchNum, sourceBatchNum);
         EXPECT_EQ(residentLease.get().getValidExampleCount(),
                   sourceLease.get().getValidExampleCount());
-        waitForBatchFieldReady(residentLease.get(), "labels");
         expectRaggedInt32Equal(
-            residentLease.get().getRaggedTensor("labels"),
+            gatheredRaggedField(residentLease.get(), "labels"),
             sourceLease.get().getRaggedTensor("labels"));
     }
 
@@ -4129,8 +4141,7 @@ TEST(DeviceResidentFileNamedBatchSessionTest, RaggedResidentAllEmptyBatchHasZero
     BatchLease lease = selection.session->leaseBatch(ExampleType::TRAIN, batchNum);
     ASSERT_TRUE(lease.get().getValidExampleCount().has_value());
     EXPECT_EQ(lease.get().getValidExampleCount().value(), 1u);
-    waitForBatchFieldReady(lease.get(), "labels");
-    const RaggedTensor &labels = lease.get().getRaggedTensor("labels");
+    const RaggedTensor &labels = gatheredRaggedField(lease.get(), "labels");
     EXPECT_EQ(raggedOffsetsAsUint64(labels), (vector<uint64_t>{0, 0, 0}));
     ASSERT_TRUE(labels.getHostActiveValueCountIfAvailable().has_value());
     EXPECT_EQ(labels.getHostActiveValueCountIfAvailable().value(), 0u);
@@ -4178,8 +4189,7 @@ TEST(DeviceResidentFileNamedBatchSessionTest, RaggedResidentSupportsCompletelyEm
 
     uint64_t batchNum = 99;
     BatchLease lease = selection.session->leaseBatch(ExampleType::TRAIN, batchNum);
-    waitForBatchFieldReady(lease.get(), "labels");
-    const RaggedTensor &labels = lease.get().getRaggedTensor("labels");
+    const RaggedTensor &labels = gatheredRaggedField(lease.get(), "labels");
     EXPECT_EQ(raggedOffsetsAsUint64(labels), (vector<uint64_t>{0, 0, 0}));
     EXPECT_TRUE(activeRaggedInt32Values(labels).empty());
     lease.reset();
@@ -4218,9 +4228,8 @@ TEST(DeviceResidentFileNamedBatchSessionTest, RaggedResidentWrapTailMatchesFileB
         BatchLease sourceLease = source->leaseBatch(ExampleType::TRAIN, sourceBatchNum);
         BatchLease residentLease = selection.session->leaseBatch(ExampleType::TRAIN, residentBatchNum);
         EXPECT_FALSE(residentLease.get().getValidExampleCount().has_value());
-        waitForBatchFieldReady(residentLease.get(), "labels");
         expectRaggedInt32Equal(
-            residentLease.get().getRaggedTensor("labels"),
+            gatheredRaggedField(residentLease.get(), "labels"),
             sourceLease.get().getRaggedTensor("labels"));
     }
 
@@ -4264,7 +4273,7 @@ TEST(DeviceResidentFileNamedBatchSessionTest, RaggedResidentCapacityOverflowIsRe
     std::filesystem::remove_all(datasetPath);
 }
 
-TEST(DeviceDatasetStorageSelection, RaggedRequiredBytesIncludeResidentGatherRing) {
+TEST(DeviceDatasetStorageSelection, RaggedRequiredBytesIncludeTheOffsetsRingAndNoBatchValues) {
     const std::filesystem::path datasetPath = makeTempDatasetPath("resident_ragged_size_estimate");
     writeRaggedSessionDataset(datasetPath, 2);
     std::shared_ptr<Thor::FileDataset> dataset = Thor::FileDataset::open(datasetPath);
@@ -4287,9 +4296,7 @@ TEST(DeviceDatasetStorageSelection, RaggedRequiredBytesIncludeResidentGatherRing
     const RaggedTensorDescriptor descriptor =
         requirements.begin()->second.raggedTensorDescriptor.value();
     const uint64_t selectionBytes = splitCount * queueDepth * 3 * sizeof(uint64_t);
-    const uint64_t raggedSlotBytes =
-        descriptor.getValuesDescriptor().getArraySizeInBytes() +
-        descriptor.getOffsetsDescriptor().getArraySizeInBytes();
+    const uint64_t raggedSlotBytes = descriptor.getOffsetsDescriptor().getArraySizeInBytes();
     const uint64_t expectedRequiredBytes =
         residentBytes + selectionBytes + splitCount * queueDepth * raggedSlotBytes;
     EXPECT_EQ(
@@ -5175,6 +5182,150 @@ TEST(DeviceResidentFileNamedBatchSessionTest, MixedReferenceBatchSubmitsThroughP
     std::filesystem::remove_all(datasetPath);
 }
 
+TEST(DeviceResidentNamedBatchSessionTest, BatchesAreGatheredIntoTheNetworksInputs) {
+    requireCudaDevice("CUDA device is required for device batch session tests.");
+    Thor::resetDeviceDatasetMemoryReservationsForTesting();
+
+    constexpr uint32_t batchSize = 2;
+    auto dataset = std::make_shared<DenseMemoryDatasetForTest>();
+    Thor::TrainingData data(
+        dataset,
+        Thor::DatasetSplitManifest(*dataset, std::vector<uint64_t>{2, 0, 1}, std::vector<uint64_t>{}, std::nullopt),
+        Thor::BatchPolicy(batchSize, false, std::nullopt),
+        Thor::DatasetAccessPolicy{.deviceStorage = Thor::DeviceDatasetStorage::STRICT},
+        "dense_memory_dataset");
+    std::shared_ptr<BatchSession> session =
+        Thor::selectDeviceDatasetStorageSession(
+            data.openSession(2),
+            data,
+            TensorPlacement(TensorPlacement::MemDevices::GPU, 0),
+            2,
+            ThorImplementation::DEVICE_STARTUP_SAFETY_RESERVE_BYTES + (1ull << 20))
+            .session;
+    ASSERT_NE(std::dynamic_pointer_cast<DeviceResidentNamedBatchSession>(session), nullptr);
+
+    Thor::Network network("resident_batches_into_network_inputs");
+    std::map<std::string, Thor::BatchFieldSourceDescription> sources;
+    for (const auto &[name, width] : std::map<std::string, uint64_t>{{"features", 2}, {"labels", 1}}) {
+        Thor::NetworkInput input = Thor::NetworkInput::Builder()
+                                       .network(network)
+                                       .name(name)
+                                       .dimensions({width})
+                                       .dataType(DataType::FP32)
+                                       .build();
+        Thor::NetworkOutput::Builder()
+            .network(network)
+            .name(name + "_output")
+            .inputTensor(input.getFeatureOutput().value())
+            .dataType(DataType::FP32)
+            .build();
+        sources.emplace(name, session->getBatchFieldSourceDescription(name));
+    }
+    std::shared_ptr<Thor::PlacedNetwork> placed =
+        network.place(batchSize, /*inferenceOnly=*/true, std::vector<int32_t>{0}, /*forcedNumStampsPerGpu=*/1);
+    placed->configureBatchInputSources(sources);
+    for (const char *name : {"features", "labels"})
+        EXPECT_TRUE(placed->getStampedNetwork(0).getNamedInput(name)->isDeviceReferenceLoad()) << name;
+
+    // Two epochs of a full batch and a one-example tail; the tail's inactive row repeats its last example.
+    for (int batch = 0; batch < 4; ++batch) {
+        uint64_t batchNum = 99;
+        BatchLease lease = session->leaseBatch(ExampleType::TRAIN, batchNum);
+        const std::map<std::string, Tensor> outputs = placed->infer(lease.get());
+        lease.releaseSourceResourcesExcept();
+        const bool tail = batch % 2 == 1;
+        EXPECT_EQ(batchNum, tail ? 1u : 0u);
+        EXPECT_EQ(tensorValuesOnHost(outputs.at("features_output")),
+                  tail ? (vector<float>{3.0f, 4.0f, 3.0f, 4.0f}) : (vector<float>{5.0f, 6.0f, 1.0f, 2.0f}));
+        EXPECT_EQ(tensorValuesOnHost(outputs.at("labels_output")),
+                  tail ? (vector<float>{20.0f, 20.0f}) : (vector<float>{30.0f, 10.0f}));
+    }
+}
+
+TEST(DeviceResidentFileNamedBatchSessionTest, RaggedFieldsAreGatheredIntoTheNetworksPackedValuesInput) {
+    requireCudaDevice("CUDA device is required for resident ragged dataset tests.");
+    ScopedEnvVar scopedBackend("THOR_IO_BACKEND", "pread_buffered");
+    Thor::resetDeviceDatasetMemoryReservationsForTesting();
+
+    constexpr uint32_t batchSize = 2;
+    constexpr uint64_t maxValuesPerRow = 2;
+    const std::filesystem::path datasetPath = makeTempDatasetPath("resident_ragged_into_network_input");
+    writeMixedDenseRaggedSessionDataset(datasetPath);
+    std::shared_ptr<Thor::FileDataset> dataset = Thor::FileDataset::open(datasetPath);
+    Thor::DatasetFieldMaterializationRequirements requirements =
+        raggedRequirements(*dataset, batchSize, batchSize * maxValuesPerRow, DataType::UINT32, maxValuesPerRow);
+    const Thor::DatasetField &featuresField = dataset->getField("features");
+    requirements.emplace(featuresField.id, Thor::DatasetFieldMaterializationRequirement::dense(featuresField.id));
+    auto source = std::make_shared<TestIndexedNamedBatchSession>(
+        dataset,
+        Thor::DatasetSplitManifest(*dataset, vector<uint64_t>{2, 0, 1}, vector<uint64_t>{}, vector<uint64_t>{}),
+        Thor::BatchPolicy(batchSize, false),
+        2,
+        requirements);
+    std::shared_ptr<BatchSession> session =
+        selectDeviceStorage(
+            source,
+            Thor::DeviceDatasetStorage::STRICT,
+            TensorPlacement(TensorPlacement::MemDevices::GPU, 0),
+            2,
+            ThorImplementation::DEVICE_STARTUP_SAFETY_RESERVE_BYTES + (1ull << 20))
+            .session;
+    ASSERT_NE(std::dynamic_pointer_cast<DeviceResidentFileNamedBatchSession>(session), nullptr);
+
+    Thor::Network network("resident_ragged_into_network_input");
+    Thor::NetworkInput features = Thor::NetworkInput::Builder()
+                                      .network(network)
+                                      .name("features")
+                                      .dimensions({1})
+                                      .dataType(DataType::FP32)
+                                      .build();
+    Thor::NetworkOutput::Builder()
+        .network(network)
+        .name("features_output")
+        .inputTensor(features.getFeatureOutput().value())
+        .dataType(DataType::FP32)
+        .build();
+    Thor::RaggedTensor labels = Thor::RaggedNetworkInput::Builder()
+                                    .network(network)
+                                    .name("labels")
+                                    .valuesDataType(DataType::INT32)
+                                    .offsetsDataType(DataType::UINT32)
+                                    .trailingDimensions({})
+                                    .maxValuesPerRow(maxValuesPerRow)
+                                    .build();
+    (void)Thor::RaggedNetworkOutput::Builder().network(network).name("labels_output").inputTensor(labels).build();
+
+    std::shared_ptr<Thor::PlacedNetwork> placed =
+        network.place(batchSize, /*inferenceOnly=*/true, std::vector<int32_t>{0}, /*forcedNumStampsPerGpu=*/1);
+    // Sources are named by the public inputs, as the training runner names them.
+    placed->configureBatchInputSources({
+        {"features", session->getBatchFieldSourceDescription("features")},
+        {"labels", session->getBatchFieldSourceDescription("labels")},
+    });
+    EXPECT_TRUE(placed->getStampedNetwork(0).getNamedInput("features")->isDeviceReferenceLoad());
+    EXPECT_TRUE(placed->getStampedNetwork(0).getNamedInput("labels.values")->isDeviceReferenceLoad());
+
+    for (int batch = 0; batch < 4; ++batch) {
+        uint64_t batchNum = 99;
+        BatchLease lease = session->leaseBatch(ExampleType::TRAIN, batchNum);
+        const std::map<std::string, Thor::InferenceOutputValue> outputs = placed->inferLogical(lease.get());
+        lease.releaseSourceResourcesExcept();
+        const bool tail = batch % 2 == 1;
+        EXPECT_EQ(batchNum, tail ? 1u : 0u);
+        // Rows 2 and 0, then row 1 (empty) alone.
+        EXPECT_EQ(tensorValuesOnHost(std::get<Tensor>(outputs.at("features_output"))),
+                  tail ? (vector<float>{2.0f, 2.0f}) : (vector<float>{3.0f, 1.0f}));
+        const RaggedTensor &labelsOutput = std::get<RaggedTensor>(outputs.at("labels_output"));
+        EXPECT_EQ(labelsOutput.getHostOffsetsIfAvailable(),
+                  std::optional<vector<uint64_t>>(tail ? vector<uint64_t>{0, 0, 0} : vector<uint64_t>{0, 1, 3}));
+        EXPECT_EQ(activeRaggedInt32Values(labelsOutput), tail ? (vector<int32_t>{}) : (vector<int32_t>{30, 10, 11}));
+    }
+
+    session.reset();
+    source.reset();
+    std::filesystem::remove_all(datasetPath);
+}
+
 TEST(DeviceResidentFileNamedBatchSessionTest, SelectionRingKeepsQueuedReferenceBatchesIndependentAndReusable) {
     requireCudaDevice("CUDA device is required for hybrid windowed device loader tests.");
     ScopedEnvVar scopedBackend("THOR_IO_BACKEND", "pread_buffered");
@@ -5299,7 +5450,7 @@ TEST(DeviceResidentNamedBatchSessionTest, SequentialBatchesGatherExactEpochs) {
     const Batch& batch0 = batch0Lease.get();
     EXPECT_EQ(batchNum, 0);
     expectTensorValuesOnHost(
-        batch0.getTensor("seasonality_inputs"),
+        gatheredField(batch0, "seasonality_inputs"),
         {80.0f, 81.0f, 40.0f, 41.0f});
     EXPECT_EQ(deviceSession.getNextBatchNum(ExampleType::TRAIN), 1);
     batch0Lease.reset();
@@ -5310,7 +5461,7 @@ TEST(DeviceResidentNamedBatchSessionTest, SequentialBatchesGatherExactEpochs) {
     const Batch& batch1 = batch1Lease.get();
     EXPECT_EQ(batchNum, 1);
     EXPECT_EQ(
-        tensorValuesOnHostValidPrefix(batch1.getTensor("seasonality_inputs"), 1),
+        tensorValuesOnHostValidPrefix(gatheredField(batch1, "seasonality_inputs"), 1),
         (vector<float>{0.0f, 1.0f}));
     ASSERT_TRUE(batch1.getValidExampleCount().has_value());
     EXPECT_EQ(batch1.getValidExampleCount().value(), 1u);
@@ -5323,7 +5474,7 @@ TEST(DeviceResidentNamedBatchSessionTest, SequentialBatchesGatherExactEpochs) {
     const Batch& batch2 = batch2Lease.get();
     EXPECT_EQ(batchNum, 0);
     expectTensorValuesOnHost(
-        batch2.getTensor("seasonality_inputs"),
+        gatheredField(batch2, "seasonality_inputs"),
         {80.0f, 81.0f, 40.0f, 41.0f});
     EXPECT_FALSE(batch2.getValidExampleCount().has_value());
     batch2Lease.reset();
@@ -5331,7 +5482,7 @@ TEST(DeviceResidentNamedBatchSessionTest, SequentialBatchesGatherExactEpochs) {
     DeviceResidentNamedBatchSessionStats stats =
         deviceSession.getStatsSnapshot(ExampleType::TRAIN);
     EXPECT_EQ(stats.splitName, "train");
-    EXPECT_EQ(stats.batchesGathered, 3);
+    EXPECT_EQ(stats.batchesLeased, 3);
     EXPECT_EQ(stats.batchesReturned, 3);
     EXPECT_EQ(stats.currentAvailableBatches, 2);
     EXPECT_EQ(stats.batchQueueDepth, 2);
@@ -5376,7 +5527,7 @@ TEST(DeviceResidentNamedBatchSessionTest, ValidateAndTestManifestsAreSequentialA
     const Batch& validateBatch0 = validateBatch0Lease.get();
     EXPECT_EQ(batchNum, 0);
     expectTensorValuesOnHost(
-        validateBatch0.getTensor("seasonality_inputs"),
+        gatheredField(validateBatch0, "seasonality_inputs"),
         {20.0f, 21.0f, 60.0f, 61.0f});
     validateBatch0Lease.reset();
 
@@ -5386,7 +5537,7 @@ TEST(DeviceResidentNamedBatchSessionTest, ValidateAndTestManifestsAreSequentialA
     const Batch& testBatch0 = testBatch0Lease.get();
     EXPECT_EQ(batchNum, 0);
     expectTensorValuesOnHost(
-        testBatch0.getTensor("seasonality_inputs"),
+        gatheredField(testBatch0, "seasonality_inputs"),
         {40.0f, 41.0f, 0.0f, 1.0f});
     testBatch0Lease.reset();
 
@@ -5396,7 +5547,7 @@ TEST(DeviceResidentNamedBatchSessionTest, ValidateAndTestManifestsAreSequentialA
     const Batch& validateBatch1 = validateBatch1Lease.get();
     EXPECT_EQ(batchNum, 1);
     EXPECT_EQ(
-        tensorValuesOnHostValidPrefix(validateBatch1.getTensor("seasonality_inputs"), 1),
+        tensorValuesOnHostValidPrefix(gatheredField(validateBatch1, "seasonality_inputs"), 1),
         (vector<float>{80.0f, 81.0f}));
     ASSERT_TRUE(validateBatch1.getValidExampleCount().has_value());
     EXPECT_EQ(validateBatch1.getValidExampleCount().value(), 1u);
@@ -5448,7 +5599,7 @@ TEST(DeviceResidentNamedBatchSessionTest, RandomizedTrainOrderMatchesSourceSessi
                   sourceBatch.getValidExampleCount());
         const uint64_t logicalRows = deviceBatch.getValidExampleCount().value_or(2);
         EXPECT_EQ(
-            tensorValuesOnHostValidPrefix(deviceBatch.getTensor("seasonality_inputs"), logicalRows),
+            tensorValuesOnHostValidPrefix(gatheredField(deviceBatch, "seasonality_inputs"), logicalRows),
             tensorValuesOnHostValidPrefix(sourceBatch.getTensor("seasonality_inputs"), logicalRows))
             << "i=" << i;
         sourceBatchLease.reset();
@@ -5657,16 +5808,10 @@ TEST(DeviceResidentNamedBatchSessionTest, ThreeFoldSessionsShareResidentStorageA
     const Batch &firstBatch = firstResult.first.get();
     const Batch &secondBatch = secondResult.first.get();
     const Batch &thirdBatch = thirdResult.first.get();
-    expectTensorValuesOnHost(firstBatch.getTensor("seasonality_inputs"), {0.0f, 1.0f, 20.0f, 21.0f});
-    expectTensorValuesOnHost(secondBatch.getTensor("seasonality_inputs"), {40.0f, 41.0f, 60.0f, 61.0f});
-    expectTensorValuesOnHost(thirdBatch.getTensor("seasonality_inputs"), {80.0f, 81.0f, 0.0f, 1.0f});
+    expectTensorValuesOnHost(gatheredField(firstBatch, "seasonality_inputs"), {0.0f, 1.0f, 20.0f, 21.0f});
+    expectTensorValuesOnHost(gatheredField(secondBatch, "seasonality_inputs"), {40.0f, 41.0f, 60.0f, 61.0f});
+    expectTensorValuesOnHost(gatheredField(thirdBatch, "seasonality_inputs"), {80.0f, 81.0f, 0.0f, 1.0f});
 
-    const uint64_t firstTensorId = firstBatch.getTensor("seasonality_inputs").getTensorId();
-    const uint64_t secondTensorId = secondBatch.getTensor("seasonality_inputs").getTensorId();
-    const uint64_t thirdTensorId = thirdBatch.getTensor("seasonality_inputs").getTensorId();
-    EXPECT_NE(firstTensorId, secondTensorId);
-    EXPECT_NE(firstTensorId, thirdTensorId);
-    EXPECT_NE(secondTensorId, thirdTensorId);
     EXPECT_EQ(first->getStatsSnapshot(ExampleType::TRAIN).currentAvailableBatches, maxInFlight - 1);
     EXPECT_EQ(second->getStatsSnapshot(ExampleType::TRAIN).currentAvailableBatches, maxInFlight - 1);
     EXPECT_EQ(third->getStatsSnapshot(ExampleType::TRAIN).currentAvailableBatches, maxInFlight - 1);
@@ -5685,7 +5830,7 @@ TEST(DeviceResidentNamedBatchSessionTest, ThreeFoldSessionsShareResidentStorageA
     std::filesystem::remove_all(datasetPath);
 }
 
-TEST(DeviceResidentNamedBatchSessionTest, LeaseReturnsBeforeTheGatherWithItAsTheProducerReadyEvent) {
+TEST(DeviceResidentNamedBatchSessionTest, EachLeasedBatchGathersItsOwnRowsAfterItsOwnUpload) {
     requireCudaDevice("CUDA device is required for device batch session tests.");
     ScopedEnvVar scopedBackend("THOR_IO_BACKEND", "pread_buffered");
 
@@ -5716,9 +5861,8 @@ TEST(DeviceResidentNamedBatchSessionTest, LeaseReturnsBeforeTheGatherWithItAsThe
         Thor::BatchPolicy(2, false),
         2);
 
-    // Two batches leased back to back, each read only after waiting on its own field's source reference on a fresh
-    // stream (no device synchronize): the gather is the field's producer-ready event, and each batch has its own row
-    // indices, so the second lease does not disturb the first batch's gather.
+    // Two batches leased back to back and gathered in the other order, each on a fresh stream with no other wait: a
+    // gather waits for its own batch's row indices, and the second lease does not disturb the first batch's.
     uint64_t firstBatchNum = 99;
     uint64_t secondBatchNum = 99;
     BatchLease firstLease = session->leaseBatch(ExampleType::TRAIN, firstBatchNum);
@@ -5726,19 +5870,8 @@ TEST(DeviceResidentNamedBatchSessionTest, LeaseReturnsBeforeTheGatherWithItAsThe
     EXPECT_EQ(firstBatchNum, 0u);
     EXPECT_EQ(secondBatchNum, 1u);
 
-    auto readAfterProducer = [](const Batch &batch, const std::string &fieldName) {
-        const std::optional<Thor::BatchSourceReference> reference = batch.getSourceReference(fieldName);
-        THOR_THROW_IF_FALSE(reference.has_value());
-        const Tensor &tensor = batch.getTensor(fieldName);
-        Stream stream(tensor.getPlacement());
-        reference->waitUntilReady(stream);
-        Tensor host(TensorPlacement(TensorPlacement::MemDevices::CPU), tensor.getDescriptor());
-        host.copyFromAsync(tensor, stream);
-        stream.synchronize();
-        return tensorValues(host);
-    };
-    EXPECT_EQ(readAfterProducer(firstLease.get(), "seasonality_inputs"), (vector<float>{40.0f, 41.0f, 60.0f, 61.0f}));
-    EXPECT_EQ(readAfterProducer(secondLease.get(), "seasonality_inputs"), (vector<float>{80.0f, 81.0f, 0.0f, 1.0f}));
+    EXPECT_EQ(tensorValuesOnHost(gatheredField(secondLease.get(), "seasonality_inputs")), (vector<float>{80.0f, 81.0f, 0.0f, 1.0f}));
+    EXPECT_EQ(tensorValuesOnHost(gatheredField(firstLease.get(), "seasonality_inputs")), (vector<float>{40.0f, 41.0f, 60.0f, 61.0f}));
 
     secondLease.reset();
     firstLease.reset();
@@ -5746,7 +5879,7 @@ TEST(DeviceResidentNamedBatchSessionTest, LeaseReturnsBeforeTheGatherWithItAsThe
     std::filesystem::remove_all(datasetPath);
 }
 
-TEST(DeviceResidentNamedBatchSessionTest, SourceBatchTensorsRecycleBeforeWholeBatchLeaseCompletes) {
+TEST(DeviceResidentNamedBatchSessionTest, SourceSelectionRecyclesBeforeWholeBatchLeaseCompletes) {
     requireCudaDevice("CUDA device is required for device batch source-recycling tests.");
     ScopedEnvVar scopedBackend("THOR_IO_BACKEND", "pread_buffered");
 
@@ -5792,7 +5925,7 @@ TEST(DeviceResidentNamedBatchSessionTest, SourceBatchTensorsRecycleBeforeWholeBa
     ASSERT_EQ(
         nextLeaseFuture.wait_for(std::chrono::seconds(2)),
         std::future_status::ready)
-        << "Canonical GPU batch tensors remained tied to whole-batch completion";
+        << "A batch's selection remained tied to whole-batch completion";
 
     auto [secondBatchNum, secondLease] = nextLeaseFuture.get();
     EXPECT_EQ(firstBatchNum, 0u);
@@ -6068,8 +6201,8 @@ TEST(DeviceResidentFileNamedBatchSessionTest, ConcurrentLeasesOfOneSplitEachGetA
             uint64_t batchNum = 99;
             BatchLease lease = session->leaseBatch(ExampleType::TRAIN, batchNum);
             THOR_THROW_IF_FALSE(lease.get().isDeviceBatchReference("features"));
-            THOR_THROW_IF_FALSE(lease.get().isRaggedTensor("labels"));
-            waitForBatchFieldReady(lease.get(), "labels");
+            THOR_THROW_IF_FALSE(lease.get().isDeviceBatchReference("labels"));
+            (void)gatheredRaggedField(lease.get(), "labels");
             batchNums.push_back(batchNum);
             lease.releaseSourceResourcesExcept();
         }
@@ -6151,7 +6284,7 @@ TEST(DeviceResidentNamedBatchSessionTest, CancellationUnblocksOnlyTheCancelledSe
 
     const Batch& survivingBatch = survivingBatchLease.get();
     EXPECT_EQ(survivingBatchNum, 0u);
-    expectTensorValuesOnHost(survivingBatch.getTensor("seasonality_inputs"), {40.0f, 41.0f, 60.0f, 61.0f});
+    expectTensorValuesOnHost(gatheredField(survivingBatch, "seasonality_inputs"), {40.0f, 41.0f, 60.0f, 61.0f});
     survivingBatchLease.reset();
 
     // Returning an already borrowed batch after cancellation is intentionally a no-op.

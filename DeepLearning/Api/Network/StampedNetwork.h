@@ -56,7 +56,7 @@ struct PhysicalBatchInput {
     // every carrier at the start of sendPhysicalBatch; the carrier NetworkInput then only publishes the host state.
     std::variant<Tensor, Thor::DeviceBatchReference, ManagedRowPartitionOffsetsInput> value;
     std::optional<Thor::BatchSourceReference> sourceReference;
-    // Set only on a partition-owning ragged input's packed-values Tensor.
+    // Set only on a partition-owning ragged input's packed values (a Tensor or a DeviceBatchReference).
     std::optional<RowPartitionHostState> rowPartitionHostState;
 };
 

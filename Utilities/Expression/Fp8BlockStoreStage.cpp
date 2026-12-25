@@ -6,6 +6,7 @@
 
 #include "Utilities/Expression/CudaSourceEmitter.h"
 #include "Utilities/Expression/DirectConv1dEpilogue.h"
+#include "Utilities/Expression/DirectConvSourceText.h"
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/ExprShapeRules.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
@@ -23,34 +24,143 @@ void replaceAll(std::string& text, const std::string& from, const std::string& t
 
 std::string inputPlaceholder(size_t k) { return "{in" + std::to_string(k) + "}"; }
 
-// What an input of the producer is to the kernel, by its dims.
+// What an input of the producer is to the kernel, by its dims: the value quantized (of rank 2 or more, its matrix its
+// leading dimensions together by its last: fp8BlockMatrixDimensions), or a row of it ([columns], or ones and then the
+// columns).
 enum class InputRole { MATRIX, ROW };
 
+bool isRowOf(const std::vector<uint64_t>& dims, uint64_t columns) {
+    return !dims.empty() && dims.back() == columns && std::all_of(dims.begin(), dims.end() - 1, [](uint64_t d) { return d == 1; });
+}
+
 InputRole roleOf(const std::vector<uint64_t>& dims, const std::vector<uint64_t>& matrix) {
-    if (dims == matrix) return InputRole::MATRIX;
-    if (dims == std::vector<uint64_t>{matrix[1]} || dims == std::vector<uint64_t>{1, matrix[1]}) return InputRole::ROW;
-    throw std::runtime_error("The FP8 block store computes its matrix from the matrix's [rows, columns] and rows of it ([columns] or "
-                             "[1, columns]); an input of its producer has other dims.");
+    if (dims.size() >= 2 && fp8BlockMatrixDimensions(dims) == matrix) return InputRole::MATRIX;
+    if (isRowOf(dims, matrix[1])) return InputRole::ROW;
+    throw std::runtime_error("The FP8 block store computes its matrix from the value's [..., columns] and rows of it ([columns] or "
+                             "[1, ..., columns]); an input of its producer has other dims.");
+}
+
+// The nodes `root` reads, itself included.
+std::vector<bool> reachedFrom(const PhysicalExpression& expr, uint32_t root) {
+    std::vector<bool> reached(expr.nodes.size(), false);
+    if (root >= expr.nodes.size()) return reached;
+    reached[root] = true;
+    for (int64_t i = root; i >= 0; --i) {
+        if (!reached[static_cast<size_t>(i)]) continue;
+        const ExprNode& node = expr.nodes[static_cast<size_t>(i)];
+        for (const uint32_t parent : {node.lhs, node.rhs, node.aux}) {
+            if (parent != UINT32_MAX && parent < static_cast<uint32_t>(i)) reached[parent] = true;
+        }
+    }
+    return reached;
 }
 
 }  // namespace
 
-std::vector<uint64_t> CompiledFp8BlockStore::matrixDims(const std::vector<std::vector<uint64_t>>& input_dims) const {
+std::vector<Fp8BlockStoreWindowOf> fp8BlockStoreWindowsOf(const PhysicalExpression& expr, uint32_t root) {
+    std::vector<Fp8BlockStoreWindowOf> windows;
+    if (root >= expr.nodes.size()) return {};
+    // The scatters under the sum.
+    std::vector<uint32_t> pending = {root};
+    std::vector<uint32_t> scatters;
+    while (!pending.empty()) {
+        const uint32_t at = pending.back();
+        pending.pop_back();
+        if (at >= expr.nodes.size()) return {};
+        const ExprNode& node = expr.nodes[at];
+        if (node.op == ExprOp::ADD && node.rhs != UINT32_MAX) {
+            pending.push_back(node.lhs);
+            pending.push_back(node.rhs);
+        } else if (node.op == ExprOp::STRIDED_VIEW_BACKWARD) {
+            scatters.push_back(at);
+        } else {
+            return {};
+        }
+    }
+    for (const uint32_t at : scatters) {
+        const ExprNode& scatter = expr.nodes[at];
+        const std::vector<uint64_t>& value = scatter.fill_dims;
+        const std::vector<uint64_t>& view = scatter.view_dims;
+        const size_t rank = value.size();
+        if (rank < 2 || view.size() != rank || scatter.view_strides.size() != rank || scatter.lhs >= at) return {};
+        // A column window: the value's leading dims, its own strides, its first element in the first row.
+        uint64_t stride = 1;
+        for (size_t axis = rank; axis-- > 0;) {
+            if (scatter.view_strides[axis] != stride || (axis + 1 < rank && view[axis] != value[axis])) return {};
+            stride *= value[axis];
+        }
+        const uint64_t begin = scatter.view_element_offset;
+        const uint64_t width = view.back();
+        if (width == 0 || begin + width > value.back() || begin % Fp8BlockStore::kTile != 0 || width % Fp8BlockStore::kTile != 0) return {};
+        // What it scatters is pointwise, of the stage's inputs and constants.
+        const std::vector<bool> reached = reachedFrom(expr, scatter.lhs);
+        for (size_t i = 0; i < reached.size(); ++i) {
+            if (reached[i] && !isDirectKernelEpilogueOp(expr.nodes[i].op)) return {};
+        }
+        windows.push_back({at, begin, width, value.back()});
+    }
+    std::sort(windows.begin(), windows.end(), [](const auto& a, const auto& b) { return a.begin < b.begin; });
+    for (size_t w = 0; w < windows.size(); ++w) {
+        const ExprNode& scatter = expr.nodes[windows[w].scatter];
+        if (scatter.fill_dims != expr.nodes[windows.front().scatter].fill_dims || windows[w].width != windows.front().width ||
+            (w > 0 && windows[w - 1].begin + windows[w - 1].width > windows[w].begin)) {
+            return {};
+        }
+    }
+    return windows;
+}
+
+std::vector<uint64_t> CompiledFp8BlockStore::valueDims(const std::vector<std::vector<uint64_t>>& input_dims) const {
     if (input_dims.size() != input_dtypes.size() || input_dims.empty()) {
         throw std::runtime_error("An FP8 block store stage reads " + std::to_string(input_dtypes.size()) + " inputs.");
     }
-    // The matrix's dims are its producer's largest operand's: every other operand is it or a row of it.
-    std::vector<uint64_t> matrix;
+    if (!windows.empty()) {
+        // Every input is [..., width] of the value's leading dims.
+        const std::vector<uint64_t>& first = input_dims.front();
+        for (const std::vector<uint64_t>& dims : input_dims) {
+            if (dims.size() < 2 || dims != first || dims.back() != windows.front().width) {
+                throw std::runtime_error("The FP8 block store's windows read inputs of the windows' width and the value's rows.");
+            }
+        }
+        std::vector<uint64_t> value(first.begin(), first.end() - 1);
+        value.push_back(window_value_columns);
+        return value;
+    }
+    // The value's dims are its producer's largest operand's: every other operand is it or a row of it.
+    std::vector<uint64_t> value;
+    uint64_t rows = 0;
     for (const std::vector<uint64_t>& dims : input_dims) {
-        if (dims.size() == 2 && (matrix.empty() || dims[0] > matrix[0])) matrix = dims;
+        if (dims.size() < 2) continue;
+        const std::vector<uint64_t> matrix = fp8BlockMatrixDimensions(dims);
+        if (value.empty() || matrix[0] > rows) {
+            value = dims;
+            rows = matrix[0];
+        }
     }
-    if (matrix.size() != 2 || matrix[0] == 0 || matrix[1] == 0) {
-        throw std::runtime_error("The FP8 block store quantizes a non-empty matrix ([rows, columns]).");
+    if (value.size() < 2 || numelFromDims(value) == 0) {
+        throw std::runtime_error("The FP8 block store quantizes a non-empty value of rank 2 or more ([..., columns]).");
     }
-    bool has_matrix = false;
-    for (const std::vector<uint64_t>& dims : input_dims) has_matrix = roleOf(dims, matrix) == InputRole::MATRIX || has_matrix;
-    if (!has_matrix) throw std::runtime_error("The FP8 block store's producer reads no [rows, columns] matrix.");
-    return matrix;
+    const std::vector<uint64_t> matrix = fp8BlockMatrixDimensions(value);
+    for (const std::vector<uint64_t>& dims : input_dims) {
+        if (roleOf(dims, matrix) == InputRole::MATRIX && dims != value) {
+            throw std::runtime_error("The FP8 block store's producer reads values of two shapes.");
+        }
+    }
+    return value;
+}
+
+std::vector<uint64_t> CompiledFp8BlockStore::matrixDims(const std::vector<std::vector<uint64_t>>& input_dims) const {
+    return fp8BlockMatrixDimensions(valueDims(input_dims));
+}
+
+bool CompiledFp8BlockStore::stageInputTakesStridedSpan(const CompiledExecutionStage& stage, size_t input_idx, const StridedSpan& span) const {
+    (void)stage;
+    (void)input_idx;
+    // Rows at a pitch, each dense, from 16 bytes: the kernel reads them where they are (a GLU's halves). Any other
+    // span is read as its dense copy.
+    const std::optional<uint64_t> pitch = Fp8BlockStoreKernel::rowPitch(span);
+    return span.isInitialized() && pitch.has_value() && (pitch.value() * DirectConvText::elementBytes(span.getDataType())) % 16 == 0 &&
+           span.alignmentBytes(16) >= 16;
 }
 
 DataType CompiledFp8BlockStore::stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const {
@@ -72,7 +182,7 @@ std::vector<uint64_t> CompiledFp8BlockStore::stageOutputDims(const CompiledExecu
                                                              const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
     (void)stage;
     const std::vector<uint64_t> matrix = matrixDims(stage_input_dims);
-    if (values_output == output_idx) return matrix;
+    if (values_output == output_idx) return valueDims(stage_input_dims);  // the value itself, in its own dims
     const ExprOp route = route_ops.at(output_idx);
     if (!isFp8BlockScalesRouteOp(route)) return matrix;
     Fp8BlockStore::Spec spec;
@@ -86,11 +196,13 @@ uint64_t CompiledFp8BlockStore::stageFlops(const CompiledExecutionStage& stage,
                                            const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
     (void)stage;
     const uint64_t copies = (along_rows.has_value() ? 1u : 0u) + (along_columns.has_value() ? 1u : 0u);
-    return (2 * copies + producer_statements.size()) * numelFromDims(matrixDims(stage_input_dims));
+    uint64_t statements = producer_statements.size();
+    for (const Fp8BlockStore::Window& window : windows) statements = std::max<uint64_t>(statements, window.statements.size() + 1);
+    return (2 * copies + statements) * numelFromDims(matrixDims(stage_input_dims));
 }
 
 StampedFp8BlockStore::StampedFp8BlockStore(std::shared_ptr<CompiledFp8BlockStore> compiled,
-                                           std::vector<Tensor> inputs,
+                                           std::vector<StridedSpan> inputs,
                                            std::vector<Tensor> outputs,
                                            const Stream& stream)
     : compiled_fp8_block_store(std::move(compiled)), inputs(std::move(inputs)), outputs(std::move(outputs)), stream(stream) {
@@ -112,26 +224,56 @@ StampedFp8BlockStore::StampedFp8BlockStore(std::shared_ptr<CompiledFp8BlockStore
     rows = matrix[0];
 
     // The producer's inputs as the kernel takes them: the first matrix-shaped one is z, the others value operands, the
-    // rows of it channel operands.
+    // rows of it channel operands. z and the value operands are read at their pitch (rows of a wider tensor: a GLU's
+    // halves), a dense one at its columns.
     Fp8BlockStore::Spec spec;
     spec.columns = matrix[1];
+    const auto pitchOf = [&](const StridedSpan& span) {
+        const std::optional<uint64_t> pitch = Fp8BlockStoreKernel::rowPitch(span);
+        if (!pitch.has_value()) throw std::runtime_error("StampedFp8BlockStore reads rows at a pitch, each dense.");
+        return pitch.value() == spec.columns ? 0 : pitch.value();
+    };
     spec.along_rows = compiled_store.along_rows;
     spec.along_columns = compiled_store.along_columns;
     spec.values = compiled_store.values_dtype;
     std::vector<std::string> statements = compiled_store.producer_statements;
     std::string result = compiled_store.producer_result;
     bool have_z = false;
-    for (size_t k = 0; k < this->inputs.size(); ++k) {
+    if (!compiled_store.windows.empty()) {
+        // Every input is a value operand, at its pitch; each window's epilogue reads input k as {vk}.
+        spec.input_dtype = compiled_store.input_dtypes.front();
+        input = this->inputs.front();
+        spec.windows = compiled_store.windows;
+        const uint64_t width = compiled_store.windows.front().width;
+        for (size_t k = 0; k < this->inputs.size(); ++k) {
+            const std::optional<uint64_t> pitch = Fp8BlockStoreKernel::rowPitch(this->inputs[k]);
+            if (!pitch.has_value()) throw std::runtime_error("StampedFp8BlockStore reads rows at a pitch, each dense.");
+            value_operands.push_back(this->inputs[k]);
+            spec.epilogue.value_operands.push_back(compiled_store.input_dtypes[k]);
+            spec.value_operand_pitches.push_back(pitch.value() == width ? 0 : pitch.value());
+            for (Fp8BlockStore::Window& window : spec.windows) {
+                for (std::string& statement : window.statements) replaceAll(statement, inputPlaceholder(k), "{v" + std::to_string(k) + "}");
+                replaceAll(window.result, inputPlaceholder(k), "{v" + std::to_string(k) + "}");
+            }
+        }
+        // No z: have_z keeps the loop below from running.
+        have_z = true;
+        statements.clear();
+        result.clear();
+    }
+    for (size_t k = 0; k < this->inputs.size() && compiled_store.windows.empty(); ++k) {
         std::string placed;
         if (roleOf(input_dims[k], matrix) == InputRole::MATRIX && !have_z) {
             have_z = true;
             input = this->inputs[k];
             spec.input_dtype = compiled_store.input_dtypes[k];
+            spec.z_pitch = pitchOf(input);
             placed = "{acc}";
         } else if (roleOf(input_dims[k], matrix) == InputRole::MATRIX) {
             placed = "{v" + std::to_string(value_operands.size()) + "}";
             value_operands.push_back(this->inputs[k]);
             spec.epilogue.value_operands.push_back(compiled_store.input_dtypes[k]);
+            spec.value_operand_pitches.push_back(pitchOf(this->inputs[k]));
         } else {
             placed = "{e" + std::to_string(channel_operands.size()) + "}";
             channel_operands.push_back(this->inputs[k]);
@@ -142,6 +284,7 @@ StampedFp8BlockStore::StampedFp8BlockStore(std::shared_ptr<CompiledFp8BlockStore
     }
     spec.epilogue.statements = std::move(statements);
     spec.epilogue.result = std::move(result);
+    (void)have_z;
 
     if (this->outputs.size() != compiled_store.route_ops.size()) {
         throw std::runtime_error("StampedFp8BlockStore takes one tensor for each of its outputs.");
@@ -168,7 +311,7 @@ StampedFp8BlockStore::StampedFp8BlockStore(std::shared_ptr<CompiledFp8BlockStore
                     throw std::runtime_error("StampedFp8BlockStore: an output is not a route of the block store.");
             }
         }
-        for (const Tensor& read : this->inputs) {
+        for (const StridedSpan& read : this->inputs) {
             if (tensor->getMemPtr() == read.getMemPtr()) {
                 throw std::runtime_error("StampedFp8BlockStore output must not share storage with its inputs.");
             }
@@ -178,7 +321,7 @@ StampedFp8BlockStore::StampedFp8BlockStore(std::shared_ptr<CompiledFp8BlockStore
 }
 
 void StampedFp8BlockStore::runOn(Stream& run_stream) const {
-    kernel->run(input, channel_operands, value_operands, kernel_outputs, rows, run_stream);
+    kernel->runOnSpans(input, channel_operands, value_operands, kernel_outputs, rows, run_stream);
 }
 
 void FusedEquation::StampContext::stampFp8BlockStoreStage(const CompiledExecutionStage& stage,
@@ -193,8 +336,9 @@ void FusedEquation::StampContext::stampFp8BlockStoreStage(const CompiledExecutio
     if (stageInputs.size() != stage.fp8_block_store->input_dtypes.size()) {
         throw std::runtime_error("FP8 block store stage input count does not match its compiled inputs.");
     }
-    std::vector<Tensor> inputTensors;
-    for (const RuntimeInputValue& input : stageInputs) inputTensors.push_back(runtimeInputTensor(input));
+    // Whole tensors, and spans of rows at a pitch (stageInputTakesStridedSpan), read in place.
+    std::vector<StridedSpan> inputTensors;
+    for (const RuntimeInputValue& input : stageInputs) inputTensors.push_back(runtimeInputStridedSpan(input));
 
     // A matrix quantized as it is (nothing computed, the matrix not an output of the stage) that an earlier store of
     // this plan already quantized: the same value; or the same storage, dims and dtype where both are inputs of the plan
@@ -204,7 +348,7 @@ void FusedEquation::StampContext::stampFp8BlockStoreStage(const CompiledExecutio
     // caller gave a tensor for has storage of its own, so such a stage is stamped as usual.
     const CompiledFp8BlockStore& store = *stage.fp8_block_store;
     const bool plain = !store.computesItsMatrix() && !store.values_output.has_value() && inputTensors.size() == 1 &&
-                       stage.input_value_ids.size() == 1 && inputTensors[0].isInitialized();
+                       stage.input_value_ids.size() == 1 && inputTensors[0].isInitialized() && inputTensors[0].isWholeTensor();
     const bool readsPlanInput =
         plain && !producer_stage_by_value_id.contains(stage.input_value_ids[0]) && aliased_preallocated_tensor_ids.empty();
     if (plain) {
@@ -259,7 +403,7 @@ void FusedEquation::StampContext::stampFp8BlockStoreStage(const CompiledExecutio
         StampedFp8BlockQuantization quantization;
         quantization.value_id = stage.input_value_ids[0];
         quantization.reads_plan_input = readsPlanInput;
-        quantization.matrix = inputTensors[0];
+        quantization.matrix = inputTensors[0].getSourceTensor();
         quantization.along_rows = store.along_rows;
         quantization.along_columns = store.along_columns;
         for (size_t i = 0; i < stage.outputs.size(); ++i) {
@@ -363,6 +507,23 @@ std::shared_ptr<CompiledFp8BlockStore> EquationCompiler::compileFp8BlockStore(co
         if (expr.numInputs() != 1 || matrix_node.input_slot != 0 || compiled->values_output.has_value()) {
             throw std::runtime_error("An FP8 block store stage of a matrix as it is reads that matrix alone.");
         }
+        return compiled;
+    }
+    // A producer in column windows: each window's scattered value, written as an epilogue over the inputs.
+    const std::vector<Fp8BlockStoreWindowOf> windows = fp8BlockStoreWindowsOf(expr, matrix);
+    if (!windows.empty()) {
+        for (const ExprNode& node : expr.nodes) {
+            if (!isFp8BlockRouteOp(node.op) && !isDirectKernelEpilogueOp(node.op) && node.op != ExprOp::STRIDED_VIEW_BACKWARD) {
+                throw std::runtime_error("An FP8 block store computes a value in windows of pointwise values; it holds " + opName(node.op) + ".");
+            }
+        }
+        for (const Fp8BlockStoreWindowOf& window : windows) {
+            const CudaSourceEmitter::ScalarFragment fragment = CudaSourceEmitter::emitScalarFragment(
+                expr, expr.nodes[window.scatter].lhs, [](uint32_t slot) { return inputPlaceholder(slot); }, "_fq{j}");
+            compiled->windows.push_back({window.begin, window.width, fragment.statements, fragment.result});
+        }
+        compiled->window_value_columns = windows.front().columns;
+        compiled->producer_result.clear();
         return compiled;
     }
     // The producer: pointwise, of the stage's inputs and constants, written as an epilogue over its inputs.

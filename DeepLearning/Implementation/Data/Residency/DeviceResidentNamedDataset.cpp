@@ -30,6 +30,17 @@ using json = nlohmann::json;
 
 namespace {
 
+// The packed values a ragged gather writes: [maxTotalValues, *value dimensions] of the field's dtype.
+void requireRaggedValuesDescriptor(const ThorImplementation::Tensor &values,
+                                   ThorImplementation::DataType dataType,
+                                   const std::vector<uint64_t> &valueDimensions) {
+    THOR_THROW_IF_FALSE(values.isInitialized());
+    THOR_THROW_IF_FALSE(values.getDataType() == dataType);
+    const std::vector<uint64_t> dimensions = values.getDimensions();
+    THOR_THROW_IF_FALSE(!dimensions.empty());
+    THOR_THROW_IF_FALSE(std::vector<uint64_t>(dimensions.begin() + 1, dimensions.end()) == valueDimensions);
+}
+
 uint64_t checkedAdd(uint64_t left, uint64_t right, const char *context) {
     if (left > std::numeric_limits<uint64_t>::max() - right) {
         throw std::runtime_error(std::string(context) + " overflow while adding.");
@@ -1230,7 +1241,8 @@ void DeviceResidentNamedDataset::enqueueCompactRaggedFieldMaterialization(
     const std::string &fieldName,
     const TensorSpan &rowIndicesDevice,
     uint64_t logicalRows,
-    ThorImplementation::RaggedTensor &destination,
+    Tensor &values,
+    const Tensor &offsets,
     Stream &stream) const {
     const auto found = compactRaggedFields.find(fieldName);
     if (found == compactRaggedFields.end()) {
@@ -1238,10 +1250,7 @@ void DeviceResidentNamedDataset::enqueueCompactRaggedFieldMaterialization(
             "DeviceResidentNamedDataset has no compact ragged field '" + fieldName + "'.");
     }
     const DatasetLayout::RaggedTensorSpec &spec = found->second.spec;
-    const ThorImplementation::RaggedTensorDescriptor descriptor = destination.getDescriptor();
-    THOR_THROW_IF_FALSE(descriptor.getValuesDataType() == spec.dataType);
-    THOR_THROW_IF_FALSE(descriptor.getTrailingDimensions() == spec.valueDimensions);
-    THOR_THROW_IF_FALSE(descriptor.getBatchSize() == rowIndicesDevice.count);
+    requireRaggedValuesDescriptor(values, spec.dataType, spec.valueDimensions);
     const Tensor *sourceValues = &found->second.values;
     if (spec.isWindowedSourceBacked()) {
         THOR_THROW_IF_FALSE(spec.sourceName.has_value());
@@ -1258,8 +1267,6 @@ void DeviceResidentNamedDataset::enqueueCompactRaggedFieldMaterialization(
     // building compact residency.
     THOR_THROW_IF_FALSE(sourceValues->isInitialized() || spec.storedValueCount() == 0);
 
-    Tensor values = destination.getValues();
-    Tensor offsets = destination.getOffsets();
     launchDeviceResidentRaggedMaterializationKernel(
         compactRecords,
         *sourceValues,
@@ -1329,7 +1336,8 @@ void DeviceResidentNamedDataset::enqueueSnapshotRaggedFieldMaterialization(
     const std::string &fieldName,
     const TensorSpan &rowIndicesDevice,
     uint64_t logicalRows,
-    ThorImplementation::RaggedTensor &destination,
+    Tensor &values,
+    const Tensor &offsets,
     Stream &stream) const {
     const auto found = snapshotRaggedFields.find(fieldName);
     if (found == snapshotRaggedFields.end()) {
@@ -1337,12 +1345,7 @@ void DeviceResidentNamedDataset::enqueueSnapshotRaggedFieldMaterialization(
             "DeviceResidentNamedDataset has no snapshot ragged field '" + fieldName + "'.");
     }
     const SnapshotRaggedFieldStorage &storage = found->second;
-    const ThorImplementation::RaggedTensorDescriptor descriptor = destination.getDescriptor();
-    THOR_THROW_IF_FALSE(descriptor.getValuesDataType() == storage.spec.dataType);
-    THOR_THROW_IF_FALSE(descriptor.getTrailingDimensions() == storage.spec.valueDimensions);
-    THOR_THROW_IF_FALSE(descriptor.getBatchSize() == rowIndicesDevice.count);
-    Tensor values = destination.getValues();
-    Tensor offsets = destination.getOffsets();
+    requireRaggedValuesDescriptor(values, storage.spec.dataType, storage.spec.valueDimensions);
     launchDeviceResidentRaggedMaterializationKernel(
         storage.references,
         storage.values,

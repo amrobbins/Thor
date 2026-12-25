@@ -67,6 +67,18 @@ struct Fp8BlockCopyKey {
     auto operator<=>(const Fp8BlockCopyKey&) const = default;
 };
 
+// The [rows, columns] matrix a tensor of these dimensions is quantized as, by the block: its last dimension is the
+// columns and the others together the rows (a [batch, tokens, features] tensor is [batch * tokens, features]). The
+// same elements in the same order, so its copies have these dimensions. Throws std::invalid_argument below rank 2.
+[[nodiscard]] inline std::vector<uint64_t> fp8BlockMatrixDimensions(const std::vector<uint64_t>& dims) {
+    if (dims.size() < 2) {
+        throw std::invalid_argument("A block-scaled FP8 copy is of a tensor of rank 2 or more ([..., columns]).");
+    }
+    uint64_t rows = 1;
+    for (size_t axis = 0; axis + 1 < dims.size(); ++axis) rows *= dims[axis];
+    return {rows, dims.back()};
+}
+
 class Tensor {
     friend class TypeConverter;
     friend class RowPartitionRuntime;
@@ -210,11 +222,12 @@ class Tensor {
     [[nodiscard]] bool hasFp8BlockScales() const;
     [[nodiscard]] Tensor getFp8BlockScales() const;
     [[nodiscard]] bool fp8BlocksRunAlongRows() const;
-    // The copies layers reading this matrix ask the layer computing it to store beside it; joined over its readers.
+    // The copies layers reading this tensor (of rank 2 or more) ask the layer computing it to store beside it; joined
+    // over its readers.
     void requestFp8BlockCopies(const std::set<Fp8BlockCopyKey> &copies);
     [[nodiscard]] std::set<Fp8BlockCopyKey> getFp8BlockCopyRequests() const;
-    // A block-scaled FP8 copy of this matrix (a tensor with its scales set, of this tensor's dimensions and
-    // placement), by the way its blocks run and its element dtype.
+    // A block-scaled FP8 copy of this tensor (a tensor with its scales set, of fp8BlockMatrixDimensions of this
+    // tensor's dimensions, and its placement), by the way its blocks run and its element dtype.
     void setFp8BlockCopy(const Tensor &copy);
     [[nodiscard]] std::optional<Tensor> getFp8BlockCopy(Fp8BlockCopyKey key) const;
 

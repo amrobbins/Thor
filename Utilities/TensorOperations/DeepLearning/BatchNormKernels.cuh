@@ -2,7 +2,9 @@
 // BatchNormKernels.cpp launches them).
 //
 // CUDA text for NVRTC, not compiled with the library: CMake embeds this file (BatchNormKernelsText.h), and a kernel of it is
-// taken by its name and template arguments (Utilities/Expression/AnnotatedKernels.h). Until 2457 it was compiled with the
+// taken by its name and template arguments (Utilities/Expression/AnnotatedKernels.h). The lines that start with //@stitch say
+// where the applies load and store their rows, and so where the kernels fused with them run (KernelStitcher.h,
+// "Annotations"). They are comments: alone, a kernel is this text without them. Until 2457 it was compiled with the
 // library (BatchNormKernels.cu, BatchNormDevice.h).
 //
 // The includer brings thor/Rounding.h first, with the formats the kernel uses. NVRTC has no standard library.
@@ -986,20 +988,26 @@ __global__ void __launch_bounds__(256) batchNormApplyKernel(const RawPacket<T, V
         Raw v[kRowsInFlight];
 #pragma unroll
         for (int u = 0; u < kRowsInFlight; ++u) {
-            if (i + u < count)
+            if (i + u < count) {
+                //@stitch load ;; x ;; (sampleRowsOffset(part) + (t.row + applyRow(part, count, i + u) * t.step) * part.packets + t.packet) * VEC ;; t.packet * VEC ;; v[u]
                 v[u] = x[(t.row + applyRow(part, count, i + u) * t.step) * part.packets + t.packet];
+                //@stitch end
+            }
         }
 #pragma unroll
         for (int u = 0; u < kRowsInFlight; ++u) {
             if (i + u >= count)
                 break;
+            //@stitch early ;; (sampleRowsOffset(part) + (t.row + applyRow(part, count, i + u) * t.step) * part.packets + t.packet) * VEC ;; t.packet * VEC
             float values[VEC];
             unpack<T, VEC>(v[u], values);
             alignas(16) float out[VEC];
 #pragma unroll
             for (int e = 0; e < VEC; ++e)
                 out[e] = EPILOGUE::result(__fmaf_rn(values[e] - mean[e], a[e], beta[e]));
+            //@stitch store ;; y ;; (sampleRowsOffset(part) + (t.row + applyRow(part, count, i + u) * t.step) * part.packets + t.packet) * VEC ;; out[*]
             y[(t.row + applyRow(part, count, i + u) * t.step) * part.packets + t.packet] = pack<T, VEC>(out);
+            //@stitch end
         }
     }
 }
@@ -1142,6 +1150,7 @@ __global__ void __launch_bounds__(256) batchNormBackwardApplyKernel(const RawPac
         for (int u = 0; u < kRowsInFlight; ++u) {
             if (i + u >= count)
                 break;
+            //@stitch early ;; (sampleRowsOffset(part) + (t.row + applyRow(part, count, i + u) * t.step) * part.packets + t.packet) * VEC ;; t.packet * VEC
             float xs[VEC], ds[VEC];
             unpack<T, VEC>(xv[u], xs);
             unpack<T, VEC>(dv[u], ds);
@@ -1152,7 +1161,9 @@ __global__ void __launch_bounds__(256) batchNormBackwardApplyKernel(const RawPac
                 const float xhat = (xs[e] - mean[e]) * invStd[e];
                 out[e] = __fmaf_rn(-xhat, k3[e], __fmaf_rn(a[e], g, -k2[e]));
             }
+            //@stitch store ;; dx ;; (sampleRowsOffset(part) + (t.row + applyRow(part, count, i + u) * t.step) * part.packets + t.packet) * VEC ;; out[*]
             dx[(t.row + applyRow(part, count, i + u) * t.step) * part.packets + t.packet] = pack<T, VEC>(out);
+            //@stitch end
         }
     }
 }

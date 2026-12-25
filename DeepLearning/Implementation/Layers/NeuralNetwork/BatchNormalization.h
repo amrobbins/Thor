@@ -2,6 +2,7 @@
 
 #include <optional>
 #include <vector>
+#include "DeepLearning/Implementation/Layers/NeuralNetwork/FusableNormApply.h"
 #include "DeepLearning/Implementation/Layers/TrainableLayer.h"
 #include "DeepLearning/Implementation/Parameter/PhysicalParameter.h"
 #include "DeepLearning/Implementation/ThorError.h"
@@ -43,7 +44,7 @@ class BatchNormFold;
  * this layer's output tensor is its input's and its forward launches nothing. The four parameters stay this layer's: it compiles,
  * initializes, loads, saves and returns them as it does unfolded.
  */
-class BatchNormalization : public TrainableLayer {
+class BatchNormalization : public TrainableLayer, public FusableNormApply {
    public:
     ~BatchNormalization() override;
 
@@ -93,6 +94,7 @@ class BatchNormalization : public TrainableLayer {
     std::optional<Tensor> createFeatureOutputTensor() override;
     std::optional<Tensor> createErrorOutputTensor(bool backPropagateError, uint32_t connectionNumber) override;
     void forward(std::optional<Tensor> featureInput, bool isValidation, uint32_t validExampleCount = 0) override;
+    void replaceErrorInput(std::optional<Tensor> oldErrorInput, std::optional<Tensor> newErrorInput) override;
 
     uint64_t flopCountForward() override;
     uint64_t flopCountBackward() override;
@@ -111,6 +113,8 @@ class BatchNormalization : public TrainableLayer {
     void accumulateWeightsGradient(uint32_t connectionNumber, bool clearGradientFirst) override;
     bool shouldApplyParameterUpdatesForBatch(uint32_t validExampleCount) const override;
     BatchNormKernelPlan planFor(uint32_t connectionNumber) const;
+    [[nodiscard]] std::string ownKernelsLabel() const override { return "BatchNormalization#" + std::to_string(getId()); }
+    [[nodiscard]] std::optional<NormInPass> normIn(LayerPass pass) const override;
 
     void runForward(std::optional<Tensor> inputTensor,
                     std::optional<Tensor> outputTensor,
@@ -139,6 +143,7 @@ class BatchNormalization : public TrainableLayer {
     std::vector<Tensor> resultSaveMean;
     std::vector<Tensor> resultSaveInvVariance;
     std::vector<bool> forwardUsedTrainingStatistics;
+    LayerPass forwardPass = LayerPass::Training;  // of the last forward
     std::vector<Tensor> scratchDScale;
     std::vector<Tensor> scratchDBias;
 

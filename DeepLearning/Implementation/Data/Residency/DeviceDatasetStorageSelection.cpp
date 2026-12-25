@@ -127,53 +127,6 @@ uint64_t nonEmptySplitCount(const DatasetSplitManifest &splits) {
     return count;
 }
 
-uint64_t estimateRequiredBytesForPerExampleBytes(
-    const DatasetMaterializationDescription &dataset,
-    const DeviceDatasetSessionDescription &session,
-    uint64_t batchQueueDepth,
-    uint64_t bytesPerExample) {
-    if (batchQueueDepth == 0) {
-        throw std::runtime_error(
-            "Device dataset batch_queue_depth must be >= 1.");
-    }
-
-    const uint64_t residentTensorBytes = checkedMul(
-        dataset.numExamples,
-        bytesPerExample,
-        "Device dataset resident tensor bytes");
-
-    const uint64_t populatedSplits =
-        nonEmptySplitCount(session.getSplits());
-    const uint64_t batchSize = session.getBatching().getBatchSize();
-    const uint64_t batchTensorBytesPerSplit = checkedMul(
-        batchSize,
-        bytesPerExample,
-        "Device dataset batch tensor bytes");
-    const uint64_t queuedBatchTensorBytes = checkedMul(
-        checkedMul(
-            populatedSplits,
-            batchQueueDepth,
-            "Device dataset queued batch count"),
-        batchTensorBytesPerSplit,
-        "Device dataset queued batch tensor bytes");
-    const uint64_t rowIndexBytesPerSplit = checkedMul(
-        batchSize,
-        static_cast<uint64_t>(sizeof(uint64_t)),
-        "Device dataset row-index tensor bytes");
-    const uint64_t rowIndexBytes = checkedMul(
-        populatedSplits,
-        rowIndexBytesPerSplit,
-        "Device dataset row-index bytes");
-
-    return checkedAdd(
-        checkedAdd(
-            residentTensorBytes,
-            queuedBatchTensorBytes,
-            "Device dataset required bytes"),
-        rowIndexBytes,
-        "Device dataset required bytes");
-}
-
 uint64_t compactRequiredBytes(
     uint64_t residentBytes,
     const DatasetMaterializationDescription &dataset,
@@ -240,7 +193,9 @@ uint64_t estimateDeviceResidentCompactDatasetRequiredBytes(
         batchQueueDepth);
 }
 
-uint64_t compactSelectionRingBytes(
+// Each in-flight batch of a split has its own row indices on the device. Its values have no storage in the session: they
+// are gathered straight into the network's input tensors.
+uint64_t selectionRingBytes(
     const DeviceDatasetSessionDescription &session,
     uint64_t batchQueueDepth) {
     if (batchQueueDepth == 0) {
@@ -289,7 +244,8 @@ uint64_t compactWindowPlanRingBytes(
     return checkedMul(slotCount, bytesPerSlot, "Device dataset window plan ring bytes");
 }
 
-uint64_t compactRaggedBatchRingBytes(
+// The device-side row partitions a ragged gather reads, one per ragged field and in-flight batch.
+uint64_t raggedOffsetsRingBytes(
     const DeviceDatasetSessionDescription &session,
     uint64_t batchQueueDepth) {
     const uint64_t slotCount = checkedMul(
@@ -304,10 +260,6 @@ uint64_t compactRaggedBatchRingBytes(
             requirement.raggedTensorDescriptor.value();
         bytesPerSlot = checkedAdd(
             bytesPerSlot,
-            descriptor.getValuesDescriptor().getArraySizeInBytes(),
-            "Device dataset ragged batch values bytes");
-        bytesPerSlot = checkedAdd(
-            bytesPerSlot,
             descriptor.getOffsetsDescriptor().getArraySizeInBytes(),
             "Device dataset ragged batch offsets bytes");
     }
@@ -316,43 +268,15 @@ uint64_t compactRaggedBatchRingBytes(
 
 uint64_t canonicalSnapshotRequiredBytes(
     uint64_t residentBytes,
-    const DatasetMaterializationDescription &dataset,
     const DeviceDatasetSessionDescription &session,
     uint64_t batchQueueDepth) {
-    if (batchQueueDepth == 0) {
-        throw std::runtime_error(
-            "Device dataset batch_queue_depth must be >= 1.");
-    }
-    const uint64_t populatedSplits = nonEmptySplitCount(session.getSplits());
-    const uint64_t batchSize = session.getBatching().getBatchSize();
-    const uint64_t denseBytesPerBatch = checkedMul(
-        batchSize,
-        directBytesPerExample(dataset.layout),
-        "Device dataset canonical batch tensor bytes");
-    const uint64_t denseBatchRingBytes = checkedMul(
-        checkedMul(
-            populatedSplits,
-            batchQueueDepth,
-            "Device dataset canonical batch slot count"),
-        denseBytesPerBatch,
-        "Device dataset canonical batch-ring bytes");
-    const uint64_t rowIndexBytes = checkedMul(
-        populatedSplits,
-        checkedMul(
-            batchSize,
-            static_cast<uint64_t>(sizeof(uint64_t)),
-            "Device dataset canonical row-index bytes per split"),
-        "Device dataset canonical row-index bytes");
     return checkedAdd(
         checkedAdd(
-            checkedAdd(
-                residentBytes,
-                denseBatchRingBytes,
-                "Device dataset canonical required bytes"),
-            compactRaggedBatchRingBytes(session, batchQueueDepth),
-            "Device dataset canonical ragged required bytes"),
-        rowIndexBytes,
-        "Device dataset canonical required bytes");
+            residentBytes,
+            selectionRingBytes(session, batchQueueDepth),
+            "Device dataset canonical required bytes"),
+        raggedOffsetsRingBytes(session, batchQueueDepth),
+        "Device dataset canonical ragged required bytes");
 }
 
 uint64_t compactRequiredBytes(
@@ -364,11 +288,11 @@ uint64_t compactRequiredBytes(
         checkedAdd(
             checkedAdd(
                 residentBytes,
-                compactSelectionRingBytes(session, batchQueueDepth),
+                selectionRingBytes(session, batchQueueDepth),
                 "Device dataset compact reference required bytes"),
             compactWindowPlanRingBytes(dataset, session, batchQueueDepth),
             "Device dataset compact window-plan required bytes"),
-        compactRaggedBatchRingBytes(session, batchQueueDepth),
+        raggedOffsetsRingBytes(session, batchQueueDepth),
         "Device dataset compact ragged required bytes");
 }
 
@@ -795,11 +719,10 @@ uint64_t estimateDeviceResidentNamedDatasetRequiredBytes(
         throw std::runtime_error(
             "Canonical ragged device residency size requires a materialized dataset snapshot.");
     }
-    return estimateRequiredBytesForPerExampleBytes(
-        dataset,
+    return canonicalSnapshotRequiredBytes(
+        estimateDeviceResidentNamedDatasetStorageBytes(dataset),
         session,
-        batchQueueDepth,
-        allBytesPerExample(dataset.layout));
+        batchQueueDepth);
 }
 
 DatasetMaterializationDescription describeDatasetMaterialization(
@@ -942,7 +865,6 @@ DeviceDatasetStorageSelection selectDeviceDatasetStorageSession(
                 canonicalSnapshotResidentBytes(*canonicalSnapshot);
             requiredBytes = canonicalSnapshotRequiredBytes(
                 residentBytes,
-                *datasetDescription,
                 sessionDescription,
                 batchQueueDepth);
         } else {

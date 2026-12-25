@@ -368,9 +368,15 @@ void RaggedCustomLoss::compileImpl() {
     TensorMap inputs = buildInputs();
     const DynamicExpression wrappedLoss = withRaggedExtent(weightedLossExpression(), {{lossName, LOSS_DATA_TYPE}}, "loss");
     TensorMap lossOutputs{{lossName, featureOutput.value()}};
-    lossPrepared = make_shared<PreparedDynamicExpression>(wrappedLoss.prepare(inputs, lossOutputs, stream));
-    lossPreRunHook = lossPrepared->preForwardHook();
-    lossStamped = make_shared<StampedExecutionPlan>(lossPrepared->stamp(lossOutputs));
+    const bool makesLoss = rawLossIsRead();
+    lossPrepared.reset();
+    lossStamped.reset();
+    lossPreRunHook = nullptr;
+    if (makesLoss) {
+        lossPrepared = make_shared<PreparedDynamicExpression>(wrappedLoss.prepare(inputs, lossOutputs, stream));
+        lossPreRunHook = lossPrepared->preForwardHook();
+        lossStamped = make_shared<StampedExecutionPlan>(lossPrepared->stamp(lossOutputs));
+    }
 
     lossAndGradientPrepared.reset();
     lossAndGradientStamped.reset();
@@ -386,7 +392,8 @@ void RaggedCustomLoss::compileImpl() {
         }
         TensorMap trainingOutputs = lossOutputs;
         trainingOutputs.insert(gradientOutputs.begin(), gradientOutputs.end());
-        optional<DynamicExpressionBuild> combined = buildWeightedLossAndGradient(inputs, trainingOutputs);
+        optional<DynamicExpressionBuild> combined;
+        if (makesLoss) combined = buildWeightedLossAndGradient(inputs, trainingOutputs);
         if (combined.has_value()) {
             lossAndGradientPrepared = make_shared<PreparedDynamicExpression>(std::move(combined.value()), stream);
             lossAndGradientPreRunHook = lossAndGradientPrepared->preForwardHook();
@@ -664,7 +671,8 @@ void RaggedCustomLoss::infer(optional<Tensor> predictions, optional<Tensor> loss
     (void)predictions;
     (void)loss;
     THOR_THROW_IF_FALSE(runStream == stream);
-    THOR_THROW_IF_FALSE(lossStamped != nullptr);
+    THOR_THROW_IF_FALSE(lossStamped != nullptr || !rawLossIsRead());
+    if (lossStamped == nullptr) return;
     if (lossPreRunHook)
         lossPreRunHook(stream);
     lossStamped->run();

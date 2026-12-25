@@ -132,17 +132,19 @@ class CategoricalCrossEntropy : public Loss {
 
     // Dense labels run the fused loss on the logits (one loss a row; the probabilities written by the same launch when
     // the predictions are consumed) for the batch, per-example and no-report shapes, with logits of any floating type
-    // (FP8 logits widened to FP16 first: fusedKernelLogitsDataType). RAW and PER_OUTPUT report a loss a class (for
-    // inspection): a CustomLoss on the logits, -labels x logSoftmax, with the predictions from a Softmax of the logits
-    // beside it.
+    // (fusedKernelLogitsDataType). RAW and PER_OUTPUT report a loss a class (for inspection): a CustomLoss on the logits,
+    // -labels x logSoftmax, with the predictions from a Softmax of the logits beside it (FP8 logits widened to FP16 for
+    // it: Softmax takes no FP8).
     [[nodiscard]] static bool denseLabelsRunFused(LossShape shape, DataType logitsDataType) {
         return shape != LossShape::RAW && shape != LossShape::PER_OUTPUT && ThorImplementation::LossDType::isFloatingDType(logitsDataType);
     }
 
-    // The fused cross-entropy kernels read FP16, BF16 or FP32 logits; FP8 logits (E4M3, E5M2) reach them widened to FP16,
-    // which holds every FP8 value exactly (the gradient comes back through the same conversion, rounded to FP8 once).
-    [[nodiscard]] static DataType fusedKernelLogitsDataType(DataType logitsDataType) {
-        return logitsDataType == DataType::FP8_E4M3 || logitsDataType == DataType::FP8_E5M2 ? DataType::FP16 : logitsDataType;
+    // The logits the fused cross-entropy kernels read: FP8 (E4M3, E5M2), FP16, BF16 or FP32 as they are (FP8 logits get
+    // their gradient in FP8, rounded once, and their probabilities in FP16). Label smoothing has no FP8 kernels (for the
+    // code size): smoothed FP8 logits reach the kernel widened to FP16, which holds every FP8 value exactly (the gradient
+    // comes back through the same conversion, rounded to FP8 once).
+    [[nodiscard]] static DataType fusedKernelLogitsDataType(DataType logitsDataType, bool labelSmoothing = false) {
+        return labelSmoothing && ThorImplementation::LossDType::isFp8DType(logitsDataType) ? DataType::FP16 : logitsDataType;
     }
 
    protected:
@@ -449,13 +451,13 @@ class CategoricalCrossEntropy::Builder {
                 throw std::invalid_argument("CategoricalCrossEntropy ragged predictions and labels must have identical value geometry.");
         }
 
-        // The logits: any floating dtype (LossDType). The fused layers on the logits read FP16, BF16 or FP32; the public
-        // loss widens FP8 logits to FP16 for them (fusedKernelLogitsDataType).
+        // The logits: any floating dtype (LossDType). The fused layers on the logits read every one of them but smoothed FP8
+        // logits, which the public loss widens to FP16 (fusedKernelLogitsDataType).
         const DataType predictionsDataType = hasDensePredictions ? _predictions.value().getDataType() : _raggedPredictions->getValuesDataType();
         ThorImplementation::LossDType::validatePredictionsDType(
             labelType == LabelType::SPARSE ? "SparseCategoricalCrossEntropy" : "CategoricalCrossEntropy", predictionsDataType);
         if (_logitsNativeLossAddedToNetwork.value_or(false))
-            THOR_THROW_IF_FALSE(fusedKernelLogitsDataType(predictionsDataType) == predictionsDataType);
+            THOR_THROW_IF_FALSE(fusedKernelLogitsDataType(predictionsDataType, _labelSmoothing.has_value()) == predictionsDataType);
 
         if (labelType == LabelType::DENSE) {
             THOR_THROW_IF_FALSE(predictionDimensions == labelDimensions);
@@ -533,15 +535,16 @@ class CategoricalCrossEntropy::Builder {
         if (categoricalCrossEntropy.logitsNativeLossAddedToNetwork)
             categoricalCrossEntropy.softmaxOutput = categoricalCrossEntropy.predictionsTensor;
         if (categoricalCrossEntropy.logitsNativeLossAddedToNetwork && hasDensePredictions) {
-            // The loss on the logits also stores their softmax when something consumes it: the predictions.
-            categoricalCrossEntropy.probabilitiesTensor =
-                Tensor(categoricalCrossEntropy.predictionsTensor.getDataType(), predictionDimensions);
+            // The loss on the logits also stores their softmax when something consumes it: the predictions (in the
+            // logits' type, FP16 for FP8 logits).
+            categoricalCrossEntropy.probabilitiesTensor = Tensor(
+                ThorImplementation::LossDType::probabilitiesDTypeOf(categoricalCrossEntropy.predictionsTensor.getDataType()), predictionDimensions);
             categoricalCrossEntropy.softmaxOutput = categoricalCrossEntropy.probabilitiesTensor.value();
         } else if (categoricalCrossEntropy.logitsNativeLossAddedToNetwork) {
             // Ragged: the same, packed on the logits' partition (the active tokens).
             const RaggedTensor& predictions = _raggedPredictions.value();
-            categoricalCrossEntropy.probabilitiesTensor =
-                Tensor(predictions.getValuesDataType(), predictions.getValues().getDimensions());
+            categoricalCrossEntropy.probabilitiesTensor = Tensor(
+                ThorImplementation::LossDType::probabilitiesDTypeOf(predictions.getValuesDataType()), predictions.getValues().getDimensions());
             categoricalCrossEntropy.raggedProbabilitiesTensor = predictions.withValues(categoricalCrossEntropy.probabilitiesTensor.value());
             categoricalCrossEntropy.softmaxOutput = categoricalCrossEntropy.probabilitiesTensor.value();
         }

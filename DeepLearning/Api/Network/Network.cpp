@@ -644,6 +644,7 @@ ApiSubgraphCloneResult Network::cloneSubgraphInto(const Network& sourceNetworkCo
         }
     }
     kernelFusionEnabled = kernelFusionEnabled && sourceNetworkConst.kernelFusionEnabled;
+    gradientStreamsEnabled = gradientStreamsEnabled && sourceNetworkConst.gradientStreamsEnabled;
 
     return result;
 }
@@ -1178,6 +1179,26 @@ Network::StatusCode Network::stampNetwork(uint32_t gpuNum,
                 }
             }
             stampedNetwork.poolBackwardTensors("network=" + networkName);
+
+            // FP8 block copies of gradients (CustomLayer::shareFp8BlockGradientCopiesBeforeCompile), on the pool's
+            // tensors: a layer whose backward's block-scaled FP8 GEMMs read an incoming gradient reads the copies the
+            // backward computing it stores beside it, and the gradient itself is not written where nothing else reads it.
+            // THOR_FP8_INPUT_COPIES=0 turns it off with the forward's.
+            const char *fp8CopiesSetting = std::getenv("THOR_FP8_INPUT_COPIES");
+            if (fp8CopiesSetting == nullptr || std::string(fp8CopiesSetting) != "0") {
+                std::vector<ThorImplementation::CustomLayer *> customLayers;
+                std::unordered_set<ThorImplementation::CustomLayer *> seen;
+                for (const shared_ptr<Layer> &apiLayer : stampedApiLayers) {
+                    auto physicalIt = stampedNetwork.apiLayerToPhysicalLayerShared.find(apiLayer->getId());
+                    if (physicalIt == stampedNetwork.apiLayerToPhysicalLayerShared.end() || physicalIt->second == nullptr)
+                        continue;
+                    if (auto *customLayer = dynamic_cast<ThorImplementation::CustomLayer *>(physicalIt->second.get())) {
+                        if (seen.insert(customLayer).second)
+                            customLayers.push_back(customLayer);
+                    }
+                }
+                ThorImplementation::CustomLayer::shareFp8BlockGradientCopiesBeforeCompile(customLayers);
+            }
         }
 
         for (const shared_ptr<Layer> &apiLayer : stampedApiLayers) {
@@ -1350,7 +1371,9 @@ shared_ptr<PlacedNetwork> Network::place(uint32_t batchSize,
     gradientUpdateStreamPools.reserve(devices.size());
     for (int32_t device : devices) {
         THOR_THROW_IF_FALSE(device >= 0);
-        gradientUpdateStreamPools.push_back(std::make_shared<GradientUpdateStreamPool>(static_cast<uint32_t>(device)));
+        // Gradient work on the data streams (setGradientStreamsEnabled): the pool says so to every trainable layer.
+        gradientUpdateStreamPools.push_back(std::make_shared<GradientUpdateStreamPool>(
+            static_cast<uint32_t>(device), /*onDataStreams=*/!(gradientStreamsEnabled && gradientStreamsAllowed())));
     }
 
     // One seed for the whole placement, so every stamp draws the same values (see setSeed): a training run's

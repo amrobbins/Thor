@@ -32,17 +32,9 @@
 // blocks, both passes with the group finishes in one launch and in two. For setting the plan's rules from measurements; in the CSV they are passes
 // named bwd:<variant> or var:<variant>, and the weakest list leaves them out.
 //
-// --precompiled: bn, in and gn beside the precompiled kernels they were until 2457 (the JIT kernels have the same text), and
-// nothing else. The two take turns, sample by sample, and which goes first alternates, so what else moves between two runs
-// moves both. Each row: the median of each, and the JIT kernels' over the precompiled ones'; the last section gives their
-// distribution by size class and the rows furthest from 1. In the CSV they are passes named <pass> and
-// var:<pass> precompiled.
-//
 //   thor_norm_sweep_benchmark [--families=ln,rms,adaln,bn,in,gn] [--dtypes=bf16,fp16,fp32] [--sizes=4,32,256]
-//                             [--runs=20] [--samples=7] [--worst=12] [--variants] [--precompiled]
+//                             [--runs=20] [--samples=7] [--worst=12] [--variants]
 //                             [--csv=<file>]
-
-#include "benchmarks/PrecompiledBatchNorm.h"
 
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Event.h"
@@ -66,7 +58,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -104,7 +95,6 @@ struct Options {
     int samples = 7;
     size_t worst = 12;
     bool variants = false;
-    bool precompiled = false;
     std::string csv;
 };
 
@@ -167,8 +157,6 @@ Options parse(int argc, char** argv) {
             o.worst = std::stoull(v.value());
         } else if (arg == "--variants") {
             o.variants = true;
-        } else if (arg == "--precompiled") {
-            o.precompiled = true;
         } else if (auto v = valueOf("--csv=")) {
             o.csv = v.value();
         } else {
@@ -177,13 +165,6 @@ Options parse(int argc, char** argv) {
     }
     if (o.runs <= 0 || o.samples <= 0 || o.dtypes.empty() || o.sizesMb.empty() || o.families.empty())
         throw std::invalid_argument("--runs and --samples must be positive; --families, --dtypes and --sizes not empty");
-    if (o.precompiled) {
-        o.variants = false;
-        for (const char* family : {"ln", "rms", "adaln"})
-            o.families.erase(family);  // their precompiled kernels were removed once their numbers were in
-        if (o.families.empty())
-            throw std::invalid_argument("--precompiled is of bn, in and gn");
-    }
     return o;
 }
 
@@ -206,30 +187,6 @@ double timeOnStream(Stream& stream, int runs, int samples, Call call) {
         perRun.push_back(1000.0 * stop.synchronizeAndReportElapsedTimeInMilliseconds(start) / runs);
     }
     return median(perRun);
-}
-
-// Two calls' times, us, sample by sample in turn; the first of a pair alternates.
-template <typename CallA, typename CallB>
-std::pair<double, double> timeInTurn(Stream& stream, int runs, int samples, CallA a, CallB b) {
-    a();
-    b();
-    stream.synchronize();
-    std::vector<double> ofA, ofB;
-    const auto sample = [&](const auto& call, std::vector<double>& into) {
-        Event start = stream.putEvent(true);
-        for (int r = 0; r < runs; ++r)
-            call();
-        Event stop = stream.putEvent(true, true);
-        into.push_back(1000.0 * stop.synchronizeAndReportElapsedTimeInMilliseconds(start) / runs);
-    };
-    for (int s = 0; s < samples; ++s) {
-        if (s % 2 == 0)
-            sample(a, ofA);
-        sample(b, ofB);
-        if (s % 2 != 0)
-            sample(a, ofA);
-    }
-    return {median(ofA), median(ofB)};
 }
 
 Impl::TensorPlacement gpu() { return Impl::TensorPlacement(Impl::TensorPlacement::MemDevices::GPU, 0); }
@@ -303,14 +260,9 @@ void finish(const Options& o, Stream& stream, Row& row) {
             if (!pass.variant)
                 std::printf("  %s %8.1f us %4.2f", pass.name.c_str(), pass.us, pass.eff);
         std::printf("  %s\n", row.note.c_str());
-        for (size_t p = 0; o.precompiled && p + 1 < row.passes.size(); p += 2)
-            std::printf("%s %s precompiled %.1f us, JIT / precompiled %.3f", p == 0 ? "       " : " |", row.passes[p].name.c_str(), row.passes[p + 1].us,
-                        row.passes[p].us / row.passes[p + 1].us);
-        if (o.precompiled)
-            std::printf("\n");
         bool any = false;
         for (const Pass& pass : row.passes) {
-            if (o.precompiled || !pass.variant)
+            if (!pass.variant)
                 continue;
             std::printf("%s %s %.1f", any ? " |" : "        variants, us:", pass.name.c_str() + 4, pass.us);
             any = true;
@@ -601,20 +553,6 @@ void batchRow(const Options& o, Stream& stream, Impl::DataType dtype, uint64_t s
         Impl::Tensor dscale = empty(Impl::DataType::FP32, {channels}), dbias = empty(Impl::DataType::FP32, {channels});
         const uint64_t stats = channels * std::max<uint64_t>(samples, 1);
         Impl::Tensor saveMean = empty(Impl::DataType::FP32, {stats}), saveInvStd = empty(Impl::DataType::FP32, {stats});
-        // One pass, or with --precompiled it and the precompiled kernels in the same blocks, in turn.
-        const auto measure = [&](Pass pass, const auto& launch, const auto& precompiled) {
-            if (!o.precompiled) {
-                pass.us = timeOnStream(stream, o.runs, o.samples, launch);
-                row.passes.push_back(pass);
-                return;
-            }
-            Pass before = pass;
-            before.name = "var:" + pass.name + " precompiled";
-            before.variant = true;
-            std::tie(pass.us, before.us) = timeInTurn(stream, o.runs, o.samples, launch, precompiled);
-            row.passes.push_back(pass);
-            row.passes.push_back(before);
-        };
         if (instance) {
             const Impl::BatchNormKernelPlan plan = kept(grouped ? Impl::planGroupNormKernels(dtype, samples, perSample, channels, groups, 0)
                                                                 : Impl::planInstanceNormKernels(dtype, samples, perSample, channels, 0));
@@ -623,13 +561,17 @@ void batchRow(const Options& o, Stream& stream, Impl::DataType dtype, uint64_t s
             Pass forward{"fwd"};
             forward.tensors = 3.0;
             forward.extraBytes = statsBytes;  // written
-            measure(forward, [&] { Impl::launchInstanceNormForward(plan, x, y, scale, bias, saveMean, saveInvStd, 1.0e-5, workspace, stream); },
-                    [&] { PrecompiledBatchNorm::launchPrecompiledInstanceNormForward(plan, x, y, scale, bias, saveMean, saveInvStd, 1.0e-5, workspace, stream); });
+            forward.us = timeOnStream(stream, o.runs, o.samples, [&] {
+                Impl::launchInstanceNormForward(plan, x, y, scale, bias, saveMean, saveInvStd, 1.0e-5, workspace, stream);
+            });
+            row.passes.push_back(forward);
             Pass backward{"bwd"};
             backward.tensors = 5.0;
             backward.extraBytes = statsBytes;  // read
-            measure(backward, [&] { Impl::launchBatchNormBackward(plan, x, dy, dx, scale, bias, saveMean, saveInvStd, dscale, dbias, workspace, stream); },
-                    [&] { PrecompiledBatchNorm::launchPrecompiledBackward(plan, x, dy, dx, scale, bias, saveMean, saveInvStd, dscale, dbias, workspace, stream); });
+            backward.us = timeOnStream(stream, o.runs, o.samples, [&] {
+                Impl::launchBatchNormBackward(plan, x, dy, dx, scale, bias, saveMean, saveInvStd, dscale, dbias, workspace, stream);
+            });
+            row.passes.push_back(backward);
             row.note = bnNote(plan);
             const auto variant = [&](const std::string& name, double tensors, const std::function<void()>& launch) {
                 Pass pass{"var:" + name};
@@ -702,16 +644,23 @@ void batchRow(const Options& o, Stream& stream, Impl::DataType dtype, uint64_t s
             Impl::Tensor runningVariance = randomTensor(Impl::DataType::FP32, {channels}, 0.5, 1.5, stream);
             Pass train{"fwd_train"};
             train.tensors = 3.0;
-            measure(train, [&] { Impl::launchBatchNormForwardTraining(plan, x, y, scale, bias, runningMean, runningVariance, saveMean, saveInvStd, 0.1, 1.0e-5, workspace, stream); },
-                    [&] { PrecompiledBatchNorm::launchPrecompiledForwardTraining(plan, x, y, scale, bias, runningMean, runningVariance, saveMean, saveInvStd, 0.1, 1.0e-5, workspace, stream); });
+            train.us = timeOnStream(stream, o.runs, o.samples, [&] {
+                Impl::launchBatchNormForwardTraining(plan, x, y, scale, bias, runningMean, runningVariance, saveMean, saveInvStd, 0.1, 1.0e-5,
+                                                     workspace, stream);
+            });
+            row.passes.push_back(train);
             Pass infer{"fwd_infer"};
             infer.tensors = 2.0;
-            measure(infer, [&] { Impl::launchBatchNormForwardInference(plan, x, y, scale, bias, runningMean, runningVariance, 1.0e-5, workspace, stream); },
-                    [&] { PrecompiledBatchNorm::launchPrecompiledForwardInference(plan, x, y, scale, bias, runningMean, runningVariance, 1.0e-5, workspace, stream); });
+            infer.us = timeOnStream(stream, o.runs, o.samples, [&] {
+                Impl::launchBatchNormForwardInference(plan, x, y, scale, bias, runningMean, runningVariance, 1.0e-5, workspace, stream);
+            });
+            row.passes.push_back(infer);
             Pass backward{"bwd"};
             backward.tensors = 5.0;
-            measure(backward, [&] { Impl::launchBatchNormBackward(plan, x, dy, dx, scale, bias, saveMean, saveInvStd, dscale, dbias, workspace, stream); },
-                    [&] { PrecompiledBatchNorm::launchPrecompiledBackward(plan, x, dy, dx, scale, bias, saveMean, saveInvStd, dscale, dbias, workspace, stream); });
+            backward.us = timeOnStream(stream, o.runs, o.samples, [&] {
+                Impl::launchBatchNormBackward(plan, x, dy, dx, scale, bias, saveMean, saveInvStd, dscale, dbias, workspace, stream);
+            });
+            row.passes.push_back(backward);
             row.note = bnNote(plan);
         }
     } catch (const std::exception& e) {
@@ -751,38 +700,6 @@ void listWeakest(const Options& o) {
             for (size_t i = 0; i < std::min(o.worst, entries.size()); ++i)
                 std::printf("    %4.2f  %-5s %-4s %-26s %8.1f us  %s\n", entries[i].eff, entries[i].row->family.c_str(),
                             entries[i].row->dtype.c_str(), entries[i].row->shape.c_str(), entries[i].us, entries[i].row->note.c_str());
-        }
-    }
-    for (const Row& row : allRows)
-        if (!row.error.empty())
-            std::printf("  failed: %s %s %s: %s\n", row.family.c_str(), row.dtype.c_str(), row.shape.c_str(), row.error.c_str());
-}
-
-// --precompiled: the JIT kernels' times over the precompiled ones'.
-void listAgainstPrecompiled(const Options& o) {
-    struct Entry {
-        double ratio = 0.0;
-        const Row* row = nullptr;
-        const Pass* jit = nullptr;
-        const Pass* before = nullptr;
-    };
-    std::printf("\nThe JIT kernels' time over the precompiled ones', by size class\n");
-    for (const uint64_t size : o.sizesMb) {
-        std::vector<Entry> entries;
-        for (const Row& row : allRows)
-            for (size_t p = 0; row.sizeMb == size && row.error.empty() && p + 1 < row.passes.size(); p += 2)
-                entries.push_back({row.passes[p].us / row.passes[p + 1].us, &row, &row.passes[p], &row.passes[p + 1]});
-        if (entries.empty())
-            continue;
-        std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.ratio < b.ratio; });
-        const auto at = [&](double part) { return entries[static_cast<size_t>(part * static_cast<double>(entries.size() - 1))].ratio; };
-        std::printf("  ~%lu MB: %zu passes, median %.3f, 5%% to 95%%: %.3f to %.3f, all: %.3f to %.3f\n", static_cast<unsigned long>(size), entries.size(),
-                    at(0.5), at(0.05), at(0.95), entries.front().ratio, entries.back().ratio);
-        const size_t shown = std::min(o.worst, entries.size());
-        for (size_t i = 0; i < shown; ++i) {
-            const Entry& e = entries[entries.size() - 1 - i];
-            std::printf("    %.3f  %-5s %-4s %-26s %-9s %8.1f us, precompiled %8.1f  %s\n", e.ratio, e.row->family.c_str(), e.row->dtype.c_str(),
-                        e.row->shape.c_str(), e.jit->name.c_str(), e.jit->us, e.before->us, e.row->note.c_str());
         }
     }
     for (const Row& row : allRows)
@@ -887,10 +804,7 @@ int main(int argc, char** argv) {
                                 batchRow(o, stream, dtype, size, channels, samples, groups);
             }
         }
-        if (o.precompiled)
-            listAgainstPrecompiled(o);
-        else
-            listWeakest(o);
+        listWeakest(o);
         writeCsv(o);
         return 0;
     } catch (const std::exception& e) {

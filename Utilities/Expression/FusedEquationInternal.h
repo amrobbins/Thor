@@ -363,6 +363,8 @@ struct FusedEquation::StampContext {
     std::shared_ptr<const StageFusionOffer> fusionOfferOf(const CompiledExecutionStage& stage,
                                                           const std::vector<Tensor>& stage_inputs,
                                                           std::shared_ptr<const StampedStage> stamped) const;
+    // StageFusionOffer::only_reader.
+    const CompiledExecutionStage* onlyReaderOf(const CompiledExecutionStage& stage) const;
 
     // stampImpl's arguments.
     const FusedEquation& equation;

@@ -460,9 +460,11 @@ static bool gemmRewriteWouldBypassRetainedDescendant(
 
 // Marks each FP8_QUANTIZE_BLOCKS whose matrix is a pointwise result the block store can compute itself
 // (ExprNode::fp8_block_fuse_producer): its operand is a pointwise op of the direct-kernel epilogue list, and every value
-// of the pointwise region under it, down to the first values that are not (its leaves), is the matrix's [rows, columns]
-// or a row of it ([columns] or [1, columns]), of FP32, FP16 or BF16, or a constant. A runtime scalar, a per-row value
-// ([rows, 1]) or a one-element tensor leaves the producer a stage of its own.
+// of the pointwise region under it, down to the first values that are not (its leaves), is of the value's dims or a row
+// of it ([columns], or ones and then the columns), of FP32, FP16 or BF16, or a constant. The value is a matrix
+// [rows, columns] for a quantization, and of rank 2 or more for a copy a layer stores (its leading dimensions are the
+// copy's rows). A runtime scalar, a per-row value ([rows, 1]) or a one-element tensor leaves the producer a stage of its
+// own.
 static void markFusableFp8BlockProducersInPlace(PhysicalExpression& expr,
                                                 const PhysicalExpression& dtype_view,
                                                 const std::vector<std::vector<uint64_t>>& node_dims) {
@@ -476,15 +478,29 @@ static void markFusableFp8BlockProducersInPlace(PhysicalExpression& expr,
             continue;
         }
         quantize.fp8_block_fuse_producer = false;
+        if (isFp8BlockRouteOp(quantize.op)) {
+            // A copy is of its value's matrix, which a reshape that keeps the matrix does not change: it is the copy of
+            // the value under the reshape (a FullyConnected's [rows, features] result, reshaped back to [batch, tokens,
+            // features] as its output), which the store may then compute.
+            const auto keepsMatrix = [&](uint32_t idx) {
+                const ExprNode& reshape = expr.nodes[idx];
+                return reshape.op == ExprOp::RESHAPE && reshape.lhs < idx && node_dims.at(idx).size() >= 2 && node_dims.at(reshape.lhs).size() >= 2 &&
+                       fp8BlockMatrixDimensions(node_dims.at(idx)) == fp8BlockMatrixDimensions(node_dims.at(reshape.lhs)) &&
+                       dtype_view.nodes.at(idx).output_dtype == dtype_view.nodes.at(reshape.lhs).output_dtype;
+            };
+            while (keepsMatrix(quantize.lhs)) quantize.lhs = expr.nodes[quantize.lhs].lhs;
+        }
         const uint32_t root = quantize.lhs;
-        const std::vector<uint64_t>& matrix = node_dims.at(root);
-        if (matrix.size() != 2 || !isDirectKernelEpilogueOp(expr.nodes[root].op) || expr.nodes[root].op == ExprOp::INPUT ||
-            expr.nodes[root].op == ExprOp::SCALAR_FP) {
+        const std::vector<uint64_t>& value = node_dims.at(root);
+        if ((isFp8QuantizeBlocksOp(quantize.op) ? value.size() != 2 : value.size() < 2) || !isDirectKernelEpilogueOp(expr.nodes[root].op) ||
+            expr.nodes[root].op == ExprOp::INPUT || expr.nodes[root].op == ExprOp::SCALAR_FP) {
             continue;
         }
         const auto fits = [&](uint32_t idx) {
             const std::vector<uint64_t>& dims = node_dims.at(idx);
-            return dims == matrix || dims == std::vector<uint64_t>{matrix[1]} || dims == std::vector<uint64_t>{1, matrix[1]};
+            const bool row = !dims.empty() && dims.size() <= value.size() && dims.back() == value.back() &&
+                             std::all_of(dims.begin(), dims.end() - 1, [](uint64_t d) { return d == 1; });
+            return dims == value || row;
         };
         bool fusable = true;
         std::vector<uint32_t> pending{root};

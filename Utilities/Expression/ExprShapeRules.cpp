@@ -1,5 +1,6 @@
 #include "Utilities/Expression/ExprShapeRules.h"
 
+#include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Rounding.h"
 
 #include <cstdint>
@@ -651,12 +652,17 @@ std::vector<uint64_t> inferNodeOutputDims(const PhysicalExpression& expr,
         case ExprOp::FP8_QUANTIZE_BLOCKS:
         case ExprOp::FP8_BLOCKS_ALONG_ROWS:
         case ExprOp::FP8_BLOCKS_ALONG_COLUMNS: {
-            // The matrix itself, stored as FP8: its dimensions.
-            const std::vector<uint64_t>& matrix = node_dims[node.lhs];
-            if (matrix.size() != 2) {
-                throw std::runtime_error("quantizeFp8Blocks takes a matrix ([rows, columns]); this value has rank " +
-                                         std::to_string(matrix.size()) + ".");
+            // The matrix itself, stored as FP8: its dimensions. A quantization is a GEMM's operand, a matrix. A copy is
+            // of a value of rank 2 or more, as the matrix of its leading dimensions together by its last
+            // (fp8BlockMatrixDimensions): a layer's [batch, tokens, features] output, stored for the GEMMs that read it
+            // so flattened.
+            const std::vector<uint64_t>& value = node_dims[node.lhs];
+            if (node.op == ExprOp::FP8_QUANTIZE_BLOCKS ? value.size() != 2 : value.size() < 2) {
+                throw std::runtime_error(std::string(node.op == ExprOp::FP8_QUANTIZE_BLOCKS ? "quantizeFp8Blocks takes a matrix ([rows, columns])"
+                                                                                            : "An FP8 block copy is of a [..., columns] value") +
+                                         "; this value has rank " + std::to_string(value.size()) + ".");
             }
+            const std::vector<uint64_t> matrix = fp8BlockMatrixDimensions(value);
             // A quantization's stored copies (StoredFp8Blocks) are of this matrix: its dimensions, and the scales one byte
             // a block in cuBLASLt's tiles.
             const auto require_stored = [&](uint32_t values, uint32_t scales, bool along_rows) {
@@ -679,10 +685,10 @@ std::vector<uint64_t> inferNodeOutputDims(const PhysicalExpression& expr,
         case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS: {
             // One byte a block, in cuBLASLt's tiles (padding included): along rows a row is an outer index and the
             // columns are K; down the columns the reverse.
-            const std::vector<uint64_t>& matrix = node_dims[node.lhs];
-            if (matrix.size() != 2) {
-                throw std::runtime_error("FP8 block scales are of a matrix ([rows, columns]).");
+            if (node_dims[node.lhs].size() < 2) {
+                throw std::runtime_error("FP8 block scales are of a [..., columns] value.");
             }
+            const std::vector<uint64_t> matrix = fp8BlockMatrixDimensions(node_dims[node.lhs]);
             const bool along_rows = node.op == ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS;
             return {static_cast<uint64_t>(thor::rounding::ue8m0ScaleBytes(along_rows ? matrix[0] : matrix[1], along_rows ? matrix[1] : matrix[0]))};
         }

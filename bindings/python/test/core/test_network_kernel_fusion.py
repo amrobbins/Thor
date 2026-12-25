@@ -13,6 +13,15 @@ def test_kernel_fusion_is_on_unless_set_off():
     assert network.is_kernel_fusion_enabled()
 
 
+def test_gradient_streams_are_on_unless_set_off():
+    network = thor.Network("gradient_streams_default")
+    assert network.is_gradient_streams_enabled()
+    network.set_gradient_streams_enabled(False)
+    assert not network.is_gradient_streams_enabled()
+    network.set_gradient_streams_enabled(True)
+    assert network.is_gradient_streams_enabled()
+
+
 def test_kernel_fusion_takes_a_bool():
     network = thor.Network("kernel_fusion_bad")
     with pytest.raises(TypeError):

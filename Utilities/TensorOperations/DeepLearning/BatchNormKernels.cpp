@@ -76,14 +76,16 @@ uint64_t partialBytesOf(uint64_t samples, uint64_t rowBlocks, uint64_t channels)
     return align16(samples * rowBlocks * channels * sizeof(float));
 }
 
+// The coefficients come first: batchNormApplyCoefficients gives them as a tensor on the workspace's memory.
 Workspace carve(const BatchNormKernelPlan& plan, const Tensor& workspace) {
     uint8_t* base = static_cast<uint8_t*>(const_cast<Tensor&>(workspace).getMemPtr());
+    const uint64_t coefficientBytes = align16(plan.samples * 6 * plan.channels * sizeof(float));
     const uint64_t partialBytes = partialBytesOf(plan.samples, plan.rowBlocks, plan.channels);
     Workspace w;
-    w.partialA = reinterpret_cast<float*>(base);
-    w.partialB = reinterpret_cast<float*>(base + partialBytes);
-    w.coef = reinterpret_cast<float*>(base + 2 * partialBytes);
-    w.sampleSums = reinterpret_cast<float*>(base + 2 * partialBytes + align16(plan.samples * 6 * plan.channels * sizeof(float)));
+    w.coef = reinterpret_cast<float*>(base);
+    w.partialA = reinterpret_cast<float*>(base + coefficientBytes);
+    w.partialB = reinterpret_cast<float*>(base + coefficientBytes + partialBytes);
+    w.sampleSums = reinterpret_cast<float*>(base + coefficientBytes + 2 * partialBytes);
     return w;
 }
 
@@ -301,8 +303,8 @@ void prepareBatchNormKernels(const BatchNormKernelPlan& plan, const BatchNormKer
         if (plan.samples > 1) (void)kernels.sampleGradientSums();
         if (!use.epilogue) (void)kernels.backwardApply();
     }
-    // Without an epilogue that backward is BatchNormalizationInferenceBackward's.
-    if (use.runningStatistics && use.epilogue) (void)kernels.runningBackwardCoefficients();
+    // Without an epilogue that backward is BatchNormalizationInferenceBackward's, but for a fused one.
+    if (use.runningStatistics && (use.epilogue || use.backwardMayFuse)) (void)kernels.runningBackwardCoefficients();
 }
 
 namespace {
@@ -552,6 +554,65 @@ void launchBatchNormRunningBackwardCoefficients(const BatchNormKernelPlan& plan,
     ScopedGpu scopedGpu(plan.gpuNum);
     launch(plan.kernels->runningBackwardCoefficients(), {(channels + kThreads - 1) / kThreads, 1}, stream, floats(gamma), floats(beta), floats(runningMean),
            floats(runningVariance), w.coef, channels, static_cast<float>(epsilon));
+}
+
+Tensor batchNormApplyCoefficients(const BatchNormKernelPlan& plan, const Tensor& workspace, bool backward) {
+    requireWorkspace(plan, workspace, workspace);
+    return Tensor::startOfAllocation(workspace, TensorDescriptor(DataType::FP32, {static_cast<uint64_t>(plan.samples) * (backward ? 6 : 3) * plan.channels}));
+}
+
+namespace {
+
+// One of the applies, with no ports yet.
+FusableKernel fusableApplyKernel(const BatchNormKernelPlan& plan, const char* name, const char* label, const std::string& epilogue) {
+    requirePlan(plan);
+    FusableKernel fusable;
+    KernelStitcher::KernelSource& source = fusable.source;
+    source = annotatedKernel(thor::batchnorm::kHeaderSource, name,
+                             {batchNormElementType(plan.dtype), std::to_string(plan.vec), epilogue.empty() ? "IdentityEpilogue" : "Epilogue"});
+    source.prelude = epilogue + source.prelude;
+    source.label = std::string(plan.groupChannels > 1 ? "group_norm_" : plan.samples > 1 ? "instance_norm_" : "batch_norm_") + label;
+    source.channels = plan.channels;
+    source.block_threads = kThreads;
+    source.elements_per_slot = plan.vec;
+    source.sensitive = true;  // four rows of packets and the channels' coefficients are in its registers
+    for (const KernelStitcher::KernelParameter& member : source.parameters.back().members) source.scalars.push_back({member.type, member.name});
+    fusable.launch = [grid = passGrid(plan), part = partitionOf(plan)](const DirectConv1dKernel&) {
+        // The plan's own grid, whatever the fused kernel's registers.
+        FusableLaunch launch;
+        launch.blocks = grid[0];
+        launch.lines = grid[1];
+        launch.scalars = {part.rows, part.rowsPerBlock, part.packets, part.slicePackets, part.slices, part.rowBlocks, part.applyInOrder};
+        return launch;
+    };
+    return fusable;
+}
+
+using KernelStitcher::PortAccess;
+
+uint32_t portAlignment(const BatchNormKernelPlan& plan) { return plan.vec > 1 ? 16 : 0; }
+KernelStitcher::KernelPort rowsPort(const BatchNormKernelPlan& plan, const char* name, const std::string& tensor, PortAccess access) {
+    return {name, tensor, plan.dtype, access, plan.samples * plan.rows * plan.channels, portAlignment(plan)};
+}
+KernelStitcher::KernelPort coefficientsPort(const BatchNormKernelPlan& plan, const std::string& tensor, uint64_t of_a_channel) {
+    return {"coef", tensor, DataType::FP32, PortAccess::Other, plan.samples * of_a_channel * plan.channels, portAlignment(plan)};
+}
+
+}  // namespace
+
+FusableKernel fusableBatchNormApply(const BatchNormKernelPlan& plan, const BatchNormApplyFusion& apply, const std::string& epilogue) {
+    FusableKernel fusable = fusableApplyKernel(plan, "batchNormApplyKernel", "apply", epilogue);
+    fusable.source.inputs = {rowsPort(plan, "x", apply.x, PortAccess::Elementwise), coefficientsPort(plan, apply.coefficients, 3)};
+    fusable.source.outputs = {rowsPort(plan, "y", apply.y, PortAccess::Elementwise)};
+    return fusable;
+}
+
+FusableKernel fusableBatchNormBackwardApply(const BatchNormKernelPlan& plan, const BatchNormBackwardApplyFusion& apply, const std::string& epilogue) {
+    FusableKernel fusable = fusableApplyKernel(plan, "batchNormBackwardApplyKernel", "backward_apply", epilogue);
+    fusable.source.inputs = {rowsPort(plan, "x", apply.x, PortAccess::Other), rowsPort(plan, "dy", apply.dy, PortAccess::Other),
+                             coefficientsPort(plan, apply.coefficients, 6)};
+    fusable.source.outputs = {rowsPort(plan, "dx", apply.dx, PortAccess::Elementwise)};
+    return fusable;
 }
 
 void launchBatchNormApply(const BatchNormKernelPlan& plan, const Tensor& x, Tensor& y, const Tensor& workspace, Stream stream) {

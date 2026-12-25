@@ -12,6 +12,9 @@
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/Fp8BlockCopies.h"
 #include "Utilities/Expression/Fp8BlockLowering.h"
+#include "Utilities/Expression/Fp8BlockStoreStage.h"
+#include "Utilities/Expression/EquationCompiler.h"
+#include "Utilities/Expression/ExpressionTestHooks.h"
 #include "Utilities/Expression/FusedEquation.h"
 
 #include "cuda_bf16.h"
@@ -613,6 +616,179 @@ TEST(ExpressionFp8BlockMatmul, ALayerReadsItsInputOnlyThroughCopiesWhenEveryGemm
     EXPECT_TRUE(fp8BlockInputReadOnlyThroughCopies(reader(bf16_weight_gradient, false), "x", {rows}, false));
     EXPECT_FALSE(fp8BlockInputReadOnlyThroughCopies(reader(all, true), "x", {rows, columns}, true)) << "the sum reads x";
     EXPECT_FALSE(fp8BlockInputReadOnlyThroughCopies(reader(all, false), "z", {rows, columns}, true)) << "an input it does not have";
+}
+
+// A [batch, tokens, features] input, flattened to [batch * tokens, features] for the GEMM (as FullyConnected and
+// Attention do): its copies are the tensor's (fp8BlockMatrixDimensions), so the layer asks for them, reads them, and
+// reads the tensor only through them. A reshape to another matrix is not the tensor's, and without the input's dims only
+// a quantization of the input itself counts.
+TEST(ExpressionFp8BlockMatmul, ALayerFlatteningItsTokensInputAsksForAndReadsItsCopies) {
+    const uint64_t batch = 2, tokens = 96, features = 64, out = 32;
+    const Expression x = Expression::input("x", DataType::BF16, DataType::BF16);
+    const Expression w = Expression::input("w", DataType::BF16, DataType::BF16);
+    const Expression::Fp8MatmulRecipe all{.forward = true, .lhs_gradient = true, .rhs_gradient = true};
+    const Fp8BlockCopyKey rows{true, DataType::FP8_E4M3};
+    const Fp8BlockCopyKey columns{false, DataType::FP8_E4M3};
+    const std::vector<uint64_t> dims{batch, tokens, features};
+    const PhysicalOutputs reader =
+        Expression::outputs({{"y", Expression::fp8BlockMatmul(x.reshape({batch * tokens, features}), w, false, false, all, DataType::BF16)}})
+            .physicalOutputs();
+    EXPECT_EQ(fp8BlockCopiesReadOfInput(reader, "x", true, dims), (std::set<Fp8BlockCopyKey>{rows, columns}));
+    EXPECT_EQ(fp8BlockCopiesReadOfInput(reader, "x", false, dims), (std::set<Fp8BlockCopyKey>{rows}));
+    EXPECT_TRUE(fp8BlockCopiesReadOfInput(reader, "x", true).empty()) << "without the input's dims";
+    EXPECT_TRUE(fp8BlockCopiesReadOfInput(reader, "x", true, {batch, tokens * features / 2, 2}).empty()) << "another matrix";
+    EXPECT_TRUE(fp8BlockInputReadOnlyThroughCopies(reader, "x", {rows, columns}, true, dims));
+    EXPECT_FALSE(fp8BlockInputReadOnlyThroughCopies(reader, "x", {rows, columns}, true));
+    const PhysicalOutputs also_summed =
+        Expression::outputs({{"y", Expression::fp8BlockMatmul(x.reshape({batch * tokens, features}), w, false, false, all, DataType::BF16)},
+                             {"s", x.reduce_sum({2})}})
+            .physicalOutputs();
+    EXPECT_FALSE(fp8BlockInputReadOnlyThroughCopies(also_summed, "x", {rows, columns}, true, dims)) << "the sum reads x";
+
+    // Given the copies, the reader's matmul reads them, [batch * tokens, features], and it stores only W.
+    PhysicalOutputs given = withStoredFp8BlockInputs(reader, "x", {rows, columns}, dims);
+    given = resolvedForPlanningTest(given);
+    lowerFp8BlockQuantization(*given.expr, given.outputs);
+    const ExprNode& y = given.expr->nodes.at(given.outputs.at(0).node_idx);
+    const ExprNode& lhs = given.expr->nodes.at(y.lhs);
+    ASSERT_EQ(lhs.op, ExprOp::INPUT);
+    EXPECT_EQ(given.expr->inputs.at(lhs.input_slot).name, fp8BlockCopyName("x", rows));
+    const std::vector<PhysicalExecutionStage> stages = planForTest(withStoredFp8BlockInputs(reader, "x", {rows, columns}, dims)).stages;
+    EXPECT_EQ(countStages(stages, PhysicalExecutionStage::Kind::Fp8BlockStore), 1u) << "W's";
+    (void)out;
+}
+
+// A gated linear unit's output, stored as copies and not written: one store kernel computes value * swish(gate) from
+// the two halves of its [rows, 2F] input, read where they are, and writes only the copies of its [batch * tokens, F]
+// matrix.
+TEST(ExpressionFp8BlockMatmul, AGatedUnitsCopiesAreStoredByOneKernelFromItsInputsHalves) {
+    const uint64_t batch = 2, tokens = 96, half = 64;
+    const Expression input = Expression::input("x", DataType::BF16, DataType::BF16);
+    const std::vector<uint64_t> strides{tokens * 2 * half, 2 * half, 1};
+    const Expression value = input.stridedView({batch, tokens, half}, strides, 0);
+    const Expression gate = input.stridedView({batch, tokens, half}, strides, half);
+    const Fp8BlockCopyKey rows{true, DataType::FP8_E4M3};
+    const Fp8BlockCopyKey columns{false, DataType::FP8_E4M3};
+    for (const bool unwritten : {true, false}) {
+        SCOPED_TRACE(unwritten ? "h not written" : "h written");
+        PhysicalOutputs outputs = withFp8BlockCopyOutputs(
+            Expression::outputs({{"h", (value * gate.swish()).withOutputDType(DataType::BF16)}}).physicalOutputs(), "h", {rows, columns});
+        if (unwritten) outputs.forward_unwritten_outputs.insert("h");
+        const Tensor x(TensorPlacement(TensorPlacement::MemDevices::CPU), TensorDescriptor(DataType::BF16, {batch, tokens, 2 * half}));
+        PhysicalOutputs optimized = detail::optimizeGemmPatternsForTests(outputs, {{"x", x}});
+        for (const ExprNode& node : optimized.expr->nodes) {
+            if (isFp8BlockRouteOp(node.op)) {
+                EXPECT_TRUE(node.fp8_block_fuse_producer) << "the store computes the unit";
+            }
+        }
+        const std::vector<std::vector<uint64_t>> dims = detail::gemmOptimizationNodeDimsForTests(optimized, {{"x", x}});
+        for (size_t i = 0; i < optimized.expr->nodes.size(); ++i) {
+            if (optimized.expr->nodes[i].op == ExprOp::FP8_BLOCKS_ALONG_ROWS) {
+                EXPECT_EQ(dims[i], (std::vector<uint64_t>{batch * tokens, half}));
+            }
+        }
+        if (unwritten) std::erase_if(optimized.outputs, [](const NamedOutput& output) { return output.name == "h"; });
+        const std::vector<PhysicalExecutionStage> stages = planForTest(optimized).stages;
+        ASSERT_EQ(stages.size(), 1u);
+        EXPECT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::Fp8BlockStore);
+        EXPECT_EQ(stages[0].input_value_ids.size(), 2u);                // the two halves
+        EXPECT_EQ(stages[0].outputs.size(), unwritten ? 4u : 5u);       // the copies, and h where it is written
+    }
+}
+
+// A gated linear unit's gradient, the sum of its two halves' scatters into [rows, 2F], stored as copies and not
+// written: one store kernel computes each half's gradient in its column window (fp8BlockStoreWindowsOf), from dH and
+// the two halves of the unit's input, read where they are. For every unit the GLU layer makes.
+TEST(ExpressionFp8BlockMatmul, AGatedUnitsGradientIsStoredByOneKernelInItsColumnWindows) {
+    const uint64_t batch = 2, tokens = 96, half = 64;
+    const Fp8BlockCopyKey rows{true, DataType::FP8_E4M3};
+    const Fp8BlockCopyKey columns{false, DataType::FP8_E4M3};
+    const std::vector<uint64_t> strides{tokens * 2 * half, 2 * half, 1};
+    const TensorPlacement cpu(TensorPlacement::MemDevices::CPU);
+    const Tensor x(cpu, TensorDescriptor(DataType::BF16, {batch, tokens, 2 * half}));
+    const Tensor dh(cpu, TensorDescriptor(DataType::BF16, {batch, tokens, half}));
+    for (int unit = 0; unit < 5; ++unit) {
+        SCOPED_TRACE("unit " + std::to_string(unit));
+        const Expression input = Expression::input("x", DataType::BF16, DataType::BF16);
+        const Expression value = input.stridedView({batch, tokens, half}, strides, 0);
+        const Expression g = input.stridedView({batch, tokens, half}, strides, half);
+        const Expression gate = unit == 0 ? g.swish() : unit == 1 ? g.gelu() : unit == 2 ? g.sigmoid() : unit == 3 ? g.relu() : g;
+        PhysicalOutputs forward = Expression::outputs({{"h", (value * gate).withOutputDType(DataType::BF16)}}).physicalOutputs();
+        forward = resolvedForPlanningTest(forward);
+        const PhysicalOutputs backward =
+            buildBackwardOutputsWithForwardValueRequirements(forward, {"x"}, {{"h", "__grad_h"}}, std::unordered_map<std::string, DataType>{{"h", DataType::BF16}},
+                                                             std::unordered_map<std::string, std::vector<uint64_t>>{{"x", {batch, tokens, 2 * half}}})
+                .outputs;
+        for (const bool unwritten : {true, false}) {
+            SCOPED_TRACE(unwritten ? "dX not written" : "dX written");
+            PhysicalOutputs optimized =
+                detail::optimizeGemmPatternsForTests(withFp8BlockCopyOutputs(backward, "x_grad", {rows, columns}), {{"x", x}, {"__grad_h", dh}});
+            if (unwritten) std::erase_if(optimized.outputs, [](const NamedOutput& output) { return output.name == "x_grad"; });
+            const std::vector<PhysicalExecutionStage> stages = planForTest(optimized).stages;
+            ASSERT_EQ(stages.size(), 1u);
+            ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::Fp8BlockStore);
+            EXPECT_EQ(stages[0].input_value_ids.size(), 3u);           // dH and the two halves
+            EXPECT_EQ(stages[0].outputs.size(), unwritten ? 4u : 5u);  // the copies, and dX where it is written
+            const std::shared_ptr<CompiledFp8BlockStore> store = EquationCompiler::compileFp8BlockStore(stages[0].expr, stages[0].outputs);
+            ASSERT_EQ(store->windows.size(), 2u);
+            EXPECT_EQ(store->windows[0].begin, 0u);
+            EXPECT_EQ(store->windows[1].begin, half);
+            EXPECT_EQ(store->windows[1].width, half);
+            EXPECT_EQ(store->matrixDims(std::vector<std::vector<uint64_t>>(3, {batch, tokens, half})),
+                      (std::vector<uint64_t>{batch * tokens, 2 * half}));
+        }
+    }
+}
+
+// A layer's backward whose FP8 GEMMs read its incoming gradient dY ([batch, tokens, features], flattened for them): it
+// asks for the copies they read (the dX GEMM's along rows, the dW GEMM's down the columns) and, given them, stores one
+// kernel fewer. Through a bias's gradient (a sum of dY) it still reads dY; through an activation's derivative it reads
+// no copy of dY.
+TEST(ExpressionFp8BlockMatmul, ALayersBackwardAsksForTheCopiesOfItsIncomingGradient) {
+    const uint64_t batch = 2, tokens = 32, in = 64, out = 192;
+    const Expression::Fp8MatmulRecipe all{.forward = true, .lhs_gradient = true, .rhs_gradient = true};
+    const Fp8BlockCopyKey rows{true, DataType::FP8_E4M3};
+    const Fp8BlockCopyKey columns{false, DataType::FP8_E4M3};
+    const std::vector<uint64_t> dy{batch, tokens, out};
+    const TensorPlacement cpu(TensorPlacement::MemDevices::CPU);
+    for (int variant = 0; variant < 4; ++variant) {  // plain; with a bias; with GELU; dX not asked for
+        SCOPED_TRACE("variant " + std::to_string(variant));
+        const Expression fin = Expression::input("x", DataType::BF16, DataType::BF16).reshape({batch * tokens, in});
+        Expression y = Expression::fp8BlockMatmul(fin, Expression::input("w", DataType::BF16, DataType::BF16), false, false, all, DataType::BF16);
+        if (variant == 1) y = y + Expression::input("b", DataType::BF16, DataType::BF16);
+        if (variant == 2) y = y.gelu().withOutputDType(DataType::BF16);
+        PhysicalOutputs forward = resolvedForPlanningTest(Expression::outputs({{"y", y.reshape(dy)}}).physicalOutputs());
+        std::vector<std::string> wrt = {"w"};
+        if (variant != 3) wrt.insert(wrt.begin(), "x");
+        if (variant == 1) wrt.push_back("b");
+        const PhysicalOutputs backward = buildBackwardOutputsWithForwardValueRequirements(
+                                             forward, wrt, {{"y", "__grad_y"}}, std::unordered_map<std::string, DataType>{{"y", DataType::BF16}},
+                                             std::unordered_map<std::string, std::vector<uint64_t>>{{"x", {batch, tokens, in}}, {"w", {in, out}}, {"b", {out}}})
+                                             .outputs;
+        const std::set<Fp8BlockCopyKey> asked = fp8BlockCopiesReadOfInput(backward, "__grad_y", false, dy);
+        const std::set<Fp8BlockCopyKey> expected = variant == 2 ? std::set<Fp8BlockCopyKey>{}
+                                                   : variant == 3 ? std::set<Fp8BlockCopyKey>{columns}
+                                                                  : std::set<Fp8BlockCopyKey>{rows, columns};
+        EXPECT_EQ(asked, expected);
+        if (asked.empty()) continue;
+        EXPECT_EQ(fp8BlockInputReadOnlyThroughCopies(backward, "__grad_y", asked, false, dy), variant != 1);
+        std::unordered_map<std::string, Tensor> named = {{"x", Tensor(cpu, TensorDescriptor(DataType::BF16, {batch, tokens, in}))},
+                                                         {"w", Tensor(cpu, TensorDescriptor(DataType::BF16, {in, out}))},
+                                                         {"b", Tensor(cpu, TensorDescriptor(DataType::BF16, {out}))},
+                                                         {"__grad_y", Tensor(cpu, TensorDescriptor(DataType::BF16, dy))}};
+        for (const Fp8BlockCopyKey& key : asked) {
+            named.emplace(fp8BlockCopyName("__grad_y", key), Tensor(cpu, TensorDescriptor(DataType::FP8_E4M3, {batch * tokens, out})));
+            const uint64_t scales = key.along_rows ? thor::rounding::ue8m0ScaleBytes(batch * tokens, out) : thor::rounding::ue8m0ScaleBytes(out, batch * tokens);
+            named.emplace(fp8BlockCopyScalesName("__grad_y", key), Tensor(cpu, TensorDescriptor(DataType::UINT8, std::vector<uint64_t>{scales})));
+        }
+        size_t stores[2];
+        for (const bool given : {false, true}) {
+            const PhysicalOutputs outputs = given ? withStoredFp8BlockInputs(backward, "__grad_y", asked, dy) : backward;
+            stores[given] = countStages(planForTest(detail::optimizeGemmPatternsForTests(outputs, named)).stages,
+                                        PhysicalExecutionStage::Kind::Fp8BlockStore);
+        }
+        EXPECT_EQ(stores[true] + 1, stores[false]) << "dY's store";
+    }
 }
 
 // A weights input that declares its gradient's dtype (Expression::input's gradient_dtype): the block-scaled FP8

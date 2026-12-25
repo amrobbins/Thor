@@ -1833,6 +1833,21 @@ void FusedEquation::StampContext::stampCompiledStage(const CompiledExecutionStag
     applyAvailableValueAliases(compiled_outputs->value_aliases, values, &producer_stage_by_value_id);
 }
 
+const CompiledExecutionStage* FusedEquation::StampContext::onlyReaderOf(const CompiledExecutionStage& stage) const {
+    if (stage.outputs.size() != 1) return nullptr;
+    const uint32_t made = stage.outputs.front().value_id;
+    const auto is_it = [&](uint32_t value_id) { return ultimateAliasSourceValueId(value_id).value_or(value_id) == made; };
+    for (const CompiledStageOutput& output : compiled_outputs->final_outputs)  // retained values among them
+        if (is_it(output.value_id)) return nullptr;
+    const CompiledExecutionStage* reader = nullptr;
+    for (const CompiledExecutionStage& other : compiled_outputs->stages) {
+        if (std::none_of(other.input_value_ids.begin(), other.input_value_ids.end(), is_it)) continue;
+        if (reader != nullptr) return nullptr;
+        reader = &other;
+    }
+    return reader;
+}
+
 std::shared_ptr<const StageFusionOffer> FusedEquation::StampContext::fusionOfferOf(const CompiledExecutionStage& stage,
                                                                                     const std::vector<Tensor>& stage_inputs,
                                                                                     std::shared_ptr<const StampedStage> stamped) const {
@@ -1863,6 +1878,8 @@ std::shared_ptr<const StageFusionOffer> FusedEquation::StampContext::fusionOffer
     };
     offer->reads_plan_temporary = has_plan_temporary(offer->inputs);
     offer->writes_plan_temporary = has_plan_temporary(offer->fusedOutputs());
+    offer->within_plan = offer->stamped->kind() == StampedStageKind::Reduction;
+    offer->only_reader = onlyReaderOf(stage);
     return offer;
 }
 

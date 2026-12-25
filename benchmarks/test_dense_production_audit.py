@@ -83,6 +83,29 @@ class AuditTest(unittest.TestCase):
         finally:
             os.unlink(other)
 
+    def test_gate_compares_the_fastest_samples_of_all_runs(self):
+        def run(cell0, cell1):
+            fields = [row(0, "R", "value", 1, 2**20, 1, 3.0, 2.8).split(","), row(1, "KR", "value", 4096, 8192, 1, 100.0, 85.0).split(",")]
+            for line, samples in zip(fields, (cell0, cell1)):
+                line[15:20] = [str(s) for s in samples]
+            return write([HEADER] + [",".join(line) for line in fields])
+        before = run((3.0, 3.0, 3.0, 4.1, 4.1), (100.0, 100.0, 100.0, 100.0, 100.0))
+        # Cell 0: a slower median, the same fastest sample. Cell 1: every sample slow in this run, not in the second.
+        after = run((3.0, 4.1, 4.1, 4.1, 4.1), (140.0, 140.0, 141.0, 140.0, 140.0))
+        again = run((3.0, 3.0, 3.0, 3.0, 3.0), (101.0, 140.0, 140.0, 140.0, 140.0))
+        try:
+            load = lambda path: audit.load(path)[1]
+            self.assertEqual([c["cell_id"] for c, _ in audit.gate([load(after)], [load(before)], 0.05, io.StringIO())], [1])
+            self.assertEqual(audit.gate([load(after), load(again)], [load(before)], 0.05, io.StringIO()), [])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(audit.main([after, again, "--compare", before, before]), 0)
+            self.assertIn("8. Regression gate", out.getvalue())
+            self.assertNotIn("Slower cells", out.getvalue())
+        finally:
+            for path in (before, after, again):
+                os.unlink(path)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,6 +50,7 @@ class CustomLoss : public Loss {
     // When the producing layer computes the (validity-masked) gradient, this loss's gradient tensor is never written or
     // read, so there is no tail to zero.
     bool predictionGradientTailNeedsZeroing() const override { return !gradientFusedIntoDrivingLayer; }
+    bool lossTailNeedsZeroing() const override { return rawLossIsRead(); }
 
    protected:
     using TensorMap = std::unordered_map<std::string, Tensor>;
@@ -93,7 +94,8 @@ class CustomLoss : public Loss {
 
     // Used in training passes when the gradient is not fused into the driving layer: one plan computes the loss and its
     // gradient, reading predictions and labels once (one launch when they have the same shape). A supplied gradient that
-    // can't share the loss's graph runs as the gradient plan below, after the loss plan.
+    // can't share the loss's graph runs as the gradient plan below, after the loss plan. Where nothing
+    // reads the raw loss (rawLossIsRead) there is only the gradient plan.
     std::shared_ptr<PreparedDynamicExpression> lossAndGradientPrepared;
     std::shared_ptr<StampedExecutionPlan> lossAndGradientStamped;
     std::function<void(Stream&)> lossAndGradientPreRunHook;
@@ -102,6 +104,7 @@ class CustomLoss : public Loss {
     std::shared_ptr<StampedExecutionPlan> gradientStamped;
     std::function<void(Stream&)> gradientPreRunHook;
 
+    [[nodiscard]] std::vector<std::shared_ptr<StampedExecutionPlan>> lossPlans() const override { return {lossStamped, lossAndGradientStamped}; }
     bool hasGradientPlan() const { return lossAndGradientStamped != nullptr || gradientStamped != nullptr; }
 };
 

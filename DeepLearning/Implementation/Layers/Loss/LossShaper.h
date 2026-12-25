@@ -2,6 +2,7 @@
 
 #include <optional>
 #include "DeepLearning/Implementation/Layers/Layer.h"
+#include "DeepLearning/Implementation/Layers/Loss.h"
 #include "Utilities/TensorOperations/Reduction/Reducer.h"
 
 #include <nlohmann/json.hpp>
@@ -30,12 +31,19 @@ class LossShaper : public Layer {
 
     std::optional<Tensor> createFeatureOutputTensor() override;
     void compileImpl() override;
+    void cleanup() override;
     void forward(std::optional<Tensor> inputTensor, bool validationPass, uint32_t validExampleCount = 0) override;
     void infer(std::optional<Tensor> inputTensor, std::optional<Tensor> outputTensor, Stream stream) override;
     virtual void backward(std::optional<Tensor> errorInput);
     void backProp(std::optional<Tensor> dataIn, std::optional<Tensor> errorIn, std::optional<Tensor> errorOut, Stream stream) override;
 
     std::string getType() override;
+
+    // Has the loss in front of it make this layer's sum as it makes the raw loss (Loss::fuseSum), where it can. The network
+    // calls it once every layer has compiled, where it fuses kernels. What this layer then runs after such a pass is a
+    // Split reduction's finishing kernel, or nothing.
+    void sumWithLoss();
+    [[nodiscard]] bool isSummedWithLoss() const { return sumMadeByLoss != nullptr; }
 
     static std::vector<uint32_t> getReductionAxes(const std::vector<uint64_t>& inputDimensions,
                                                    OutputLossType outputLossType);
@@ -47,6 +55,9 @@ class LossShaper : public Layer {
     OutputLossType outputLossType;
     uint32_t currentValidExampleCount = 0;
     std::shared_ptr<StampedReducer> reduction;
+    [[nodiscard]] float outputScaleFor(uint32_t validExamples) const;
+    std::shared_ptr<const Loss::SumWithLoss> sumMadeByLoss;  // in the passes that say so
+    Tensor sumPartials;                                      // a Split's, as the loss's kernel writes them
 };
 
 inline void to_json(nlohmann::json &j, const LossShaper::OutputLossType &outputLossType) {

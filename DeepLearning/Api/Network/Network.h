@@ -258,13 +258,25 @@ class Network {
     }
 
     // Whether placing this network fuses kernels across its layers (on unless set off): neighbouring kernels that fit run
-    // as one, and what only they read is not written to memory. Where a fused kernel would hold a convolution, place()
-    // times it against the kernels apart and keeps the fastest. Between fused kernels a value keeps its FP32 precision
-    // instead of the tensor's dtype, so results differ in their last bits from the same network placed without. A
-    // network composed from others (cloneSubgraphInto) is placed without where any of them is. Used by future
-    // placements, not serialized. THOR_KERNEL_FUSION=0 turns it off for every network of the process.
+    // as one, and what only they read is not written to memory. So do a metric's sum and what makes the values it adds up,
+    // and a loss, its gradient and the batch or per-example sum it reports. Where a fused kernel would hold a convolution,
+    // place() times it against the kernels apart and keeps the fastest.
+    // Between fused kernels a value keeps its FP32 precision instead of the tensor's dtype, so results differ in their last
+    // bits from the same network placed without. A network composed from others (cloneSubgraphInto) is placed without where
+    // any of them is. Used by future placements, not serialized. THOR_KERNEL_FUSION=0 turns it off for every network of the
+    // process.
     void setKernelFusionEnabled(bool enabled) { kernelFusionEnabled = enabled; }
     [[nodiscard]] bool isKernelFusionEnabled() const { return kernelFusionEnabled; }
+
+    // Whether a training placement gives gradient work streams of its own (on unless set off). On, a layer updates its
+    // parameters on one of three gradient-update streams the model shares, beside the backward of the layers before
+    // it, and a layer's backward runs its independent stages (the weights' gradients beside the input's) on helper
+    // streams. Off, both run on the layer's data stream: the updates right after its backward, and the backward's stages
+    // one after another. Each kernel computes the same either way; the order of work on the GPU, and so what is in the
+    // L2, is not. A network composed from others is placed with them off where any of them has them off. Used by future
+    // placements, not serialized. THOR_GRADIENT_STREAMS=0 turns them off for every network of the process.
+    void setGradientStreamsEnabled(bool enabled) { gradientStreamsEnabled = enabled; }
+    [[nodiscard]] bool isGradientStreamsEnabled() const { return gradientStreamsEnabled; }
 
     // Set transient training-time dropout policy on the logical API graph.
     // The policy is used by future placements and is not serialized.
@@ -340,6 +352,7 @@ class Network {
 
     std::optional<ThorImplementation::ReductionTuningDepth> reductionTuningDepth;
     bool kernelFusionEnabled = true;
+    bool gradientStreamsEnabled = true;
 
     friend class Trainer;
     friend class PlacedNetwork;

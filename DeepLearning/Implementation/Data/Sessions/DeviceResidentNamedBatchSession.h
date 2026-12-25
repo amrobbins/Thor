@@ -23,9 +23,12 @@
 #include <string>
 #include <vector>
 
+// One batch's rows on the device, and what its fields' gathers read with them (DeviceResidentNamedBatchSession.cpp).
+struct DeviceResidentBatchSelection;
+
 struct DeviceResidentNamedBatchSessionStats {
     std::string splitName;
-    uint64_t batchesGathered = 0;
+    uint64_t batchesLeased = 0;
     uint64_t batchesReturned = 0;
     uint64_t currentAvailableBatches = 0;
     uint64_t batchQueueDepth = 0;
@@ -36,9 +39,13 @@ struct DeviceResidentNamedBatchSessionStats {
 /**
  * Mutable batch session over one canonical DeviceResidentNamedDataset.
  *
- * Split membership, cursors, randomization, row-index tensors and reusable
- * batch buffers are session-owned. Persistent field storage remains shared and
- * split-independent in DeviceResidentNamedDataset.
+ * Split membership, cursors, randomization and row-index tensors are
+ * session-owned. Persistent field storage remains shared and split-independent
+ * in DeviceResidentNamedDataset.
+ *
+ * Every field is returned as a DeviceBatchReference: the batch's rows are
+ * gathered from the resident field straight into the network input that takes
+ * it, so a batch's values are written once and the session holds none.
  */
 class DeviceResidentNamedBatchSession : public Thor::BatchSession {
    public:
@@ -64,8 +71,8 @@ class DeviceResidentNamedBatchSession : public Thor::BatchSession {
     uint64_t getNumBatchesPerEpoch(ExampleType exampleType) override;
     uint64_t getNumExamples(ExampleType exampleType) override;
     uint64_t getNextBatchNum(ExampleType exampleType) override;
-    [[nodiscard]] std::optional<ThorImplementation::TensorPlacement> getBatchTensorPlacement(
-        const std::string &tensorName) const override;
+    [[nodiscard]] Thor::BatchFieldSourceDescription getBatchFieldSourceDescription(
+        const std::string &fieldName) const override;
     [[nodiscard]] std::vector<Event> getSynchronizeEvents() const override;
     [[nodiscard]] const Thor::DatasetFieldMaterializationRequirements&
     getDatasetFieldMaterializationRequirements() const override {
@@ -90,39 +97,26 @@ class DeviceResidentNamedBatchSession : public Thor::BatchSession {
         std::shared_ptr<const Thor::ExampleIndexSet> sourceIndices;
         bool randomized = false;
         std::optional<uint64_t> seed;
-        struct BatchStorage {
-            std::map<std::string, ThorImplementation::Tensor> tensors;
-            std::map<std::string, ThorImplementation::RaggedTensor> raggedTensors;
-            std::map<std::string, ThorImplementation::Tensor> raggedOffsetsHostStaging;
-            // The batch's row indices, staged and on the device. Each storage has its own, so the host can stage the
-            // next batch's indices while this batch's upload and gather are still queued.
-            ThorImplementation::Tensor rowIndicesHost;
-            ThorImplementation::Tensor rowIndicesDevice;
-            // Recorded on the gather stream after this batch's gathers: the batch's producer-ready event. Consumers
-            // wait on it (BatchSourceReference::waitUntilReady); the storage is reused only after it, and after every
-            // consumer's read.
-            Event gathered;
-        };
         struct PendingBatch {
-            BatchStorage storage;
+            std::shared_ptr<DeviceResidentBatchSelection> selection;
             std::vector<Event> consumedEvents;
         };
 
         uint64_t batchesPerEpoch = 0;
-        std::deque<BatchStorage> availableBatches;
+        std::deque<std::shared_ptr<DeviceResidentBatchSelection>> availableBatches;
         std::deque<PendingBatch> pendingBatches;
         std::unique_ptr<FullPeriodRandom> randomizer;
         uint64_t nextBatchNum = 0;
         uint64_t nextLogicalPosition = 0;
-        uint64_t batchesGathered = 0;
+        uint64_t batchesLeased = 0;
         uint64_t batchesReturned = 0;
         // Set when a returned batch's source-consumed event reports a device error. Whether that batch's reads finished
-        // is unknown, so its storage is kept here and never reused, and the next lease of this split throws the error.
+        // is unknown, so its selection is kept here and never reused, and the next lease of this split throws the error.
         std::exception_ptr releaseFailure;
-        std::vector<BatchStorage> unreusableBatches;
+        std::vector<std::shared_ptr<DeviceResidentBatchSelection>> unreusableBatches;
         mutable std::mutex mutex;
         std::condition_variable notEmpty;
-        Stream gatherStream;
+        Stream selectionUploadStream;
 
         [[nodiscard]] uint64_t numExamples() const {
             return sourceIndices == nullptr ? 0 : static_cast<uint64_t>(sourceIndices->size());
@@ -143,13 +137,13 @@ class DeviceResidentNamedBatchSession : public Thor::BatchSession {
                          std::optional<uint64_t> seed);
     [[nodiscard]] SplitRuntime &runtimeFor(ExampleType exampleType);
     [[nodiscard]] const SplitRuntime &runtimeFor(ExampleType exampleType) const;
-    [[nodiscard]] SplitRuntime::BatchStorage allocateBatchStorage() const;
+    [[nodiscard]] std::shared_ptr<DeviceResidentBatchSelection> allocateSelection() const;
     void validateReturnedBatch(const Batch &batch) const;
     void fillRowIndexTensor(SplitRuntime &runtime,
-                            SplitRuntime::BatchStorage &storage,
+                            DeviceResidentBatchSelection &selection,
                             uint32_t validExampleCount);
-    void releaseBatchTensorSet(
+    void releaseSelection(
         ExampleType exampleType,
-        std::shared_ptr<SplitRuntime::BatchStorage> storage,
+        std::shared_ptr<DeviceResidentBatchSelection> selection,
         std::vector<Event> consumedEvents) noexcept;
 };

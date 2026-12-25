@@ -1,6 +1,5 @@
 #include "DeepLearning/Implementation/Layers/NetworkKernelFusion.h"
 
-#include "DeepLearning/Implementation/Layers/Utility/TensorFanout.h"
 #include "Utilities/Common/ContestColdStart.h"
 #include "Utilities/Common/GpuMemoryDiagnostics.h"
 #include "Utilities/Expression/KernelStitcher.h"
@@ -107,61 +106,70 @@ class ExpressionInPass final : public LayerInPass {
     std::shared_ptr<StampedExecutionPlan> plan_;
 };
 
-// A fanout's backward: the sum of the gradients that come back to it, one stage.
-class SumInPass final : public LayerInPass {
+// A layer that launches its kernels itself: a stage a launch.
+class OwnInPass final : public LayerInPass {
    public:
-    SumInPass(TensorFanout* fanout, std::shared_ptr<const StageFusionOffer> offer) : fanout_(fanout), offer_(std::move(offer)) {}
+    OwnInPass(Layer* layer, OwnKernels* own, Pass pass, std::vector<OwnKernels::Launch> launches) : layer_(layer), own_(own), pass_(pass), launches_(std::move(launches)) {}
 
-    [[nodiscard]] Layer* layer() const override { return fanout_; }
-    [[nodiscard]] std::string label() const override { return "TensorFanout#" + std::to_string(fanout_->getId()); }
-    [[nodiscard]] size_t stageCount() const override { return 1; }
-    [[nodiscard]] const StageFusionOffer* offer(size_t) const override { return offer_.get(); }
-    [[nodiscard]] Access reads(size_t, const Tensor& tensor) const override { return any(offer_->inputs, tensor); }
-    [[nodiscard]] Access writes(size_t, const Tensor& tensor) const override { return any(offer_->outputs, tensor); }
+    [[nodiscard]] Layer* layer() const override { return layer_; }
+    [[nodiscard]] std::string label() const override { return own_->ownKernelsLabel(); }
+    [[nodiscard]] size_t stageCount() const override { return launches_.size(); }
+    [[nodiscard]] const StageFusionOffer* offer(size_t stage) const override { return launches_[stage].offer.get(); }
+    [[nodiscard]] Access reads(size_t stage, const Tensor& tensor) const override { return any(launches_[stage].reads, tensor); }
+    [[nodiscard]] Access writes(size_t stage, const Tensor& tensor) const override { return any(launches_[stage].writes, tensor); }
     [[nodiscard]] bool outputCopiesRead(const Tensor&) const override { return false; }
-    [[nodiscard]] bool isOutput(const Tensor& tensor) const override { return anySameMemory(offer_->outputs, tensor); }
+    [[nodiscard]] bool isOutput(const Tensor& tensor) const override {
+        return std::any_of(launches_.begin(), launches_.end(), [&](const OwnKernels::Launch& launch) { return anySameMemory(launch.writes, tensor); });
+    }
     [[nodiscard]] bool runsInOrder() const override { return true; }
     [[nodiscard]] std::vector<std::vector<MemoryTimeline::Use>> uses() const override {
-        std::vector<MemoryTimeline::Use> uses;
-        for (const std::vector<Tensor>* tensors : {&offer_->inputs, &offer_->outputs})
-            for (const Tensor& tensor : *tensors) uses.push_back(useOf(tensor));
-        return {uses};
+        std::vector<std::vector<MemoryTimeline::Use>> uses;
+        for (const OwnKernels::Launch& launch : launches_) {
+            std::vector<MemoryTimeline::Use>& stage = uses.emplace_back();
+            for (const std::vector<Tensor>* tensors : {&launch.reads, &launch.writes})
+                for (const Tensor& tensor : *tensors) stage.push_back(useOf(tensor));
+        }
+        return uses;
     }
-    [[nodiscard]] Stream stream() const override { return fanout_->getStreams().at(0); }
-    [[nodiscard]] std::vector<Layer*> readersOf(const Tensor& output) const override {
-        const std::optional<Layer*> previous = fanout_->getPreviousLayers().at(0);
-        return previous.has_value() && previous.value() != nullptr ? CustomLayer::layersReadingGradient(previous.value(), output) : std::vector<Layer*>{};
-    }
-    [[nodiscard]] bool backwardMayRead(const Tensor&) const override { return true; }
-    void setFusion(std::shared_ptr<const PlanFusion> fusion) const override { fanout_->setSumFusion(std::move(fusion)); }
+    [[nodiscard]] Stream stream() const override { return own_->ownKernelsStream(); }
+    [[nodiscard]] std::vector<Layer*> readersOf(const Tensor& output) const override { return own_->layersReadingOwnOutput(pass_, output); }
+    [[nodiscard]] bool backwardMayRead(const Tensor& tensor) const override { return own_->ownBackwardMayRead(tensor); }
+    void setFusion(std::shared_ptr<const PlanFusion> fusion) const override { own_->setOwnKernelFusion(pass_, std::move(fusion)); }
 
    private:
     static Access any(const std::vector<Tensor>& tensors, const Tensor& tensor) {
         return std::any_of(tensors.begin(), tensors.end(), [&](const Tensor& other) { return overlap(other, tensor); }) ? Access::Yes : Access::No;
     }
 
-    TensorFanout* fanout_;
-    std::shared_ptr<const StageFusionOffer> offer_;
+    Layer* layer_;
+    OwnKernels* own_;
+    Pass pass_;
+    std::vector<OwnKernels::Launch> launches_;
 };
 
 // The network of a pass.
 struct Network {
+    Pass pass;
     const std::vector<NetworkKernelFusion::NetworkLayer>& layers;
     std::map<const Layer*, size_t> index;
 
-    // Whether the gradient is there before the backward of `layer` starts, by the order of the backward itself: whether
-    // `layer` waits for the layers that write it, or for others that do.
-    [[nodiscard]] bool arrivesBefore(const NetworkKernelFusion::Gradient& gradient, const Layer* layer) const {
+    // What the layer waits for before it starts in the pass.
+    [[nodiscard]] const std::vector<NetworkKernelFusion::Awaited>& awaitedBy(size_t layer) const { return pass == Pass::Backward ? layers[layer].gradients : layers[layer].features; }
+    [[nodiscard]] const std::vector<NetworkKernelFusion::Awaited>& awaitedBy(const Layer* layer) const { return awaitedBy(index.at(layer)); }
+
+    // Whether the tensor is there before `layer` starts, by the order of the pass itself: whether `layer` waits for the
+    // layers that write it, or for others that do.
+    [[nodiscard]] bool arrivesBefore(const NetworkKernelFusion::Awaited& tensor, const Layer* layer) const {
         std::set<size_t> before;
         std::vector<size_t> follow = {index.at(layer)};
         while (!follow.empty()) {
             const size_t at = follow.back();
             follow.pop_back();
-            for (const NetworkKernelFusion::Gradient& waits_for : layers[at].gradients)
+            for (const NetworkKernelFusion::Awaited& waits_for : awaitedBy(at))
                 for (const size_t writer : waits_for.written_by)
                     if (before.insert(writer).second) follow.push_back(writer);
         }
-        return !gradient.written_by.empty() && std::all_of(gradient.written_by.begin(), gradient.written_by.end(), [&](size_t writer) { return before.contains(writer); });
+        return !tensor.written_by.empty() && std::all_of(tensor.written_by.begin(), tensor.written_by.end(), [&](size_t writer) { return before.contains(writer); });
     }
 };
 
@@ -243,54 +251,81 @@ bool madeBefore(const std::vector<Stage>& stages, const Chain& chain, size_t pos
     return std::any_of(chain.begin(), chain.begin() + static_cast<std::ptrdiff_t>(position), [&](size_t s) { return anySameMemory(stages[s].made, tensor); });
 }
 
-// Why the stages of a forward cannot be launched together at the last one's turn; empty where they can.
-std::string whyNotAtTheLast(const std::vector<Stage>& stages, const Chain& chain) {
-    const Stage& last = stages[chain.back()];
-    for (size_t c = 0; c < chain.size(); ++c) {
-        const Stage& stage = stages[chain[c]];
-        if (stage.launches() == PlanFusion::Launches::TheFinish) return "its stage finishes what the kernel begins";
-        // The stages of its plan that it is moved past.
-        const std::vector<size_t> passed = othersOfLayer(stages, chain, stage, stage.index + 1, stage.of == last.of ? last.index : stage.of->stageCount());
-        if (stage.offer->reads_plan_temporary && (stage.of != last.of || !passed.empty())) return "it reads a temporary of its plan";
-        for (const Tensor& input : stage.offer->inputs) {
-            if (madeBefore(stages, chain, c, input)) continue;
-            for (const size_t s : chain)
-                for (const Tensor& made : stages[s].made)
-                    if (overlap(made, input)) return "one writes over what another reads";
+// The place in a chain of the stage at whose turn it is launched (NetworkKernelFusion.h, 2).
+size_t launchingPlace(Pass pass, const std::vector<Stage>& stages, const Chain& chain) {
+    if (pass == Pass::Backward) return 0;
+    for (size_t c = chain.size(); c-- > 0;)
+        if (stages[chain[c]].offer->reads_plan_temporary) return c;
+    return chain.size() - 1;
+}
+
+// Why a stage of a forward cannot run at the launching one's turn, which is its own or later; empty where it can.
+std::string whyNotLater(const std::vector<Stage>& stages, const Chain& chain, size_t place, const Stage& launching) {
+    const Stage& stage = stages[chain[place]];
+    if (stage.launches() == PlanFusion::Launches::TheFinish) return "its stage finishes what the kernel begins";
+    // The stages of its plan that it is moved past.
+    const std::vector<size_t> passed = othersOfLayer(stages, chain, stage, stage.index + 1, stage.of == launching.of ? launching.index : stage.of->stageCount());
+    if (stage.offer->reads_plan_temporary && (stage.of != launching.of || !passed.empty())) return "it reads a temporary of its plan";
+    for (const Tensor& input : stage.offer->inputs)
+        if (!madeBefore(stages, chain, place, input))
             for (const size_t index : passed)
                 if (stage.of->writes(index, input) != Access::No) return "a stage after it may write over what it reads";
-        }
+    return {};
+}
+
+// Why a stage cannot run at the launching one's turn, which is before its own; empty where it can.
+std::string whyNotEarlier(const Network& network, const std::vector<Stage>& stages, const Chain& chain, size_t place, const Stage& launching) {
+    const Stage& stage = stages[chain[place]];
+    const bool in_launching = stage.of == launching.of;
+    // The stages of its plan that it is moved before.
+    const std::vector<size_t> passed = othersOfLayer(stages, chain, stage, in_launching ? launching.index + 1 : 0, stage.index);
+    if ((stage.offer->reads_plan_temporary || stage.offer->writes_plan_temporary) && (!in_launching || !passed.empty())) return "it uses a temporary of its plan";
+    // What the stage still launches itself could read what is no longer written.
+    if (stage.launches() == PlanFusion::Launches::TheRest) return "its stage launches other kernels too";
+    // All it reads must be there already. What its layer waits for, and the chain does not make, must have come before the
+    // launching layer starts.
+    const std::vector<NetworkKernelFusion::Awaited>& awaited = network.awaitedBy(stage.of->layer());
+    if (!in_launching)
+        for (const NetworkKernelFusion::Awaited& tensor : awaited)
+            if ((tensor.tensor.valuesReleased() || !madeBefore(stages, chain, place, tensor.tensor)) && !network.arrivesBefore(tensor, launching.of->layer())) return "its layer waits for another tensor";
+    for (const Tensor& input : stage.offer->inputs) {
+        if (madeBefore(stages, chain, place, input)) continue;
+        for (const size_t index : passed)
+            if (stage.of->writes(index, input) != Access::No) return "a stage before it may write what it reads";
+        // A backward reads the forward's tensors and its parameters, which its own optimizer writes after it. A forward's
+        // parameters may have been written since the last batch, by what the layer waits for at its own turn.
+        if (network.pass != Pass::Backward && !in_launching &&
+            std::none_of(awaited.begin(), awaited.end(), [&](const NetworkKernelFusion::Awaited& tensor) { return !tensor.tensor.valuesReleased() && sameMemory(tensor.tensor, input); }))
+            return "it reads what its layer may have to wait for";
     }
     return {};
 }
 
-// Why the stages of a backward cannot be launched together at the first one's turn; empty where they can.
-std::string whyNotAtTheFirst(const Network& network, const std::vector<Stage>& stages, const Chain& chain) {
-    const Stage &first = stages[chain.front()], &last = stages[chain.back()];
+// Why the stages of a chain cannot be launched together at the turn of the one that launches it; empty where they can.
+std::string whyNotTogether(const Network& network, const std::vector<Stage>& stages, const Chain& chain) {
+    const size_t launching_place = launchingPlace(network.pass, stages, chain);
+    const Stage &launching = stages[chain[launching_place]], &last = stages[chain.back()];
     for (size_t c = 0; c < chain.size(); ++c) {
         const Stage& stage = stages[chain[c]];
-        const bool in_first = stage.of == first.of;
-        if (c > 0) {
-            // The stages of its plan that it is moved before.
-            const std::vector<size_t> passed = othersOfLayer(stages, chain, stage, in_first ? first.index + 1 : 0, stage.index);
-            if ((stage.offer->reads_plan_temporary || stage.offer->writes_plan_temporary) && (!in_first || !passed.empty())) return "it uses a temporary of its plan";
-            // What the stage still launches itself could read what is no longer written.
-            if (stage.launches() == PlanFusion::Launches::TheRest) return "its stage launches other kernels too";
-            // All it reads must be there already. Its layer's forward has run, and of the gradients the layer waits for those
-            // the chain does not make must have come before the first stage's layer starts.
-            if (!in_first)
-                for (const NetworkKernelFusion::Gradient& gradient : network.layers[network.index.at(stage.of->layer())].gradients)
-                    if (!madeBefore(stages, chain, c, gradient.tensor) && !network.arrivesBefore(gradient, first.of->layer())) return "its layer waits for another gradient";
+        if (network.pass != Pass::Backward)
             for (const Tensor& input : stage.offer->inputs)
                 if (!madeBefore(stages, chain, c, input))
-                    for (const size_t index : passed)
-                        if (stage.of->writes(index, input) != Access::No) return "a stage before it may write what it reads";
+                    for (const size_t s : chain)
+                        for (const Tensor& made : stages[s].made)
+                            if (overlap(made, input)) return "one writes over what another reads";
+        std::string why_not;
+        if (c > launching_place) {
+            why_not = whyNotEarlier(network, stages, chain, c, launching);
+        } else if (network.pass != Pass::Backward) {
+            why_not = whyNotLater(stages, chain, c, launching);
         }
+        if (!why_not.empty()) return why_not;
+        if (c < launching_place) continue;
         // What the chain writes is written before these of the plan's stages run, and so must be nothing to them. (To the
-        // other layers it is not: a gradient's memory is free once the layers after the one that writes it have read
-        // theirs, and of those only the chain's own have not: checked above, all they wait for but the chain has run. See
-        // StampedNetwork::poolBackwardTensors.)
-        const std::vector<size_t> later = othersOfLayer(stages, chain, stage, in_first && stage.of->runsInOrder() ? first.index + 1 : 0,
+        // other layers it is not. A forward's tensors have memory of their own. A gradient's is free once the layers after
+        // the one that writes it have read theirs, and of those only the chain's own have not: all they wait for but the
+        // chain has come. See StampedNetwork::poolBackwardTensors.)
+        const std::vector<size_t> later = othersOfLayer(stages, chain, stage, stage.of == launching.of && stage.of->runsInOrder() ? launching.index + 1 : 0,
                                                        stage.of == last.of ? last.index : stage.of->stageCount());
         for (const size_t index : later)
             for (const size_t s : chain)
@@ -452,7 +487,7 @@ std::string outcomeOf(const NetworkKernelFusion::Group& group) {
 NetworkKernelFusion::NetworkKernelFusion(std::function<std::vector<NetworkLayer>()> network, bool inference_only) : network_(std::move(network)), inference_only_(inference_only) {
     for (const NetworkLayer& layer : network_()) {
         if (auto* const custom = dynamic_cast<CustomLayer*>(layer.layer)) expressions_.push_back(custom);
-        if (auto* const fanout = dynamic_cast<TensorFanout*>(layer.layer)) fanouts_.push_back(fanout);
+        if (auto* const own = dynamic_cast<OwnKernels*>(layer.layer)) own_kernels_.push_back(own);
     }
     fuse();
 }
@@ -460,7 +495,7 @@ NetworkKernelFusion::NetworkKernelFusion(std::function<std::vector<NetworkLayer>
 std::vector<uint64_t> NetworkKernelFusion::generationsNow() const {
     std::vector<uint64_t> generations;
     for (const CustomLayer* layer : expressions_) generations.push_back(layer->plansGeneration());
-    for (const TensorFanout* fanout : fanouts_) generations.push_back(fanout->gradientsGeneration());
+    for (const OwnKernels* own : own_kernels_) generations.push_back(own->ownKernelsGeneration());
     return generations;
 }
 
@@ -479,6 +514,7 @@ void NetworkKernelFusion::fuse() {
     const std::vector<NetworkLayer> network = network_();
     if (!inference_only_) (void)fusePass(Pass::Backward, network, fusePass(Pass::Training, network, {}));
     (void)fusePass(Pass::Evaluation, network, {});
+    for (OwnKernels* own : own_kernels_) own->kernelFusionDone();
     generations_ = generationsNow();
     milliseconds_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     size_t fused = 0;
@@ -487,15 +523,16 @@ void NetworkKernelFusion::fuse() {
 }
 
 MemoryTimeline NetworkKernelFusion::fusePass(Pass pass, const std::vector<NetworkLayer>& layers, MemoryTimeline earlier) {
-    Network network{layers, {}};
+    Network network{pass, layers, {}};
     std::vector<std::unique_ptr<LayerInPass>> in_pass;
     for (size_t i = 0; i < layers.size(); ++i) {
         network.index.emplace(layers[i].layer, i);
         if (auto* const custom = dynamic_cast<CustomLayer*>(layers[i].layer)) {
             if (std::shared_ptr<StampedExecutionPlan> plan = custom->planIn(pass)) in_pass.push_back(std::make_unique<ExpressionInPass>(custom, pass, std::move(plan)));
-        } else if (auto* const fanout = dynamic_cast<TensorFanout*>(layers[i].layer); fanout != nullptr && pass == Pass::Backward) {
-            fanout->setSumFusion(nullptr);
-            if (std::shared_ptr<const StageFusionOffer> offer = fanout->sumOffer()) in_pass.push_back(std::make_unique<SumInPass>(fanout, std::move(offer)));
+        } else if (auto* const own = dynamic_cast<OwnKernels*>(layers[i].layer)) {
+            own->setOwnKernelFusion(pass, nullptr);
+            if (std::vector<OwnKernels::Launch> launches = own->ownLaunchesIn(pass); !launches.empty())
+                in_pass.push_back(std::make_unique<OwnInPass>(layers[i].layer, own, pass, std::move(launches)));
         }
     }
     std::vector<Stage> stages;
@@ -541,7 +578,7 @@ MemoryTimeline NetworkKernelFusion::fusePass(Pass pass, const std::vector<Networ
             for (const size_t earlier : before[s]) {
                 Chain chain = found[chain_of[earlier]];
                 chain.push_back(s);
-                std::string why_not = pass == Pass::Backward ? whyNotAtTheFirst(network, stages, chain) : whyNotAtTheLast(stages, chain);
+                std::string why_not = whyNotTogether(network, stages, chain);
                 if (why_not.empty()) {
                     const Sequence sequence = sequenceOf(stages, chain);
                     why_not = !sequence.why_not.empty() ? sequence.why_not : whyNotInPlace(sequence);
@@ -576,7 +613,7 @@ MemoryTimeline NetworkKernelFusion::fusePass(Pass pass, const std::vector<Networ
         for (const size_t member : members) joined_of.emplace(member, joined.size());
         joined.push_back(joinedOf(pass, stages, members));
     }
-    const auto launching_of = [&](const Chain& members) { return pass == Pass::Backward ? members.front() : members.back(); };
+    const auto launching_of = [&](const Chain& members) { return members[launchingPlace(pass, stages, members)]; };
 
     // What the pass's launches use, in the order the layers run, every group one launch: most will be.
     MemoryTimeline timeline = std::move(earlier);

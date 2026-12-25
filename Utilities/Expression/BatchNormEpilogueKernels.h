@@ -111,6 +111,14 @@ class BatchNormEpilogueKernels {
                                      const Tensor& workspace,
                                      Stream stream) const;
 
+    // The forward's last launch by itself: y = epilogue(a * (x - mean) + beta) from the coefficients that
+    // launchBatchNormStatistics, launchBatchNormSampleStatistics or launchBatchNormInferenceCoefficients left in the
+    // workspace. And the same launch in the kernel stitcher's form (fusableBatchNormApply).
+    void apply(const BatchNormKernelPlan& plan, const Tensor& x, Tensor& y, const Tensor& workspace, Stream stream) const;
+    [[nodiscard]] FusableKernel fusableApply(const BatchNormKernelPlan& plan, const BatchNormApplyFusion& apply) const;
+    // The backward's last launch in that form (fusableBatchNormBackwardApply).
+    [[nodiscard]] FusableKernel fusableBackwardApply(const BatchNormKernelPlan& plan, const BatchNormBackwardApplyFusion& apply) const;
+
     [[nodiscard]] bool hasBackward() const { return withBackward_; }
     // The compiled kernels (registers, blocks an SM, compile time), for benchmarks and tests.
     [[nodiscard]] const DirectConv1dKernel& applyKernel() const { return apply_; }
@@ -119,10 +127,10 @@ class BatchNormEpilogueKernels {
 
    private:
     void requirePlan(const BatchNormKernelPlan& plan) const;
-    void launchApply(const BatchNormKernelPlan& plan, const Tensor& x, Tensor& y, const Tensor& workspace, Stream& stream) const;
     void launchBackwardApply(const BatchNormKernelPlan& plan, const Tensor& x, const Tensor& dy, Tensor& dx, const Tensor& workspace,
                              Stream& stream) const;
 
+    std::string epilogue_;  // its text, as the kernels take it
     DataType dtype_;
     BatchNormKernelForm form_;
     int deviceNum_;

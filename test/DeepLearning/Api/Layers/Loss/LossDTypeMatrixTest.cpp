@@ -3,7 +3,7 @@
 // family, a placed network runs forward and backward with the same input values in each dtype (values every FP8 format
 // holds exactly), against the FP32 run: the reported loss matches it to FP32 rounding, and each input's gradient to one
 // rounding in that input's dtype. The families: element-wise expression losses (MSE, Huber, binary cross-entropy), the
-// fused cross-entropy kernels (dense and sparse labels; FP8 logits reach them widened to FP16), the per-class
+// fused cross-entropy kernels (dense and sparse labels; FP8 logits run their own FP8 kernels), the per-class
 // cross-entropy expression, a distribution loss with a learned parameter, and a two-input GAN loss.
 
 #include "DeepLearning/Api/Layers/Loss/BinaryCrossEntropy.h"
@@ -167,15 +167,17 @@ RunResult runCase(const LossCase& lossCase, DataType dtype, LossShape shape) {
         shared_ptr<Impl::Layer> physicalRivet = stamped.getPhysicalLayerFromApiLayer(rivet.getId());
         THOR_THROW_IF_FALSE(physicalRivet != nullptr);
         optional<Impl::Tensor> gradient = physicalRivet->getErrorInput();
-        THOR_THROW_IF_FALSE(gradient.has_value());
+        if (!gradient.has_value()) {
+            ADD_FAILURE() << lossCase.name << ": no gradient reaches " << name;
+            continue;
+        }
         EXPECT_EQ(gradient->getDataType(), dtype) << name;
         result.gradients[name] = toHostFloats(gradient.value(), stream);
     }
     return result;
 }
 
-// One rounding to dtype (twice for the FP8 logits the cross-entropy kernels read widened to FP16), relative, and the
-// smallest step it has near zero.
+// A unit in the last place of dtype (one rounding to it, with room), relative, and the smallest step it has near zero.
 double relativeTolerance(DataType dtype) {
     switch (dtype) {
         case DataType::FP8_E4M3: return 0.125;
@@ -234,13 +236,19 @@ Api::Tensor report(Builder& builder, LossShape shape) {
     return builder.build().getLoss();
 }
 
-// Signed regression values; labels offset from the predictions so every difference is nonzero.
-InputSpec signedInput(const string& name, uint64_t width, uint64_t offset) {
-    return InputSpec{name, {width}, [=](uint64_t example, uint64_t element) {
+// Signed regression values; labels offset from the predictions so every difference is nonzero. Labels take no gradient
+// (a loss connects them as labels, without an error tensor).
+InputSpec signedInput(const string& name, uint64_t width, uint64_t offset, bool differentiable = true) {
+    return InputSpec{name,
+                     {width},
+                     [=](uint64_t example, uint64_t element) {
                          const uint64_t i = example * width + element + offset;
                          return (i % 3 == 0 ? -1.0f : 1.0f) * exactValue(i * 5);
-                     }};
+                     },
+                     differentiable};
 }
+
+InputSpec signedLabels(uint64_t width, uint64_t offset) { return signedInput("labels", width, offset, /*differentiable=*/false); }
 
 }  // namespace
 
@@ -248,14 +256,14 @@ TEST(LossDTypeMatrix, ElementWiseExpressionLossesMatchTheirFp32Run) {
     if (!cudaAvailable()) GTEST_SKIP() << "CUDA device unavailable";
     constexpr uint64_t width = 3;
     expectMatchesFp32Run(LossCase{"mse",
-                                  {signedInput("predictions", width, 0), signedInput("labels", width, 1)},
+                                  {signedInput("predictions", width, 0), signedLabels(width, 1)},
                                   [](Api::Network& network, map<string, Api::Tensor>& in, LossShape shape) {
                                       Api::MSE::Builder builder;
                                       builder.network(network).predictions(in.at("predictions")).labels(in.at("labels"));
                                       return report(builder, shape);
                                   }});
     expectMatchesFp32Run(LossCase{"huber",
-                                  {signedInput("predictions", width, 0), signedInput("labels", width, 2)},
+                                  {signedInput("predictions", width, 0), signedLabels(width, 2)},
                                   [](Api::Network& network, map<string, Api::Tensor>& in, LossShape shape) {
                                       Api::HuberLoss::Builder builder;
                                       builder.network(network).predictions(in.at("predictions")).labels(in.at("labels")).delta(0.5f);
@@ -311,7 +319,7 @@ TEST(LossDTypeMatrix, DistributionAndGanLossesMatchTheirFp32Run) {
     constexpr uint64_t width = 3;
     InputSpec variance{"variance", {width}, [](uint64_t example, uint64_t element) { return exactValue(example * width + element + 4); }};
     expectMatchesFp32Run(LossCase{"gaussian_nll",
-                                  {signedInput("predictions", width, 0), signedInput("labels", width, 1), variance},
+                                  {signedInput("predictions", width, 0), signedLabels(width, 1), variance},
                                   [](Api::Network& network, map<string, Api::Tensor>& in, LossShape shape) {
                                       Api::GaussianNLLLoss::Builder builder;
                                       builder.network(network).predictions(in.at("predictions")).labels(in.at("labels")).variance(in.at("variance"));
@@ -329,22 +337,56 @@ TEST(LossDTypeMatrix, DistributionAndGanLossesMatchTheirFp32Run) {
                                   }});
 }
 
-// A loss stores its loss in FP32 and a fused cross-entropy on FP8 logits reads them widened to FP16 (exactly); its
-// predictions (the probabilities) are then FP16.
-TEST(LossDTypeMatrix, Fp8LogitsReachTheFusedCrossEntropyWidenedToFp16) {
+namespace {
+uint32_t layersOfType(Api::Network& network, const string& type) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < network.getNumLayers(); ++i) count += network.getLayer(i)->getLayerType() == type;
+    return count;
+}
+}  // namespace
+
+// A loss stores its loss in FP32. The fused cross-entropy reads FP8 logits as they are (FP8 kernels: the gradient in FP8,
+// rounded once) and writes their predictions (the probabilities) in FP16; labels other than the logits' FP8 type or FP32
+// reach the dense-label kernel converted to FP32. Label smoothing has no FP8 kernels: smoothed FP8 logits are widened to
+// FP16 (exactly) by a converter.
+TEST(LossDTypeMatrix, Fp8LogitsRunTheFusedCrossEntropyInFp8) {
     for (DataType dtype : {DataType::FP8_E4M3, DataType::FP8_E5M2}) {
         SCOPED_TRACE(dtypeName(dtype));
-        Api::Network network("fp8_logits_fused_cross_entropy");
-        Api::Tensor logits =
-            Api::NetworkInput::Builder().network(network).name("logits").dimensions({5}).dataType(dtype).build().getFeatureOutput().value();
-        Api::Tensor labels =
-            Api::NetworkInput::Builder().network(network).name("labels").dimensions({5}).dataType(dtype).build().getFeatureOutput().value();
-        Api::CategoricalCrossEntropy loss =
-            Api::CategoricalCrossEntropy::Builder().network(network).predictions(logits).labels(labels).reportsBatchLoss().build();
-        EXPECT_EQ(loss.getLoss().getDataType(), DataType::FP32);
-        EXPECT_EQ(loss.getPredictions().getDataType(), DataType::FP16);
-        EXPECT_EQ(Api::CategoricalCrossEntropy::fusedKernelLogitsDataType(dtype), DataType::FP16);
-    }
-    for (DataType dtype : {DataType::FP16, DataType::BF16, DataType::FP32})
         EXPECT_EQ(Api::CategoricalCrossEntropy::fusedKernelLogitsDataType(dtype), dtype);
+        EXPECT_EQ(Api::CategoricalCrossEntropy::fusedKernelLogitsDataType(dtype, /*labelSmoothing=*/true), DataType::FP16);
+        for (DataType labelsDType : {dtype, DataType::FP32, DataType::FP16}) {
+            Api::Network network("fp8_logits_fused_cross_entropy");
+            Api::Tensor logits =
+                Api::NetworkInput::Builder().network(network).name("logits").dimensions({5}).dataType(dtype).build().getFeatureOutput().value();
+            Api::Tensor labels =
+                Api::NetworkInput::Builder().network(network).name("labels").dimensions({5}).dataType(labelsDType).build().getFeatureOutput().value();
+            Api::CategoricalCrossEntropy loss =
+                Api::CategoricalCrossEntropy::Builder().network(network).predictions(logits).labels(labels).reportsBatchLoss().build();
+            EXPECT_EQ(loss.getLoss().getDataType(), DataType::FP32);
+            EXPECT_EQ(loss.getPredictions().getDataType(), DataType::FP16);
+            // FP16 labels: converted to FP32; FP8 labels in the logits' type and FP32 labels: read as they are.
+            EXPECT_EQ(layersOfType(network, "TypeConverter"), labelsDType == DataType::FP16 ? 1u : 0u) << dtypeName(labelsDType);
+        }
+        for (const float smoothing : {0.0f, 0.1f}) {
+            Api::Network network("fp8_logits_fused_sparse_cross_entropy");
+            Api::Tensor logits =
+                Api::NetworkInput::Builder().network(network).name("logits").dimensions({5}).dataType(dtype).build().getFeatureOutput().value();
+            Api::Tensor labels =
+                Api::NetworkInput::Builder().network(network).name("labels").dimensions({1}).dataType(DataType::UINT8).build().getFeatureOutput().value();
+            Api::SparseCategoricalCrossEntropy loss = Api::SparseCategoricalCrossEntropy::Builder()
+                                                          .network(network)
+                                                          .predictions(logits)
+                                                          .labels(labels)
+                                                          .numClasses(5)
+                                                          .labelSmoothing(smoothing)
+                                                          .reportsBatchLoss()
+                                                          .build();
+            EXPECT_EQ(loss.getPredictions().getDataType(), DataType::FP16);
+            EXPECT_EQ(layersOfType(network, "TypeConverter"), smoothing == 0.0f ? 0u : 1u) << smoothing;
+        }
+    }
+    for (DataType dtype : {DataType::FP16, DataType::BF16, DataType::FP32}) {
+        EXPECT_EQ(Api::CategoricalCrossEntropy::fusedKernelLogitsDataType(dtype), dtype);
+        EXPECT_EQ(Api::CategoricalCrossEntropy::fusedKernelLogitsDataType(dtype, true), dtype);
+    }
 }

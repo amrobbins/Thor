@@ -91,8 +91,9 @@ void CategoricalCrossEntropyWithLogits::compileImpl() {
     THOR_THROW_IF_FALSE(labelsInput.has_value());
     THOR_THROW_IF_FALSE(featureInput.value().getPlacement().getMemDevice() == TensorPlacement::MemDevices::GPU);
     const DataType logitsDataType = featureInput.value().getDescriptor().getDataType();
-    if (logitsDataType != DataType::FP16 && logitsDataType != DataType::BF16 && logitsDataType != DataType::FP32)
-        throw invalid_argument("CategoricalCrossEntropyWithLogits: logits are FP16, BF16 or FP32.");
+    if (logitsDataType != DataType::FP16 && logitsDataType != DataType::BF16 && logitsDataType != DataType::FP32 &&
+        !LossDType::isFp8DType(logitsDataType))
+        throw invalid_argument("CategoricalCrossEntropyWithLogits: logits are FP8 (E4M3, E5M2), FP16, BF16 or FP32.");
     THOR_THROW_IF_FALSE(featureOutput.value().getDescriptor().getDataType() == LOSS_DATA_TYPE);
 
     const vector<uint64_t> featureInputDimensions = featureInput.value().getDescriptor().getDimensions();
@@ -133,7 +134,8 @@ void CategoricalCrossEntropyWithLogits::compileImpl() {
     }
     if (probabilitiesOutput.has_value()) {
         THOR_THROW_IF_FALSE(probabilitiesOutput.value().isInitialized());
-        THOR_THROW_IF_FALSE(probabilitiesOutput.value().getDescriptor() == featureInput.value().getDescriptor());
+        THOR_THROW_IF_FALSE(probabilitiesOutput.value().getDescriptor().getDimensions() == featureInput.value().getDescriptor().getDimensions());
+        THOR_THROW_IF_FALSE(probabilitiesOutput.value().getDataType() == LossDType::probabilitiesDTypeOf(logitsDataType));
         THOR_THROW_IF_FALSE(probabilitiesOutput.value().getPlacement() == featureInput.value().getPlacement());
     }
 }

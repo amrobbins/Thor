@@ -62,6 +62,14 @@ void storeScales(std::ostringstream& ss,
 
 }  // namespace
 
+uint64_t zPitch(const Spec& spec) { return spec.z_pitch == 0 ? spec.columns : spec.z_pitch; }
+
+uint64_t operandColumns(const Spec& spec) { return spec.windows.empty() ? spec.columns : spec.windows.front().width; }
+
+uint64_t valueOperandPitch(const Spec& spec, size_t n) {
+    return n < spec.value_operand_pitches.size() && spec.value_operand_pitches[n] != 0 ? spec.value_operand_pitches[n] : operandColumns(spec);
+}
+
 void validate(const Spec& spec) {
     if (!isValueDType(spec.input_dtype)) throw std::invalid_argument("FP8 block store: z is FP32, FP16 or BF16.");
     if (spec.columns == 0 || spec.columns % 16 != 0)
@@ -78,6 +86,28 @@ void validate(const Spec& spec) {
     for (DataType dtype : spec.epilogue.value_operands)
         if (!isValueDType(dtype)) throw std::invalid_argument("FP8 block store: a value operand is FP32, FP16 or BF16.");
     if (spec.epilogue.value_operands.size() > kMaxValueOperands) throw std::invalid_argument("FP8 block store: too many value operands.");
+    if (spec.value_operand_pitches.size() > spec.epilogue.value_operands.size())
+        throw std::invalid_argument("FP8 block store: a pitch for a value operand it does not have.");
+    const auto requirePitch = [&](uint64_t pitch, DataType dtype) {
+        if (pitch < operandColumns(spec) || pitch > (1ULL << 32) || pitch * elementBytes(dtype) % 16 != 0)
+            throw std::invalid_argument("FP8 block store: a row pitch is at least the columns and a multiple of 16 bytes.");
+    };
+    if (!spec.windows.empty()) {
+        if (!spec.epilogue.channel_operands.empty() || spec.z_pitch != 0 || !spec.epilogue.statements.empty())
+            throw std::invalid_argument("FP8 block store: windows read value operands only, and their own epilogues.");
+        if (spec.epilogue.value_operands.empty() || spec.value_operand_pitches.size() != spec.epilogue.value_operands.size())
+            throw std::invalid_argument("FP8 block store: windows read value operands, each at a pitch given.");
+        uint64_t end = 0;
+        for (const Window& window : spec.windows) {
+            if (window.width == 0 || window.width % kTile != 0 || window.begin % kTile != 0 || window.begin < end ||
+                window.begin + window.width > spec.columns || window.width != spec.windows.front().width || window.result.empty())
+                throw std::invalid_argument("FP8 block store: windows of one width, on 32 columns, in order and apart, in the matrix.");
+            end = window.begin + window.width;
+        }
+    } else {
+        requirePitch(zPitch(spec), spec.input_dtype);
+    }
+    for (size_t n = 0; n < spec.epilogue.value_operands.size(); ++n) requirePitch(valueOperandPitch(spec, n), spec.epilogue.value_operands[n]);
 }
 
 uint64_t tiles(const Spec& spec, uint64_t rows) { return (rows + 127) / 128 * 4 * (paddedColumns(spec) / kTile); }
@@ -117,14 +147,20 @@ Source emit(const Spec& spec) {
     if (rows_store) dtypes.push_back(spec.along_rows.value());
     if (columns_store) dtypes.push_back(spec.along_columns.value());
 
+    const bool windowed = !spec.windows.empty();
     Source out;
     out.kernel_name = "thor_fp8_block_store";
     std::ostringstream ss;
     ss << formatIncludes(dtypes) << "\n";
     ss << "extern \"C\" __global__\n";
-    ss << "void " << out.kernel_name << "(const " << storageType(spec.input_dtype) << "* z";
+    ss << "void " << out.kernel_name << "(";
+    std::string separator = windowed ? "" : ", ";
+    if (!windowed) ss << "const " << storageType(spec.input_dtype) << "* z";
     for (size_t i = 0; i < operands; ++i) ss << ", const " << storageType(epilogue.channel_operands[i]) << "* e" << i;
-    for (size_t i = 0; i < values; ++i) ss << ", const " << storageType(epilogue.value_operands[i]) << "* v" << i;
+    for (size_t i = 0; i < values; ++i) {
+        ss << separator << "const " << storageType(epilogue.value_operands[i]) << "* v" << i;
+        separator = ", ";
+    }
     if (spec.values.has_value()) ss << ", " << storageType(spec.values.value()) << "* y";
     if (rows_store) ss << ", " << yr.arguments();
     if (columns_store) ss << ", " << yc.arguments();
@@ -149,6 +185,19 @@ Source emit(const Spec& spec) {
     ss << "    const bool column_in = c < " << spec.columns << "ull;\n";
     ss << "    const unsigned long long first = (r0 + p) * " << spec.columns << "ull + c;  // its elements of its first row\n";
     const uint64_t step_elements = static_cast<uint64_t>(rows_a_step) * spec.columns;
+    // An input whose rows are `pitch` apart (rows of a wider tensor) is read from its own first element; a dense one
+    // (pitch: the columns) from `first`. Step i's element for it.
+    const auto inputAt = [&](const std::string& name, uint64_t pitch, uint32_t i) {
+        if (pitch == spec.columns) return "first + " + std::to_string(i * step_elements) + "ull";
+        return name + "_first + " + std::to_string(static_cast<uint64_t>(i) * rows_a_step * pitch) + "ull";
+    };
+    if (!windowed && zPitch(spec) != spec.columns)
+        ss << "    const unsigned long long z_first = (r0 + p) * " << zPitch(spec) << "ull + c;  // z's rows are " << zPitch(spec)
+           << " apart\n";
+    for (size_t n = 0; n < values && !windowed; ++n)
+        if (valueOperandPitch(spec, n) != spec.columns)
+            ss << "    const unsigned long long v" << n << "_first = (r0 + p) * " << valueOperandPitch(spec, n) << "ull + c;  // v" << n
+               << "'s rows are " << valueOperandPitch(spec, n) << " apart\n";
     for (uint32_t i = 0; i < steps; ++i)
         ss << "    const bool row_in_" << i << " = column_in && r0 + p + " << i * rows_a_step << "ull < rows;\n";
     for (uint32_t k = 0; k < kTile; ++k) ss << (k % 8 == 0 ? "    float " : "") << "u_" << k << " = 0.0f" << (k % 8 == 7 ? ";\n" : ", ");
@@ -175,20 +224,53 @@ Source emit(const Spec& spec) {
     for (size_t n = 0; n < operands; ++n)
         load("        ", [&](uint32_t q) { return "e" + index(n) + "_column_" + index(q); }, "e" + index(n), "e" + index(n) + " + c",
              epilogue.channel_operands[n]);
+    // A window's operands, those its epilogue reads.
+    const auto readsOperand = [](const Window& window, size_t n) {
+        const std::string token = "{v" + std::to_string(n) + "}";
+        if (window.result.find(token) != std::string::npos) return true;
+        for (const std::string& statement : window.statements)
+            if (statement.find(token) != std::string::npos) return true;
+        return false;
+    };
     for (uint32_t i = 0; i < steps; ++i) {
         ss << "        if (row_in_" << i << ") {\n";
         const std::string indent = "            ";
         const std::string at = "first + " + std::to_string(i * step_elements) + "ull";
-        load(indent, [&](uint32_t q) { return "acc_" + index(i * P + q); }, "acc_" + index(i), "z + " + at, spec.input_dtype);
-        for (size_t n = 0; n < values; ++n)
-            load(indent, [&](uint32_t q) { return "v" + index(n) + "_" + index(i * P + q); }, "v" + index(n) + "_" + index(i),
-                 "v" + index(n) + " + " + at, epilogue.value_operands[n]);
-        for (uint32_t q = 0; q < P; ++q) {
-            const uint32_t k = i * P + q;
-            for (size_t n = 0; n < operands; ++n)
-                ss << indent << "const float e" << n << "_" << k << " = e" << n << "_column_" << q << ";\n";
-            for (const std::string& statement : epilogue.statements) ss << indent << substitute(statement, k, operands) << "\n";
-            ss << indent << "u_" << k << " = " << substitute(epilogue.result, k, operands) << ";\n";
+        if (windowed) {
+            // The tile's window: one branch a warp. The lane's column in it, lc, reads each operand at its pitch.
+            for (size_t w = 0; w < spec.windows.size(); ++w) {
+                const Window& window = spec.windows[w];
+                ss << indent << (w == 0 ? "if" : "} else if") << " (c0 >= " << window.begin << "ull && c0 < " << window.begin + window.width
+                   << "ull) {  // columns " << window.begin << " to " << window.begin + window.width << "\n";
+                const std::string inner = indent + "    ";
+                ss << inner << "const unsigned long long lc = c - " << window.begin << "ull;\n";
+                for (size_t n = 0; n < values; ++n) {
+                    if (!readsOperand(window, n)) continue;
+                    const std::string pointer = "v" + index(n) + " + (r0 + p + " + std::to_string(static_cast<uint64_t>(i) * rows_a_step) + "ull) * " +
+                                                std::to_string(valueOperandPitch(spec, n)) + "ull + lc";
+                    load(inner, [&](uint32_t q) { return "v" + index(n) + "_" + index(i * P + q); }, "v" + index(n) + "_" + index(i), pointer,
+                         epilogue.value_operands[n]);
+                }
+                for (uint32_t q = 0; q < P; ++q) {
+                    const uint32_t k = i * P + q;
+                    for (const std::string& statement : window.statements) ss << inner << substitute(statement, k, 0) << "\n";
+                    ss << inner << "u_" << k << " = " << substitute(window.result, k, 0) << ";\n";
+                }
+            }
+            ss << indent << "}\n";
+        } else {
+            load(indent, [&](uint32_t q) { return "acc_" + index(i * P + q); }, "acc_" + index(i), "z + " + inputAt("z", zPitch(spec), i),
+                 spec.input_dtype);
+            for (size_t n = 0; n < values; ++n)
+                load(indent, [&](uint32_t q) { return "v" + index(n) + "_" + index(i * P + q); }, "v" + index(n) + "_" + index(i),
+                     "v" + index(n) + " + " + inputAt("v" + index(n), valueOperandPitch(spec, n), i), epilogue.value_operands[n]);
+            for (uint32_t q = 0; q < P; ++q) {
+                const uint32_t k = i * P + q;
+                for (size_t n = 0; n < operands; ++n)
+                    ss << indent << "const float e" << n << "_" << k << " = e" << n << "_column_" << q << ";\n";
+                for (const std::string& statement : epilogue.statements) ss << indent << substitute(statement, k, operands) << "\n";
+                ss << indent << "u_" << k << " = " << substitute(epilogue.result, k, operands) << ";\n";
+            }
         }
         if (spec.values.has_value()) {
             const DataType dtype = spec.values.value();

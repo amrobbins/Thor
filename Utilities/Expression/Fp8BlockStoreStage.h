@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "DeepLearning/Implementation/Tensor/StridedSpan.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Expression/CompiledStagePayload.h"
@@ -20,11 +21,17 @@
 
 namespace ThorImplementation {
 
-// Stage inputs: the matrix quantized (0), [rows, columns], FP32, FP16 or BF16; or, where the store computes the matrix
-// itself (fuseFp8BlockStoreProducers: a pointwise producer taken in), that producer's inputs, each the matrix's
-// [rows, columns] or a row of it ([columns] or [1, columns]). Outputs: the routes the stage was merged from, in
-// route_ops' order (a copy along an axis always comes with its scales), and, where another stage reads the computed
-// matrix, the matrix itself (values_output).
+// Stage inputs: the value quantized (0), [..., columns], FP32, FP16 or BF16, as its matrix (fp8BlockMatrixDimensions:
+// its leading dimensions together by its last); or, where the store computes the value itself
+// (fuseFp8BlockStoreProducers: a pointwise producer taken in), that producer's inputs, each of the value's dims or a
+// row of it ([columns], or ones and then the columns). An input of the value's dims may be rows of a wider tensor at a
+// pitch (a GLU's halves of its input), read where it is. Outputs: the routes the stage was merged from, in route_ops'
+// order (a copy along an axis always comes with its scales), of the matrix, and, where another stage reads the computed
+// value, the value itself in its own dims (values_output).
+//
+// A producer in column windows (fp8BlockStoreWindowsOf: a GLU's gradient, the sum of its halves' scatters): every input
+// is of the windows' width ([..., width], or rows of a wider tensor at a pitch), and the value's columns are the
+// scatters' (window_value_columns).
 struct CompiledFp8BlockStore : public CompiledStagePayload {
     std::vector<DataType> input_dtypes;
     std::optional<DataType> along_rows;     // the copy along rows: FP8_E4M3 or FP8_E5M2, where the stage stores it
@@ -38,12 +45,20 @@ struct CompiledFp8BlockStore : public CompiledStagePayload {
     // of {in0}: the matrix is input 0 as it is.
     std::vector<std::string> producer_statements;
     std::string producer_result = "{in0}";
+    // A producer in windows: each window's epilogue over {ink} (producer_statements and producer_result unused).
+    std::vector<Fp8BlockStore::Window> windows;
+    uint64_t window_value_columns = 0;
 
     bool operator==(const CompiledFp8BlockStore& other) const = default;
 
-    [[nodiscard]] bool computesItsMatrix() const { return producer_result != "{in0}" || !producer_statements.empty() || input_dtypes.size() != 1; }
-    // The matrix's [rows, columns] for these input dims (throws where an input is not the matrix or a row of it).
+    [[nodiscard]] bool computesItsMatrix() const {
+        return !windows.empty() || producer_result != "{in0}" || !producer_statements.empty() || input_dtypes.size() != 1;
+    }
+    // The value's dims for these input dims, and its matrix's [rows, columns] (throws where an input is not the value
+    // or a row of it).
+    [[nodiscard]] std::vector<uint64_t> valueDims(const std::vector<std::vector<uint64_t>>& input_dims) const;
     [[nodiscard]] std::vector<uint64_t> matrixDims(const std::vector<std::vector<uint64_t>>& input_dims) const;
+    [[nodiscard]] bool stageInputTakesStridedSpan(const CompiledExecutionStage& stage, size_t input_idx, const StridedSpan& span) const override;
 
     [[nodiscard]] DataType stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const override;
     void checkStageArity(const CompiledExecutionStage& stage) const override;
@@ -55,6 +70,21 @@ struct CompiledFp8BlockStore : public CompiledStagePayload {
     void stampStage(StageStampRequest& request) const override;
 };
 
+// A column window of a value: the scatter node `scatter` (STRIDED_VIEW_BACKWARD) puts its operand's [..., width] into
+// columns [begin, begin + width) of the value [..., columns].
+struct Fp8BlockStoreWindowOf {
+    uint32_t scatter = UINT32_MAX;
+    uint64_t begin = 0;
+    uint64_t width = 0;
+    uint64_t columns = 0;
+};
+
+// The windows of a value the FP8 block store computes in column windows (Fp8BlockStoreSource.h, Spec::windows): `root`
+// is a STRIDED_VIEW_BACKWARD, or a sum (ADD) of them, each scattering a pointwise value of the stage's inputs into a
+// column window of one value of rank 2 or more (its strides the value's own, its offset the window's first column), the
+// windows of one width, apart, each on 32 columns. Sorted by column. Empty where root is not such a sum.
+[[nodiscard]] std::vector<Fp8BlockStoreWindowOf> fp8BlockStoreWindowsOf(const PhysicalExpression& expr, uint32_t root);
+
 class StampedFp8BlockStore final : public StampedStage {
    public:
     static constexpr StampedStageKind kStageKind = StampedStageKind::Fp8BlockStore;
@@ -65,18 +95,19 @@ class StampedFp8BlockStore final : public StampedStage {
 
     uint32_t gpuNum() const override { return input.getPlacement().getDeviceNum(); }
 
-    // inputs[k] is the stage's input k; outputs[i] its output i (compiled->route_ops[i]).
+    // inputs[k] is the stage's input k (a whole tensor, or rows at a pitch); outputs[i] its output i
+    // (compiled->route_ops[i]).
     StampedFp8BlockStore(std::shared_ptr<CompiledFp8BlockStore> compiled,
-                         std::vector<Tensor> inputs,
+                         std::vector<StridedSpan> inputs,
                          std::vector<Tensor> outputs,
                          const Stream& stream);
 
    private:
     const std::shared_ptr<CompiledFp8BlockStore> compiled_fp8_block_store;
-    const std::vector<Tensor> inputs;
-    Tensor input;  // the kernel's z: the matrix, or the producer's input that is the matrix's [rows, columns]
-    std::vector<Tensor> channel_operands;
-    std::vector<Tensor> value_operands;
+    const std::vector<StridedSpan> inputs;
+    StridedSpan input;  // the kernel's z: the value, or the producer's input of the value's dims
+    std::vector<StridedSpan> channel_operands;
+    std::vector<StridedSpan> value_operands;
     mutable std::vector<Tensor> outputs;
     std::shared_ptr<const Fp8BlockStoreKernel> kernel;
     Fp8BlockStoreKernel::Outputs kernel_outputs;

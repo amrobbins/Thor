@@ -17,7 +17,7 @@ class HingeGANDiscriminatorLoss(thor.losses.Loss):
     not backpropagate into the generator.
     """
 
-    def __init__(self, network: thor.Network, real_scores: thor.Tensor, fake_scores: thor.Tensor, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, real_scores: thor.Tensor, fake_scores: thor.Tensor, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
         """
         Construct the discriminator-side hinge GAN loss over real and fake discriminator scores.
         """
@@ -39,7 +39,7 @@ class HingeGANGeneratorLoss(thor.losses.Loss):
     control which parameters are updated.
     """
 
-    def __init__(self, network: thor.Network, fake_scores: thor.Tensor, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, fake_scores: thor.Tensor, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
         """
         Construct the generator-side hinge GAN loss over fake discriminator scores.
         """
@@ -60,7 +60,7 @@ class LSGANDiscriminatorLoss(thor.losses.Loss):
     backpropagate into the generator.
     """
 
-    def __init__(self, network: thor.Network, real_scores: thor.Tensor, fake_scores: thor.Tensor, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, real_target: float = 1.0, fake_target: float = 0.0, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, real_scores: thor.Tensor, fake_scores: thor.Tensor, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, real_target: float = 1.0, fake_target: float = 0.0, *, loss_weight: float | None = None) -> None:
         """
         Construct the discriminator-side least-squares GAN loss over real and fake discriminator scores.
         """
@@ -86,7 +86,7 @@ class LSGANGeneratorLoss(thor.losses.Loss):
     The default target is 1.0.
     """
 
-    def __init__(self, network: thor.Network, fake_scores: thor.Tensor, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, target: float = 1.0, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, fake_scores: thor.Tensor, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, target: float = 1.0, *, loss_weight: float | None = None) -> None:
         """
         Construct the generator-side least-squares GAN loss over fake discriminator scores.
         """
@@ -110,7 +110,7 @@ class WassersteinGANCriticGradientPenaltyLoss(thor.losses.Loss):
     first-class tensor for end-to-end WGAN-GP training.
     """
 
-    def __init__(self, network: thor.Network, real_scores: thor.Tensor, fake_scores: thor.Tensor, sample_gradients: thor.Tensor, gradient_penalty_weight: float = 10.0, target_gradient_norm: float = 1.0, eps: float = 9.999999960041972e-13, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, real_scores: thor.Tensor, fake_scores: thor.Tensor, sample_gradients: thor.Tensor, gradient_penalty_weight: float = 10.0, target_gradient_norm: float = 1.0, eps: float = 9.999999960041972e-13, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
         """
         Construct the WGAN-GP critic loss over scalar scores and a materialized per-sample input-gradient tensor.
         """
@@ -143,7 +143,7 @@ class WassersteinGANCriticLoss(thor.losses.Loss):
     loss intentionally only models the differentiable score objective.
     """
 
-    def __init__(self, network: thor.Network, real_scores: thor.Tensor, fake_scores: thor.Tensor, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, real_scores: thor.Tensor, fake_scores: thor.Tensor, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
         """
         Construct the critic-side Wasserstein GAN loss over real and fake critic scores.
         """
@@ -161,7 +161,7 @@ class WassersteinGANGeneratorLoss(thor.losses.Loss):
         -fake_scores
     """
 
-    def __init__(self, network: thor.Network, fake_scores: thor.Tensor, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, fake_scores: thor.Tensor, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
         """
         Construct the generator-side Wasserstein GAN loss over fake critic scores.
         """

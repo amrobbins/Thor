@@ -10,6 +10,7 @@
 #include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
 #include "Utilities/TensorOperations/Ragged/RowPartitionDTypePolicy.h"
+#include "Utilities/TensorOperations/Reduction/KR/FusableKRSum.h"
 
 // The reduction code came from StampedEquation.cpp and FusedEquation.cpp, which both use namespace std.
 using namespace std;
@@ -47,6 +48,29 @@ void StampedReduction::runOn(Stream& run_stream) const {
     }
     THOR_THROW_IF_FALSE(cub_reduction != nullptr);
     cub_reduction->runOn(run_stream);
+}
+
+StageFusion StampedReduction::stageFusion(const CompiledExecutionStage& stage,
+                                          const std::vector<StageFusionTensor>& inputs,
+                                          const std::vector<StageFusionTensor>& outputs) const {
+    const std::optional<StampedReducer::FusableSum> sum = cub_reduction == nullptr ? std::nullopt : cub_reduction->fusableSum();
+    if (!sum.has_value()) return StageFusion::no("it is not a sum to FP32 by one kernel of the rows' last elements");
+    if (const std::string why = ReductionInternal::KR::whyNoFusableKRSum(sum->shape, input.getDataType()); !why.empty()) return StageFusion::no(why);
+    const bool split = sum->shape.staged();
+    if (inputs.size() != 1 || outputs.size() != stage.outputs.size() + (split ? 1 : 0)) throw std::invalid_argument("A reduction's fusion takes its input, its output and a Split's partials.");
+    return {{ReductionInternal::KR::fusableKRSum(sum->shape, inputs.front().dtype, inputs.front().tensor, outputs.back().tensor, sum->output_scale)}, {}};
+}
+
+std::vector<Tensor> StampedReduction::alsoWrites() const {
+    const std::optional<StampedReducer::FusableSum> sum = cub_reduction == nullptr ? std::nullopt : cub_reduction->fusableSum();
+    if (!sum.has_value() || !sum->shape.staged()) return {};
+    if (!fused_partials.isInitialized()) fused_partials = cub_reduction->fusedSumPartials();
+    return {fused_partials};
+}
+
+void StampedReduction::runRestOn(Stream& run_stream) const {
+    THOR_THROW_IF_FALSE(cub_reduction != nullptr);
+    cub_reduction->finishFusedSumOn(fused_partials, run_stream, cub_reduction->getOutputScale());
 }
 
 namespace {

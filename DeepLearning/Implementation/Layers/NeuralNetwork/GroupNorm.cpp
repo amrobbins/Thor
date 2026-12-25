@@ -228,6 +228,7 @@ uint64_t GroupNorm::logicalByteCountBackward() {
 
 void GroupNorm::compileImpl() {
     TrainableLayer::compileImpl();
+    normCompiled();
 
     THOR_THROW_IF_FALSE(!featureInputs.empty());
     THOR_THROW_IF_FALSE(!featureOutputs.empty());
@@ -369,16 +370,50 @@ void GroupNorm::computeFeatureOut(uint32_t connectionNumber) {
     // Each sample's own statistics (a group's), training and inference alike; the backward reads the saved ones.
     std::optional<Tensor> workspace = forwardWorkspaces[connectionNumber].tensorFor(streams[connectionNumber], "GroupNorm forward");
     THOR_THROW_IF_FALSE(workspace.has_value());
-    launchInstanceNormForward(kernelPlans[connectionNumber].value(),
-                              input,
-                              output,
-                              weights,
-                              biases,
-                              saveMean[connectionNumber],
-                              saveInvVariance[connectionNumber],
-                              epsilon,
-                              workspace.value(),
-                              streams[connectionNumber]);
+    const BatchNormKernelPlan& plan = kernelPlans[connectionNumber].value();
+    Stream stream = streams[connectionNumber];
+    launchBatchNormSampleStatistics(plan, input, weights, biases, saveMean[connectionNumber], saveInvVariance[connectionNumber], epsilon,
+                                    workspace.value(), stream);
+    if (applyIsFused(forwardPass)) {
+        launchFusedApply(forwardPass, stream);
+    } else {
+        launchBatchNormApply(plan, input, output, workspace.value(), stream);
+    }
+}
+
+void GroupNorm::forward(optional<Tensor> featureInput, bool isValidation, uint32_t batchSize) {
+    forwardPass = isInferenceOnly() || isValidation ? LayerPass::Evaluation : LayerPass::Training;
+    TrainableLayer::forward(featureInput, isValidation, batchSize);
+}
+
+optional<FusableNormApply::NormInPass> GroupNorm::normIn(LayerPass pass) const {
+    if (kernelPlans.size() != 1 || !kernelPlans[0].has_value())
+        return nullopt;
+    const Tensor x = featureInputs[0].value();
+    NormInPass norm{.plan = &kernelPlans[0].value(), .rows = {x}, .read_before = {x, weights, biases}};
+    if (pass == LayerPass::Backward) {
+        if (isInferenceOnly() || !errorInputs.at(0).has_value() || !errorOutputs.at(0).has_value())
+            return nullopt;
+        norm.rows.push_back(errorInputs[0].value());
+        norm.result = errorOutputs[0].value();
+        norm.read_before.insert(norm.read_before.end(), {errorInputs[0].value(), saveMean.at(0), saveInvVariance.at(0)});
+        norm.written_before = {scratchDScale.at(0), scratchDBias.at(0)};
+        norm.workspace = backwardWorkspaces.at(0);
+        norm.stream = gradientUpdateStream.has_value() ? gradientUpdateStream.value() : streams.at(0);
+        norm.next = previousLayers.at(0);
+        return norm;
+    }
+    norm.result = featureOutputs[0].value();
+    norm.written_before = {saveMean.at(0), saveInvVariance.at(0)};
+    norm.workspace = forwardWorkspaces.at(0);
+    norm.stream = streams.at(0);
+    norm.next = nextLayers.at(0);
+    return norm;
+}
+
+void GroupNorm::replaceErrorInput(optional<Tensor> oldErrorInput, optional<Tensor> newErrorInput) {
+    TrainableLayer::replaceErrorInput(oldErrorInput, newErrorInput);
+    normGradientsChanged();
 }
 
 optional<detail::ProducerCompletionEvent> GroupNorm::computeErrorOutAccumulateWeightsGradienFused(uint32_t connectionNumber,
@@ -436,11 +471,13 @@ optional<detail::ProducerCompletionEvent> GroupNorm::computeErrorOutAccumulateWe
     THOR_THROW_IF_FALSE(connectionNumber < backwardWorkspaces.size());
     std::optional<Tensor> workspace = backwardWorkspaces[connectionNumber].tensorFor(executionStream, "GroupNorm backward");
     THOR_THROW_IF_FALSE(workspace.has_value());
-    // dscale and dbias are written (the sums over the samples); without an input gradient no pass writes a dx.
+    // dscale and dbias are written (the sums over the samples); without an input gradient no pass writes a dx. Nor where that is a
+    // fused kernel's, launched after the rest.
+    const bool fused = applyIsFused(LayerPass::Backward);
     launchBatchNormBackward(kernelPlans[connectionNumber].value(),
                             featureInputs[connectionNumber].value(),
                             errorInputs[connectionNumber].value(),
-                            needInputGradient ? errorOut : std::nullopt,
+                            needInputGradient && !fused ? errorOut : std::nullopt,
                             weights,
                             biases,
                             saveMean[connectionNumber],
@@ -449,6 +486,8 @@ optional<detail::ProducerCompletionEvent> GroupNorm::computeErrorOutAccumulateWe
                             dbiasOutput,
                             workspace.value(),
                             executionStream);
+    if (fused)
+        launchFusedApply(LayerPass::Backward, executionStream);
 
     if (needWeightsGradient && !clearWeightsGradientFirstIfFused) {
         launchAccumulateBatchNormGradientFp32(weightsGradient->getMemPtr<float>(),

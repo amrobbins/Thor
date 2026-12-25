@@ -243,19 +243,29 @@ class Stream {
  * model from adding ordering dependencies to another concurrently executing
  * model.
  */
+// THOR_GRADIENT_STREAMS=0: every network of the process runs its gradient work on its data streams, whatever its own
+// setting (Network::setGradientStreamsEnabled). For comparing the two, and bisecting.
+[[nodiscard]] bool gradientStreamsAllowed();
+
 class GradientUpdateStreamPool {
    public:
     static constexpr uint32_t MAX_STREAMS = 3;
 
-    explicit GradientUpdateStreamPool(uint32_t deviceNum) : deviceNum(deviceNum) {}
+    // onDataStreams: the model's gradient work has no streams of its own (Network::setGradientStreamsEnabled(false)).
+    // A layer then updates its parameters on its own data stream, and its backward plans run their stages one after
+    // another on their stream, with no helper streams; getNext() is not called.
+    explicit GradientUpdateStreamPool(uint32_t deviceNum, bool onDataStreams = false)
+        : deviceNum(deviceNum), dataStreamsOnly(onDataStreams) {}
 
     Stream getNext();
 
     uint32_t getDeviceNum() const { return deviceNum; }
     uint32_t getNumAllocatedStreams() const;
+    [[nodiscard]] bool onDataStreams() const { return dataStreamsOnly; }
 
    private:
     const uint32_t deviceNum;
+    const bool dataStreamsOnly;
     mutable std::mutex mtx;
     std::deque<Stream> streams;
     uint32_t nextStreamIndex = 0;

@@ -926,6 +926,27 @@ TEST(NetworkInput, DeviceReferenceConfigurationRejectsMaterializedTensorSubmissi
     EXPECT_ANY_THROW(input.forward(tensor, false, 1));
 }
 
+TEST(NetworkInput, DeviceReferenceOfAnotherTypeSaysWhatTheInputTakes) {
+    if (MachineEvaluator::instance().getNumGpus() == 0) {
+        GTEST_SKIP() << "NetworkInput device-reference validation test requires a GPU";
+    }
+
+    TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
+    NetworkInput input(gpuPlacement, DataType::FP32, std::vector<unsigned long>{4});
+    RuntimeForwardedInputCaptureLayer capture;
+    input.connectToNextLayer(&capture);
+    input.configureBatchInputSource(Thor::BatchFieldSourceDescription::deviceReference(gpuPlacement));
+
+    auto half = std::make_shared<CopyTensorDeviceBatchMaterializer>(
+        Tensor(gpuPlacement, TensorDescriptor(DataType::FP16, {4})));
+    try {
+        input.forward(Thor::DeviceBatchReference(half, 4), false, 4);
+        FAIL() << "A device reference of another type was accepted";
+    } catch (const std::invalid_argument& e) {
+        EXPECT_NE(std::string(e.what()).find("takes fp32 values and was given fp16"), std::string::npos) << e.what();
+    }
+}
+
 #ifdef THOR_DEBUG
 TEST(NetworkInput, StagedTrackedSourceSharesOneCompletionEventForSourceReuseAndProcessingDependency) {
     if (MachineEvaluator::instance().getNumGpus() == 0) {

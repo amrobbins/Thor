@@ -2,15 +2,23 @@
 
 #include "DeepLearning/Implementation/Layers/Layer.h"
 #include "DeepLearning/Implementation/Layers/LayerSubmitDiagnostics.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Implementation/ThorError.h"
+#include "Utilities/Expression/PlanFusion.h"
 #include "Utilities/TensorOperations/Masking/BatchValidity.h"
 
 #include <limits>
+#include <map>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace ThorImplementation {
+
+class StampedExecutionPlan;
+class StampedReducer;
 
 /**
  * A Loss layer may have 1 input and 1 output, the output of a loss layer is the loss tensor.
@@ -208,6 +216,8 @@ class Loss : public Layer {
     void cleanup() override {
         labelsReadyEvent = Event();
         labelsReusableEvent = Event();
+        if (const std::shared_ptr<SumWithLoss> sum = sumWithLoss.lock(); sum != nullptr) sum->made = false;
+        sumWithLoss.reset();
         Layer::cleanup();
     }
 
@@ -377,6 +387,21 @@ class Loss : public Layer {
     // When a loss shaper is present, that will provide batch loss etc. Loss::getLossOutput() provides raw loss
     virtual std::optional<Tensor> getLossOutput() { return featureOutput; }
 
+    // The raw loss's sum, made as the loss is: `sum`, the reduction of the only layer that reads the raw loss (its
+    // LossShaper), writes `sums` at `scale` in the loss's own launch, and the raw loss is not written. That is for full
+    // batches: a partial one's raw loss is zeroed past its examples before it is summed, so it runs as it did, both kernels.
+    // Asked once the network has compiled, where it fuses kernels (Loss.cpp). Null where no plan of the loss can. The loss
+    // makes the sum for as long as the caller holds what this returns, and compiling the loss again ends it.
+    struct SumWithLoss {
+        std::map<const StampedExecutionPlan*, std::shared_ptr<const PlanFusion>> plans;  // as each runs, for those that can
+        bool made = false;  // in the last pass: the sum is in `sums`, and the raw loss is not in featureOutput
+    };
+    [[nodiscard]] std::shared_ptr<const SumWithLoss> fuseSum(const StampedReducer& sum, const Tensor& sums, float scale);
+
+    // Whether a layer reads the raw loss: not where a Stub is what follows (LossShape::NONE). An element-wise loss then makes
+    // none: a training pass runs its gradient alone, any other pass nothing. (With no next layer, its caller may read it.)
+    [[nodiscard]] bool rawLossIsRead() const;
+
     void setTrainingActive(bool active) {
         if (active && trainingBackpropPathPruned) {
             throw std::logic_error(
@@ -420,12 +445,18 @@ class Loss : public Layer {
     static float getLossScalingFactor() { return lossScalingFactor; }
 
    protected:
+    // The plans that write the raw loss, one of which a pass runs (runLossPlan).
+    [[nodiscard]] virtual std::vector<std::shared_ptr<StampedExecutionPlan>> lossPlans() const { return {}; }
+    void runLossPlan(StampedExecutionPlan& plan, bool fullBatch);
+    std::weak_ptr<SumWithLoss> sumWithLoss;
+
     std::optional<Tensor> labelsInput;
-    std::optional<Tensor> probabilitiesOutput;  // [the predictions' dimensions] of their type; only when connected
+    // [the predictions' dimensions] of LossDType::probabilitiesDTypeOf their type (FP16 for FP8); only when connected
+    std::optional<Tensor> probabilitiesOutput;
     std::optional<Layer *> probabilitiesNextLayer;
 
-    // The probabilities output's consumer: the output is allocated here, as a clone of the predictions (their type
-    // and dimensions). Nothing is differentiated through it.
+    // The probabilities output's consumer: the output is allocated here, as a clone of the predictions (their
+    // dimensions; their type, FP16 for FP8: LossDType::probabilitiesDTypeOf). Nothing is differentiated through it.
     void connectToProbabilitiesConsumer(Layer *consumer, int loaderConnectionType) {
         if (!providesProbabilities())
             throw std::logic_error(getType() + " has no probabilities output.");
@@ -433,7 +464,7 @@ class Loss : public Layer {
         if (probabilitiesNextLayer.has_value())
             throw std::logic_error(getType() + ": the probabilities output is already connected.");
         probabilitiesNextLayer = consumer;
-        probabilitiesOutput = featureInput.value().clone();
+        probabilitiesOutput = featureInput.value().clone(LossDType::probabilitiesDTypeOf(featureInput.value().getDataType()));
         consumer->connectToPreviousLayer(this, probabilitiesOutput, stream, false, loaderConnectionType);
         ensureNoDeviceCrossing();
     }

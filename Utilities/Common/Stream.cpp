@@ -11,6 +11,7 @@
 #include "Utilities/Expression/CudaHelpers.h"
 
 #include <atomic>
+#include <cstdlib>
 #include <cstdio>
 #include <exception>
 #include <memory>
@@ -236,6 +237,11 @@ void Stream::putEvent(Event &event, bool enableTiming, bool expectingHostToWaitO
         THOR_THROW_IF_FALSE(event.usesBlockingSync() == expectingHostToWaitOnThisOne);
     }
     event.record(*this);
+}
+
+bool gradientStreamsAllowed() {
+    const char* setting = std::getenv("THOR_GRADIENT_STREAMS");
+    return setting == nullptr || std::string(setting) != "0";
 }
 
 Stream GradientUpdateStreamPool::getNext() {

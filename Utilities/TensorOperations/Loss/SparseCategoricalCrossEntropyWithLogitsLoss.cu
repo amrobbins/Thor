@@ -2,6 +2,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <map>
@@ -52,39 +53,67 @@ uint32_t logitBytes(DataType dataType) {
         case DataType::FP16:
         case DataType::BF16:
             return 2;
+        case DataType::FP8_E4M3:
+        case DataType::FP8_E5M2:
+            return 1;
         default:
-            throw std::invalid_argument("Sparse cross-entropy: logits are FP16, BF16 or FP32.");
+            throw std::invalid_argument("Sparse cross-entropy: logits are FP8 (E4M3, E5M2), FP16, BF16 or FP32.");
     }
 }
 
+// The probabilities' element size: the logits', FP16 for FP8 logits (ProbabilityOf).
+uint32_t probabilityBytes(DataType dataType) { return logitBytes(dataType) == 1 ? 2 : logitBytes(dataType); }
+
 template <typename T, bool kProbabilities, bool kSmooth>
 RowsKernel kernelOf(const Layout& layout) {
-    if (layout.single) {
-        if (layout.vecs == 1) {
-            // FP32 without the probabilities or smoothing: the register-capped kernel (no uncapped one is instantiated).
-            if constexpr (!kProbabilities && !kSmooth && std::is_same_v<T, float>) return sparseCrossEntropyRowsCapped<float>;
-            else return sparseCrossEntropyRows<T, 1, true, kSingleBound, kProbabilities, kSmooth>;
+    if constexpr (kIsFp8<T>) {
+        // FP8: single pass 1 or 2 vectors a thread, two-pass 1 a step (layoutFor).
+        if (layout.single) {
+            if (layout.vecs == 1) return sparseCrossEntropyRows<T, 1, true, kSingleBound, kProbabilities, kSmooth>;
+            return sparseCrossEntropyRows<T, 2, true, kSingleBound, kProbabilities, kSmooth>;
         }
-        if (layout.vecs == 2) return sparseCrossEntropyRows<T, 2, true, kSingleBound, kProbabilities, kSmooth>;
-        return sparseCrossEntropyRows<T, 4, true, kSingleBound, kProbabilities, kSmooth>;
+        return sparseCrossEntropyRows<T, 1, false, kMultiBound, kProbabilities, kSmooth>;
+    } else {
+        if (layout.single) {
+            if (layout.vecs == 1) {
+                // FP32 without the probabilities or smoothing: the register-capped kernel (no uncapped one is instantiated).
+                if constexpr (!kProbabilities && !kSmooth && std::is_same_v<T, float>) return sparseCrossEntropyRowsCapped<float>;
+                else return sparseCrossEntropyRows<T, 1, true, kSingleBound, kProbabilities, kSmooth>;
+            }
+            if (layout.vecs == 2) return sparseCrossEntropyRows<T, 2, true, kSingleBound, kProbabilities, kSmooth>;
+            return sparseCrossEntropyRows<T, 4, true, kSingleBound, kProbabilities, kSmooth>;
+        }
+        return sparseCrossEntropyRows<T, 2, false, kMultiBound, kProbabilities, kSmooth>;
     }
-    return sparseCrossEntropyRows<T, 2, false, kMultiBound, kProbabilities, kSmooth>;
 }
 
 template <typename T>
 RowsKernel lossKernelOf(const Layout& layout, bool probabilities, bool smooth) {
-    if (smooth) return probabilities ? kernelOf<T, true, true>(layout) : kernelOf<T, false, true>(layout);
+    if constexpr (kIsFp8<T>) {
+        // FP8: no smoothed kernels (the public loss widens smoothed FP8 logits to FP16), for the code size.
+        if (smooth) throw std::invalid_argument("Sparse cross-entropy: label smoothing takes FP16, BF16 or FP32 logits, not FP8.");
+    } else {
+        if (smooth) return probabilities ? kernelOf<T, true, true>(layout) : kernelOf<T, false, true>(layout);
+    }
     return probabilities ? kernelOf<T, true, false>(layout) : kernelOf<T, false, false>(layout);
 }
 
 template <typename T>
 RowsKernel softmaxKernelOf(const Layout& layout) {
-    if (layout.single) {
-        if (layout.vecs == 1) return softmaxOfLogitsRows<T, 1, true, kSingleBound>;
-        if (layout.vecs == 2) return softmaxOfLogitsRows<T, 2, true, kSingleBound>;
-        return softmaxOfLogitsRows<T, 4, true, kSingleBound>;
+    if constexpr (kIsFp8<T>) {
+        if (layout.single) {
+            if (layout.vecs == 1) return softmaxOfLogitsRows<T, 1, true, kSingleBound>;
+            return softmaxOfLogitsRows<T, 2, true, kSingleBound>;
+        }
+        return softmaxOfLogitsRows<T, 1, false, kMultiBound>;
+    } else {
+        if (layout.single) {
+            if (layout.vecs == 1) return softmaxOfLogitsRows<T, 1, true, kSingleBound>;
+            if (layout.vecs == 2) return softmaxOfLogitsRows<T, 2, true, kSingleBound>;
+            return softmaxOfLogitsRows<T, 4, true, kSingleBound>;
+        }
+        return softmaxOfLogitsRows<T, 2, false, kMultiBound>;
     }
-    return softmaxOfLogitsRows<T, 2, false, kMultiBound>;
 }
 
 // The kernels that also store the probabilities, and those with label smoothing, are separate ones, so a launch
@@ -98,8 +127,12 @@ RowsKernel kernelFor(DataType dataType, const Layout& layout, bool probabilities
                 return softmaxKernelOf<__half>(layout);
             case DataType::BF16:
                 return softmaxKernelOf<__nv_bfloat16>(layout);
+            case DataType::FP8_E4M3:
+                return softmaxKernelOf<__nv_fp8_e4m3>(layout);
+            case DataType::FP8_E5M2:
+                return softmaxKernelOf<__nv_fp8_e5m2>(layout);
             default:
-                throw std::invalid_argument("Softmax of logits: logits are FP16, BF16 or FP32.");
+                throw std::invalid_argument("Softmax of logits: logits are FP8 (E4M3, E5M2), FP16, BF16 or FP32.");
         }
     }
     switch (dataType) {
@@ -109,8 +142,12 @@ RowsKernel kernelFor(DataType dataType, const Layout& layout, bool probabilities
             return lossKernelOf<__half>(layout, probabilities, smooth);
         case DataType::BF16:
             return lossKernelOf<__nv_bfloat16>(layout, probabilities, smooth);
+        case DataType::FP8_E4M3:
+            return lossKernelOf<__nv_fp8_e4m3>(layout, probabilities, smooth);
+        case DataType::FP8_E5M2:
+            return lossKernelOf<__nv_fp8_e5m2>(layout, probabilities, smooth);
         default:
-            throw std::invalid_argument("Sparse cross-entropy: logits are FP16, BF16 or FP32.");
+            throw std::invalid_argument("Sparse cross-entropy: logits are FP8 (E4M3, E5M2), FP16, BF16 or FP32.");
     }
 }
 
@@ -165,8 +202,8 @@ Launch planOf(const SparseCategoricalCrossEntropyWithLogitsArgs& args,
     if (args.classes < 2 || args.classes > 0x7FFFFFFFull) {
         throw std::invalid_argument("Sparse cross-entropy: classes must be 2 .. 2^31 - 1, got " + std::to_string(args.classes) + ".");
     }
-    if (tuning.vecs != 0 && tuning.vecs != 1 && tuning.vecs != 2 && tuning.vecs != 4) {
-        throw std::invalid_argument("Sparse cross-entropy tuning: vecs is 1, 2 or 4.");
+    if (tuning.vecs != 0 && tuning.vecs != 1 && tuning.vecs != 2 && (tuning.vecs != 4 || bytes == 1)) {
+        throw std::invalid_argument(bytes == 1 ? "Sparse cross-entropy tuning: vecs is 1 or 2 for FP8 logits." : "Sparse cross-entropy tuning: vecs is 1, 2 or 4.");
     }
     const uint32_t width = tuning.threadsPerRow;
     if (width != 0 && (width > kMultiBound || (width <= 32 ? (width & (width - 1)) != 0 : width % 32 != 0))) {
@@ -212,7 +249,7 @@ Launch planOf(const SparseCategoricalCrossEntropyWithLogitsArgs& args,
     // Rows that are not a whole number of vectors: fewer lanes a row where measured faster (narrowRowWidthFor).
     const uint32_t ruleWidth = rowKernelAsked ? 0 : narrowRowWidthFor(bytes, args.classes, args.rows, stores, true);
     const Layout layout = layoutFor(bytes, args.classes, tuning.vecs, ruleWidth != 0 ? ruleWidth : width, tuning.blockThreads, tuning.twoPass);
-    if (tuning.vecs != 0 && layout.vecs != tuning.vecs) {  // the two-pass kernel reads two vectors a step
+    if (tuning.vecs != 0 && layout.vecs != tuning.vecs) {  // the two-pass kernel reads two vectors a step (FP8 one)
         throw std::invalid_argument("Sparse cross-entropy tuning: " + std::to_string(tuning.vecs) +
                                     " vector(s) a thread is a single-pass choice, and this launch is two-pass (" + std::to_string(args.classes) +
                                     " classes).");
@@ -290,10 +327,15 @@ void launchSparseCategoricalCrossEntropyWithLogits(const SparseCategoricalCrossE
     const uintptr_t logitsAddress = reinterpret_cast<uintptr_t>(args.logits);
     const uintptr_t gradientAddress = reinterpret_cast<uintptr_t>(args.gradient);
     const uintptr_t probabilitiesAddress = reinterpret_cast<uintptr_t>(args.probabilities);
+    // The probabilities (FP16 for FP8 logits) at the logits' offset in elements from a vector of 16 / bytes elements.
+    const uint32_t pBytes = probabilityBytes(args.logitsDataType);
+    const uintptr_t vectorWidth = 16 / bytes;
     if (logitsAddress % bytes != 0 || (args.gradient != nullptr && (gradientAddress % bytes != 0 || gradientAddress % 16 != logitsAddress % 16)) ||
-        (args.probabilities != nullptr && probabilitiesAddress % 16 != logitsAddress % 16)) {
+        (args.probabilities != nullptr &&
+         (probabilitiesAddress % pBytes != 0 || (probabilitiesAddress / pBytes) % vectorWidth != (logitsAddress / bytes) % vectorWidth))) {
         throw std::invalid_argument(
-            "Sparse cross-entropy: logits, gradient and probabilities must be element-aligned and at the same offset from a 16-byte boundary.");
+            "Sparse cross-entropy: logits and gradient must be element-aligned and at the same offset from a 16-byte boundary, and the "
+            "probabilities element-aligned at the logits' element offset from a vector boundary.");
     }
     if (args.rows == 0) return;
 
@@ -398,8 +440,13 @@ void launchSoftmaxOfLogits(const SoftmaxOfLogitsArgs& args, Stream stream, const
     const uint32_t bytes = logitBytes(args.logitsDataType);
     const uintptr_t logitsAddress = reinterpret_cast<uintptr_t>(args.logits);
     const uintptr_t probabilitiesAddress = reinterpret_cast<uintptr_t>(args.probabilities);
-    if (logitsAddress % bytes != 0 || probabilitiesAddress % 16 != logitsAddress % 16) {
-        throw std::invalid_argument("Softmax of logits: logits and probabilities must be element-aligned and at the same offset from a 16-byte boundary.");
+    const uint32_t pBytes = probabilityBytes(args.logitsDataType);
+    const uintptr_t vectorWidth = 16 / bytes;
+    if (logitsAddress % bytes != 0 || probabilitiesAddress % pBytes != 0 ||
+        (probabilitiesAddress / pBytes) % vectorWidth != (logitsAddress / bytes) % vectorWidth) {
+        throw std::invalid_argument(
+            "Softmax of logits: logits and probabilities must be element-aligned, the probabilities at the logits' element offset from a vector "
+            "boundary.");
     }
     if (args.rows == 0) return;
 

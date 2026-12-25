@@ -14,6 +14,10 @@ output views). Bandwidth (moved bytes / time, TB/s) is the measure throughout.
 
 With --compare=OTHER (another run, same seed and settings) section 7 reports both runs' TB/s and the per-cell TB/s
 ratio: the before/after view for a conversion step, or, with another dtype, the two dtypes at equal input bytes.
+Section 8 is the regression gate: the same ratio of the cells' fastest samples. A sample may land in a slower state of
+the GPU, 1.3 to 1.4 times the time, and a median of five is then of either: two runs of one build differed by up to 45% a
+cell by their medians, and by 1% (p10 to p90) by their fastest samples. More runs of a side (more CSV arguments, more
+after --compare) are pooled, which leaves fewer cells whose every sample was slow.
 
 Standard library only.
 """
@@ -52,6 +56,7 @@ def load(path):
         for key in ("stamp_ms", "probe_us", "median_us", "copy_us", "tbps", "of_copy"):
             row[key] = float(row[key])
         samples = [float(v) for k, v in row.items() if k.startswith("sample") and k.endswith("_us") and v]
+        row["fastest_us"] = min(samples) if samples else row["median_us"]
         row["spread"] = (max(samples) - min(samples)) / sorted(samples)[len(samples) // 2] if samples else 0.0
         cells.append(row)
     if not cells:
@@ -175,8 +180,8 @@ def report(header, cells, failed, args, out=None):
         print(file=out)
 
 
-def compare(cells, other_cells, out=None):
-    out = out or sys.stdout
+def shared_cells(cells, other_cells):
+    """(this, other) for each cell that both runs have."""
     mine = {c["cell_id"]: c for c in cells}
     def same(c, o):
         if c["dtype"] != o["dtype"]:
@@ -184,7 +189,45 @@ def compare(cells, other_cells, out=None):
             # differ by the element size), so cells compare at equal bytes.
             return (c["family"], c["kind"], c["operation"]) == (o["family"], o["kind"], o["operation"])
         return (c["outer"], c["R"], c["K"]) == (o["outer"], o["R"], o["K"])
-    shared = [(mine[o["cell_id"]], o) for o in other_cells if o["cell_id"] in mine and same(mine[o["cell_id"]], o)]
+    return [(mine[o["cell_id"]], o) for o in other_cells if o["cell_id"] in mine and same(mine[o["cell_id"]], o)]
+
+
+def pooled(runs):
+    """The first run's cells, each with its fastest sample of all the runs."""
+    cells = [dict(c) for c in runs[0]]
+    for run in runs[1:]:
+        for mine, other in shared_cells(cells, run):
+            mine["fastest_us"] = min(mine["fastest_us"], other["fastest_us"])
+    return cells
+
+
+def gate(runs, other_runs, slower, out=None):
+    """The cells whose fastest sample is slower than the other side's by more than `slower`."""
+    out = out or sys.stdout
+    shared = shared_cells(pooled(runs), pooled(other_runs))
+    def ratio(pair):
+        c, o = pair
+        return (c["moved_bytes"] / c["fastest_us"]) / (o["moved_bytes"] / o["fastest_us"])
+    behind = sorted((p for p in shared if ratio(p) < 1.0 / (1.0 + slower)), key=ratio)
+    rows = []
+    for name, _, _ in SIZES:
+        ratios = [ratio(p) for p in shared if size_bucket(p[0]["input_bytes"]) == name]
+        if ratios:
+            rows.append([name, len(ratios), f"{quantile(ratios, 0.5):.3f}", f"{quantile(ratios, 0.1):.3f}", f"{quantile(ratios, 0.9):.3f}",
+                         f"{min(ratios):.3f}", sum(r < 1.0 / (1.0 + slower) for r in ratios), sum(r > 1.0 + slower for r in ratios)])
+    table(f"8. Regression gate: TB/s ratio this / other of the fastest samples ({len(runs)} run(s) against {len(other_runs)}; > 1: this side is faster)",
+          ["input", "n", "p50", "p10", "p90", "min", f"slower by {pct(slower)}", f"faster by {pct(slower)}"], rows, out)
+    if behind:
+        table("   Slower cells", ["cell", "family", "kind", "op", "outer", "R", "K", "MiB", "this TB/s", "other TB/s", "this passes", "other passes"],
+              [[c["cell_id"], c["family"], c["kind"], c["operation"], c["outer"], c["R"], c["K"], f"{c['input_bytes'] / 2**20:.1f}",
+                f"{c['moved_bytes'] / c['fastest_us'] / 1e6:.3f}", f"{o['moved_bytes'] / o['fastest_us'] / 1e6:.3f}", c["passes"], o["passes"]]
+               for c, o in behind], out)
+    return behind
+
+
+def compare(cells, other_cells, out=None):
+    out = out or sys.stdout
+    shared = shared_cells(cells, other_cells)
     rows = []
     for family in _families(cells):
         for kind in sorted({c["kind"] for c in cells}):
@@ -204,19 +247,22 @@ def compare(cells, other_cells, out=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("csv")
-    parser.add_argument("--compare", help="another audit of the same cells (same seed and settings)")
+    parser.add_argument("csv", nargs="+", help="the audit reported; any after it are more runs of the same build, for section 8")
+    parser.add_argument("--compare", nargs="+", metavar="CSV", help="other audits of the same cells (same seed and settings), all of one build")
+    parser.add_argument("--slower", type=float, default=0.05, help="section 8 lists cells slower by more than this (default 0.05)")
     parser.add_argument("--target", type=float, default=1.5, help="TB/s target (default 1.5)")
     parser.add_argument("--large-mib", type=float, default=16.0)
     parser.add_argument("--worst", type=int, default=20)
     parser.add_argument("--copy", action="store_true",
                         help="also report each cell against a device copy of the same bytes (section 6)")
     args = parser.parse_args(argv)
-    header, cells, failed = load(args.csv)
+    header, cells, failed = load(args.csv[0])
     report(header, cells, failed, args)
     if args.compare:
-        _, other, _ = load(args.compare)
-        compare(cells, other)
+        runs = [cells] + [load(path)[1] for path in args.csv[1:]]
+        others = [load(path)[1] for path in args.compare]
+        compare(cells, others[0])
+        gate(runs, others, args.slower)
     return 0
 
 

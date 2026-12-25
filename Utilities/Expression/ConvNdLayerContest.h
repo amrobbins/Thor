@@ -103,12 +103,22 @@ struct ConvNdLayerContestResult {
     // Each engine's samples a direction (the backward's empty in an inference contest).
     ConvNdLayerContestTiming direct_forward_timing, cudnn_forward_timing, direct_backward_timing, cudnn_backward_timing;
     uint32_t slots = 0;   // the operand slots the plans rotated through
+    // The slots each engine was stamped on: all of them, or one where the screen took it out first
+    // (convNdLayerContestScreens below), and none where it did not stamp.
+    uint32_t direct_slots = 0, cudnn_slots = 0;
     bool cached = false;  // from an earlier contest of the same key
     std::string key;
 };
 
 // direct and cudnn: the layer's two expressions of the same inputs and one output, output_name; direct has one
-// DIRECT_CONVND node. inputs: the layer's tensors by the expressions' input names, all of them differentiated in a
+// DIRECT_CONVND node, or none: a contest also times two forms of the library's convolution against each other
+// (Convolution3d: cuDNN's forward first, and that forward as a backward-data pass, convForwardAsBackwardData below). The
+// two may read different inputs, each stamped on those of the inputs its expression reads; the result's "direct" is
+// then the first form and its "cudnn" the second, a tie the first's, and what convolution it is, is in the caller's
+// configuration; `parameters` then names every input other than x that either form reads. In a training contest each
+// form is a whole, its forward with its own backward (the result's forward and backward are one engine), and an input
+// the layer makes itself (internal by its name, "__...") is read and not differentiated.
+// inputs: the layer's tensors by the expressions' input names, all of them differentiated in a
 // training contest; rotating_input names x among them (the others, the parameters, are read as they are and not
 // written). parameters: those others, each once, in the order the layer differentiates them after x (a CustomLayer's:
 // its parameters in their own order, the filter and then the bias). A training contest's backward is the gradient of
@@ -126,6 +136,35 @@ struct ConvNdLayerContestResult {
                                                           const std::string& configuration,
                                                           bool training,
                                                           Stream& stream);
+
+// A grouped Convolution3d layer that the direct kernels do not run, at stride 1 with as many zeros behind an
+// axis as before it: its forward as cuDNN's forward, or as the backward-data pass of the convolution the other way round
+// (ForwardAsBackwardDataFilter.h: the same values; cuDNN's engines for the two differ, and for a 3-d ResNeXt's third
+// stage the second takes 0.13 of the first's time, plans/Thor_Convolution_Performance_Log238).
+//   RULE    whichever is the faster when the layer is placed, timed there by convNdLayerContest.
+//   ALWAYS  the backward-data pass, wherever the layer could take it.
+//   NEVER   cuDNN's forward, as before patch 2474.
+// A training layer takes it too (patch 2484): its forward's value from the backward-data pass, its gradients the
+// convolution's own as before (Expression::conv3d's `forward`), the two forms timed forward and backward together.
+// The last two are for measuring one against the other and for tests: THOR_CONV_FORWARD_AS_BACKWARD_DATA=rule, =always
+// or =never in the environment, or what a test set (std::nullopt restores the environment's). Anything else in the
+// variable throws std::invalid_argument. Read when a layer decides, which is when it is stamped.
+enum class ConvForwardAsBackwardData { RULE, ALWAYS, NEVER };
+[[nodiscard]] ConvForwardAsBackwardData parseConvForwardAsBackwardData(const char* text);  // null or empty: RULE
+[[nodiscard]] ConvForwardAsBackwardData convForwardAsBackwardData();
+void setConvForwardAsBackwardDataForTests(std::optional<ConvForwardAsBackwardData> setting);
+
+// Whether a contest screens its engines on their first slot before it stamps the others. A contest of a small layer
+// rotates its plans through up to 8 operand slots, and stamped every plan of both engines before it timed any; a stamp
+// is not always cheap (cuDNN builds a grouped 3x3x3 forward's plan in 228 ms each time: 27 such stamps, about 6 s, in
+// the contests of one 3-d ResNeXt layer, plans/Thor_Convolution_Performance_Log244). With the screen each engine is
+// stamped on the first slot and run there; an engine with which the best the layer could run takes more than 1.5 times
+// the best without it is not stamped on the others and is not what the layer runs. It is still timed, on its one slot,
+// so the result has its times: of warm operands after a sample's first execution, and so lower than a network's.
+// On unless THOR_CONVND_CONTEST_SCREEN=0, which is for measuring the screen and for tests.
+[[nodiscard]] bool convNdLayerContestScreens();
+// A test's setting, in the environment's place; nullopt gives it back.
+void setConvNdLayerContestScreenForTests(std::optional<bool> screens);
 
 // For tests and the layer benchmark: the contests timed since the process began (not the cached answers), the last of
 // them, and forgetting every kept result.

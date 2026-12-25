@@ -392,9 +392,15 @@ void MultiInputCustomLoss::compileImpl() {
 
     TensorMap inputs = buildLossInputs();
     TensorMap lossOutputs = buildLossOutputs();
-    lossPrepared = make_shared<PreparedDynamicExpression>(weightedLossExpression().prepare(inputs, lossOutputs, computeStream()));
-    lossPreRunHook = lossPrepared->preForwardHook();
-    lossStamped = make_shared<StampedExecutionPlan>(lossPrepared->stamp(lossOutputs));
+    const bool makesLoss = rawLossIsRead();
+    lossPrepared.reset();
+    lossStamped.reset();
+    lossPreRunHook = nullptr;
+    if (makesLoss) {
+        lossPrepared = make_shared<PreparedDynamicExpression>(weightedLossExpression().prepare(inputs, lossOutputs, computeStream()));
+        lossPreRunHook = lossPrepared->preForwardHook();
+        lossStamped = make_shared<StampedExecutionPlan>(lossPrepared->stamp(lossOutputs));
+    }
 
     lossAndGradientPrepared.reset();
     lossAndGradientStamped.reset();
@@ -406,7 +412,8 @@ void MultiInputCustomLoss::compileImpl() {
         TensorMap gradientOutputs = buildGradientOutputs();
         TensorMap trainingOutputs = lossOutputs;
         trainingOutputs.insert(gradientOutputs.begin(), gradientOutputs.end());
-        optional<DynamicExpressionBuild> combined = buildWeightedLossAndGradient(inputs, trainingOutputs);
+        optional<DynamicExpressionBuild> combined;
+        if (makesLoss) combined = buildWeightedLossAndGradient(inputs, trainingOutputs);
         if (combined.has_value()) {
             lossAndGradientPrepared = make_shared<PreparedDynamicExpression>(std::move(combined.value()), computeStream());
             lossAndGradientPreRunHook = lossAndGradientPrepared->preForwardHook();
@@ -543,16 +550,20 @@ void MultiInputCustomLoss::forward(optional<Tensor> featureInput, bool validatio
     synchronizeComputeStreamForInputs();
     if (batchValidityMaskEnabled)
         writeBatchValidityMaskIfChanged(batchValidityMask, getValidExampleCount(), computeStream(), batchValidityMaskWritten);
-    THOR_THROW_IF_FALSE(lossStamped != nullptr);
+    const bool makesLoss = rawLossIsRead();
+    THOR_THROW_IF_FALSE(lossStamped != nullptr || !makesLoss);
     const bool trainingPass = !isInferenceOnly() && !validationPass && trainingActive;
+    const bool fullBatch = getValidExampleCount() == getPhysicalBatchCapacity();
     if (trainingPass && lossAndGradientStamped != nullptr) {
         if (lossAndGradientPreRunHook)
             lossAndGradientPreRunHook(computeStream());
-        lossAndGradientStamped->run();
+        runLossPlan(*lossAndGradientStamped, fullBatch);
     } else {
-        if (lossPreRunHook)
-            lossPreRunHook(computeStream());
-        lossStamped->run();
+        if (lossStamped != nullptr) {
+            if (lossPreRunHook)
+                lossPreRunHook(computeStream());
+            runLossPlan(*lossStamped, fullBatch);
+        }
         if (trainingPass && gradientStamped != nullptr) {
             if (gradientPreRunHook)
                 gradientPreRunHook(computeStream());
@@ -561,7 +572,8 @@ void MultiInputCustomLoss::forward(optional<Tensor> featureInput, bool validatio
     }
 
     THOR_THROW_IF_FALSE(featureOutput.has_value());
-    maskInvalidBatchTail(featureOutput.value(), "the raw loss tensor");
+    if (makesLoss)
+        maskInvalidBatchTail(featureOutput.value(), "the raw loss tensor");
     if (trainingPass) {
         for (optional<Tensor>& gradient : errorOutputs) {
             if (gradient.has_value())

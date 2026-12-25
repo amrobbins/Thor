@@ -39,7 +39,8 @@
 namespace ThorImplementation {
 
 struct FusableLaunch {
-    uint64_t blocks = 0;  // the grid: blocks x 1 x layers
+    uint64_t blocks = 0;  // the grid: blocks x lines x layers
+    uint64_t lines = 1;
     uint64_t layers = 1;
     // A value of a scalar; a pointer is one that is not there (null): an optional tensor its author's kernel takes.
     using Scalar = std::variant<unsigned int, unsigned long long, float, bool, const void*>;
@@ -119,7 +120,7 @@ class StitchedKernels {
         struct Launch {
             std::shared_ptr<const DirectConv1dModule> module;
             CUfunction function = nullptr;
-            unsigned int blocks = 0, layers = 1, block_threads = 0;
+            unsigned int blocks = 0, lines = 1, layers = 1, block_threads = 0;
             std::vector<const void*> pointers;  // the tensor arguments', in order
             std::vector<FusableLaunch::Scalar> scalars;
             std::vector<std::vector<std::byte>> structs;  // the parameters that are structs of these

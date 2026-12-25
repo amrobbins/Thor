@@ -1,5 +1,6 @@
 #include "Utilities/Expression/ConvolutionSpatial.h"
 #include "Utilities/Expression/Expression.h"
+#include "Utilities/Expression/ForwardAsBackwardDataFilter.h"
 #include "Utilities/Expression/FusedEquation.h"
 
 #include "cuda_runtime.h"
@@ -11,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -603,6 +605,59 @@ TEST(ExpressionConv3dSpatial, DepthwiseMultiplierTwoForwardAndBackwardMatchIndep
     test_case.filter_w = 2;
     test_case.groups = 3;
     runConv3dExecutionCase(test_case);
+}
+
+// A convolution's value computed another way (Expression::conv3d's `forward`): the plan runs that expression in the
+// convolution's place, and the gradients stay the convolution's own, of its input and its filter. The other way here is
+// the one Convolution3d takes for a grouped layer: the backward-data pass of the convolution the other way round, on the
+// filter with its taps reversed and each group's channels exchanged (ForwardAsBackwardDataFilter.h), here an input of
+// its own.
+TEST(ExpressionConv3dSpatial, AValueComputedAnotherWayKeepsTheConvolutionsGradients) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    const uint64_t n = 2, c = 8, k = 12, groups = 2, d = 2, h = 3, w = 4, t = 3;
+    ConvolutionSpatial3d spatial;
+    spatial.pre_padding_d = spatial.post_padding_d = spatial.pre_padding_h = spatial.post_padding_h = 1;
+    spatial.pre_padding_w = spatial.post_padding_w = 1;
+
+    std::vector<float> input(n * d * h * w * c), filter(k * t * t * t * (c / groups)), grad_output(n * d * h * w * k);
+    for (size_t i = 0; i < input.size(); ++i) input[i] = static_cast<float>(static_cast<int>((i * 3) % 17) - 8) * 0.075F;
+    for (size_t i = 0; i < filter.size(); ++i) filter[i] = static_cast<float>(static_cast<int>((i * 5) % 13) - 6) * 0.09F;
+    for (size_t i = 0; i < grad_output.size(); ++i) grad_output[i] = static_cast<float>(static_cast<int>((i * 7) % 19) - 9) * 0.06F;
+    const std::vector<float> filter_other_way = forwardAsBackwardDataFilter(filter, k, t * t * t, c / groups, groups);
+
+    const std::unordered_map<std::string, Tensor> tensors = {
+        {"input", makeGpuTensor({n, d, h, w, c}, input, stream)},
+        {"filter", makeGpuTensor({k, t, t, t, c / groups}, filter, stream)},
+        {"filter_other_way", makeGpuTensor({c, t, t, t, k / groups}, filter_other_way, stream)},
+        {"doutput", makeGpuTensor({n, d, h, w, k}, grad_output, stream)},
+    };
+    const Expression x = Expression::input("input", DataType::FP32, DataType::FP32);
+    const Expression f = Expression::input("filter", DataType::FP32, DataType::FP32);
+    const Expression pass = Expression::conv3dBackwardData(
+        Expression::input("filter_other_way", DataType::FP32, DataType::FP32), x, spatial, DataType::FP32, DataType::FP32, groups);
+    FusedEquation forward = FusedEquation::compile(
+        Expression::outputs({{"output", Expression::conv3d(x, f, spatial, DataType::FP32, DataType::FP32, groups, pass)}}).physicalOutputs(), 0);
+    FusedEquation backward = forward.compileBackward({"input", "filter"}, std::optional<std::string>{"doutput"});
+    std::pair<StampedExecutionPlan, StampedExecutionPlan> plans = backward.stampForwardBackwardPair(tensors, stream);
+    plans.first.run();
+    plans.second.run();
+    stream.synchronize();
+
+    // The forward is the pass: one backward-data convolution, and no forward convolution.
+    const std::vector<std::string> forward_stages = plans.first.stageKindNames();
+    EXPECT_EQ(std::count(forward_stages.begin(), forward_stages.end(), "ConvolutionBackward"), 1);
+    EXPECT_EQ(std::count(forward_stages.begin(), forward_stages.end(), "Convolution"), 0);
+    // The backward is the convolution's: its two gradient passes.
+    const std::vector<std::string> backward_stages = plans.second.stageKindNames();
+    EXPECT_EQ(std::count(backward_stages.begin(), backward_stages.end(), "ConvolutionBackward"), 2);
+
+    EXPECT_EQ(plans.first.output("output").getDimensions(), (std::vector<uint64_t>{n, d, h, w, k}));
+    expectAllClose(copyToCpu(plans.first.output("output"), stream), conv3dForwardReference(input, filter, n, c, d, h, w, k, t, t, t, spatial, groups));
+    expectAllClose(copyToCpu(plans.second.output("input_grad"), stream),
+                   conv3dDataGradReference(grad_output, filter, n, c, d, h, w, k, t, t, t, spatial, groups));
+    expectAllClose(copyToCpu(plans.second.output("filter_grad"), stream),
+                   conv3dFilterGradReference(input, grad_output, n, c, d, h, w, k, t, t, t, spatial, groups));
 }
 
 TEST(ExpressionConv3dSpatial, UnitKernelUnequalAxesForwardAndBackwardMatchIndependentCpuReference) {

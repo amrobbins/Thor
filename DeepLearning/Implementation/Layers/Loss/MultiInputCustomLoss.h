@@ -103,7 +103,8 @@ class MultiInputCustomLoss : public Loss {
     std::function<void(Stream&)> lossPreRunHook;
 
     // Used in training passes: one plan computes the loss and its gradients, reading the inputs once. Supplied gradients
-    // that can't share the loss's graph run as the gradient plan below, after the loss plan.
+    // that can't share the loss's graph run as the gradient plan below, after the loss plan. Where nothing reads the raw
+    // loss (rawLossIsRead) there is only the gradient plan.
     std::shared_ptr<PreparedDynamicExpression> lossAndGradientPrepared;
     std::shared_ptr<StampedExecutionPlan> lossAndGradientStamped;
     std::function<void(Stream&)> lossAndGradientPreRunHook;
@@ -112,6 +113,7 @@ class MultiInputCustomLoss : public Loss {
     std::shared_ptr<StampedExecutionPlan> gradientStamped;
     std::function<void(Stream&)> gradientPreRunHook;
 
+    [[nodiscard]] std::vector<std::shared_ptr<StampedExecutionPlan>> lossPlans() const override { return {lossStamped, lossAndGradientStamped}; }
     bool hasGradientPlan() const { return lossAndGradientStamped != nullptr || gradientStamped != nullptr; }
 
    private:

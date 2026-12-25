@@ -11,7 +11,8 @@ namespace ThorImplementation {
 // Categorical cross-entropy on logits with one label a class (one-hot rows, smoothed or soft labels), its gradient
 // and, when connected, the probabilities, in one launch (launchCategoricalCrossEntropyWithLogits).
 //
-// predictions: logits [..., classes] (FP16, BF16, FP32). labels: the same dimensions, in the logits' type or FP32.
+// predictions: logits [..., classes] (FP8 E4M3 / E5M2, FP16, BF16, FP32). labels: the same dimensions, in the logits'
+// type or FP32. The gradient is in the logits' type; the probabilities too, FP16 for FP8 logits.
 // featureOutput (the raw loss): one value a row, [...] ([1] for a single row [classes]): -sum y log softmax(z), times
 // the loss weight. errorOutput: (softmax(z) sum y - y) x lossScalingFactor x lossWeight, written by the forward launch
 // of a training pass; a validation pass computes the loss alone. A partial batch launches its valid examples' rows

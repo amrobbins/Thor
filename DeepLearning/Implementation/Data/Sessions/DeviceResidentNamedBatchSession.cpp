@@ -3,6 +3,7 @@
 
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Implementation/Data/Residency/DeviceResidentNamedGatherKernel.h"
+#include "DeepLearning/Implementation/Data/Sessions/ResidentRaggedFieldMaterializer.h"
 #include "Utilities/Common/SynchronizationDiagnostics.h"
 #include "Utilities/Common/NotifiedWait.h"
 
@@ -16,14 +17,64 @@
 #include <utility>
 
 using ThorImplementation::DataType;
-using ThorImplementation::RaggedTensor;
 using ThorImplementation::RaggedTensorDescriptor;
-using ThorImplementation::RowPartitionRuntime;
 using ThorImplementation::Tensor;
 using ThorImplementation::TensorDescriptor;
 using ThorImplementation::TensorPlacement;
 
+struct DeviceResidentBatchSelection {
+    // The batch's rows, staged and on the device. Each selection has its own, so the host can stage the next batch's
+    // while this batch's upload and gathers are still queued.
+    Tensor rowIndicesHost;
+    Tensor rowIndicesDevice;
+    uint32_t validExampleCount = 0;
+    // By ragged field: the device representation of the batch's row partition, which the field's gather reads.
+    std::map<std::string, Tensor> raggedOffsetsHost;
+    std::map<std::string, Tensor> raggedOffsetsDevice;
+    // Recorded after the uploads: every gather waits on it. The selection is reused only after it and after every gather.
+    Event ready;
+};
+
 namespace {
+
+// Gathers one dense field's rows of one batch from the resident dataset into the tensor it is given.
+class ResidentDenseFieldMaterializer final : public Thor::DeviceBatchMaterializer {
+   public:
+    ResidentDenseFieldMaterializer(std::shared_ptr<const DeviceResidentNamedDataset> dataset,
+                                   std::string fieldName,
+                                   std::shared_ptr<const DeviceResidentBatchSelection> selection,
+                                   TensorDescriptor outputDescriptor)
+        : dataset(std::move(dataset)),
+          fieldName(std::move(fieldName)),
+          selection(std::move(selection)),
+          outputDescriptor(std::move(outputDescriptor)) {
+        THOR_THROW_IF_FALSE(this->dataset != nullptr);
+        THOR_THROW_IF_FALSE(this->dataset->hasTensor(this->fieldName));
+        THOR_THROW_IF_FALSE(this->selection != nullptr);
+    }
+
+    TensorDescriptor getOutputDescriptor() const override { return outputDescriptor; }
+    TensorPlacement getOutputPlacement() const override { return dataset->getPlacement(); }
+
+    void enqueueMaterialization(Tensor &destination, Stream &destinationStream) const override {
+        THOR_THROW_IF_FALSE(destination.isInitialized());
+        THOR_THROW_IF_FALSE(destination.getDescriptor() == outputDescriptor);
+        THOR_THROW_IF_FALSE(destination.getPlacement() == dataset->getPlacement());
+        THOR_THROW_IF_FALSE(selection->ready.isInitialized());
+        destinationStream.waitEvent(selection->ready);
+        launchDeviceResidentNamedGatherKernel(dataset->tensor(fieldName),
+                                              destination,
+                                              selection->rowIndicesDevice,
+                                              selection->validExampleCount,
+                                              destinationStream);
+    }
+
+   private:
+    std::shared_ptr<const DeviceResidentNamedDataset> dataset;
+    std::string fieldName;
+    std::shared_ptr<const DeviceResidentBatchSelection> selection;
+    TensorDescriptor outputDescriptor;
+};
 
 struct BatchTensorSpec {
     std::string name;
@@ -266,8 +317,8 @@ DeviceResidentNamedBatchSession::DeviceResidentNamedBatchSession(
 
 DeviceResidentNamedBatchSession::~DeviceResidentNamedBatchSession() {
     cancel();
-    // Pending batch tensors may still be read by NetworkInput D2D copies. Keep
-    // those allocations alive until every source-consumed event has completed.
+    // Pending selections may still be read by the network inputs' gathers. Keep
+    // them alive until every source-consumed event has completed.
     for (auto &entry : splitRuntimes) {
         if (entry.second == nullptr) {
             continue;
@@ -305,7 +356,7 @@ void DeviceResidentNamedBatchSession::initializeSplit(
     runtime->randomized = randomized;
     runtime->seed = seed;
     runtime->batchesPerEpoch = batchesFor(runtime->numExamples(), batchSize);
-    runtime->gatherStream = Stream(dataset->getPlacement());
+    runtime->selectionUploadStream = Stream(dataset->getPlacement());
 
     if (runtime->numExamples() != 0) {
         if (runtime->randomized) {
@@ -316,7 +367,7 @@ void DeviceResidentNamedBatchSession::initializeSplit(
             }
         }
         for (uint64_t i = 0; i < batchQueueDepth; ++i) {
-            runtime->availableBatches.push_back(allocateBatchStorage());
+            runtime->availableBatches.push_back(allocateSelection());
         }
     }
 
@@ -325,37 +376,21 @@ void DeviceResidentNamedBatchSession::initializeSplit(
     (void)it;
 }
 
-DeviceResidentNamedBatchSession::SplitRuntime::BatchStorage
-DeviceResidentNamedBatchSession::allocateBatchStorage() const {
-    SplitRuntime::BatchStorage storage;
-    storage.rowIndicesHost = Tensor(
-        TensorPlacement(TensorPlacement::MemDevices::CPU),
-        TensorDescriptor(DataType::UINT64, {batchSize}));
-    storage.rowIndicesDevice = Tensor(
-        dataset->getPlacement(),
-        TensorDescriptor(DataType::UINT64, {batchSize}));
-    for (const BatchTensorSpec &spec : batchTensorSpecsFor(dataset->getLayout())) {
-        storage.tensors.emplace(
-            spec.name,
-            Tensor(
-                dataset->getPlacement(),
-                TensorDescriptor(
-                    spec.dataType,
-                    batchDimensionsFor(spec.exampleDimensions, batchSize))));
-    }
+std::shared_ptr<DeviceResidentBatchSelection>
+DeviceResidentNamedBatchSession::allocateSelection() const {
+    auto selection = std::make_shared<DeviceResidentBatchSelection>();
+    const TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
+    const TensorDescriptor rowIndices(DataType::UINT64, {batchSize});
+    selection->rowIndicesHost = Tensor(cpuPlacement, rowIndices);
+    selection->rowIndicesDevice = Tensor(dataset->getPlacement(), rowIndices);
     for (const auto &[fieldId, requirement] : fieldRequirements) {
         if (!requirement.raggedTensorDescriptor.has_value()) continue;
-        const Thor::DatasetField &field = dataset->getSchema().getField(fieldId);
-        const RaggedTensorDescriptor &descriptor = requirement.raggedTensorDescriptor.value();
-        Tensor values(dataset->getPlacement(), descriptor.getValuesDescriptor());
-        Tensor offsets(dataset->getPlacement(), descriptor.getOffsetsDescriptor());
-        Tensor offsetsHost(
-            TensorPlacement(TensorPlacement::MemDevices::CPU), descriptor.getOffsetsDescriptor());
-        RowPartitionRuntime rowPartition(offsets, descriptor.getRowPartition());
-        storage.raggedTensors.emplace(field.name, RaggedTensor(values, rowPartition));
-        storage.raggedOffsetsHostStaging.emplace(field.name, std::move(offsetsHost));
+        const std::string &name = dataset->getSchema().getField(fieldId).name;
+        const TensorDescriptor offsets = requirement.raggedTensorDescriptor->getOffsetsDescriptor();
+        selection->raggedOffsetsHost.emplace(name, Tensor(cpuPlacement, offsets));
+        selection->raggedOffsetsDevice.emplace(name, Tensor(dataset->getPlacement(), offsets));
     }
-    return storage;
+    return selection;
 }
 
 DeviceResidentNamedBatchSession::SplitRuntime &
@@ -380,12 +415,13 @@ DeviceResidentNamedBatchSession::runtimeFor(ExampleType exampleType) const {
 
 void DeviceResidentNamedBatchSession::fillRowIndexTensor(
     SplitRuntime &runtime,
-    SplitRuntime::BatchStorage &storage,
+    DeviceResidentBatchSelection &selection,
     uint32_t validExampleCount) {
     THOR_THROW_IF_FALSE(runtime.numExamples() > 0);
     THOR_THROW_IF_FALSE(validExampleCount >= 1);
     THOR_THROW_IF_FALSE(validExampleCount <= batchSize);
-    uint64_t *rowIndices = storage.rowIndicesHost.getMemPtr<uint64_t>();
+    selection.validExampleCount = validExampleCount;
+    uint64_t *rowIndices = selection.rowIndicesHost.getMemPtr<uint64_t>();
     for (uint64_t slot = 0; slot < validExampleCount; ++slot) {
         uint64_t logicalPosition = 0;
         if (runtime.randomized) {
@@ -430,9 +466,9 @@ Batch DeviceResidentNamedBatchSession::acquireBatch(
         std::rethrow_exception(runtime.releaseFailure);
     }
 
-    SplitRuntime::BatchStorage storage;
+    std::shared_ptr<DeviceResidentBatchSelection> selection;
     if (!runtime.availableBatches.empty()) {
-        storage = std::move(runtime.availableBatches.front());
+        selection = std::move(runtime.availableBatches.front());
         runtime.availableBatches.pop_front();
     } else {
         THOR_THROW_IF_FALSE(!runtime.pendingBatches.empty());
@@ -444,21 +480,21 @@ Batch DeviceResidentNamedBatchSession::acquireBatch(
                 event.synchronize();
             }
         } catch (...) {
-            // A device error: the storage may still be read, so it is kept but never reused, and every later acquire of
+            // A device error: the selection may still be read, so it is kept but never reused, and every later acquire of
             // this split throws too rather than wait for a batch that will not come back.
             lock.lock();
             if (runtime.releaseFailure == nullptr)
                 runtime.releaseFailure = std::current_exception();
-            runtime.unreusableBatches.push_back(std::move(pending.storage));
+            runtime.unreusableBatches.push_back(std::move(pending.selection));
             runtime.notEmpty.notify_all();
             throw;
         }
         lock.lock();
-        storage = std::move(pending.storage);
+        selection = std::move(pending.selection);
     }
 
     if (cancelled.load(std::memory_order_acquire)) {
-        runtime.availableBatches.push_front(std::move(storage));
+        runtime.availableBatches.push_front(std::move(selection));
         throw std::runtime_error("DeviceResidentNamedBatchSession has been cancelled.");
     }
 
@@ -472,81 +508,77 @@ Batch DeviceResidentNamedBatchSession::acquireBatch(
                   batchSize);
     runtime.nextBatchNum =
         (runtime.nextBatchNum + 1) % runtime.batchesPerEpoch;
-    fillRowIndexTensor(runtime, storage, validExampleCount);
-
-    for (const auto &[fieldId, requirement] : fieldRequirements) {
-        if (!requirement.raggedTensorDescriptor.has_value()) continue;
-        const Thor::DatasetField &field = dataset->getSchema().getField(fieldId);
-        const RaggedBatchExtent extent = dataset->validateSnapshotRaggedBatchCapacity(
-            field.name,
-            storage.rowIndicesHost,
-            validExampleCount,
-            requirement.raggedTensorDescriptor->getMaxTotalValues(),
-            requirement.raggedTensorDescriptor->getMaxValuesPerRowOrZero());
-        RowPartitionRuntime& rowPartition =
-            storage.raggedTensors.at(field.name).getRowPartitionRuntime();
-        rowPartition.setHostOffsets(extent.hostOffsets);
-        stageRaggedOffsets(
-            extent.hostOffsets, storage.raggedOffsetsHostStaging.at(field.name));
+    // The batch's authoritative row partition of each ragged field; the device copy is what the field's gather reads.
+    std::map<std::string, std::vector<uint64_t>> raggedHostOffsets;
+    try {
+        fillRowIndexTensor(runtime, *selection, validExampleCount);
+        for (const auto &[fieldId, requirement] : fieldRequirements) {
+            if (!requirement.raggedTensorDescriptor.has_value()) continue;
+            const std::string &name = dataset->getSchema().getField(fieldId).name;
+            RaggedBatchExtent extent = dataset->validateSnapshotRaggedBatchCapacity(
+                name,
+                selection->rowIndicesHost,
+                validExampleCount,
+                requirement.raggedTensorDescriptor->getMaxTotalValues(),
+                requirement.raggedTensorDescriptor->getMaxValuesPerRowOrZero());
+            stageRaggedOffsets(extent.hostOffsets, selection->raggedOffsetsHost.at(name));
+            raggedHostOffsets.emplace(name, std::move(extent.hostOffsets));
+        }
+    } catch (...) {
+        // Only host staging has touched the selection: it goes back, so a later lease does not wait for it forever.
+        runtime.availableBatches.push_front(std::move(selection));
+        throw;
     }
 
-    storage.rowIndicesHost.uploadSection(
-        storage.rowIndicesDevice,
-        runtime.gatherStream,
+    selection->rowIndicesHost.uploadSection(
+        selection->rowIndicesDevice,
+        runtime.selectionUploadStream,
         /*sourceOffset=*/0,
         /*destOffset=*/0,
         static_cast<uint64_t>(validExampleCount) * sizeof(uint64_t));
-    for (auto &[fieldName, ragged] : storage.raggedTensors) {
-        Tensor deviceOffsets = ragged.getOffsets();
-        deviceOffsets.copyFromAsync(
-            storage.raggedOffsetsHostStaging.at(fieldName), runtime.gatherStream);
-    }
+    for (auto &[name, offsets] : selection->raggedOffsetsDevice)
+        offsets.copyFromAsync(selection->raggedOffsetsHost.at(name), runtime.selectionUploadStream);
+    // No host wait: each field's gather waits on this event on the stream of the NetworkInput it writes, and the
+    // selection's reuse waits on it with the gathers.
+    runtime.selectionUploadStream.putEvent(selection->ready, /*enableTiming=*/false, /*expectingHostToWaitOnThisOne=*/true);
+    const Event ready = selection->ready;
+    runtime.batchesLeased += 1;
 
-    for (const BatchTensorSpec &spec : batchTensorSpecsFor(dataset->getLayout())) {
-        Tensor &destination = storage.tensors.at(spec.name);
-        const Tensor &source = dataset->tensor(spec.name);
-        launchDeviceResidentNamedGatherKernel(
-            source,
-            destination,
-            storage.rowIndicesDevice,
-            validExampleCount,
-            runtime.gatherStream);
-    }
-    for (auto &[fieldName, ragged] : storage.raggedTensors) {
-        dataset->enqueueSnapshotRaggedFieldMaterialization(
-            fieldName,
-            storage.rowIndicesDevice,
-            validExampleCount,
-            ragged,
-            runtime.gatherStream);
-    }
-    // No host wait: the gathers' completion is the batch's producer-ready event, which every NetworkInput waits on
-    // before it reads the batch (BatchSourceReference::waitUntilReady), and which the storage's reuse waits on with
-    // the consumers' reads.
-    runtime.gatherStream.putEvent(storage.gathered, /*enableTiming=*/false, /*expectingHostToWaitOnThisOne=*/true);
-    const Event gathered = storage.gathered;
-    runtime.batchesGathered += 1;
-
-    auto sourceStorage =
-        std::make_shared<SplitRuntime::BatchStorage>(std::move(storage));
     Batch batch;
-    for (const auto &[name, tensor] : sourceStorage->tensors) {
-        batch.insert(name, tensor);
+    std::set<std::string> fieldNames;
+    for (const BatchTensorSpec &spec : batchTensorSpecsFor(dataset->getLayout())) {
+        batch.insert(
+            spec.name,
+            Thor::DeviceBatchReference(
+                std::make_shared<ResidentDenseFieldMaterializer>(
+                    dataset.getShared(),
+                    spec.name,
+                    selection,
+                    TensorDescriptor(spec.dataType, batchDimensionsFor(spec.exampleDimensions, batchSize))),
+                ThorImplementation::fullBatchValidExampleCount(batchSize)));
+        fieldNames.insert(spec.name);
     }
-    for (const auto &[name, ragged] : sourceStorage->raggedTensors) {
-        batch.insert(name, ragged);
+    for (const auto &[fieldId, requirement] : fieldRequirements) {
+        if (!requirement.raggedTensorDescriptor.has_value()) continue;
+        const std::string &name = dataset->getSchema().getField(fieldId).name;
+        const RaggedTensorDescriptor &descriptor = requirement.raggedTensorDescriptor.value();
+        batch.insert(
+            name,
+            Thor::DeviceBatchReference(
+                std::make_shared<ResidentRaggedFieldMaterializer>(
+                    dataset.getShared(),
+                    name,
+                    descriptor.getValuesDescriptor(),
+                    selection->rowIndicesDevice,
+                    selection->raggedOffsetsDevice.at(name),
+                    validExampleCount,
+                    ready),
+                descriptor,
+                std::move(raggedHostOffsets.at(name))));
+        fieldNames.insert(name);
     }
     if (validExampleCount < batchSize) {
         batch.setValidExampleCount(validExampleCount);
-    }
-    std::set<std::string> fieldNames;
-    for (const auto &[name, tensor] : sourceStorage->tensors) {
-        (void)tensor;
-        fieldNames.insert(name);
-    }
-    for (const auto &[name, ragged] : sourceStorage->raggedTensors) {
-        (void)ragged;
-        fieldNames.insert(name);
     }
 
     std::shared_ptr<DeviceResidentNamedBatchSession> sharedSelf =
@@ -554,17 +586,17 @@ Batch DeviceResidentNamedBatchSession::acquireBatch(
     THOR_THROW_IF_FALSE(sharedSelf != nullptr);
     std::weak_ptr<DeviceResidentNamedBatchSession> weakSelf = sharedSelf;
     Thor::BatchSourceOwner sourceOwner(
-        [weakSelf, exampleType, sourceStorage](std::vector<Event> consumedEvents) mutable {
+        [weakSelf, exampleType, selection, ready](std::vector<Event> consumedEvents) mutable {
+            if (consumedEvents.empty()) consumedEvents.push_back(ready);
             if (std::shared_ptr<DeviceResidentNamedBatchSession> session = weakSelf.lock()) {
-                session->releaseBatchTensorSet(
+                session->releaseSelection(
                     exampleType,
-                    std::move(sourceStorage),
+                    std::move(selection),
                     std::move(consumedEvents));
                 return;
             }
             Event::synchronizeEachNoThrow(consumedEvents);
-        },
-        gathered);
+        });
     addBatchSourceResource(batch, std::move(fieldNames), std::move(sourceOwner));
     validateReturnedBatch(batch);
     return batch;
@@ -582,54 +614,48 @@ void DeviceResidentNamedBatchSession::validateReturnedBatch(const Batch &batch) 
             "DeviceResidentNamedBatchSession returned batch has wrong field count.");
     }
     for (const BatchTensorSpec &spec : specs) {
-        if (!batch.contains(spec.name) || !batch.isTensor(spec.name)) {
-            throw std::runtime_error(
-                "DeviceResidentNamedBatchSession returned batch is missing tensor '" +
-                spec.name + "'.");
-        }
-        const Tensor &tensor = batch.getTensor(spec.name);
-        if (!tensor.isInitialized()) {
-            throw std::runtime_error(
-                "DeviceResidentNamedBatchSession returned batch contains uninitialized tensor '" +
-                spec.name + "'.");
-        }
-        if (tensor.getPlacement() != dataset->getPlacement()) {
-            throw std::runtime_error(
-                "DeviceResidentNamedBatchSession returned batch tensor '" +
-                spec.name + "' is not on the resident dataset placement.");
-        }
         const TensorDescriptor expected(
             spec.dataType,
             batchDimensionsFor(spec.exampleDimensions, batchSize));
-        if (tensor.getDescriptor() != expected) {
+        if (!batch.contains(spec.name) || !batch.isDeviceBatchReference(spec.name)) {
             throw std::runtime_error(
-                "DeviceResidentNamedBatchSession returned batch tensor '" +
-                spec.name + "' has the wrong descriptor.");
+                "DeviceResidentNamedBatchSession returned batch is missing field '" +
+                spec.name + "'.");
+        }
+        const Thor::DeviceBatchReference &reference = batch.getDeviceBatchReference(spec.name);
+        if (!reference.isInitialized() || reference.isRagged() ||
+            reference.getBatchCapacity() != batchSize ||
+            reference.getOutputPlacement() != dataset->getPlacement() ||
+            reference.getOutputDescriptor() != expected) {
+            throw std::runtime_error(
+                "DeviceResidentNamedBatchSession returned field '" + spec.name +
+                "' has the wrong reference metadata.");
         }
     }
     for (const auto &[fieldId, requirement] : fieldRequirements) {
         if (!requirement.raggedTensorDescriptor.has_value()) continue;
         const Thor::DatasetField &field = dataset->getSchema().getField(fieldId);
-        if (!batch.contains(field.name) || !batch.isRaggedTensor(field.name)) {
+        if (!batch.contains(field.name) || !batch.isDeviceBatchReference(field.name)) {
             throw std::runtime_error(
-                "DeviceResidentNamedBatchSession returned batch is missing ragged tensor '" +
+                "DeviceResidentNamedBatchSession returned batch is missing ragged field '" +
                 field.name + "'.");
         }
-        const RaggedTensor &ragged = batch.getRaggedTensor(field.name);
-        if (!ragged.isInitialized() || ragged.getPlacement() != dataset->getPlacement() ||
-            ragged.getDescriptor() != requirement.raggedTensorDescriptor.value()) {
+        const Thor::DeviceBatchReference &reference = batch.getDeviceBatchReference(field.name);
+        if (!reference.isInitialized() || !reference.isRagged() ||
+            reference.getOutputPlacement() != dataset->getPlacement() ||
+            reference.getRaggedDescriptor() != requirement.raggedTensorDescriptor.value()) {
             throw std::runtime_error(
-                "DeviceResidentNamedBatchSession returned ragged tensor '" +
+                "DeviceResidentNamedBatchSession returned ragged field '" +
                 field.name + "' has the wrong placement or descriptor.");
         }
     }
 }
 
-void DeviceResidentNamedBatchSession::releaseBatchTensorSet(
+void DeviceResidentNamedBatchSession::releaseSelection(
     ExampleType exampleType,
-    std::shared_ptr<SplitRuntime::BatchStorage> storage,
+    std::shared_ptr<DeviceResidentBatchSelection> selection,
     std::vector<Event> consumedEvents) noexcept {
-    if (storage == nullptr) {
+    if (selection == nullptr) {
         return;
     }
     auto found = splitRuntimes.find(exampleType);
@@ -644,10 +670,9 @@ void DeviceResidentNamedBatchSession::releaseBatchTensorSet(
         return;
     }
 
-    // Every batch carries its gather's producer-ready event, so the events are never empty. Events already
-    // complete (the usual case by the time a batch's sources are released) need no wait at the next lease: the storage
-    // is available at once. A device error is not a pending batch: it is recorded for the next lease to throw, since
-    // this callback cannot.
+    // The events are never empty: a batch no NetworkInput gathered comes back with its upload's event. Events already
+    // complete need no wait at the next lease: the selection is available at once. A device error is not a
+    // pending batch: it is recorded for the next lease to throw, since this callback cannot.
     bool allComplete = true;
     std::exception_ptr queryFailure;
     try {
@@ -660,7 +685,7 @@ void DeviceResidentNamedBatchSession::releaseBatchTensorSet(
     } catch (const std::exception &e) {
         queryFailure = std::make_exception_ptr(std::runtime_error(
             "DeviceResidentNamedBatchSession: a returned batch's source-consumed event reported a device error, so its "
-            "storage is not reused: " + std::string(e.what())));
+            "selection is not reused: " + std::string(e.what())));
     } catch (...) {
         queryFailure = std::current_exception();
     }
@@ -674,17 +699,17 @@ void DeviceResidentNamedBatchSession::releaseBatchTensorSet(
         if (queryFailure != nullptr) {
             if (runtime.releaseFailure == nullptr)
                 runtime.releaseFailure = queryFailure;
-            runtime.unreusableBatches.push_back(*storage);
+            runtime.unreusableBatches.push_back(selection);
             runtime.batchesReturned += 1;
             runtime.notEmpty.notify_all();
             return;
         }
         if (consumedEvents.empty() || allComplete) {
-            runtime.availableBatches.push_back(*storage);
+            runtime.availableBatches.push_back(selection);
         } else {
             runtime.pendingBatches.push_back(
                 SplitRuntime::PendingBatch{
-                    *storage,
+                    selection,
                     consumedEvents});
         }
         runtime.batchesReturned += 1;
@@ -694,7 +719,7 @@ void DeviceResidentNamedBatchSession::releaseBatchTensorSet(
         requeueFailure = std::current_exception();
     }
 
-    // Requeuing the storage failed (the queues allocate). Keep it alive until its asynchronous D2D reads complete, then
+    // Requeuing the selection failed (the queues allocate). Keep it alive until the gathers that read it complete, then
     // fail the split: without that the pool stays a batch short for good, and an acquire could wait forever for it.
     Event::synchronizeEachNoThrow(consumedEvents);
     std::lock_guard<std::mutex> guard(runtime.mutex);
@@ -712,7 +737,7 @@ void DeviceResidentNamedBatchSession::setBatchTailModeForRuntimeImpl(
         THOR_THROW_IF_FALSE(runtime != nullptr);
         std::lock_guard<std::mutex> lock(runtime->mutex);
         THOR_THROW_IF_FALSE(runtime->nextBatchNum == 0);
-        THOR_THROW_IF_FALSE(runtime->batchesGathered == 0);
+        THOR_THROW_IF_FALSE(runtime->batchesLeased == 0);
         THOR_THROW_IF_FALSE(runtime->batchesReturned == 0);
     }
 }
@@ -720,36 +745,10 @@ void DeviceResidentNamedBatchSession::setBatchTailModeForRuntimeImpl(
 void DeviceResidentNamedBatchSession::recycleBatch(
     ExampleType exampleType,
     Batch &&batch) {
-    if (batch.ownsSourceResourceLifecycle()) {
-        THOR_THROW_IF_FALSE(batch.allFieldsHaveSourceReferences());
-        validateReturnedBatch(batch);
-        // Clearing seals an owner that a manual caller did not release after
-        // submission. Batch copies do not own this lifecycle and therefore
-        // continue through the ordinary exact validation/recycle path below.
-        batch.clear();
-        return;
-    }
-
-    if (cancelled.load(std::memory_order_acquire)) {
-        return;
-    }
-    SplitRuntime &runtime = runtimeFor(exampleType);
-    validateReturnedBatch(batch);
-    SplitRuntime::BatchStorage storage;
-    for (const BatchTensorSpec &spec : batchTensorSpecsFor(dataset->getLayout())) {
-        storage.tensors.emplace(spec.name, batch.getTensor(spec.name));
-    }
-    for (const auto &[fieldId, requirement] : fieldRequirements) {
-        if (!requirement.raggedTensorDescriptor.has_value()) continue;
-        const std::string &name = dataset->getSchema().getField(fieldId).name;
-        storage.raggedTensors.emplace(name, batch.getRaggedTensor(name));
-    }
-    {
-        std::lock_guard<std::mutex> guard(runtime.mutex);
-        runtime.availableBatches.push_back(std::move(storage));
-        runtime.batchesReturned += 1;
-    }
-    runtime.notEmpty.notify_one();
+    (void)exampleType;
+    if (!cancelled.load(std::memory_order_acquire)) validateReturnedBatch(batch);
+    // Clearing releases the batch's source owner, which returns the selection (releaseSelection), unless it already was.
+    batch.clear();
 }
 
 uint64_t DeviceResidentNamedBatchSession::getNumBatchesPerEpoch(
@@ -769,13 +768,13 @@ uint64_t DeviceResidentNamedBatchSession::getNextBatchNum(
     return runtime.numExamples() == 0 ? 0 : runtime.nextBatchNum;
 }
 
-std::optional<TensorPlacement>
-DeviceResidentNamedBatchSession::getBatchTensorPlacement(
-    const std::string &tensorName) const {
-    if (dataset->hasTensor(tensorName) || dataset->hasSnapshotRaggedField(tensorName)) {
-        return dataset->getPlacement();
+Thor::BatchFieldSourceDescription
+DeviceResidentNamedBatchSession::getBatchFieldSourceDescription(
+    const std::string &fieldName) const {
+    if (dataset->hasTensor(fieldName) || dataset->hasSnapshotRaggedField(fieldName)) {
+        return Thor::BatchFieldSourceDescription::deviceReference(dataset->getPlacement());
     }
-    return std::nullopt;
+    return Thor::BatchFieldSourceDescription::materialized();
 }
 
 std::vector<Event> DeviceResidentNamedBatchSession::getSynchronizeEvents() const {
@@ -786,7 +785,7 @@ std::vector<Event> DeviceResidentNamedBatchSession::getSynchronizeEvents() const
             continue;
         }
         std::lock_guard<std::mutex> guard(entry.second->mutex);
-        events.push_back(entry.second->gatherStream.putEvent(false, true));
+        events.push_back(entry.second->selectionUploadStream.putEvent(false, true));
         for (const SplitRuntime::PendingBatch &pending :
              entry.second->pendingBatches) {
             events.insert(
@@ -806,7 +805,7 @@ DeviceResidentNamedBatchSession::getStatsSnapshot(ExampleType exampleType) const
     stats.splitName = runtime.splitName;
     stats.residentExamples = dataset->getNumExamples();
     stats.residentBytes = dataset->totalBytes();
-    stats.batchesGathered = runtime.batchesGathered;
+    stats.batchesLeased = runtime.batchesLeased;
     stats.batchesReturned = runtime.batchesReturned;
     stats.currentAvailableBatches = runtime.availableBatches.size();
     stats.batchQueueDepth = batchQueueDepth;

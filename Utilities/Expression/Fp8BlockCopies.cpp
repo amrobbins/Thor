@@ -34,25 +34,42 @@ std::set<uint32_t> inputNodesNamed(const PhysicalExpression& expr, const std::st
 
 DataType elementDTypeOf(const ExprNode& quantize) { return quantize.output_dtype.value_or(DataType::FP8_E4M3); }
 
+// The nodes whose value is the input's matrix (fp8BlockMatrixDimensions of its dims): the input's INPUT nodes, and each
+// reshape of one to that matrix, as a layer flattens a [batch, tokens, features] input for its GEMM. Without the dims,
+// the INPUT nodes alone.
+std::set<uint32_t> matrixNodesOf(const PhysicalExpression& expr, const std::set<uint32_t>& inputs, const std::vector<uint64_t>& input_dims) {
+    std::set<uint32_t> matrices = inputs;
+    if (input_dims.size() < 2) return matrices;
+    const std::vector<uint64_t> matrix = fp8BlockMatrixDimensions(input_dims);
+    for (uint32_t i = 0; i < expr.nodes.size(); ++i) {
+        const ExprNode& node = expr.nodes[i];
+        if (node.op == ExprOp::RESHAPE && inputs.contains(node.lhs) && node.reshape_dims == matrix) matrices.insert(i);
+    }
+    return matrices;
+}
+
 }  // namespace
 
 bool fp8BlockInputReadOnlyThroughCopies(const PhysicalOutputs& outputs,
                                         const std::string& input_name,
                                         const std::set<Fp8BlockCopyKey>& stored,
-                                        bool training) {
+                                        bool training,
+                                        const std::vector<uint64_t>& input_dims) {
     if (outputs.isConditional() || !outputs.expr) return false;
     const PhysicalExpression& expr = *outputs.expr;
     const std::set<uint32_t> inputs = inputNodesNamed(expr, input_name);
     if (inputs.empty()) return false;
+    // The input is read as its matrix (itself, or flattened to it) and the matrix only by quantizations.
+    const std::set<uint32_t> matrices = matrixNodesOf(expr, inputs, input_dims);
     std::set<uint32_t> quantizations;
     bool only_quantized = true;
     for (uint32_t i = 0; i < expr.nodes.size(); ++i) {
         const ExprNode& node = expr.nodes[i];
         forEachNodeOperandOfKind(node, [&](uint32_t operand, LogicalDependencyKind kind) {
-            if (!inputs.contains(operand)) return;
+            if (!matrices.contains(operand)) return;
             if (isFp8QuantizeBlocksOp(node.op) && kind == LogicalDependencyKind::Lhs) {
                 quantizations.insert(i);
-            } else {
+            } else if (!(matrices.contains(i) && inputs.contains(operand))) {
                 only_quantized = false;
             }
         });
@@ -99,13 +116,16 @@ std::optional<std::string> fp8BlockCopySourceName(const std::string& name) {
     return std::nullopt;
 }
 
-std::set<Fp8BlockCopyKey> fp8BlockCopiesReadOfInput(const PhysicalOutputs& outputs, const std::string& input_name, bool training) {
+std::set<Fp8BlockCopyKey> fp8BlockCopiesReadOfInput(const PhysicalOutputs& outputs,
+                                                    const std::string& input_name,
+                                                    bool training,
+                                                    const std::vector<uint64_t>& input_dims) {
     std::set<Fp8BlockCopyKey> copies;
     if (outputs.isConditional() || !outputs.expr) return copies;
     const PhysicalExpression& expr = *outputs.expr;
-    const std::set<uint32_t> inputs = inputNodesNamed(expr, input_name);
+    const std::set<uint32_t> matrices = matrixNodesOf(expr, inputNodesNamed(expr, input_name), input_dims);
     const auto quantizesInput = [&](uint32_t node) {
-        return node < expr.nodes.size() && isFp8QuantizeBlocksOp(expr.nodes[node].op) && inputs.contains(expr.nodes[node].lhs);
+        return node < expr.nodes.size() && isFp8QuantizeBlocksOp(expr.nodes[node].op) && matrices.contains(expr.nodes[node].lhs);
     };
     for (const ExprNode& node : expr.nodes) {
         if (node.op != ExprOp::MATMUL) continue;
@@ -159,16 +179,19 @@ PhysicalOutputs withFp8BlockCopyOutputs(const PhysicalOutputs& outputs, const st
     return result;
 }
 
-PhysicalOutputs withStoredFp8BlockInputs(const PhysicalOutputs& outputs, const std::string& input_name, const std::set<Fp8BlockCopyKey>& copies) {
+PhysicalOutputs withStoredFp8BlockInputs(const PhysicalOutputs& outputs,
+                                         const std::string& input_name,
+                                         const std::set<Fp8BlockCopyKey>& copies,
+                                         const std::vector<uint64_t>& input_dims) {
     if (outputs.isConditional() || !outputs.expr) {
         throw std::invalid_argument("withStoredFp8BlockInputs: a conditional expression reads no stored FP8 copies.");
     }
     const PhysicalExpression& source = *outputs.expr;
-    const std::set<uint32_t> inputs = inputNodesNamed(source, input_name);
+    const std::set<uint32_t> matrices = matrixNodesOf(source, inputNodesNamed(source, input_name), input_dims);
     std::vector<uint32_t> quantizations;
     for (uint32_t i = 0; i < source.nodes.size(); ++i) {
         const ExprNode& node = source.nodes[i];
-        if (!isFp8QuantizeBlocksOp(node.op) || !inputs.contains(node.lhs)) continue;
+        if (!isFp8QuantizeBlocksOp(node.op) || !matrices.contains(node.lhs)) continue;
         if (copies.contains({true, elementDTypeOf(node)}) || copies.contains({false, elementDTypeOf(node)})) quantizations.push_back(i);
     }
     if (quantizations.empty()) return outputs;

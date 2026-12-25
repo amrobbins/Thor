@@ -11,9 +11,16 @@
 #include "DeepLearning/Api/Layers/Learning/Convolution2d.h"
 #include "DeepLearning/Api/Layers/Learning/CustomLayer.h"
 #include "DeepLearning/Api/Layers/Learning/FullyConnected.h"
+#include "DeepLearning/Api/Layers/Loss/BinaryCrossEntropy.h"
+#include "DeepLearning/Api/Layers/Loss/HuberLoss.h"
+#include "DeepLearning/Api/Layers/Loss/LossShaper.h"
 #include "DeepLearning/Api/Layers/Loss/MeanSquaredError.h"
+#include "DeepLearning/Api/Layers/Loss/MultiInputCustomLoss.h"
 #include "DeepLearning/Api/Layers/Utility/AdaptiveLayerNorm.h"
 #include "DeepLearning/Api/Layers/Utility/Add.h"
+#include "DeepLearning/Api/Layers/Utility/BatchNormalization.h"
+#include "DeepLearning/Api/Layers/Utility/GroupNorm.h"
+#include "DeepLearning/Api/Layers/Utility/InstanceNorm.h"
 #include "DeepLearning/Api/Layers/Utility/LayerNorm.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
@@ -24,11 +31,15 @@
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
 #include "DeepLearning/Api/Network/StampedNetwork.h"
 #include "DeepLearning/Api/Optimizers/Sgd.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossShaper.h"
 #include "DeepLearning/Implementation/Layers/MemoryTimeline.h"
 #include "DeepLearning/Implementation/Layers/NetworkKernelFusion.h"
 #include "DeepLearning/Implementation/Parameter/Parameterizable.h"
 #include "Utilities/Common/Event.h"
 #include "Utilities/ComputeTopology/MachineEvaluator.h"
+#include "Utilities/Expression/DirectConvNdStage.h"
+#include "Utilities/Expression/DynamicExpression.h"
+#include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/StitchedKernels.h"
 
 #include "gtest/gtest.h"
@@ -108,13 +119,15 @@ Impl::Tensor hostValues(const std::vector<uint64_t>& dims, Impl::DataType dtype,
     return tensor;
 }
 
-// The outputs of one batch, by name.
-std::map<std::string, std::vector<float>> run(const Model& model, const Placed& placed, Impl::DataType dtype, uint64_t salt, bool training) {
+// The outputs of one batch, by name; of its first `valid` examples, where given.
+std::map<std::string, std::vector<float>> run(const Model& model, const Placed& placed, Impl::DataType dtype, uint64_t salt, bool training, std::optional<uint32_t> valid = {}) {
     std::map<std::string, Impl::Tensor> inputs = {{"x", hostValues(model.input_dims, dtype, salt)}};
     if (!placed.inference) inputs.emplace("labels", hostValues(model.output_dims, dtype, 100 + salt));
     std::map<std::string, Impl::Tensor> outputs;
     std::map<std::string, Event> ready;
-    Event done = placed.network->submitBatch(0, Batch(inputs), outputs, ready, /*isInferenceOnly=*/!training);
+    Batch batch(inputs);
+    if (valid.has_value()) batch.setValidExampleCount(valid.value());
+    Event done = placed.network->submitBatch(0, batch, outputs, ready, /*isInferenceOnly=*/!training);
     done.synchronize();
     placed.network->synchronize();
     std::map<std::string, std::vector<float>> values;
@@ -244,7 +257,22 @@ Model convolutionModel() {
 
 // fc -> + another fc's -> a norm -> relu -> fc. AdaptiveLayerNorm's scale and bias are other fcs'. Tokens: the norm and what is
 // beside it are on [batch, 4, 16] tensors.
-enum class Norm { Layer, Rms, Adaptive };
+enum class Norm { Layer, Rms, Adaptive, Batch, Instance, Group };
+
+// The normalizations that run their kernels themselves.
+Thor::Tensor normalizedBy(Norm kind, Thor::Network& network, Thor::Tensor in, std::vector<uint64_t>& trainable) {
+    const auto built = [&](auto builder) {
+        const auto norm = builder.network(network).featureInput(in).build();
+        trainable.push_back(norm.getId());
+        return norm.getFeatureOutput().value();
+    };
+    if (kind == Norm::Batch) return built(Thor::BatchNormalization::Builder());
+    if (kind == Norm::Instance) return built(Thor::InstanceNorm::Builder());
+    Thor::GroupNorm::Builder groups;
+    groups.groups(4);
+    return built(groups);
+}
+
 Model normModel(Norm kind, bool tokens) {
     Model model;
     model.input_dims = {24};
@@ -261,7 +289,9 @@ Model normModel(Norm kind, bool tokens) {
         const Thor::Tensor sum = add(network, shaped(fc(x, 64), {4, 16}), shaped(fc(x, 64), {4, 16}));
         const auto scale = Thor::UniformRandom::Builder().minValue(0.5f).maxValue(1.5f).build();
         std::optional<Thor::Tensor> normalized;
-        if (kind == Norm::Layer) {
+        if (kind == Norm::Batch || kind == Norm::Instance || kind == Norm::Group) {
+            normalized = normalizedBy(kind, network, sum, trainable);
+        } else if (kind == Norm::Layer) {
             Thor::LayerNorm norm = Thor::LayerNorm::Builder().network(network).featureInput(sum).weightsInitializer(scale)
                                        .biasesInitializer(Thor::UniformRandom::Builder().minValue(-0.5f).maxValue(0.5f).build()).build();
             trainable.push_back(norm.getId());
@@ -282,6 +312,91 @@ Model normModel(Norm kind, bool tokens) {
         return fc(shaped(relu(network, normalized.value()), {64}), 8);
     };
     return model;
+}
+
+// fc -> tanh -> + (a norm -> relu -> fc) -> fc, on [batch, 4, 16] tensors: the norm first in the branch beside a skip.
+Model residualNormModel(Norm kind) {
+    Model model;
+    model.input_dims = {24};
+    model.output_dims = {8};
+    model.layers = [kind](Thor::Network& network, Thor::Tensor x, std::vector<uint64_t>& trainable) {
+        const auto fc = [&](Thor::Tensor in, uint64_t width) {
+            Thor::FullyConnected layer = Thor::FullyConnected::Builder().network(network).featureInput(in).numOutputFeatures(width).hasBias(true).noActivation().build();
+            trainable.push_back(layer.getId());
+            return layer.getFeatureOutput().value();
+        };
+        const auto shaped = [&](Thor::Tensor in, const std::vector<uint64_t>& dims) {
+            return Thor::Reshape::Builder().network(network).featureInput(in).newDimensions(dims).build().getFeatureOutput().value();
+        };
+        const Thor::Tensor skip = tanhOf(network, shaped(fc(x, 64), {4, 16}));
+        const Thor::Tensor branch = fc(shaped(relu(network, normalizedBy(kind, network, skip, trainable)), {64}), 64);
+        return fc(shaped(add(network, skip, shaped(branch, {4, 16})), {64}), 8);
+    };
+    return model;
+}
+
+// fc -> tanh, which drives the loss, or fc alone -> a loss: of `features` predictions an example.
+enum class Report { Batch, PerExample, PerOutput, BatchAndRaw, None };
+enum class LossOf { Mse, Huber, Bce, SeveralInputs };
+
+Placed placeLoss(const Model& model, LossOf kind, Report report, bool activated, bool fused, Impl::DataType dtype) {
+    Placed placed;
+    Thor::Network network("loss_fusion");
+    network.setSeed(17);
+    network.setKernelFusionEnabled(fused);
+    Thor::NetworkInput x = Thor::NetworkInput::Builder().network(network).name("x").dimensions(model.input_dims).dataType(dtype).build();
+    Thor::NetworkInput labels = Thor::NetworkInput::Builder().network(network).name("labels").dimensions(model.output_dims).dataType(dtype).build();
+    Thor::FullyConnected fc = Thor::FullyConnected::Builder().network(network).featureInput(x.getFeatureOutput().value()).numOutputFeatures(model.output_dims.front()).hasBias(true).noActivation().build();
+    placed.trainable.push_back(fc.getId());
+    const Thor::Tensor predictions = activated ? tanhOf(network, fc.getFeatureOutput().value()) : fc.getFeatureOutput().value();
+    const auto reported = [&](auto& builder) -> std::optional<Thor::Tensor> {
+        if (report == Report::Batch) builder.reportsBatchLoss();
+        if (report == Report::PerExample) builder.reportsPerExampleLoss();
+        if (report == Report::PerOutput) builder.reportsPerOutputLoss();
+        if (report == Report::BatchAndRaw) builder.reportsRawLoss();
+        if (report == Report::None) builder.reportsNoLoss();
+        const auto loss = builder.build();
+        if (report == Report::None) return std::nullopt;
+        return loss.getLoss();
+    };
+    const auto built = [&](auto builder) {
+        builder.network(network).predictions(predictions).labels(labels.getFeatureOutput().value());
+        return reported(builder);
+    };
+    std::optional<Thor::Tensor> loss;
+    if (kind == LossOf::Mse) loss = built(Thor::MSE::Builder());
+    if (kind == LossOf::Huber) loss = built(Thor::HuberLoss::Builder());
+    if (kind == LossOf::Bce) loss = built(Thor::BinaryCrossEntropy::Builder());
+    if (kind == LossOf::SeveralInputs) {
+        const Impl::Expression difference = Impl::Expression::input("predictions", Impl::DataType::FP32, Impl::DataType::FP32) - Impl::Expression::input("labels", Impl::DataType::FP32, Impl::DataType::FP32);
+        Thor::MultiInputCustomLoss::Builder builder;
+        builder.network(network)
+            .lossExpression(Impl::DynamicExpression::fromExpressionDefinition(
+                Impl::ExpressionDefinition::fromOutputs(Impl::Expression::outputs({{"loss", (difference * difference).withOutputDType(Impl::DataType::FP32)}}))))
+            .input("predictions", predictions)
+            .auxiliaryInput("labels", labels.getFeatureOutput().value());
+        loss = reported(builder);
+    }
+    if (report == Report::BatchAndRaw) {
+        Thor::NetworkOutput::Builder().network(network).name("raw").inputTensor(loss.value()).dataType(Impl::DataType::FP32).build();
+        loss = Thor::LossShaper::Builder().network(network).lossInput(loss.value()).reportsBatchLoss().build().getLossOutput();
+    }
+    if (loss.has_value()) Thor::NetworkOutput::Builder().network(network).name("loss").inputTensor(loss.value()).dataType(Impl::DataType::FP32).build();
+    (void)Thor::Sgd::Builder().network(network).initialLearningRate(1.0e-1f).decay(0.0f).momentum(0.9f).build();
+    placed.network = network.place(kBatch, /*inferenceOnly=*/false, std::vector<int32_t>{0}, 1);
+    return placed;
+}
+
+// Whether the network's loss makes its shaper's sum.
+bool lossMakesItsSum(const Placed& placed) {
+    size_t shapers = 0, summed = 0;
+    for (const std::shared_ptr<Impl::Layer>& layer : placed.network->getStampedNetwork(0).getOtherLayers())
+        if (const auto shaper = std::dynamic_pointer_cast<Impl::LossShaper>(layer); shaper != nullptr) {
+            ++shapers;
+            summed += shaper->isSummedWithLoss() ? 1 : 0;
+        }
+    EXPECT_EQ(shapers, 1u);
+    return summed == 1;
 }
 
 struct FusionSwitchedOff {
@@ -463,6 +578,67 @@ TEST(NetworkKernelFusion, AnAdaptiveLayerNormIsFusedWithItsNeighbours) {
     expectANormIsFusedWithItsNeighbours(Norm::Adaptive);
 }
 
+// The normalizations that run their kernels themselves (OwnKernels.h). Their apply is fused with what follows it, and with what
+// makes its input where it alone reads that: a batch normalization on its running statistics, in validation and inference.
+static void expectAnApplyIsFused(Norm kind, const std::string& kernel, bool tokens) {
+    SCOPED_TRACE(kernel + (tokens ? ", [batch, tokens, features]" : ", [batch, features]"));
+    const auto kernelsWith = [&](const Placed& placed, Pass pass) {
+        std::vector<std::string> kernels;
+        for (const NetworkKernelFusion::Group& group : groupsOf(placed, pass))
+            if (std::find(group.kernels.begin(), group.kernels.end(), kernel) != group.kernels.end()) kernels = group.kernels;
+        return kernels.size();
+    };
+    const size_t on_running_statistics = kind == Norm::Batch ? 3 : 2;  // add, the apply, relu
+    const Model model = normModel(kind, tokens);
+    for (const Impl::DataType dtype : {Impl::DataType::FP32, Impl::DataType::BF16}) {
+        const bool fp32 = dtype == Impl::DataType::FP32;
+        {
+            const Placed fused = place(model, true, true, dtype), apart = place(model, false, true, dtype);
+            EXPECT_GE(kernelsWith(fused, Pass::Evaluation), on_running_statistics);
+            for (uint64_t batch = 0; batch < 2; ++batch) expectSame(run(model, fused, dtype, batch, false), run(model, apart, dtype, batch, false), fp32 ? 1e-5 : 2e-2);
+        }
+        const Placed fused = place(model, true, false, dtype), apart = place(model, false, false, dtype);
+        EXPECT_GE(kernelsWith(fused, Pass::Training), 2u);
+        EXPECT_GE(kernelsWith(fused, Pass::Evaluation), on_running_statistics);
+        const std::vector<std::vector<float>> before = parametersOf(fused);
+        expectTrainsTheSame(model, fused, apart, dtype);
+        if (!fp32) continue;
+        expectTrainedAlike(parametersOf(fused), parametersOf(apart), before);
+        for (const bool training : {false, true, false}) expectSame(run(model, fused, dtype, 7, training), run(model, apart, dtype, 7, training), 1e-4);
+    }
+}
+TEST(NetworkKernelFusion, ABatchNormsApplyIsFusedWithItsNeighbours) {
+    REQUIRE_GPU();
+    for (const bool tokens : {false, true}) expectAnApplyIsFused(Norm::Batch, "batch_norm_apply", tokens);
+}
+TEST(NetworkKernelFusion, AnInstanceNormsApplyIsFusedWithWhatFollows) {
+    REQUIRE_GPU();
+    expectAnApplyIsFused(Norm::Instance, "instance_norm_apply", true);
+}
+TEST(NetworkKernelFusion, AGroupNormsApplyIsFusedWithWhatFollows) {
+    REQUIRE_GPU();
+    expectAnApplyIsFused(Norm::Group, "group_norm_apply", true);
+}
+
+// Their gradient of x, with the sum with a skip's gradient and the gradient of the activation before: the norm's layer launches
+// it, after its own gradients.
+TEST(NetworkKernelFusion, ANormsGradientIsFusedWithTheSumAfterIt) {
+    REQUIRE_GPU();
+    for (const auto& [kind, kernel] : {std::pair(Norm::Batch, "batch_norm_backward_apply"), std::pair(Norm::Instance, "instance_norm_backward_apply"),
+                                       std::pair(Norm::Group, "group_norm_backward_apply")}) {
+        SCOPED_TRACE(kernel);
+        const Model model = residualNormModel(kind);
+        for (const Impl::DataType dtype : {Impl::DataType::FP32, Impl::DataType::BF16}) {
+            const Placed fused = place(model, true, false, dtype), apart = place(model, false, false, dtype);
+            const std::vector<NetworkKernelFusion::Group> groups = groupsOf(fused, Pass::Backward);
+            EXPECT_TRUE(std::any_of(groups.begin(), groups.end(), [&](const NetworkKernelFusion::Group& group) { return group.kernels.front() == kernel && group.kernels.size() == 3; }));
+            const std::vector<std::vector<float>> before = parametersOf(fused);
+            expectTrainsTheSame(model, fused, apart, dtype);
+            if (dtype == Impl::DataType::FP32) expectTrainedAlike(parametersOf(fused), parametersOf(apart), before);
+        }
+    }
+}
+
 // The two stages of one layer: an RMSNorm and its epilogue, whose value between them is a temporary of the plan.
 TEST(NetworkKernelFusion, AnRmsNormIsFusedWithItsEpilogue) {
     REQUIRE_GPU();
@@ -490,6 +666,105 @@ TEST(NetworkKernelFusion, AnRmsNormIsFusedWithItsEpilogue) {
         const std::vector<std::vector<float>> before = parametersOf(fused);
         expectTrainsTheSame(model, fused, apart, dtype);
         if (dtype == Impl::DataType::FP32) expectTrainedAlike(parametersOf(fused), parametersOf(apart), before);
+    }
+}
+
+// A layer's activation behind its matmul reads the matmul's result where it lies: in memory of the stream's that the next
+// plan writes over. What follows is fused with it, and all of it runs at that layer's turn: the skip it adds is there.
+TEST(NetworkKernelFusion, WhatReadsATemporaryIsFusedAtItsOwnTurn) {
+    REQUIRE_GPU();
+    Model model;
+    model.input_dims = {24};
+    model.output_dims = {8};
+    model.layers = [](Thor::Network& network, Thor::Tensor x, std::vector<uint64_t>& trainable) {
+        const auto fc = [&](Thor::Tensor in, uint64_t width, bool activated) {
+            Thor::FullyConnected::Builder builder;
+            builder.network(network).featureInput(in).numOutputFeatures(width).hasBias(true);
+            Thor::FullyConnected layer = activated ? builder.activation(Thor::Tanh::Builder().build()).build() : builder.noActivation().build();
+            trainable.push_back(layer.getId());
+            return layer.getFeatureOutput().value();
+        };
+        for (int block = 0; block < 2; ++block) {
+            const Thor::Tensor skip = fc(x, 32, false);
+            x = relu(network, add(network, skip, fc(fc(skip, 32, true), 32, true)));
+        }
+        return fc(x, 8, false);
+    };
+    for (const Impl::DataType dtype : {Impl::DataType::FP32, Impl::DataType::BF16}) {
+        const auto expectFused = [](const Placed& placed, Pass pass) {
+            const std::vector<NetworkKernelFusion::Group> groups = groupsOf(placed, pass);
+            EXPECT_EQ(std::count_if(groups.begin(), groups.end(), [](const NetworkKernelFusion::Group& group) { return group.fused && group.launches == 1 && group.kernels.size() == 3; }), 2);
+        };
+        {
+            const Placed fused = place(model, true, true, dtype), apart = place(model, false, true, dtype);
+            expectFused(fused, Pass::Evaluation);
+            for (uint64_t batch = 0; batch < 2; ++batch) expectSame(run(model, fused, dtype, batch, false), run(model, apart, dtype, batch, false), dtype == Impl::DataType::FP32 ? 1e-5 : 2e-2);
+        }
+        const Placed fused = place(model, true, false, dtype), apart = place(model, false, false, dtype);
+        expectFused(fused, Pass::Training);
+        expectFused(fused, Pass::Evaluation);
+        const std::vector<std::vector<float>> before = parametersOf(fused);
+        expectTrainsTheSame(model, fused, apart, dtype);
+        if (dtype == Impl::DataType::FP32) expectTrainedAlike(parametersOf(fused), parametersOf(apart), before);
+    }
+}
+
+// A full convolution, on cuDNN or on Thor's kernels: what adds its bias, or runs the normalization folded into it at inference,
+// is in one group with the residual sum and the activation after it. The engine is set, not left to the layer's contest:
+// which engine wins at these small shapes is a matter of timing, and the groups differ by engine.
+//   cuDNN, 16 channels          [bias · add · relu]: the sums are cuDNN's, the bias a stage of its own
+//   the kernels, 4 channels     [conv · add · relu]: the kernels' forward is one kernel, with the bias in it
+//   the kernels, 16 channels    [add · relu]: a dense 3 x 3 of 16 channels takes the kernels three launches, and a stage of
+//                               several kernels is not fused (CompiledDirectConvNd::stageFusion)
+// In BF16 the second block's group ends with the conversion of the network's output to FP32.
+TEST(NetworkKernelFusion, AConvolutionsBiasIsFusedWithWhatFollows) {
+    REQUIRE_GPU();
+    struct Engine {
+        const char* name;
+        Impl::ConvNdLayerKernels kernels;
+        uint64_t channels;
+        size_t kernels_in_a_group;
+    };
+    for (const Engine& engine : {Engine{"cuDNN", Impl::ConvNdLayerKernels::CUDNN, 16, 3}, Engine{"the kernels", Impl::ConvNdLayerKernels::DIRECT, 4, 3},
+                                 Engine{"the kernels in three launches", Impl::ConvNdLayerKernels::DIRECT, 16, 2}}) {
+        SCOPED_TRACE(engine.name);
+        const Impl::ScopedConvNdLayerKernelsForTests layerKernels(engine.kernels);
+        for (const bool normalized : {false, true}) {
+            SCOPED_TRACE(normalized ? "a batch normalization folded in" : "a bias");
+            Model model;
+            model.input_dims = {8, 8, engine.channels};
+            model.output_dims = {8, 8, engine.channels};
+            model.layers = [normalized, &engine](Thor::Network& network, Thor::Tensor x, std::vector<uint64_t>& trainable) {
+                for (int block = 0; block < 2; ++block) {
+                    Thor::Convolution2d conv = Thor::Convolution2d::Builder().network(network).featureInput(x).numOutputChannels(engine.channels)
+                                                   .filterHeight(3).filterWidth(3).verticalStride(1).horizontalStride(1).samePadding()
+                                                   .hasBias(!normalized).noActivation().build();
+                    trainable.push_back(conv.getId());
+                    Thor::Tensor y = conv.getFeatureOutput().value();
+                    if (normalized) y = normalizedBy(Norm::Batch, network, y, trainable);
+                    x = relu(network, add(network, x, y));
+                }
+                return x;
+            };
+            for (const Impl::DataType dtype : {Impl::DataType::FP32, Impl::DataType::BF16}) {
+                SCOPED_TRACE(dtype == Impl::DataType::FP32 ? "FP32" : "BF16");
+                const Placed fused = place(model, true, true, dtype), apart = place(model, false, true, dtype);
+                const std::vector<NetworkKernelFusion::Group> groups = groupsOf(fused, Pass::Evaluation);
+                std::string found;
+                for (const NetworkKernelFusion::Group& group : groups) {
+                    found += " [";
+                    for (size_t k = 0; k < group.kernels.size(); ++k) found += (k == 0 ? "" : " · ") + group.kernels[k];
+                    found += "]";
+                }
+                // In BF16 the second block's group also converts the network's output to FP32 (NetworkOutput's dtype).
+                std::vector<size_t> sizes;
+                for (const NetworkKernelFusion::Group& group : groups) sizes.push_back(group.kernels.size());
+                std::sort(sizes.begin(), sizes.end());
+                const size_t last = engine.kernels_in_a_group + (dtype == Impl::DataType::BF16 ? 1 : 0);
+                EXPECT_EQ(sizes, (std::vector<size_t>{engine.kernels_in_a_group, last})) << "groups:" << found;
+                for (uint64_t batch = 0; batch < 2; ++batch) expectSame(run(model, fused, dtype, batch, false), run(model, apart, dtype, batch, false), dtype == Impl::DataType::FP32 ? 1e-5 : 2e-2);
+            }
+        }
     }
 }
 
@@ -709,4 +984,65 @@ TEST(NetworkKernelFusion, EqualGroupsAreTimedOnce) {
     const Placed second = place(model, true, true, Impl::DataType::FP32);
     EXPECT_EQ(Impl::stitchedKernelContestsTimed() - before, timed);
     expectSame(run(model, second, Impl::DataType::FP32, 3, false), run(model, first, Impl::DataType::FP32, 3, false), 1e-6);
+}
+
+// A loss's kernel makes the sum its shaper reports, and its gradient: full batches so, partial ones by the two kernels, in turn.
+TEST(NetworkKernelFusion, ALossIsSummedAsItIsMade) {
+    REQUIRE_GPU();
+    // 64 predictions an example: sums within a block or two; 16384: a batch's in partials that a second kernel adds up.
+    for (const uint64_t features : {uint64_t{64}, uint64_t{16384}}) {
+        const Model model = {{24}, {features}, {}};
+        for (const Impl::DataType dtype : {Impl::DataType::FP32, Impl::DataType::BF16})
+            for (const Report report : {Report::Batch, Report::PerExample})
+                for (const LossOf kind : {LossOf::Mse, LossOf::Huber, LossOf::Bce, LossOf::SeveralInputs})
+                    for (const bool activated : {false, true}) {
+                        SCOPED_TRACE(std::to_string(features) + (dtype == Impl::DataType::FP32 ? " FP32" : " BF16") + (report == Report::Batch ? ", batch" : ", per example") + ", loss " +
+                                     std::to_string(static_cast<int>(kind)) + (activated ? ", activated" : ""));
+                        const Placed fused = placeLoss(model, kind, report, activated, true, dtype), apart = placeLoss(model, kind, report, activated, false, dtype);
+                        EXPECT_TRUE(lossMakesItsSum(fused));
+                        EXPECT_FALSE(lossMakesItsSum(apart));
+                        const std::vector<std::vector<float>> before = parametersOf(fused);
+                        const double allowed = dtype == Impl::DataType::FP32 ? 1e-4 : 2e-2;
+                        expectSame(run(model, fused, dtype, 0, false), run(model, apart, dtype, 0, false), allowed);
+                        expectSame(run(model, fused, dtype, 1, false, 1), run(model, apart, dtype, 1, false, 1), allowed);
+                        expectSame(run(model, fused, dtype, 2, true), run(model, apart, dtype, 2, true), allowed);
+                        expectSame(run(model, fused, dtype, 3, true, kBatch - 1), run(model, apart, dtype, 3, true, kBatch - 1), allowed);
+                        if (dtype != Impl::DataType::FP32) continue;
+                        expectSame(run(model, fused, dtype, 4, true), run(model, apart, dtype, 4, true), allowed);
+                        expectTrainedAlike(parametersOf(fused), parametersOf(apart), before);
+                    }
+    }
+}
+
+// Where the raw loss is read by something else it is written, and a sum over the examples is not one of rows.
+TEST(NetworkKernelFusion, ALossThatIsReadElsewhereIsSummedByItself) {
+    REQUIRE_GPU();
+    const Model model = {{24}, {64}, {}};
+    const Impl::DataType fp32 = Impl::DataType::FP32;
+    for (const Report report : {Report::BatchAndRaw, Report::PerOutput}) {
+        const Placed fused = placeLoss(model, LossOf::Mse, report, false, true, fp32), apart = placeLoss(model, LossOf::Mse, report, false, false, fp32);
+        EXPECT_FALSE(lossMakesItsSum(fused));
+        for (uint64_t batch = 0; batch < 2; ++batch) expectSame(run(model, fused, fp32, batch, true), run(model, apart, fp32, batch, true), 1e-4);
+    }
+}
+
+// A loss that reports nothing makes no raw loss, only its gradient: it trains as the same loss that reports.
+TEST(NetworkKernelFusion, ALossThatReportsNothingTrainsTheSame) {
+    REQUIRE_GPU();
+    const Model model = {{24}, {64}, {}};
+    for (const bool fuses : {true, false})
+        for (const Impl::DataType dtype : {Impl::DataType::FP32, Impl::DataType::BF16})
+            for (const LossOf kind : {LossOf::Mse, LossOf::Bce, LossOf::SeveralInputs})
+                for (const bool activated : {false, true}) {
+                    SCOPED_TRACE(std::string(fuses ? "fused" : "apart") + (dtype == Impl::DataType::FP32 ? " FP32" : " BF16") + ", loss " + std::to_string(static_cast<int>(kind)) + (activated ? ", activated" : ""));
+                    const Placed silent = placeLoss(model, kind, Report::None, activated, fuses, dtype), reports = placeLoss(model, kind, Report::Batch, activated, fuses, dtype);
+                    const std::vector<std::vector<float>> before = parametersOf(silent);
+                    for (const Placed* placed : {&silent, &reports}) {
+                        (void)run(model, *placed, dtype, 0, true);
+                        (void)run(model, *placed, dtype, 1, false);
+                        (void)run(model, *placed, dtype, 2, true, kBatch - 1);
+                        (void)run(model, *placed, dtype, 3, true);
+                    }
+                    expectTrainedAlike(parametersOf(silent), parametersOf(reports), before);
+                }
 }

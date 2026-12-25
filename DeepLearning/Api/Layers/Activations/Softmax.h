@@ -3,6 +3,7 @@
 
 #include "DeepLearning/Api/Layers/Activations/Activation.h"
 #include "DeepLearning/Implementation/Layers/Activation/Softmax.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include <optional>
 
 namespace Thor {
@@ -58,10 +59,10 @@ class Softmax : public Activation {
     // The predictions of a loss's probabilities output where the loss is not stamped (the inference placement of a
     // loaded training artifact): softmax(logits) into that same tensor, by the loss-owned implementation softmax (the
     // same kernel and bits as the loss's output). Not added to the network's layer list: Network puts it in the graph
-    // indexes of that placement only.
+    // indexes of that placement only. FP8 logits too (their probabilities FP16, as the loss writes them).
     static std::shared_ptr<Softmax> predictionsOfLogits(Tensor logits, Tensor probabilities) {
-        validateFeatureInputDataType(logits.getDataType());
-        THOR_THROW_IF_FALSE(probabilities.getDataType() == logits.getDataType());
+        if (!ThorImplementation::LossDType::isFp8DType(logits.getDataType())) validateFeatureInputDataType(logits.getDataType());
+        THOR_THROW_IF_FALSE(probabilities.getDataType() == ThorImplementation::LossDType::probabilitiesDTypeOf(logits.getDataType()));
         THOR_THROW_IF_FALSE(probabilities.getDimensions() == logits.getDimensions());
         std::shared_ptr<Softmax> softmax = std::make_shared<Softmax>();
         softmax->backwardComputedExternally = true;
@@ -81,7 +82,8 @@ class Softmax : public Activation {
                                                      const bool inferenceOnly) const override {
         (void)drivingApiLayer;
         THOR_THROW_IF_FALSE(initialized);
-        if (featureInput.has_value() && connectingApiTensor == featureInput.value()) {
+        if (featureInput.has_value() && connectingApiTensor == featureInput.value() &&
+            !(backwardComputedExternally && ThorImplementation::LossDType::isFp8DType(connectingApiTensor.getDataType()))) {
             validateFeatureInputDataType(connectingApiTensor.getDataType());
         }
 

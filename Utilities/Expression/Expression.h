@@ -574,11 +574,12 @@ void forEachNodeOperand(const ExprNode& node, Fn&& fn) {
     });
 }
 
-// The node a direct N-d convolution's value is computed by where it is computed another way (its
-// ExprOperandRole::ForwardValue operand, its beta), else UINT32_MAX: of a convolution that runs its own forward, and of
-// every other node (a gradient route's beta is the forward's result it reads).
-inline uint32_t directConvNdForwardValueNode(const ExprNode& node) {
-    return isDirectConvNdForwardOp(node.op) ? node.beta_node : UINT32_MAX;
+// The node a convolution's value is computed by where it is computed another way (its ExprOperandRole::ForwardValue
+// operand, its beta), else UINT32_MAX: of a convolution that runs its own forward, and of every other node (a gradient
+// route's beta is the forward's result it reads). A direct N-d convolution's (cuDNN's forward with the kernels'
+// backward), and the library's rank 3 convolution's (Expression::conv3d's `forward`).
+inline uint32_t convolutionForwardValueNode(const ExprNode& node) {
+    return isDirectConvNdForwardOp(node.op) || node.op == ExprOp::CONV3D ? node.beta_node : UINT32_MAX;
 }
 
 struct NamedInput {
@@ -1372,12 +1373,29 @@ class Expression {
                                               std::optional<DataType> output_dtype,
                                               uint64_t groups,
                                               Fp8MatmulRecipe recipe);
+    // `forward`: the convolution's value computed another way, where it is (the node's ForwardValue operand, as a
+    // direct convolution's): an expression of the same inputs giving the same values, dims and stored dtype, which the
+    // plan runs in the convolution's place. The gradients stay this convolution's own, of `input` and `filter`; nothing
+    // is differentiated through `forward`. Convolution3d passes the forward as a backward-data pass
+    // (conv3dBackwardData below) where that is the faster.
     [[nodiscard]] static Expression conv3d(const Expression& input,
                                            const Expression& filter,
                                            ConvolutionSpatial3d spatial,
                                            std::optional<DataType> compute_dtype = std::nullopt,
                                            std::optional<DataType> output_dtype = std::nullopt,
-                                           uint64_t groups = 1);
+                                           uint64_t groups = 1,
+                                           const std::optional<Expression>& forward = std::nullopt);
+    // The gradient of a rank 3 convolution's input as a value of its own: for a convolution of a [N, D, H, W, C] input
+    // with `filter` [K, T, R, S, C / groups], grad_output [N, D', H', W', K] gives [N, D, H, W, C] (the input's extents
+    // from the output's, the filter's and `spatial`, as autodiff's node has them where no input is at hand). It is the
+    // node autodiff builds for a convolution's input gradient, here as an expression's own: a convolution's forward at
+    // stride 1 is one of these on another filter (ForwardAsBackwardDataFilter.h). It has no gradient of its own.
+    [[nodiscard]] static Expression conv3dBackwardData(const Expression& filter,
+                                                       const Expression& grad_output,
+                                                       ConvolutionSpatial3d spatial,
+                                                       std::optional<DataType> compute_dtype = std::nullopt,
+                                                       std::optional<DataType> output_dtype = std::nullopt,
+                                                       uint64_t groups = 1);
     [[nodiscard]] static Expression conv3d(const Expression& input,
                                            const Expression& filter,
                                            int32_t stride_d = 1,

@@ -6,13 +6,16 @@
 #include <cudnn.h>
 
 #include "DeepLearning/Implementation/ThorError.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "Utilities/Common/ScopedGpu.h"
 #include "Utilities/TensorOperations/Loss/SparseCategoricalCrossEntropyWithLogitsLoss.h"
 using namespace ThorImplementation;
 
 namespace {
 
-void validateSoftmaxInputDataType(DataType dataType) {
+// FP8 logits only for the loss-owned softmax (backward computed externally: the predictions of a cross-entropy loss's
+// probabilities output, FP16 as the loss writes them), which runs Thor's kernel alone (cuDNN has no FP8 softmax).
+void validateSoftmaxInputDataType(DataType dataType, bool backwardComputedExternally) {
     switch (dataType) {
         case DataType::FP16:
         case DataType::BF16:
@@ -20,6 +23,7 @@ void validateSoftmaxInputDataType(DataType dataType) {
             return;
         case DataType::FP8_E4M3:
         case DataType::FP8_E5M2:
+            if (backwardComputedExternally) return;
             throw std::invalid_argument(
                 "Softmax does not accept FP8 input tensors. Cast to FP16, BF16, or FP32 before Softmax.");
         default:
@@ -52,18 +56,19 @@ std::optional<Tensor> Softmax::createFeatureOutputTensor() {
     THOR_THROW_IF_FALSE(featureInput.has_value());
     THOR_THROW_IF_FALSE(featureInput.value().getDescriptor().getDimensions().size() >= 2);
     THOR_THROW_IF_FALSE(featureInput.value().getDescriptor().getDimensions().back() > 0);
-    validateSoftmaxInputDataType(featureInput.value().getDataType());
-    return featureInput.value().clone();
+    validateSoftmaxInputDataType(featureInput.value().getDataType(), backwardComputedExternally);
+    return featureInput.value().clone(LossDType::probabilitiesDTypeOf(featureInput.value().getDataType()));
 }
 
 void Softmax::postCompile() {
-    validateSoftmaxInputDataType(featureInput.value().getDataType());
+    validateSoftmaxInputDataType(featureInput.value().getDataType(), backwardComputedExternally);
     std::vector<unsigned long> softmaxDimensions =
         flattenLastDimensionForSoftmax(featureInput.value().getDescriptor().getDimensions());
     numRows = softmaxDimensions[0];
     numClasses = softmaxDimensions[1];
-    // The descriptor serves the backward pass, and the forward pass of a row of one class.
-    cudnnTensorDescriptor = createCudnnTensorDescriptor(softmaxDimensions, featureInput.value().getDescriptor().getDataType());
+    // The descriptor serves the backward pass, and the forward pass of a row of one class (FP8 logits use neither: an
+    // FP16 descriptor is made so that cleanup is the same).
+    cudnnTensorDescriptor = createCudnnTensorDescriptor(softmaxDimensions, LossDType::probabilitiesDTypeOf(featureInput.value().getDescriptor().getDataType()));
 
     if (backwardComputedExternally) {
         // ErrorInput to the previous layer is the errorInput coming to this layer,
@@ -96,7 +101,13 @@ void Softmax::infer(std::optional<Tensor> inputTensor, std::optional<Tensor> out
     // (RTX 5090). The same bits as a cross-entropy loss's probabilities output for the same logits.
     const uintptr_t inputAddress = reinterpret_cast<uintptr_t>(inputTensor.value().getMemPtr());
     const uintptr_t outputAddress = reinterpret_cast<uintptr_t>(outputTensor.value().getMemPtr());
-    const bool alignedAlike = inputAddress % 16 == outputAddress % 16;  // the kernel's 16-byte vectors (tensors are)
+    // The kernel's 16-byte vectors (tensors are): the output at the input's element offset from a vector boundary.
+    const uint64_t inputBytes = TensorDescriptor::getArraySizeInBytes(1, inputTensor.value().getDataType());
+    const uint64_t outputBytes = TensorDescriptor::getArraySizeInBytes(1, outputTensor.value().getDataType());
+    const bool alignedAlike = (outputAddress / outputBytes) % (16 / inputBytes) == (inputAddress / inputBytes) % (16 / inputBytes);
+    const bool fp8 = LossDType::isFp8DType(inputTensor.value().getDataType());
+    if (fp8 && !(numClasses >= 2 && numClasses <= 0x7FFFFFFFull && alignedAlike))
+        throw std::invalid_argument("Softmax of FP8 logits: at least 2 classes, the probabilities at the logits' element offset from a vector.");
     if (numClasses >= 2 && numClasses <= 0x7FFFFFFFull && alignedAlike) {
         SoftmaxOfLogitsArgs args;
         args.logits = inputTensor.value().getMemPtr();

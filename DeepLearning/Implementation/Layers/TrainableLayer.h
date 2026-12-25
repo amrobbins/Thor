@@ -513,7 +513,23 @@ class TrainableLayer : public MultiConnectionLayer, public Parameterizable {
             gradientUpdateStreamPool =
                 std::make_shared<GradientUpdateStreamPool>(static_cast<uint32_t>(placement.getDeviceNum()));
         }
+        if (gradientUpdateStreamPool->onDataStreams()) {
+            // The layer's first connected data stream; none connected yet, and the next attach (compile's) takes it.
+            for (size_t connection = 0; connection < featureInputs.size() && connection < streams.size(); ++connection) {
+                if (featureInputs[connection].has_value()) {
+                    gradientUpdateStream = streams[connection];
+                    return;
+                }
+            }
+            return;
+        }
         gradientUpdateStream = gradientUpdateStreamPool->getNext();
+    }
+
+    // Whether the model's gradient work runs on the data streams (Network::setGradientStreamsEnabled(false)): then the
+    // gradient-update stream is the layer's data stream, and its backward plans run their stages in order on it.
+    [[nodiscard]] bool gradientsOnDataStreams() const {
+        return gradientUpdateStreamPool != nullptr && gradientUpdateStreamPool->onDataStreams();
     }
 
    protected:

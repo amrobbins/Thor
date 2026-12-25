@@ -2075,4 +2075,16 @@ TEST(TensorFp8Blocks, ScalesCopiesAndRequestsBelongToTheAllocation) {
     wrongShape.setFp8BlockScales(false, scales);
     EXPECT_THROW(matrix.setFp8BlockCopy(wrongShape), std::invalid_argument);
     EXPECT_THROW(Tensor(cpuPlacement, TensorDescriptor(DataType::BF16, {64})).requestFp8BlockCopies({rows}), std::invalid_argument);
+
+    // A [batch, tokens, features] tensor's copies are of its matrix, its leading dimensions together:
+    // [batch * tokens, features].
+    Tensor tokens(cpuPlacement, TensorDescriptor(DataType::BF16, {4, 16, 96}));
+    EXPECT_EQ(fp8BlockMatrixDimensions(tokens.getDimensions()), (std::vector<uint64_t>{64, 96}));
+    tokens.requestFp8BlockCopies({rows});
+    EXPECT_EQ(tokens.getFp8BlockCopyRequests(), (std::set<Fp8BlockCopyKey>{rows}));
+    Tensor sameShape(cpuPlacement, TensorDescriptor(DataType::FP8_E4M3, {4, 16, 96}));
+    EXPECT_THROW(sameShape.setFp8BlockScales(true, scales), std::invalid_argument) << "a copy is a matrix";
+    EXPECT_THROW(tokens.setFp8BlockCopy(wrongShape), std::invalid_argument);
+    tokens.setFp8BlockCopy(copy);
+    EXPECT_TRUE(tokens.getFp8BlockCopy(rows).has_value());
 }

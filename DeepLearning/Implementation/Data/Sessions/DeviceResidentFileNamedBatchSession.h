@@ -25,10 +25,8 @@
 
 struct DeviceResidentFileSelectionSlot;
 struct DeviceResidentFileDirectSlot;
-struct DeviceResidentFileRaggedSlot;
 struct DeviceResidentFilePendingSelection;
 struct DeviceResidentFilePendingDirect;
-struct DeviceResidentFilePendingRagged;
 
 namespace Thor {
 
@@ -41,10 +39,10 @@ class WindowedDeviceCacheRequiredError : public std::runtime_error {
 }  // namespace Thor
 
 /**
- * Compact file-backed device session. Windowed fields are returned as
- * DeviceBatchReferences, ragged fields are gathered into reusable GPU
- * RaggedTensors, and direct fields are references when their compact record
- * ranges were admitted or CPU-backed tensors in the hybrid fallback path.
+ * Compact file-backed device session. Windowed and ragged fields are returned
+ * as DeviceBatchReferences, gathered straight into the network inputs that take
+ * them. Direct fields are references too when their compact record ranges were
+ * admitted, or CPU-backed tensors in the hybrid fallback path.
  */
 class DeviceResidentFileNamedBatchSession : public Thor::BatchSession {
    public:
@@ -99,10 +97,8 @@ class DeviceResidentFileNamedBatchSession : public Thor::BatchSession {
         uint64_t batchesPerEpoch = 0;
         std::deque<std::shared_ptr<DeviceResidentFileSelectionSlot>> availableSelections;
         std::deque<std::shared_ptr<DeviceResidentFileDirectSlot>> availableDirectSlots;
-        std::deque<std::shared_ptr<DeviceResidentFileRaggedSlot>> availableRaggedSlots;
         std::deque<DeviceResidentFilePendingSelection> pendingSelections;
         std::deque<DeviceResidentFilePendingDirect> pendingDirectSlots;
-        std::deque<DeviceResidentFilePendingRagged> pendingRaggedSlots;
         // Set when a slot could not be returned to its pool, or waiting on a slot's reads reported a device error:
         // every later acquire throws it rather than wait for a slot that will not come back.
         std::exception_ptr failure;
@@ -116,7 +112,6 @@ class DeviceResidentFileNamedBatchSession : public Thor::BatchSession {
         std::mutex readerMutex;
         std::condition_variable notEmpty;
         Stream selectionUploadStream;
-        Stream raggedGatherStream;
 
         [[nodiscard]] uint64_t numExamples() const {
             return sourceIndices == nullptr ? 0 : static_cast<uint64_t>(sourceIndices->size());
@@ -136,8 +131,8 @@ class DeviceResidentFileNamedBatchSession : public Thor::BatchSession {
     std::map<ExampleType, std::unique_ptr<SplitRuntime>> splitRuntimes;
     // One long-lived registration per unique compact window source used by
     // this session, whether consumed by a dense or ragged window field. Batch
-    // materializers and ragged gather streams share these leases rather than
-    // acquiring/releasing the device-wide budget on every batch.
+    // materializers share these leases rather than acquiring/releasing the
+    // device-wide budget on every batch.
     std::map<uint64_t, std::shared_ptr<Thor::DeviceWindowL2CacheLease>> windowL2CacheLeases;
     Thor::WindowedDeviceCacheReport windowedDeviceCacheReport{};
     std::atomic<bool> cancelled{false};
@@ -145,7 +140,6 @@ class DeviceResidentFileNamedBatchSession : public Thor::BatchSession {
     void initializeWindowL2CacheLeases();
     [[nodiscard]] std::shared_ptr<const Thor::DeviceWindowL2CacheLease>
     windowL2CacheLeaseForField(const std::string &fieldName) const;
-    void applyWindowL2CachePolicyForField(const std::string &fieldName, Stream &stream) const;
 
     void initializeSplit(ExampleType exampleType,
                          std::shared_ptr<const Thor::ExampleIndexSet> sourceIndices,
@@ -157,8 +151,6 @@ class DeviceResidentFileNamedBatchSession : public Thor::BatchSession {
     [[nodiscard]] std::shared_ptr<DeviceResidentFileSelectionSlot> allocateSelectionSlot(
         uint64_t slotIndex) const;
     [[nodiscard]] std::shared_ptr<DeviceResidentFileDirectSlot> allocateDirectSlot(
-        uint64_t slotIndex) const;
-    [[nodiscard]] std::shared_ptr<DeviceResidentFileRaggedSlot> allocateRaggedSlot(
         uint64_t slotIndex) const;
     void fillRowIndexTensor(
         SplitRuntime &runtime,
@@ -172,9 +164,5 @@ class DeviceResidentFileNamedBatchSession : public Thor::BatchSession {
     void releaseDirectSlot(
         ExampleType exampleType,
         std::shared_ptr<DeviceResidentFileDirectSlot> directSlot,
-        std::vector<Event> consumedEvents) noexcept;
-    void releaseRaggedSlot(
-        ExampleType exampleType,
-        std::shared_ptr<DeviceResidentFileRaggedSlot> raggedSlot,
         std::vector<Event> consumedEvents) noexcept;
 };

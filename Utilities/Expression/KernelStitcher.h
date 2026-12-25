@@ -10,6 +10,8 @@
 //                 the first and an elementwise input of the second. A kernel's input and output may have different
 //                 elements (a reduction's do): what must agree is the one tensor between them.
 //   Channel       one value a channel of the kernel's elementwise tensors (a bias, a scale)
+//   Row           one value a row of them, of a kernel that runs in any loop: with n elements to a value, element i's is
+//                 i / n (a batch's validity, one value an example)
 //   Other         anything else: a window, a filter
 //
 // And it either has a loop of its own or runs in any.
@@ -25,7 +27,7 @@
 //
 // A kernel that runs in any loop gives `value`, its text for one element, in which
 //   {name}      is the port's value at the element: an input's (an FP32 value), or an output's to assign (a float). A
-//               Channel input's is the element's channel's
+//               Channel input's is the element's channel's, a Row input's its row's
 //   {j}         is a suffix that keeps the text's own locals apart
 //
 // Any kernel may opt out (KernelSource::opted_out): it is then never one kernel with another, whatever its ports say.
@@ -47,7 +49,7 @@
 
 namespace ThorImplementation::KernelStitcher {
 
-enum class PortAccess { Elementwise, Channel, Other };
+enum class PortAccess { Elementwise, Channel, Other, Row };
 
 struct KernelPort {
     std::string name;    // in the kernel's text
@@ -85,6 +87,11 @@ struct KernelSource {
     std::vector<KernelScalar> scalars;  // after the tensors, in this order
     uint32_t block_threads = 0;
     uint32_t elements_per_slot = 1;  // 1, 2, 4 or 8; at most 16 bytes of any elementwise port
+    // Of a loop that takes slots of any size up to this many elements (1, 2, 4 or 8), where it is more than elements_per_slot:
+    // its annotated text has them as THOR_STITCH_SLOT, 1 where nothing defines it. Where kernels before it make its input, a
+    // slot is then 4 bytes of the narrowest tensor these load or store, or less where the rows or channels are no multiple.
+    // (Reducers, measured at 4096 x 4096 and 8192 x 8192 on an RTX 5090: plans/Thor_Reducer_Fusion_Log2_2026-12-24.md.)
+    uint32_t widest_slot = 0;
 
     // Of a kernel whose body has annotations, the rest of the function as its author wrote it (annotatedKernel gives these
     // and the body).
@@ -104,6 +111,9 @@ struct KernelSource {
     // The most registers a thread may hold, alone or fused, where the kernel states it; it is then always held to it.
     // 0: the limit above, found when it is compiled alone.
     uint32_t register_limit = 0;
+    // Its text is right only where a kernel before it makes its elementwise input: it is never run by itself. (An FP32
+    // reducer, given for a BF16 tensor that is then no tensor.)
+    bool only_fused = false;
     // Never fused: it is run by itself, however well it would fit. For a kernel whose kind has opted in and which should
     // not be (every emitted expression's has: Outputs::withoutKernelFusion sets this for one).
     bool opted_out = false;
@@ -144,6 +154,22 @@ namespace Marks {
 //       The lines store a slot of an elementwise output, from <values>: one FP32 variable, or <array>[*] for an array of a
 //       slot's elements. The kernels after this one run on those values before the lines, which are left out where nothing
 //       outside the fused kernel reads the output.
+// A loop that loads several slots before it uses the first has three annotations in place of load's one, so that what makes
+// the input loads its operands where the loop loads (they are then all under way at once) and computes where the loop uses:
+// computed at the load, reductions took up to 1.5 times as long, and 4.3 times with a value a row (RTX 5090; log 2 above).
+//   //@stitch hold ;; <input> ;; <slots>
+//       <lines>
+//   //@stitch end
+//       The lines declare what holds <slots> slots of the input (a constant), in a scope that has the two below.
+//   //@stitch fetch ;; <input> ;; <which> ;; <guard> ;; <index>
+//       <lines>
+//   //@stitch end
+//       The lines load the slot at <index> as the <which>-th, where <guard> says the thread has it.
+//   //@stitch use ;; <input> ;; <which> ;; <index> ;; <values>
+//       <lines>
+//   //@stitch end
+//       The lines give the <which>-th slot's FP32 values, where the thread has it, to <values>: one variable, or an
+//       expression with * for the element of the slot. The input stays FP32 where it is made: it is not rounded.
 // An input a kernel has no load annotation for is a port of access Other; so is one that has it, in a form of the kernel that
 // reads it several times. The lines then stay.
 inline constexpr const char* kAnnotation = "//@stitch";

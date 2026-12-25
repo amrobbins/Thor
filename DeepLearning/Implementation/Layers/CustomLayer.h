@@ -2,6 +2,7 @@
 
 #include <optional>
 #include "DeepLearning/Api/BatchValidity.h"
+#include "DeepLearning/Implementation/Layers/OwnKernels.h"
 #include "DeepLearning/Implementation/Layers/TrainableLayer.h"
 #include "DeepLearning/Implementation/Parameter/PhysicalParameter.h"
 #include "Utilities/Expression/DynamicExpression.h"
@@ -149,15 +150,16 @@ class CustomLayer : public TrainableLayer {
     uint32_t shareEqualGradientsBeforeCompile();
     // FP8 block copies (2349, 2353). After every edge is connected, before compile and before identity-gradient
     // sharing, over the network's expression layers:
-    //   1. Request. A layer whose block-scaled FP8 matmuls read an input (quantizeFp8Blocks of the input itself) asks
-    //      for the copies it reads on the input's tensor (Tensor::requestFp8BlockCopies; Fp8BlockCopies.h: along the
+    //   1. Request. A layer whose block-scaled FP8 matmuls read an input (quantizeFp8Blocks of the input itself, or of
+    //      it flattened to its matrix: fp8BlockMatrixDimensions, as a FullyConnected flattens [batch, tokens, features])
+    //      asks for the copies it reads on the input's tensor (Tensor::requestFp8BlockCopies; Fp8BlockCopies.h: along the
     //      rows for a forward GEMM, down the columns for a weight gradient its recipe runs FP8). The tensor joins the
     //      requests of all its readers.
     //   2. Grant. The layer computing a tensor stores what was asked of it beside the tensor, on the tensor
     //      (Tensor::setFp8BlockCopy; each copy carries its scales), as outputs of its forward: one store kernel, which
     //      computes the output too where its producer is pointwise. A layer that cannot leaves its readers quantizing
     //      for themselves: one not an expression layer, compiled, with more than one application, with a conditional
-    //      expression, or whose output is not a dense float matrix [rows, columns].
+    //      expression, or whose output is not a dense float tensor of rank 2 or more (its copies are of its matrix).
     //   3. Read. Each reader reads the copies it asked for off its input's tensor (StoredFp8Blocks) and quantizes
     //      nothing it was given.
     //   4. Prune. The layers reading a tensor's values are counted: every layer the tensor reaches (through fanouts)
@@ -167,6 +169,23 @@ class CustomLayer : public TrainableLayer {
     //      flows back through it, and a backward that needs its value retains it as any retained value.
     // Returns how many inputs now read stored copies. THOR_EXPRESSION_PLAN_AUDIT reports each request and its outcome.
     static uint32_t shareFp8BlockCopiesBeforeCompile(const std::vector<CustomLayer*>& layers);
+    // FP8 block copies of gradients (2481). In a training placement, after the backward tensor pool (its tensors are the
+    // ones the layers keep), before compile: the same four steps for the gradients a backward reads.
+    //   1. Request. A layer whose backward's block-scaled FP8 GEMMs read an incoming gradient (a FullyConnected's dX and
+    //      dW GEMMs read dY, of [batch, tokens, features] flattened to its matrix) asks for the copies they read on the
+    //      gradient's tensor. What its backward reads is taken from the backward built from the layer's prepared forward,
+    //      as compile builds it.
+    //   2. Grant. The layer whose backward computes that gradient (the layer after, in the forward: a GLU) stores the
+    //      copies beside it from its backward, as outputs of the backward plan: one store kernel, which computes the
+    //      gradient too where it is pointwise or the sum of a GLU's halves' scatters (Fp8BlockStoreStage.h,
+    //      fp8BlockStoreWindowsOf). Refused as for the forward, and also where either layer's backward is the native
+    //      shared plan, or a fused loss's, or trains an embedding table.
+    //   3. Read. The reader's backward reads the copies (StoredFp8Blocks) and quantizes nothing it was given.
+    //   4. Prune. Where every layer reading the gradient (CustomLayer::layersReadingErrorOutput) reads it only through
+    //      its copies, the backward does not write the gradient itself.
+    // Returns how many incoming gradients now read stored copies. THOR_FP8_INPUT_COPIES=0 turns it off with the forward's;
+    // THOR_EXPRESSION_PLAN_AUDIT reports each request and its outcome.
+    static uint32_t shareFp8BlockGradientCopiesBeforeCompile(const std::vector<CustomLayer*>& layers);
     // In inference-only layers, before they compile: a parameter that the layer's block-scaled FP8 GEMMs read only
     // quantized (FullyConnected's weights) is quantized once, not every batch. Its copies go on the parameter's own tensor
     // and the forward reads them, as it reads copies a producing layer stores. A plan of its own writes them before the
@@ -278,15 +297,15 @@ class CustomLayer : public TrainableLayer {
     };
     [[nodiscard]] StampedPlansForDiagnostics stampedPlansForDiagnostics(bool evaluation = false) const;
 
-    // Fusing kernels across layers (NetworkKernelFusion, which calls all of these). A layer runs in three passes, each
-    // fused by itself: the forward in training, which may be another variant's in validation and inference, and the
-    // backward.
-    enum class Pass { Training, Evaluation, Backward };
+    // Fusing kernels across layers (NetworkKernelFusion, which calls all of these).
+    using Pass = LayerPass;
     // The plan application 0 runs in that pass. Null for a layer that has not one application, or no such plan, and for
     // the backward of one that runs kernels of its own beside it (an embedding table's).
     [[nodiscard]] std::shared_ptr<StampedExecutionPlan> planIn(Pass pass) const;
     // The layers that one of the layer's feature outputs goes to (past fanouts).
     [[nodiscard]] std::vector<Layer*> layersReadingFeatureOutput(const Tensor& tensor) const;
+    // Those that read a feature tensor which is handed to `next`: itself, or the layers a fanout passes it on to.
+    [[nodiscard]] static std::vector<Layer*> layersReadingFeature(Layer* next);
     // Whether any backward of the layer reads the tensor, or may.
     [[nodiscard]] bool backwardMayRead(const Tensor& tensor) const;
     // The layers that one of the backward's gradients of an input goes to: the layer before, and those that one hands it on
@@ -717,6 +736,8 @@ class CustomLayer : public TrainableLayer {
     std::shared_ptr<PreparedDynamicExpression> preparedBeforeCompile;
     PreparedDynamicExpression::TensorMap preparedBeforeCompileInputs;
     PreparedDynamicExpression::TensorMap preparedBeforeCompileOutputs;
+    // backwardsBeforeCompile's, kept for the steps of one share.
+    std::optional<std::vector<PhysicalOutputs>> backwardsBeforeCompileKept;
     void stopSharingIdentityGradientOfInput(uint32_t inputFlat);
     // Error inputs (output flat indices) another layer reads too (errorInputIsReadByOtherLayers): never poisoned.
     std::set<uint32_t> errorInputFlatsReadByOtherLayers;
@@ -734,6 +755,14 @@ class CustomLayer : public TrainableLayer {
         std::map<std::string, Edge> read;
         // Outputs the forward does not write (no layer reads their values).
         std::set<std::string> unwritten;
+        // The backward's (shareFp8BlockGradientCopiesBeforeCompile): the copies it stores of its input gradients, by the
+        // backward's output name (errorOutputNameForInput), and reads of its incoming gradients, by the backward's input
+        // name (errorInputNameForOutput); the input gradients it does not write; and the incoming gradients whose layer
+        // does not write them, which this backward must read only through their copies.
+        std::map<std::string, Edge> gradient_stored;
+        std::map<std::string, Edge> gradient_read;
+        std::set<std::string> gradient_unwritten;
+        std::set<std::string> gradient_read_only_through_copies;
     };
     std::shared_ptr<Fp8BlockCopyState> fp8BlockCopies;
     Fp8BlockCopyState& fp8BlockCopyState();
@@ -791,6 +820,25 @@ class CustomLayer : public TrainableLayer {
     PreparedDynamicExpression::TensorMap writtenForwardOutputs(const PreparedDynamicExpression::TensorMap& outputs) const;
     // The forward plan's outputs: the layer's, and the copies it stores.
     std::vector<std::string> forwardPlanOutputNames() const;
+    // The gradients' copies (shareFp8BlockGradientCopiesBeforeCompile). Why this layer takes part in none, or nothing.
+    std::string whyNoFp8BlockGradientCopiesBeforeCompile();
+    // The backward built from the prepared forward, as compile builds it (buildBackwardOutputsForApplication's
+    // differentiation, without its storage contracts), for each execution variant.
+    std::vector<PhysicalOutputs> backwardsBeforeCompile();
+    // The copies this layer's backward reads of each incoming gradient, by output port.
+    std::map<uint32_t, std::set<Fp8BlockCopyKey>> fp8BlockGradientCopyRequestsBeforeCompile(std::string& refusal);
+    // Stores the copies asked of this layer's input gradients on their tensors.
+    void grantRequestedFp8BlockGradientCopiesBeforeCompile(const Fp8BlockCopyNote& note);
+    void readFp8BlockGradientCopiesBeforeCompile(uint32_t outputPort, const std::set<Fp8BlockCopyKey>& copies);
+    // Whether this layer's backward reads `gradient` (an incoming gradient of one or more of its ports) only through its
+    // copies.
+    bool readsGradientOnlyThroughFp8BlockCopiesBeforeCompile(const Tensor& gradient);
+    // Leaves unwritten each input gradient it stores copies of whose values no layer reads, and tells its readers.
+    void leaveGradientsOnlyReadAsFp8CopiesUnwrittenBeforeCompile(const Fp8BlockCopyNote& note);
+    // The gradients' copies in a backward built for compile: read, stored, and the gradients not written.
+    void applyFp8BlockGradientCopies(PhysicalOutputs& backward) const;
+    // The copies of incoming gradients its backward reads, as inputs of the backward plans.
+    void addFp8BlockGradientCopyInputs(PreparedDynamicExpression::TensorMap& inputs) const;
 };
 
 }  // namespace ThorImplementation

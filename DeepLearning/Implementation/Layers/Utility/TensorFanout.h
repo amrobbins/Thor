@@ -8,6 +8,7 @@
 #include "DeepLearning/Implementation/Layers/Layer.h"
 #include "DeepLearning/Implementation/Layers/DistinctProducerStreamJoin.h"
 #include "DeepLearning/Implementation/Layers/DistinctTargetStreamFanout.h"
+#include "DeepLearning/Implementation/Layers/OwnKernels.h"
 #include "Utilities/Expression/CudaHelpers.h"
 #include "Utilities/Expression/PlanFusion.h"
 #include "DeepLearning/Implementation/Layers/CustomLayer.h"
@@ -27,7 +28,7 @@ namespace ThorImplementation {
 
 // TensorFanout has a single input tensor that is connected to multiple output tensors.
 // New streams are created for outputs 1+
-class TensorFanout : public MultiConnectionLayer {
+class TensorFanout : public MultiConnectionLayer, public OwnKernels {
    public:
     TensorFanout() {}
 
@@ -317,19 +318,28 @@ class TensorFanout : public MultiConnectionLayer {
         return multiplier;
     }
 
-    // Fusing kernels across layers (NetworkKernelFusion, which calls these). The backward's sum as a stage of an
-    // expression; null where it launches none, sums a batch's active rows only, or cannot be fused (sumFusionOffer).
-    [[nodiscard]] std::shared_ptr<const StageFusionOffer> sumOffer() const {
-        if (errorOutputs.empty() || !errorOutputs[0].has_value() || sumsActivePackedRowsOnly()) return nullptr;
+    // Fusing kernels across layers (OwnKernels.h). The backward's sum, as a stage of an expression; nothing where it launches
+    // none, sums a batch's active rows only, or cannot be fused (sumFusionOffer).
+    [[nodiscard]] std::vector<Launch> ownLaunchesIn(LayerPass pass) override {
+        if (pass != LayerPass::Backward || errorOutputs.empty() || !errorOutputs[0].has_value() || sumsActivePackedRowsOnly()) return {};
         std::vector<Tensor> gradients;
         for (const std::optional<Tensor> &errorInput : errorInputs)
             if (errorInput.has_value()) gradients.push_back(errorInput.value());
-        return sumFusionOffer(gradients, errorOutputs[0].value());
+        std::shared_ptr<const StageFusionOffer> offer = sumFusionOffer(gradients, errorOutputs[0].value());
+        if (offer == nullptr) return {};
+        return {Launch{std::move(gradients), {errorOutputs[0].value()}, std::move(offer)}};
     }
-    // From now on the backward runs the sum as `fusion` says, a plan of one stage (null: by itself).
-    void setSumFusion(std::shared_ptr<const PlanFusion> fusion) { sumFusion = std::move(fusion); }
-    // Counts the changes of the gradients it sums.
-    [[nodiscard]] uint64_t gradientsGeneration() const { return gradientsChanged; }
+    [[nodiscard]] Stream ownKernelsStream() const override { return streams.at(0); }
+    [[nodiscard]] std::string ownKernelsLabel() const override { return "TensorFanout#" + std::to_string(getId()); }
+    [[nodiscard]] std::vector<Layer *> layersReadingOwnOutput(LayerPass, const Tensor &output) const override {
+        const std::optional<Layer *> &previous = previousLayers.at(0);
+        return previous.has_value() && previous.value() != nullptr ? CustomLayer::layersReadingGradient(previous.value(), output) : std::vector<Layer *>{};
+    }
+    [[nodiscard]] bool ownBackwardMayRead(const Tensor &) const override { return true; }
+    void setOwnKernelFusion(LayerPass pass, std::shared_ptr<const PlanFusion> fusion) override {
+        if (pass == LayerPass::Backward) sumFusion = std::move(fusion);
+    }
+    [[nodiscard]] uint64_t ownKernelsGeneration() const override { return gradientsChanged; }  // the gradients it sums
 
     // Packed ragged rows of this fanout's tensor as its gradient-sending consumers read it: when every one of them
     // answers getPackedRowsLayoutsOfInput, backward sums only the active rows. Empty carriers: the whole tensor.

@@ -78,6 +78,40 @@ TEST(StampedExecutionPlanScheduler, NestedForksOnlyCreateLanesForParallelBranche
     EXPECT_EQ(schedule.lane_gpu_nums, (std::vector<uint32_t>{0, 0, 0}));
 }
 
+// In order (StampedExecutionPlan::runStagesInOrder): the same forks on the caller's lane alone, one after another, with
+// no events; a plan with a stage on another GPU keeps its lanes; and the order is still checked.
+TEST(StampedExecutionPlanScheduler, InOrderPutsEveryStageOnTheCallerLane) {
+    std::vector<StampedExecutionStage> stages;
+    stages.push_back(barrier());       // 0
+    stages.push_back(barrier({0}));    // 1
+    stages.push_back(barrier({0}));    // 2: a helper lane's when not in order
+    stages.push_back(barrier());       // 3: an independent root, the same
+    stages.push_back(barrier({1, 2, 3}));
+    const detail::StampedExecutionSchedule laned = detail::buildStampedExecutionSchedule(stages, 0);
+    EXPECT_GT(laned.lane_gpu_nums.size(), 1u);
+
+    const detail::StampedExecutionSchedule schedule = detail::buildStampedExecutionSchedule(stages, 0, /*in_order=*/true);
+    EXPECT_EQ(schedule.stage_lane_indices, (std::vector<uint32_t>{0, 0, 0, 0, 0}));
+    EXPECT_EQ(schedule.lane_gpu_nums, (std::vector<uint32_t>{0}));
+    EXPECT_FALSE(schedule.needs_caller_ready_event);
+    EXPECT_EQ(schedule.stage_needs_completion_event, (std::vector<bool>(5, false)));
+    EXPECT_EQ(schedule.stage_has_downstream_dependency, (std::vector<bool>{true, true, true, true, false}));
+
+    std::vector<StampedExecutionStage> across;
+    across.push_back(barrier());
+    across.push_back(barrier({0}, 1));
+    across.push_back(barrier({1}));
+    const detail::StampedExecutionSchedule acrossInOrder = detail::buildStampedExecutionSchedule(across, 0, /*in_order=*/true);
+    const detail::StampedExecutionSchedule acrossLaned = detail::buildStampedExecutionSchedule(across, 0);
+    EXPECT_EQ(acrossInOrder.stage_lane_indices, acrossLaned.stage_lane_indices);
+    EXPECT_EQ(acrossInOrder.lane_gpu_nums, acrossLaned.lane_gpu_nums);
+
+    std::vector<StampedExecutionStage> backwards;
+    backwards.push_back(barrier({1}));
+    backwards.push_back(barrier());
+    EXPECT_THROW((void)detail::buildStampedExecutionSchedule(backwards, 0, /*in_order=*/true), std::runtime_error);
+}
+
 TEST(StampedExecutionPlanScheduler, RejectsNonTopologicalDependencies) {
     std::vector<StampedExecutionStage> stages;
     stages.push_back(barrier({1}));
@@ -101,6 +135,16 @@ TEST(StampedExecutionPlanScheduler, RepeatedForkJoinSubmissionReusesEventsWithou
 
     StampedExecutionPlan plan(std::move(stages), {}, stream);
     for (uint32_t iteration = 0; iteration < 128; ++iteration) {
+        plan.runOn(stream);
+    }
+    stream.synchronize();
+
+    // And in order from then on.
+    EXPECT_FALSE(plan.runsInOrder());
+    plan.runStagesInOrder();
+    EXPECT_TRUE(plan.runsInOrder());
+    EXPECT_EQ(plan.stageLaneIndices(), (std::vector<uint32_t>{0, 0, 0, 0}));
+    for (uint32_t iteration = 0; iteration < 16; ++iteration) {
         plan.runOn(stream);
     }
     stream.synchronize();

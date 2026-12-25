@@ -1,5 +1,6 @@
 #include "DeepLearning/Implementation/Data/Sessions/DeviceResidentFileNamedBatchSession.h"
 #include "DeepLearning/Implementation/Data/BatchCardinality.h"
+#include "DeepLearning/Implementation/Data/Sessions/ResidentRaggedFieldMaterializer.h"
 
 #include "DeepLearning/Implementation/Tensor/TensorSpan.h"
 #include "DeepLearning/Implementation/ThorError.h"
@@ -14,9 +15,7 @@
 #include <utility>
 
 using ThorImplementation::DataType;
-using ThorImplementation::RaggedTensor;
 using ThorImplementation::RaggedTensorDescriptor;
-using ThorImplementation::RowPartitionRuntime;
 using ThorImplementation::Tensor;
 using ThorImplementation::TensorDescriptor;
 using ThorImplementation::TensorPlacement;
@@ -40,6 +39,10 @@ struct DeviceResidentFileSelectionState {
     std::vector<std::string> windowPlanNames;
     std::map<std::string, TensorSpan> windowPlansHost;
     std::map<std::string, TensorSpan> windowPlansDevice;
+    // By ragged field: the device representation of the batch's row partition, which the field's gather reads.
+    std::map<std::string, Tensor> raggedOffsetsHost;
+    std::map<std::string, Tensor> raggedOffsetsDevice;
+    // Recorded after every upload of the selection.
     Event rowsReadyEvent;
 };
 
@@ -52,13 +55,6 @@ struct DeviceResidentFileDirectSlot {
     std::map<std::string, Tensor> directTensors;
 };
 
-struct DeviceResidentFileRaggedSlot {
-    uint64_t slotIndex = 0;
-    std::map<std::string, RaggedTensor> raggedTensors;
-    std::map<std::string, Tensor> offsetsHostStaging;
-    Event valuesReadyEvent;
-};
-
 struct DeviceResidentFilePendingSelection {
     std::shared_ptr<DeviceResidentFileSelectionSlot> slot;
     std::vector<Event> consumedEvents;
@@ -66,11 +62,6 @@ struct DeviceResidentFilePendingSelection {
 
 struct DeviceResidentFilePendingDirect {
     std::shared_ptr<DeviceResidentFileDirectSlot> slot;
-    std::vector<Event> consumedEvents;
-};
-
-struct DeviceResidentFilePendingRagged {
-    std::shared_ptr<DeviceResidentFileRaggedSlot> slot;
     std::vector<Event> consumedEvents;
 };
 
@@ -113,17 +104,7 @@ class CompactResidentFieldMaterializer final : public Thor::DeviceBatchMateriali
     TensorPlacement getOutputPlacement() const override { return dataset->getPlacement(); }
 
     std::optional<Thor::DeviceBatchAccessPolicy> getAccessPolicy() const override {
-        if (l2CacheLease == nullptr) return std::nullopt;
-        const Thor::DeviceWindowL2CacheLeaseSnapshot snapshot = l2CacheLease->snapshot();
-        if (!snapshot.active()) return std::nullopt;
-        return Thor::DeviceBatchAccessPolicy{
-            .deviceNum = snapshot.deviceNum,
-            .tensorId = snapshot.tensorId,
-            .base = snapshot.base,
-            .bytes = snapshot.windowBytes,
-            .persistingHitRatio = snapshot.hitRatio,
-            .generation = snapshot.generation,
-        };
+        return residentFieldAccessPolicy(l2CacheLease);
     }
 
     void enqueueMaterialization(
@@ -376,9 +357,6 @@ DeviceResidentFileNamedBatchSession::~DeviceResidentFileNamedBatchSession() {
         for (DeviceResidentFilePendingDirect &pending : entry.second->pendingDirectSlots) {
             Event::synchronizeEachNoThrow(pending.consumedEvents);
         }
-        for (DeviceResidentFilePendingRagged &pending : entry.second->pendingRaggedSlots) {
-            Event::synchronizeEachNoThrow(pending.consumedEvents);
-        }
     }
 }
 
@@ -526,37 +504,6 @@ DeviceResidentFileNamedBatchSession::windowL2CacheLeaseForField(
     return found->second;
 }
 
-void DeviceResidentFileNamedBatchSession::applyWindowL2CachePolicyForField(
-    const std::string &fieldName,
-    Stream &stream) const {
-    const std::shared_ptr<const Thor::DeviceWindowL2CacheLease> lease =
-        windowL2CacheLeaseForField(fieldName);
-    if (lease == nullptr) {
-        (void)stream.tryClearPersistingL2AccessPolicyWindow();
-        return;
-    }
-
-    const Thor::DeviceWindowL2CacheLeaseSnapshot snapshot = lease->snapshot();
-    if (!snapshot.active() || snapshot.deviceNum != stream.getGpuNum()) {
-        (void)stream.tryClearPersistingL2AccessPolicyWindow();
-        return;
-    }
-
-    const ThorImplementation::PersistingL2OperationResult result =
-        stream.trySetPersistingL2AccessPolicyWindow(
-            snapshot.base,
-            snapshot.windowBytes,
-            snapshot.hitRatio,
-            snapshot.tensorId,
-            snapshot.generation);
-    if (!result.succeeded()) {
-        // Persisting L2 is an optimization. Never let a late stream-attribute
-        // failure invalidate an otherwise valid device-resident batch, and do
-        // not leave a stale policy from a previously gathered source active.
-        (void)stream.tryClearPersistingL2AccessPolicyWindow();
-    }
-}
-
 void DeviceResidentFileNamedBatchSession::initializeSplit(
     ExampleType exampleType,
     std::shared_ptr<const Thor::ExampleIndexSet> sourceIndices,
@@ -570,7 +517,6 @@ void DeviceResidentFileNamedBatchSession::initializeSplit(
     runtime->seed = seed;
     runtime->batchesPerEpoch = batchesFor(runtime->numExamples(), batchSize);
     runtime->selectionUploadStream = Stream(residentDataset->getPlacement());
-    runtime->raggedGatherStream = Stream(residentDataset->getPlacement());
 
     if (runtime->numExamples() != 0) {
         if (reader != nullptr) runtime->readerSession = reader->createSession(readerQueueDepth);
@@ -581,7 +527,6 @@ void DeviceResidentFileNamedBatchSession::initializeSplit(
         for (uint64_t i = 0; i < batchQueueDepth; ++i) {
             runtime->availableSelections.push_back(allocateSelectionSlot(i));
             if (!directFieldNames.empty()) runtime->availableDirectSlots.push_back(allocateDirectSlot(i));
-            if (!raggedFieldNames.empty()) runtime->availableRaggedSlots.push_back(allocateRaggedSlot(i));
         }
     }
 
@@ -639,6 +584,14 @@ DeviceResidentFileNamedBatchSession::allocateSelectionSlot(uint64_t slotIndex) c
         slot->state->windowPlansHost.emplace(planName, TensorSpan());
         slot->state->windowPlansDevice.emplace(planName, TensorSpan());
     }
+    for (const auto &[fieldId, requirement] : fieldRequirements) {
+        if (!requirement.raggedTensorDescriptor.has_value()) continue;
+        const std::string &name = datasetDescription.schema.getField(fieldId).name;
+        const TensorDescriptor offsets = requirement.raggedTensorDescriptor->getOffsetsDescriptor();
+        slot->state->raggedOffsetsHost.emplace(
+            name, Tensor(TensorPlacement(TensorPlacement::MemDevices::CPU), offsets));
+        slot->state->raggedOffsetsDevice.emplace(name, Tensor(residentDataset->getPlacement(), offsets));
+    }
     return slot;
 }
 
@@ -647,25 +600,6 @@ DeviceResidentFileNamedBatchSession::allocateDirectSlot(uint64_t slotIndex) cons
     auto slot = std::make_shared<DeviceResidentFileDirectSlot>();
     slot->slotIndex = slotIndex;
     slot->directTensors = allocateDirectTensorSet();
-    return slot;
-}
-
-std::shared_ptr<DeviceResidentFileRaggedSlot>
-DeviceResidentFileNamedBatchSession::allocateRaggedSlot(uint64_t slotIndex) const {
-    auto slot = std::make_shared<DeviceResidentFileRaggedSlot>();
-    slot->slotIndex = slotIndex;
-    for (const auto &[fieldId, requirement] : fieldRequirements) {
-        if (!requirement.raggedTensorDescriptor.has_value()) continue;
-        const Thor::DatasetField &field = datasetDescription.schema.getField(fieldId);
-        const RaggedTensorDescriptor &descriptor = requirement.raggedTensorDescriptor.value();
-        Tensor values(residentDataset->getPlacement(), descriptor.getValuesDescriptor());
-        Tensor offsets(residentDataset->getPlacement(), descriptor.getOffsetsDescriptor());
-        Tensor offsetsHost(
-            TensorPlacement(TensorPlacement::MemDevices::CPU), descriptor.getOffsetsDescriptor());
-        RowPartitionRuntime rowPartition(offsets, descriptor.getRowPartition());
-        slot->raggedTensors.emplace(field.name, RaggedTensor(values, rowPartition));
-        slot->offsetsHostStaging.emplace(field.name, std::move(offsetsHost));
-    }
     return slot;
 }
 
@@ -801,11 +735,8 @@ Batch DeviceResidentFileNamedBatchSession::acquireBatch(
         const bool directReady = directFieldNames.empty() ||
                                  !runtime.availableDirectSlots.empty() ||
                                  !runtime.pendingDirectSlots.empty();
-        const bool raggedReady = raggedFieldNames.empty() ||
-                                 !runtime.availableRaggedSlots.empty() ||
-                                 !runtime.pendingRaggedSlots.empty();
         return cancelled.load(std::memory_order_acquire) || runtime.failure != nullptr ||
-               (selectionReady && directReady && raggedReady);
+               (selectionReady && directReady);
     });
     if (cancelled.load(std::memory_order_acquire)) {
         throw std::runtime_error("DeviceResidentFileNamedBatchSession has been cancelled.");
@@ -820,27 +751,22 @@ Batch DeviceResidentFileNamedBatchSession::acquireBatch(
     // below, outside the lock: one unlock at most, and none when every slot is already free.
     std::shared_ptr<DeviceResidentFileSelectionSlot> selectionSlot;
     std::shared_ptr<DeviceResidentFileDirectSlot> directSlot;
-    std::shared_ptr<DeviceResidentFileRaggedSlot> raggedSlot;
     std::vector<Event> selectionReads;
     std::vector<Event> directReads;
-    std::vector<Event> raggedReads;
     takeSlot(runtime.availableSelections, runtime.pendingSelections, selectionSlot, selectionReads);
     if (!directFieldNames.empty())
         takeSlot(runtime.availableDirectSlots, runtime.pendingDirectSlots, directSlot, directReads);
-    if (!raggedFieldNames.empty())
-        takeSlot(runtime.availableRaggedSlots, runtime.pendingRaggedSlots, raggedSlot, raggedReads);
 
     // With the lock held: back to the front of their pools, for slots no work of this batch has used.
     auto returnTakenSlotsLocked = [&]() {
         runtime.availableSelections.push_front(std::move(selectionSlot));
         if (directSlot != nullptr) runtime.availableDirectSlots.push_front(std::move(directSlot));
-        if (raggedSlot != nullptr) runtime.availableRaggedSlots.push_front(std::move(raggedSlot));
     };
 
-    if (!selectionReads.empty() || !directReads.empty() || !raggedReads.empty()) {
+    if (!selectionReads.empty() || !directReads.empty()) {
         lock.unlock();
         try {
-            for (std::vector<Event> *reads : {&selectionReads, &directReads, &raggedReads}) {
+            for (std::vector<Event> *reads : {&selectionReads, &directReads}) {
                 for (Event &event : *reads) event.synchronize();
             }
         } catch (...) {
@@ -850,7 +776,6 @@ Batch DeviceResidentFileNamedBatchSession::acquireBatch(
             if (runtime.failure == nullptr) runtime.failure = std::current_exception();
             runtime.unreusableSlots.push_back(std::move(selectionSlot));
             if (directSlot != nullptr) runtime.unreusableSlots.push_back(std::move(directSlot));
-            if (raggedSlot != nullptr) runtime.unreusableSlots.push_back(std::move(raggedSlot));
             runtime.notEmpty.notify_all();
             throw;
         }
@@ -864,6 +789,8 @@ Batch DeviceResidentFileNamedBatchSession::acquireBatch(
 
     batchNum = runtime.nextBatchNum;
     uint32_t validExampleCount = 0;
+    // The batch's authoritative row partition of each ragged field; the device copy is what the field's gather reads.
+    std::map<std::string, std::vector<uint64_t>> raggedHostOffsets;
     try {
         validExampleCount =
             usesWrappedBatchTailForRuntime()
@@ -906,6 +833,20 @@ Batch DeviceResidentFileNamedBatchSession::acquireBatch(
             metadataWordsUsed <= std::numeric_limits<uint64_t>::max() / sizeof(uint64_t));
         selectionSlot->state->selectionMetadataUploadBytes =
             metadataWordsUsed * sizeof(uint64_t);
+
+        for (const std::string &fieldName : raggedFieldNames) {
+            const Thor::DatasetField &field = datasetDescription.schema.getField(fieldName);
+            const RaggedTensorDescriptor &descriptor =
+                fieldRequirements.at(field.id).raggedTensorDescriptor.value();
+            RaggedBatchExtent extent = residentDataset->validateCompactRaggedBatchCapacity(
+                fieldName,
+                selectionSlot->state->rowIndicesHost,
+                validExampleCount,
+                descriptor.getMaxTotalValues(),
+                descriptor.getMaxValuesPerRowOrZero());
+            stageRaggedOffsets(extent.hostOffsets, selectionSlot->state->raggedOffsetsHost.at(fieldName));
+            raggedHostOffsets.emplace(fieldName, std::move(extent.hostOffsets));
+        }
     } catch (...) {
         // Only host staging has touched the slots: they go back to their pools whole.
         returnTakenSlotsLocked();
@@ -915,8 +856,6 @@ Batch DeviceResidentFileNamedBatchSession::acquireBatch(
 
     bool selectionManagedByOwner = false;
     bool directManagedByOwner = false;
-    bool raggedManagedByOwner = false;
-    Event raggedReadyEvent;
     try {
         if (directSlot != nullptr) {
             std::lock_guard<std::mutex> readerGuard(runtime.readerMutex);
@@ -936,25 +875,6 @@ Batch DeviceResidentFileNamedBatchSession::acquireBatch(
             runtime.readerSession->drain();
         }
 
-        if (raggedSlot != nullptr) {
-            for (const std::string &fieldName : raggedFieldNames) {
-                const Thor::DatasetField &field = datasetDescription.schema.getField(fieldName);
-                const RaggedTensorDescriptor &descriptor =
-                    fieldRequirements.at(field.id).raggedTensorDescriptor.value();
-                const RaggedBatchExtent extent = residentDataset->validateCompactRaggedBatchCapacity(
-                    fieldName,
-                    selectionSlot->state->rowIndicesHost,
-                    validExampleCount,
-                    descriptor.getMaxTotalValues(),
-                    descriptor.getMaxValuesPerRowOrZero());
-                RowPartitionRuntime& rowPartition =
-                    raggedSlot->raggedTensors.at(fieldName).getRowPartitionRuntime();
-                rowPartition.setHostOffsets(extent.hostOffsets);
-                stageRaggedOffsets(
-                    extent.hostOffsets, raggedSlot->offsetsHostStaging.at(fieldName));
-            }
-        }
-
         // Row indices and every distinct compact window plan share one staging
         // allocation. Upload exactly the live contiguous prefix: one H2D
         // operation with no inactive row-index or plan records.
@@ -964,32 +884,12 @@ Batch DeviceResidentFileNamedBatchSession::acquireBatch(
             /*sourceOffset=*/0,
             /*destOffset=*/0,
             selectionSlot->state->selectionMetadataUploadBytes);
-        if (raggedSlot != nullptr) {
-            for (const std::string &fieldName : raggedFieldNames) {
-                Tensor deviceOffsets = raggedSlot->raggedTensors.at(fieldName).getOffsets();
-                deviceOffsets.copyFromAsync(
-                    raggedSlot->offsetsHostStaging.at(fieldName),
-                    runtime.selectionUploadStream);
-            }
+        for (auto &[fieldName, offsets] : selectionSlot->state->raggedOffsetsDevice) {
+            offsets.copyFromAsync(
+                selectionSlot->state->raggedOffsetsHost.at(fieldName),
+                runtime.selectionUploadStream);
         }
         runtime.selectionUploadStream.putEvent(selectionSlot->state->rowsReadyEvent);
-
-        if (raggedSlot != nullptr) {
-            runtime.raggedGatherStream.waitEvent(selectionSlot->state->rowsReadyEvent);
-            for (const std::string &fieldName : raggedFieldNames) {
-                RaggedTensor &ragged = raggedSlot->raggedTensors.at(fieldName);
-                applyWindowL2CachePolicyForField(fieldName, runtime.raggedGatherStream);
-                residentDataset->enqueueCompactRaggedFieldMaterialization(
-                    fieldName,
-                    selectionSlot->state->rowIndicesDevice,
-                    validExampleCount,
-                    ragged,
-                    runtime.raggedGatherStream);
-            }
-            runtime.raggedGatherStream.putEvent(
-                raggedSlot->valuesReadyEvent, false, true);
-            raggedReadyEvent = raggedSlot->valuesReadyEvent;
-        }
 
         Batch batch;
         for (const BatchFieldSpec &spec : batchFieldSpecsFor(datasetDescription.layout)) {
@@ -1014,10 +914,23 @@ Batch DeviceResidentFileNamedBatchSession::acquireBatch(
                     std::move(materializer),
                     ThorImplementation::fullBatchValidExampleCount(batchSize)));
         }
-        if (raggedSlot != nullptr) {
-            for (const std::string &fieldName : raggedFieldNames) {
-                batch.insert(fieldName, raggedSlot->raggedTensors.at(fieldName));
-            }
+        for (const std::string &fieldName : raggedFieldNames) {
+            const RaggedTensorDescriptor &descriptor =
+                fieldRequirements.at(datasetDescription.schema.getField(fieldName).id).raggedTensorDescriptor.value();
+            batch.insert(
+                fieldName,
+                Thor::DeviceBatchReference(
+                    std::make_shared<ResidentRaggedFieldMaterializer>(
+                        residentDataset.getShared(),
+                        fieldName,
+                        descriptor.getValuesDescriptor(),
+                        selectionSlot->state->rowIndicesDevice,
+                        selectionSlot->state->raggedOffsetsDevice.at(fieldName),
+                        validExampleCount,
+                        selectionSlot->state->rowsReadyEvent,
+                        windowL2CacheLeaseForField(fieldName)),
+                    descriptor,
+                    std::move(raggedHostOffsets.at(fieldName))));
         }
         if (validExampleCount < batchSize) batch.setValidExampleCount(validExampleCount);
 
@@ -1040,29 +953,13 @@ Batch DeviceResidentFileNamedBatchSession::acquireBatch(
             addBatchSourceResource(batch, directFieldNames, std::move(directOwner));
         }
 
-        if (raggedSlot != nullptr) {
-            THOR_THROW_IF_FALSE(raggedReadyEvent.isInitialized());
-            Thor::BatchSourceOwner raggedOwner(
-                [weakSelf, exampleType, raggedSlot](std::vector<Event> consumedEvents) mutable {
-                    if (auto session = weakSelf.lock()) {
-                        session->releaseRaggedSlot(
-                            exampleType, std::move(raggedSlot), std::move(consumedEvents));
-                    } else {
-                        Event::synchronizeEachNoThrow(consumedEvents);
-                    }
-                },
-                raggedReadyEvent);
-            raggedManagedByOwner = true;
-            addBatchSourceResource(batch, raggedFieldNames, std::move(raggedOwner));
-        }
-
-        if (!residentReferenceFieldNames.empty()) {
+        // Every field gathered from the resident dataset reads this batch's selection.
+        std::set<std::string> selectionFieldNames = residentReferenceFieldNames;
+        selectionFieldNames.insert(raggedFieldNames.begin(), raggedFieldNames.end());
+        if (!selectionFieldNames.empty()) {
             Thor::BatchSourceOwner selectionOwner(
-                [weakSelf, exampleType, selectionSlot, raggedReadyEvent](
-                    std::vector<Event> consumedEvents) mutable {
-                    if (raggedReadyEvent.isInitialized()) {
-                        consumedEvents.push_back(raggedReadyEvent);
-                    } else if (consumedEvents.empty()) {
+                [weakSelf, exampleType, selectionSlot](std::vector<Event> consumedEvents) mutable {
+                    if (consumedEvents.empty()) {
                         consumedEvents.push_back(selectionSlot->state->rowsReadyEvent);
                     }
                     if (auto session = weakSelf.lock()) {
@@ -1073,14 +970,9 @@ Batch DeviceResidentFileNamedBatchSession::acquireBatch(
                     }
                 });
             selectionManagedByOwner = true;
-            addBatchSourceResource(batch, residentReferenceFieldNames, std::move(selectionOwner));
+            addBatchSourceResource(batch, std::move(selectionFieldNames), std::move(selectionOwner));
         } else {
-            std::vector<Event> selectionConsumedEvents;
-            if (raggedReadyEvent.isInitialized()) {
-                selectionConsumedEvents.push_back(raggedReadyEvent);
-            } else {
-                selectionConsumedEvents.push_back(selectionSlot->state->rowsReadyEvent);
-            }
+            std::vector<Event> selectionConsumedEvents{selectionSlot->state->rowsReadyEvent};
             releaseSelectionSlot(
                 exampleType, std::move(selectionSlot), std::move(selectionConsumedEvents));
             selectionManagedByOwner = true;
@@ -1089,16 +981,14 @@ Batch DeviceResidentFileNamedBatchSession::acquireBatch(
         validateReturnedBatch(batch);
         return batch;
     } catch (...) {
-        std::vector<Event> producerEvents;
-        if (raggedReadyEvent.isInitialized()) producerEvents.push_back(raggedReadyEvent);
         if (!selectionManagedByOwner) {
-            releaseSelectionSlot(exampleType, std::move(selectionSlot), producerEvents);
+            std::vector<Event> uploads;
+            if (selectionSlot->state->rowsReadyEvent.isInitialized())
+                uploads.push_back(selectionSlot->state->rowsReadyEvent);
+            releaseSelectionSlot(exampleType, std::move(selectionSlot), std::move(uploads));
         }
         if (directSlot != nullptr && !directManagedByOwner) {
             releaseDirectSlot(exampleType, std::move(directSlot), {});
-        }
-        if (raggedSlot != nullptr && !raggedManagedByOwner) {
-            releaseRaggedSlot(exampleType, std::move(raggedSlot), std::move(producerEvents));
         }
         throw;
     }
@@ -1156,7 +1046,7 @@ void DeviceResidentFileNamedBatchSession::validateReturnedBatch(const Batch &bat
     }
 
     for (const std::string &fieldName : raggedFieldNames) {
-        if (!batch.contains(fieldName) || !batch.isRaggedTensor(fieldName) ||
+        if (!batch.contains(fieldName) || !batch.isDeviceBatchReference(fieldName) ||
             !batch.getSourceReference(fieldName).has_value()) {
             throw std::runtime_error(
                 "DeviceResidentFileNamedBatchSession returned ragged field '" +
@@ -1165,9 +1055,10 @@ void DeviceResidentFileNamedBatchSession::validateReturnedBatch(const Batch &bat
         const Thor::DatasetField &field = datasetDescription.schema.getField(fieldName);
         const RaggedTensorDescriptor &expected =
             fieldRequirements.at(field.id).raggedTensorDescriptor.value();
-        const RaggedTensor &ragged = batch.getRaggedTensor(fieldName);
-        if (!ragged.isInitialized() || ragged.getPlacement() != residentDataset->getPlacement() ||
-            ragged.getDescriptor() != expected) {
+        const Thor::DeviceBatchReference &reference = batch.getDeviceBatchReference(fieldName);
+        if (!reference.isInitialized() || !reference.isRagged() ||
+            reference.getOutputPlacement() != residentDataset->getPlacement() ||
+            reference.getRaggedDescriptor() != expected) {
             throw std::runtime_error(
                 "DeviceResidentFileNamedBatchSession returned ragged field '" +
                 fieldName + "' with the wrong placement or descriptor.");
@@ -1205,21 +1096,6 @@ void DeviceResidentFileNamedBatchSession::releaseDirectSlot(
                 runtime.pendingDirectSlots, std::move(directSlot), std::move(consumedEvents));
 }
 
-void DeviceResidentFileNamedBatchSession::releaseRaggedSlot(
-    ExampleType exampleType,
-    std::shared_ptr<DeviceResidentFileRaggedSlot> raggedSlot,
-    std::vector<Event> consumedEvents) noexcept {
-    if (raggedSlot == nullptr) return;
-    auto found = splitRuntimes.find(exampleType);
-    if (found == splitRuntimes.end() || found->second == nullptr) {
-        Event::synchronizeEachNoThrow(consumedEvents);
-        return;
-    }
-    SplitRuntime &runtime = *found->second;
-    requeueSlot(runtime.mutex, runtime.notEmpty, runtime.failure, runtime.availableRaggedSlots,
-                runtime.pendingRaggedSlots, std::move(raggedSlot), std::move(consumedEvents));
-}
-
 void DeviceResidentFileNamedBatchSession::setBatchTailModeForRuntimeImpl(
     ThorImplementation::BatchTailMode mode) {
     (void)mode;
@@ -1230,7 +1106,6 @@ void DeviceResidentFileNamedBatchSession::setBatchTailModeForRuntimeImpl(
         THOR_THROW_IF_FALSE(runtime->nextBatchNum == 0);
         THOR_THROW_IF_FALSE(runtime->pendingSelections.empty());
         THOR_THROW_IF_FALSE(runtime->pendingDirectSlots.empty());
-        THOR_THROW_IF_FALSE(runtime->pendingRaggedSlots.empty());
     }
 }
 
@@ -1258,9 +1133,6 @@ uint64_t DeviceResidentFileNamedBatchSession::getNextBatchNum(ExampleType exampl
 
 std::optional<TensorPlacement>
 DeviceResidentFileNamedBatchSession::getBatchTensorPlacement(const std::string &tensorName) const {
-    if (raggedFieldNames.find(tensorName) != raggedFieldNames.end()) {
-        return residentDataset->getPlacement();
-    }
     const std::optional<BatchFieldSpec> spec = findBatchFieldSpec(datasetDescription.layout, tensorName);
     if (!spec.has_value() ||
         residentReferenceFieldNames.find(tensorName) != residentReferenceFieldNames.end()) {
@@ -1273,7 +1145,7 @@ Thor::BatchFieldSourceDescription
 DeviceResidentFileNamedBatchSession::getBatchFieldSourceDescription(
     const std::string &fieldName) const {
     if (raggedFieldNames.find(fieldName) != raggedFieldNames.end()) {
-        return Thor::BatchFieldSourceDescription::materialized(residentDataset->getPlacement());
+        return Thor::BatchFieldSourceDescription::deviceReference(residentDataset->getPlacement());
     }
     const std::optional<BatchFieldSpec> spec = findBatchFieldSpec(datasetDescription.layout, fieldName);
     if (!spec.has_value()) return Thor::BatchFieldSourceDescription::materialized();
@@ -1290,14 +1162,10 @@ std::vector<Event> DeviceResidentFileNamedBatchSession::getSynchronizeEvents() c
         if (entry.second == nullptr || entry.second->numExamples() == 0) continue;
         std::lock_guard<std::mutex> guard(entry.second->mutex);
         events.push_back(entry.second->selectionUploadStream.putEvent(false, true));
-        events.push_back(entry.second->raggedGatherStream.putEvent(false, true));
         for (const DeviceResidentFilePendingSelection &pending : entry.second->pendingSelections) {
             events.insert(events.end(), pending.consumedEvents.begin(), pending.consumedEvents.end());
         }
         for (const DeviceResidentFilePendingDirect &pending : entry.second->pendingDirectSlots) {
-            events.insert(events.end(), pending.consumedEvents.begin(), pending.consumedEvents.end());
-        }
-        for (const DeviceResidentFilePendingRagged &pending : entry.second->pendingRaggedSlots) {
             events.insert(events.end(), pending.consumedEvents.begin(), pending.consumedEvents.end());
         }
     }

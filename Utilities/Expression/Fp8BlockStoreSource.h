@@ -43,9 +43,20 @@
 // rows of a matrix they are handed, and cuBLASLt takes those in multiples of 16 bytes), and with it a row starts on 16
 // bytes in every tensor. The row count is free, and is the launch's.
 //
+// z and the value operands may be rows of a wider tensor: a row of z every z_pitch elements, of value operand n every
+// value_operand_pitches[n] (a GLU's halves, [rows, F] of its [rows, 2F] input at columns 0 and F). A pitch is a
+// multiple of 16 bytes and each row starts on 16 bytes. What the kernel writes is dense.
+//
+// Windows (Spec::windows): the value at a column is the epilogue of the window it lies in, at the column less the
+// window's first, and 0 in no window: a GLU's gradient, its two halves' gradients side by side in one [rows, 2F] row
+// (the sum of two STRIDED_VIEW_BACKWARD scatters). There is no z then: every operand is a value operand of a window's
+// width, at its own pitch, and an epilogue reads them by {vN}. A window's first column and its width are multiples of
+// 32, so a tile lies in one window and a warp takes one branch.
+//
 //   void thor_fp8_block_store(const Z* z, [const E0* e0, ...] [const V0* v0, ...] [Y* y,]
 //                             [FP8* yr, unsigned char* yr_scales,] [FP8* yc, unsigned char* yc_scales,]
 //                             unsigned long long rows)
+//   with windows: the same without z and the channel operands.
 
 #include "DeepLearning/Implementation/Tensor/DataType.h"
 #include "Utilities/Expression/DirectConv1dSource.h"
@@ -53,11 +64,23 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace ThorImplementation::Fp8BlockStore {
 
+// Columns [begin, begin + width) of the matrix, computed by `epilogue` (its statements and result; the operand lists
+// are the spec's) at column c - begin.
+struct Window {
+    uint64_t begin = 0;
+    uint64_t width = 0;
+    std::vector<std::string> statements;
+    std::string result;
+
+    bool operator==(const Window&) const = default;
+};
+
 struct Spec {
-    DataType input_dtype = DataType::BF16;  // z: FP32, FP16 or BF16
+    DataType input_dtype = DataType::BF16;  // z: FP32, FP16 or BF16; with windows, the dtype a lane holds 16 bytes of
     uint64_t columns = 0;
     // Over {acc}, z's element. Channel operands are read by column ([columns]); value operands at the element
     // ([rows, columns]). The derivative fields are not used.
@@ -65,7 +88,21 @@ struct Spec {
     std::optional<DataType> values;         // the results themselves: FP32, FP16 or BF16
     std::optional<DataType> along_rows;     // FP8 E4M3 or E5M2
     std::optional<DataType> along_columns;  // FP8 E4M3 or E5M2
+    // Elements from a row of z to the next, and of each value operand's: 0 (or none given) is the columns, a dense
+    // matrix.
+    uint64_t z_pitch = 0;
+    std::vector<uint64_t> value_operand_pitches;
+    // Non-empty: no z and no channel operands; every value operand is [rows, width] of the windows' one width, each at
+    // its pitch (given for every one).
+    std::vector<Window> windows;
 };
+
+// The columns of a value operand: the windows' width, or the matrix's.
+[[nodiscard]] uint64_t operandColumns(const Spec& spec);
+
+// z's pitch, and value operand n's: the columns where the spec gives none.
+[[nodiscard]] uint64_t zPitch(const Spec& spec);
+[[nodiscard]] uint64_t valueOperandPitch(const Spec& spec, size_t n);
 
 inline constexpr uint32_t kTile = 32;
 inline constexpr uint32_t kWarpsPerBlock = 8;

@@ -440,3 +440,150 @@ TEST(Fp8BlockStore, ALaunchIsHandedWhatItsKernelStores) {
     EXPECT_THROW(kernel.run(z, {bias}, {}, wrong, rows, stream), std::invalid_argument);
     stream.synchronize();
 }
+
+// z and a value operand as rows at a pitch (Spec::z_pitch, value_operand_pitches): a gated unit's two halves of one
+// [rows, 2F] tensor, read where they are. Every byte the kernel writes is the bytes it writes from the same values as
+// dense tensors. A span at another pitch than the spec's is refused, and so is a pitched spec run on tensors.
+TEST(Fp8BlockStore, RowsAtAPitchAreReadWhereTheyAre) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    for (const DataType dtype : {DataType::BF16, DataType::FP32}) {
+        SCOPED_TRACE(dtype == DataType::BF16 ? "BF16" : "FP32");
+        const uint64_t rows = 200, half = 96;
+        std::mt19937 gen(91);
+        std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
+        std::vector<uint8_t> wide, value, gate;
+        for (uint64_t r = 0; r < rows; ++r) {
+            for (uint64_t c = 0; c < 2 * half; ++c) {
+                const float x = unit(gen) * std::ldexp(1.0f, static_cast<int>((r / 9 + c / 7) % 7) - 3);
+                append(wide, dtype, x);
+                append(c < half ? value : gate, dtype, x);
+            }
+        }
+        const Tensor wide_gpu = gpuOfBytes(dtype, rows * 2 * half, wide, stream);
+        const Tensor value_gpu = gpuOfBytes(dtype, rows * half, value, stream);
+        const Tensor gate_gpu = gpuOfBytes(dtype, rows * half, gate, stream);
+
+        Spec dense;
+        dense.input_dtype = dtype;
+        dense.columns = half;
+        dense.values = DataType::BF16;
+        dense.along_rows = DataType::FP8_E4M3;
+        dense.along_columns = DataType::FP8_E5M2;
+        dense.epilogue.value_operands = {dtype};
+        dense.epilogue.statements = {"const float gate{j} = {v0};"};
+        dense.epilogue.result = "{acc} * (gate{j} / (1.0f + expf(-gate{j})))";
+        Spec pitched = dense;
+        pitched.z_pitch = 2 * half;
+        pitched.value_operand_pitches = {2 * half};
+        EXPECT_EQ(Fp8BlockStore::emit(dense).source.find("_first = "), std::string::npos) << "a dense spec's source is as it was";
+        EXPECT_NE(Fp8BlockStore::emit(pitched).source.find("z_first = "), std::string::npos);
+
+        const auto run = [&](const Spec& spec, bool spans) {
+            const Fp8BlockStoreKernel kernel(spec, 0);
+            Tensor y(gpuPlacement, TensorDescriptor(DataType::BF16, {rows, half}));
+            Tensor yr(gpuPlacement, TensorDescriptor(DataType::FP8_E4M3, {rows, half}));
+            Tensor yc(gpuPlacement, TensorDescriptor(DataType::FP8_E5M2, {rows, half}));
+            Tensor yr_scales(gpuPlacement, TensorDescriptor(DataType::UINT8, {Fp8BlockStore::alongRowsScaleBytes(spec, rows)}));
+            Tensor yc_scales(gpuPlacement, TensorDescriptor(DataType::UINT8, {Fp8BlockStore::alongColumnsScaleBytes(spec, rows)}));
+            Fp8BlockStoreKernel::Outputs outputs{&y, &yr, &yr_scales, &yc, &yc_scales};
+            if (spans) {
+                const StridedSpan z_span(wide_gpu, 0, {rows, half}, {2 * half, 1});
+                const StridedSpan gate_span(wide_gpu, half, {rows, half}, {2 * half, 1});
+                EXPECT_EQ(Fp8BlockStoreKernel::rowPitch(z_span), std::optional<uint64_t>(2 * half));
+                kernel.runOnSpans(z_span, {}, {gate_span}, outputs, rows, stream);
+                EXPECT_THROW(kernel.runOnSpans(value_gpu, {}, {gate_span}, outputs, rows, stream), std::invalid_argument) << "z at its columns";
+                EXPECT_THROW(kernel.run(value_gpu, {}, {gate_gpu}, outputs, rows, stream), std::invalid_argument) << "a pitched spec on tensors";
+            } else {
+                kernel.run(value_gpu, {}, {gate_gpu}, outputs, rows, stream);
+            }
+            stream.synchronize();
+            return std::vector<std::vector<uint8_t>>{bytesFromGpu(y, stream), bytesFromGpu(yr, stream), bytesFromGpu(yr_scales, stream),
+                                                     bytesFromGpu(yc, stream), bytesFromGpu(yc_scales, stream)};
+        };
+        const std::vector<std::vector<uint8_t>> want = run(dense, false);
+        const std::vector<std::vector<uint8_t>> got = run(pitched, true);
+        const char* names[] = {"the values", "along rows", "the scales along rows", "down the columns", "the scales down the columns"};
+        for (size_t i = 0; i < want.size(); ++i) expectSameBytes(got[i], want[i], names[i], i % 2 == 0 && i > 0 ? 1 : half);
+    }
+}
+
+// A gated unit's gradient computed in column windows (Spec::windows): the two halves of dX, each from dH and the two
+// halves of the unit's input read at their pitch, with no z. Every byte the kernel writes is the bytes the plain kernel
+// writes from the same gradient, worked out beforehand, as FP32. The epilogues only multiply and add, so the values
+// worked out here are the GPU's. A window may be left out: its columns are 0.
+TEST(Fp8BlockStore, AGatedUnitsGradientIsComputedInItsColumnWindows) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    for (const DataType dtype : {DataType::BF16, DataType::FP32}) {
+        for (const auto& [rows, half] : std::vector<std::pair<uint64_t, uint64_t>>{{200, 96}, {37, 64}, {64, 32}}) {
+            for (int layout = 0; layout < 3; ++layout) {  // both windows; the second only; the first only
+                SCOPED_TRACE(std::string(dtype == DataType::BF16 ? "BF16" : "FP32") + " rows " + std::to_string(rows) + " half " +
+                             std::to_string(half) + " layout " + std::to_string(layout));
+                const uint64_t columns = 2 * half;
+                std::vector<uint8_t> dh_bytes, x_bytes, z_bytes;
+                std::vector<float> dh(rows * half), x(rows * columns);
+                for (uint64_t r = 0; r < rows; ++r) {
+                    for (uint64_t c = 0; c < half; ++c) dh[r * half + c] = append(dh_bytes, dtype, std::sin(0.3f * r + 0.7f * c) * (1 + r % 3));
+                    for (uint64_t c = 0; c < columns; ++c) x[r * columns + c] = append(x_bytes, dtype, std::cos(0.11f * r - 0.23f * c) * 2);
+                }
+                for (uint64_t r = 0; r < rows; ++r) {
+                    for (uint64_t c = 0; c < columns; ++c) {
+                        const uint64_t lc = c % half;
+                        const float v0 = dh[r * half + lc], v1 = x[r * columns + lc], v2 = x[r * columns + half + lc];
+                        float u = 0.0f;
+                        if (c < half && layout != 1) u = v0 * v2;
+                        if (c >= half && layout != 2) {
+                            const float t = v1 * v0;
+                            u = t * (1.0f + v2);
+                        }
+                        append(z_bytes, DataType::FP32, u);
+                    }
+                }
+                const Tensor dh_gpu = gpuOfBytes(dtype, rows * half, dh_bytes, stream);
+                const Tensor x_gpu = gpuOfBytes(dtype, rows * columns, x_bytes, stream);
+                const Tensor z_gpu = gpuOfBytes(DataType::FP32, rows * columns, z_bytes, stream);
+
+                Spec dense;
+                dense.input_dtype = DataType::FP32;
+                dense.columns = columns;
+                dense.values = DataType::FP32;
+                dense.along_rows = DataType::FP8_E4M3;
+                dense.along_columns = DataType::FP8_E5M2;
+                dense.epilogue.result = "{acc}";
+                Spec windowed = dense;
+                windowed.input_dtype = dtype;
+                windowed.epilogue.value_operands = {dtype, dtype, dtype};
+                windowed.value_operand_pitches = {half, columns, columns};
+                if (layout != 1) windowed.windows.push_back({0, half, {}, "{v0} * {v2}"});
+                if (layout != 2) windowed.windows.push_back({half, half, {"const float t{j} = {v1} * {v0};"}, "t{j} * (1.0f + {v2})"});
+
+                const auto run = [&](const Spec& spec) {
+                    const Fp8BlockStoreKernel kernel(spec, 0);
+                    Tensor y(gpuPlacement, TensorDescriptor(DataType::FP32, {rows, columns}));
+                    Tensor yr(gpuPlacement, TensorDescriptor(DataType::FP8_E4M3, {rows, columns}));
+                    Tensor yc(gpuPlacement, TensorDescriptor(DataType::FP8_E5M2, {rows, columns}));
+                    Tensor yr_scales(gpuPlacement, TensorDescriptor(DataType::UINT8, {Fp8BlockStore::alongRowsScaleBytes(spec, rows)}));
+                    Tensor yc_scales(gpuPlacement, TensorDescriptor(DataType::UINT8, {Fp8BlockStore::alongColumnsScaleBytes(spec, rows)}));
+                    Fp8BlockStoreKernel::Outputs outputs{&y, &yr, &yr_scales, &yc, &yc_scales};
+                    if (spec.windows.empty()) {
+                        kernel.run(z_gpu, {}, {}, outputs, rows, stream);
+                    } else {
+                        const StridedSpan dh_span(dh_gpu, 0, {rows, half}, {half, 1});
+                        const StridedSpan value_span(x_gpu, 0, {rows, half}, {columns, 1});
+                        const StridedSpan gate_span(x_gpu, half, {rows, half}, {columns, 1});
+                        kernel.runOnSpans(dh_span, {}, {dh_span, value_span, gate_span}, outputs, rows, stream);
+                        EXPECT_THROW(kernel.run(z_gpu, {}, {}, outputs, rows, stream), std::invalid_argument) << "a windowed spec on tensors";
+                    }
+                    stream.synchronize();
+                    return std::vector<std::vector<uint8_t>>{bytesFromGpu(y, stream), bytesFromGpu(yr, stream), bytesFromGpu(yr_scales, stream),
+                                                             bytesFromGpu(yc, stream), bytesFromGpu(yc_scales, stream)};
+                };
+                const std::vector<std::vector<uint8_t>> want = run(dense);
+                const std::vector<std::vector<uint8_t>> got = run(windowed);
+                const char* names[] = {"the values", "along rows", "the scales along rows", "down the columns", "the scales down the columns"};
+                for (size_t i = 0; i < want.size(); ++i) expectSameBytes(got[i], want[i], names[i], i == 0 ? 4 * columns : i % 2 == 0 ? 1 : columns);
+            }
+        }
+    }
+}

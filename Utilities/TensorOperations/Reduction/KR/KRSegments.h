@@ -206,7 +206,8 @@ inline constexpr uint64_t FP32_KR_ARG_MAX_CHUNK_BYTES = uint64_t{4} << 31;
                                                                uint32_t multiprocessors, uint32_t element_bytes);
 
 /** Which kernels a Split launch runs. PartialsOnly (benchmarks only) launches the partial kernel and skips the
- *  finishing kernel, so a sweep can time the finishing kernel's cost as the difference; the output is not written. */
-enum class KRSplitStages : uint8_t { Both = 0, PartialsOnly = 1 };
+ *  finishing kernel, so a sweep can time the finishing kernel's cost as the difference; the output is not written.
+ *  FinishOnly (VALUE) runs the finishing kernel on partials a fused kernel has written (FusableKRSum.h). */
+enum class KRSplitStages : uint8_t { Both = 0, PartialsOnly = 1, FinishOnly = 2 };
 
 }  // namespace ThorImplementation::ReductionInternal::KR

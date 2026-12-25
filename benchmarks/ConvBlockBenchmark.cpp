@@ -115,8 +115,39 @@
 // plan: the layer's inference plan by itself (as the layer table's infer_fwd), and each of its stages by itself;
 // network: the placement's gated time a batch. The median of --placements placements, the network's with its range.
 //
+// Grouped convolutions. Two more blocks, with everything above: resnext50, ResNeXt-50 32x4d's bottleneck (a 3x3 of width C
+// in 32 groups between 1x1s, 2C in and out; widths 128, 256, 512, 1024 at 56, 28, 14, 7), and regnet, a RegNet's (width C
+// in and out, its 3x3 in groups of --group-width channels; torchvision's X block, without squeeze-and-excitation; with
+// --group-width=C/32 it is ResNeXt-101 32x8d's). torchvision's RegNets have group widths of 8, 16, 24, 48, 56, 112, 120,
+// 128, 168 and 232 (regnet_y_8gf: 56, at widths 224, 448, 896, 2016), so the groups are of any count, not only powers of 2.
+//
+// --grouped (nothing else runs; --blocks defaults to resnext50,regnet): the engines at each listed block's grouped 3x3,
+// each as --engines' rows are (a placed training network of the one layer, its plans by themselves, warm):
+//   conv2d (cudnn)   Convolution2d with the layers' kernels set to cuDNN
+//   conv2d (direct)  the same with them set to Thor's direct kernels (2 to 16 channels a group; where they do not cover
+//                    the layer it is cuDNN's again, as the stages say)
+//   conv2d (placed)  as a placement places it: the faster a direction, timed, where the direct kernels cover it
+//   gemms_bf16       the convolution as one batched cuBLASLt GEMM over the groups, on planes that already lie in memory as
+//                    [groups, N H W, 9 C/groups]: the forward, dW (planes^T dY) and dX's planes (dY W^T), each a plan of
+//                    its own. No unfold and no fold: what the GEMMs alone take is the least an engine built on them can.
+//                    The planes' bytes are printed for what the unfold and the fold would move.
+//   gemm_bf16, gemm_fp8 (one group)  FullyConnected [N H W, 9 C/groups] -> C/groups, as --engines' GEMM rows: one group's
+//                    GEMMs, and that times the groups (a GEMM a group, where the GPU and not the host is the limit). FP8
+//                    takes block scales, so 9 C/groups and C/groups in sixteens; cuBLASLt has no batched form of it here.
+// Then cuDNN's convolution three ways, each pass a graph of its own timed by Thor's plan contest (operands cold and
+// rotating, as a stamped convolution's contest times them; CudnnChannelSliceConv2dProbe.h), so the three compare with
+// each other and not with the rows above:
+//   grouped              the layer's grouped convolution on its tensors
+//   one group, packed    one group's dense convolution on tensors of its own, [N, H, W, C/groups]
+//   one group, in place  the same convolution reading and writing the first C/groups channels of the layer's tensors where
+//                        they lie (cuDNN is given the wide tensors' strides): whether cuDNN takes that, at what speed, and
+//                        whether its results are the packed ones (the largest difference; the other channels must be left
+//                        as they were)
+// and each one-group row times the groups against the grouped row: what running the groups one by one would take on the
+// GPU. The host's time to queue a run is printed beside each: with many groups it, not the GPU, may be the limit.
+//
 // Usage: thor_conv_block_benchmark [--blocks=mobilenetv2,convnext,resnet50] [--batch=64] [--size=56] [--bn-activation-layers] [--fp8] [--placements=5]
-//            [--fold] [--bias-1x1]
+//            [--fold] [--bias-1x1] [--grouped] [--group-width=56]
 //            [--channels=mobilenetv2:24,convnext:96,resnet50:64,resnet50down:128] [--engines] [--engines-only] [--batches=16]
 //            [--runs=20] [--samples=7] [--norms] [--norms-only] [--bn-sweep] [--other-norms] [--profile=train|infer]
 // --other-norms runs only RMSNorm, AdaptiveLayerNorm and InstanceNorm on Thor's kernels (what Thor's layers run), each
@@ -161,6 +192,11 @@
 #include "DeepLearning/Implementation/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Expression/BatchNormEpilogueKernels.h"
+#include "Utilities/Expression/ConvNdLayerContest.h"
+#include "Utilities/Expression/CudnnChannelSliceConv2dProbe.h"
+#include "Utilities/Expression/DirectConvNdStage.h"
+#include "Utilities/Expression/FusedEquation.h"
+#include "Utilities/Expression/StampedEquation.h"
 #include "Utilities/Expression/DirectConv1dEpilogue.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/Fp8BlockStore.h"
@@ -431,7 +467,23 @@ struct BlockSpec {
     uint64_t channels;
     bool bnActivationLayers = false;  // the activation after a BN as a layer of its own, not in the BN's kernels
     bool fp8 = false;                 // the convolutions of one group with fp8BlockScaling
+    uint64_t groupWidth = 56;         // regnet: the channels a group of its 3x3
 };
+
+// The groups of a block's grouped 3x3: ResNeXt's 32, a RegNet's width over its group width.
+uint64_t blockGroups(const std::string& kind, uint64_t channels, uint64_t groupWidth) {
+    if (kind == "resnext50") {
+        if (channels % 32 != 0)
+            throw std::invalid_argument("resnext50's width is a multiple of its 32 groups, not " + std::to_string(channels));
+        return 32;
+    }
+    if (kind == "regnet") {
+        if (groupWidth == 0 || channels % groupWidth != 0)
+            throw std::invalid_argument("regnet's width " + std::to_string(channels) + " is no multiple of --group-width=" + std::to_string(groupWidth));
+        return channels / groupWidth;
+    }
+    return 1;
+}
 
 class BlockBuilder {
    public:
@@ -529,6 +581,8 @@ std::pair<uint64_t, uint64_t> blockChannels(const BlockSpec& spec) {
         return {4 * spec.channels, 4 * spec.channels};
     if (spec.kind == "resnet50down")
         return {2 * spec.channels, 4 * spec.channels};
+    if (spec.kind == "resnext50")
+        return {2 * spec.channels, 2 * spec.channels};
     return {spec.channels, spec.channels};
 }
 
@@ -589,8 +643,19 @@ BuiltBlock buildBlock(const BlockSpec& spec, bool inference, bool withNorms = tr
         shortcut = b.batchNorm("shortcut_bn", shortcut);
         h = b.add("residual_add", h, shortcut);
         y = b.activation("out_relu", h, Thor::Relu::Builder());
+    } else if (spec.kind == "resnext50" || spec.kind == "regnet") {
+        // ResNeXt-50 32x4d's bottleneck (width c, 2c in and out) and a RegNet's (width c in and out).
+        const uint32_t groups = static_cast<uint32_t>(blockGroups(spec.kind, spec.channels, spec.groupWidth));
+        Thor::Tensor h = b.conv("in_1x1", x, c, 1, 1, false);
+        h = b.batchNormActivation("in_bn", "in_relu", h, Thor::Relu::Builder());
+        h = b.conv("group_3x3", h, c, 3, groups, false);
+        h = b.batchNormActivation("group_bn", "group_relu", h, Thor::Relu::Builder());
+        h = b.conv("out_1x1", h, static_cast<uint32_t>(cOut), 1, 1, false);
+        h = b.batchNorm("out_bn", h);
+        h = b.add("residual_add", h, x);
+        y = b.activation("out_relu", h, Thor::Relu::Builder());
     } else {
-        throw std::invalid_argument("unknown block '" + spec.kind + "' (mobilenetv2, convnext, resnet50, resnet50down)");
+        throw std::invalid_argument("unknown block '" + spec.kind + "' (mobilenetv2, convnext, resnet50, resnet50down, resnext50, regnet)");
     }
 
     if (inference) {
@@ -629,7 +694,10 @@ std::shared_ptr<Impl::CustomLayer> customLayerOf(const std::shared_ptr<Thor::Pla
 
 struct Options {
     std::vector<std::string> blocks = {"mobilenetv2", "convnext", "resnet50"};
-    std::map<std::string, uint64_t> channels = {{"mobilenetv2", 24}, {"convnext", 96}, {"resnet50", 64}, {"resnet50down", 128}};
+    std::map<std::string, uint64_t> channels = {{"mobilenetv2", 24}, {"convnext", 96},  {"resnet50", 64},
+                                                {"resnet50down", 128}, {"resnext50", 128}, {"regnet", 224}};
+    uint64_t groupWidth = 56;  // regnet: the channels a group of its 3x3
+    bool grouped = false;  // the engines at each listed block's grouped 3x3; nothing else (runGrouped)
     uint64_t batch = 64;
     uint64_t size = 56;
     bool engines = false;
@@ -678,7 +746,7 @@ std::string usOrWhy(const std::optional<double>& us) { return us.has_value() ? f
 // cudaProfilerStop, for nsys --capture-range=cudaProfilerApi. Every kernel and copy of those batches is in the capture
 // once a batch, plus the gate kernel once.
 void runProfile(const Options& o, const std::string& kind) {
-    const BlockSpec spec{kind, o.batch, o.size, o.channels.at(kind)};
+    const BlockSpec spec{kind, o.batch, o.size, o.channels.at(kind), false, false, o.groupWidth};
     const bool inference = o.profile == "infer";
     BuiltBlock built = buildBlock(spec, inference, /*withNorms=*/true);
     std::shared_ptr<Thor::PlacedNetwork> placed = built.network->place(
@@ -708,7 +776,7 @@ void runProfile(const Options& o, const std::string& kind) {
 }
 
 void runBlock(const Options& o, const std::string& kind, bool bnActivationLayers = false) {
-    BlockSpec spec{kind, o.batch, o.size, o.channels.at(kind)};
+    BlockSpec spec{kind, o.batch, o.size, o.channels.at(kind), false, false, o.groupWidth};
     spec.bnActivationLayers = bnActivationLayers;
     const auto [cIn, cOut] = blockChannels(spec);
     std::printf("\nblock %s%s: batch %lu, %lux%lu, C_in %lu, C_out %lu, BF16 channels-last\n",
@@ -831,7 +899,7 @@ void runBlock(const Options& o, const std::string& kind, bool bnActivationLayers
 // compared; the convolutions' stages say what each pass ran on. The rows are placed in turn, --placements times over, and a
 // row's time is its placements' median: two placements of one network differ by a few percent.
 void runBlockFp8(const Options& o, const std::string& kind) {
-    BlockSpec spec{kind, o.batch, o.size, o.channels.at(kind)};
+    BlockSpec spec{kind, o.batch, o.size, o.channels.at(kind), false, false, o.groupWidth};
     std::printf("\nblock %s, FP8 on its convolutions: batch %lu, %lux%lu, C %lu; us a batch (gated GPU time, %u batches), the median of %d placements\n",
                 kind.c_str(), spec.batch, spec.size, spec.size, spec.channels, o.batches, o.placements);
     struct Row {
@@ -902,7 +970,7 @@ void runBlockFp8(const Options& o, const std::string& kind) {
 // with the network's kernel fusion and without. The rows are placed in turn, --placements times over, and a row's time is
 // its placements' median. Then each convolution's inference plan in the first folded and the first apart placement.
 void runBlockFold(const Options& o, const std::string& kind) {
-    BlockSpec spec{kind, o.batch, o.size, o.channels.at(kind)};
+    BlockSpec spec{kind, o.batch, o.size, o.channels.at(kind), false, false, o.groupWidth};
     spec.fp8 = o.fp8;
     std::printf("\nblock %s, the batch-norm fold%s: batch %lu, %lux%lu, C %lu; inference, us a batch (gated GPU time, %u batches), the median of "
                 "%d placements\n",
@@ -991,8 +1059,10 @@ struct EngineShape {
     uint64_t cOut;
     uint64_t width = 1;  // the filter's height and width; as a GEMM its width * width taps lie side by side in a row
     uint64_t stride = 1;  // above 1: half the filter's side of zeros all around
+    uint64_t groups = 1;
 
-    uint64_t gemmIn() const { return width * width * cIn; }
+    // A group's, where there are groups.
+    uint64_t gemmIn() const { return width * width * cIn / groups; }
     // The output's side for an input's, and the output's positions over the batch: the GEMM's rows.
     uint64_t outSize(uint64_t size) const { return stride == 1 ? size : stridedSize(size, width, stride); }
     uint64_t rows(const Options& o) const { return o.batch * outSize(o.size) * outSize(o.size); }
@@ -1033,7 +1103,12 @@ std::vector<EngineShape> engineShapes(const Options& o) {
 }
 
 // nullopt where the engine refused the shape or failed (it has printed why).
-std::optional<EngineResult> runEngine(const Options& o, const EngineShape& shape, const std::string& engine) {
+// kernels: the layers' kernels while a convolution is placed (cuDNN, Thor's direct ones, or the rule), with its row's label.
+std::optional<EngineResult> runEngine(const Options& o,
+                                      const EngineShape& shape,
+                                      const std::string& engine,
+                                      std::optional<Impl::ConvNdLayerKernels> kernels = std::nullopt,
+                                      const std::string& label = "") {
     const Impl::DataType bf16 = Impl::DataType::BF16;
     const uint64_t rows = shape.rows(o), outSize = shape.outSize(o.size);
     const bool conv = engine == "conv2d" || engine == "conv2d_fp8";
@@ -1042,10 +1117,11 @@ std::optional<EngineResult> runEngine(const Options& o, const EngineShape& shape
     const uint64_t batch = conv ? o.batch : rows;
     EngineResult result;
 
-    std::printf("  %-11s %-12s %-10s ", shape.block.c_str(), shape.name.c_str(), engine.c_str());
+    std::printf("  %-11s %-12s %-10s ", shape.block.c_str(), shape.name.c_str(), (label.empty() ? engine : label).c_str());
     std::fflush(stdout);
     try {
-        Thor::Network network("conv_engine_" + shape.block + "_" + shape.name + "_" + engine);
+        Thor::Network network("conv_engine_" + shape.block + "_" + shape.name + "_" + engine +
+                              (kernels.has_value() ? "_kernels" + std::to_string(static_cast<int>(kernels.value())) : std::string()));
         Thor::NetworkInput features = Thor::NetworkInput::Builder().network(network).name("features").dimensions(inDims).dataType(bf16).build();
         Thor::NetworkInput labels = Thor::NetworkInput::Builder().network(network).name("labels").dimensions(outDims).dataType(bf16).build();
         const Thor::Tensor x = Thor::GradientRivet::Builder().network(network).tensor(features.getFeatureOutput().value()).build().getFeatureOutput().value();
@@ -1060,6 +1136,7 @@ std::optional<EngineResult> runEngine(const Options& o, const EngineShape& shape
                 .filterWidth(static_cast<uint32_t>(shape.width))
                 .verticalStride(static_cast<uint32_t>(shape.stride))
                 .horizontalStride(static_cast<uint32_t>(shape.stride))
+                .groups(static_cast<uint32_t>(shape.groups))
                 .hasBias(false)
                 .noActivation();
             const uint32_t half = static_cast<uint32_t>(shape.width / 2);
@@ -1092,14 +1169,22 @@ std::optional<EngineResult> runEngine(const Options& o, const EngineShape& shape
         Impl::clearFp8ConvolutionContestsForTests();
         if (engine == "gemm_fp8")
             setenv("THOR_FP8_INPUT_COPIES", "0", 1);
+        if (kernels.has_value()) {
+            Impl::clearConvNdLayerContestsForTests();
+            Impl::setConvNdLayerKernelsForTests(kernels);
+        }
         std::shared_ptr<Thor::PlacedNetwork> placed;
         try {
             placed = network.place(static_cast<uint32_t>(batch), false, std::vector<int32_t>{0}, 1);
         } catch (...) {
             unsetenv("THOR_FP8_INPUT_COPIES");
+            if (kernels.has_value())
+                Impl::setConvNdLayerKernelsForTests(std::nullopt);
             throw;
         }
         unsetenv("THOR_FP8_INPUT_COPIES");
+        if (kernels.has_value())
+            Impl::setConvNdLayerKernelsForTests(std::nullopt);
         {
             Runner runner(placed,
                           {{"features", deviceBf16(withBatch(batch, inDims), 1, 1.0f)}, {"labels", deviceBf16(withBatch(batch, outDims), 2, 0.5f)}},
@@ -1555,6 +1640,232 @@ void runEngines(const Options& o) {
             runStridedUnfoldEngine(o, shape, conv);
         else if (shape.width > 1)
             runUnfoldEngine(o, shape, conv);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The engines at a grouped 3x3 (--grouped)
+
+// The grouped convolution as one batched GEMM over its groups, on planes given (the file header's gemms_bf16): the
+// forward, dW and dX's planes, each a plan of its own. The three times, us; nullopt where one did not stamp or run.
+struct GroupedGemms {
+    double forward = 0.0, dw = 0.0, dx = 0.0;
+};
+std::optional<GroupedGemms> runGroupedGemms(const Options& o, const EngineShape& shape) {
+    using Impl::Expression;
+    const Impl::DataType bf16 = Impl::DataType::BF16;
+    std::printf("  %-11s %-12s %-10s ", shape.block.c_str(), shape.name.c_str(), "gemms_bf16");
+    std::fflush(stdout);
+    try {
+        Stream stream(0);
+        const uint64_t rows = shape.rows(o), groups = shape.groups, k = shape.gemmIn(), n = shape.cOut / groups;
+        const auto random = [&](const std::vector<uint64_t>& dims) {
+            Impl::Tensor t = BlockScaledGemm::gpuTensor(bf16, dims);
+            t.fillRandom(-1.0, 1.0, stream);
+            return t;
+        };
+        const Impl::Tensor planes = random({groups, rows, k}), filter = random({groups, k, n}), dy = random({groups, rows, n});
+        stream.synchronize();
+        const Expression p = Expression::input("planes", bf16, bf16), w = Expression::input("filter", bf16, bf16),
+                         d = Expression::input("dy", bf16, bf16);
+        const auto timed = [&](const char* name, const Expression& product, const std::unordered_map<std::string, Impl::Tensor>& inputs) {
+            const Impl::FusedEquation equation = Impl::FusedEquation::compile(Expression::outputs({{name, product}}).physicalOutputs(), 0);
+            const auto plan = std::make_shared<Impl::StampedExecutionPlan>(equation.stamp(inputs, stream));
+            return timePlan(plan, {}, o.runs, o.samples);
+        };
+        GroupedGemms us;
+        us.forward = timed("y", Expression::matmul(p, w, false, false, std::nullopt, bf16), {{"planes", planes}, {"filter", filter}});
+        us.dw = timed("dw", Expression::matmul(p, d, true, false, std::nullopt, bf16), {{"planes", planes}, {"dy", dy}});
+        us.dx = timed("dx_planes", Expression::matmul(d, w, false, true, std::nullopt, bf16), {{"dy", dy}, {"filter", filter}});
+        const double gflop = 2.0 * static_cast<double>(rows) * static_cast<double>(k) * static_cast<double>(shape.cOut) / 1.0e9;
+        std::printf("fwd %8s us %7.1f TFLOP/s   dW %8s us   dX planes %8s us   (%lu GEMMs of [%lu, %lu] x [%lu, %lu] in a batch)\n",
+                    fmt(us.forward).c_str(), 1.0e3 * gflop / us.forward, fmt(us.dw).c_str(), fmt(us.dx).c_str(), groups, rows, k, k, n);
+        std::fflush(stdout);
+        return us;
+    } catch (const std::exception& e) {
+        std::printf("refused or failed: %s\n", e.what());
+    }
+    std::fflush(stdout);
+    return std::nullopt;
+}
+
+std::vector<float> hostFloats(const void* device, size_t count, int kind);
+
+// The first `channels` channels of a channels-last device BF16 tensor, as a tensor of their own.
+Impl::Tensor firstChannelsOf(const Impl::Tensor& wide, uint64_t channels) {
+    const std::vector<uint64_t> dims = wide.getDimensions();
+    const uint64_t c = dims.back(), positions = wide.getTotalNumElements() / c;
+    const Impl::TensorPlacement cpu(Impl::TensorPlacement::MemDevices::CPU);
+    Stream stream(0);
+    Impl::Tensor all(cpu, wide.getDescriptor());
+    all.copyFromAsync(wide, stream);
+    stream.synchronize();
+    std::vector<uint64_t> packedDims = dims;
+    packedDims.back() = channels;
+    Impl::Tensor first(cpu, Impl::TensorDescriptor(Impl::DataType::BF16, packedDims));
+    // By bytes: a tensor's typed pointer is its own element type's only (Tensor::getMemPtr).
+    const uint8_t* from = static_cast<const uint8_t*>(static_cast<const Impl::Tensor&>(all).getMemPtr<void>());
+    uint8_t* to = static_cast<uint8_t*>(first.getMemPtr<void>());
+    for (uint64_t position = 0; position < positions; ++position)
+        std::memcpy(to + position * channels * 2, from + position * c * 2, channels * 2);
+    Impl::Tensor packed(Impl::TensorPlacement(Impl::TensorPlacement::MemDevices::GPU, 0), first.getDescriptor());
+    packed.copyFromAsync(first, stream);
+    stream.synchronize();
+    return packed;
+}
+
+// cuDNN's grouped convolution, one group's on tensors of its own, and one group's in place in the layer's tensors: each
+// pass by the plan contest (CudnnChannelSliceConv2dProbe.h), then the in-place results against the packed ones.
+void runGroupedCudnnProbes(const Options& o, uint64_t c, uint64_t groups) {
+    const uint64_t group = c / groups, positions = o.batch * o.size * o.size;
+    const std::vector<uint64_t> wideDims{o.batch, o.size, o.size, c}, groupDims{o.batch, o.size, o.size, group};
+    Stream stream(0);
+    Impl::CudnnChannelSliceConv2dProbeSpec spec;
+    spec.kernel_height = spec.kernel_width = 3;
+    spec.spatial.pre_padding_h = spec.spatial.post_padding_h = spec.spatial.pre_padding_w = spec.spatial.post_padding_w = 1;
+
+    // The pass's operands: x and dY from one pattern each, so that a group's packed tensors hold the wide ones' first
+    // channels; the tensor a pass writes starts as a third pattern, which a wide tensor's other channels must keep.
+    Impl::Tensor xWide = deviceBf16(wideDims, 1, 1.0f), dyWide = deviceBf16(wideDims, 2, 0.01f);
+    Impl::Tensor wGrouped = deviceBf16({c, 3, 3, group}, 3, 0.05f), wOne = deviceBf16({group, 3, 3, group}, 3, 0.05f);
+    const Impl::Tensor xOne = firstChannelsOf(xWide, group), dyOne = firstChannelsOf(dyWide, group);
+
+    struct Row {
+        const char* name;
+        double us[3] = {std::nan(""), std::nan(""), std::nan("")};
+    };
+    Row rows[3] = {{"grouped"}, {"one group, packed"}, {"one group, in place"}};
+    const char* passNames[3] = {"fwd", "dX", "dW"};
+    const Impl::CudnnConv2dProbePass passes[3] = {Impl::CudnnConv2dProbePass::FORWARD, Impl::CudnnConv2dProbePass::BACKWARD_DATA,
+                                                  Impl::CudnnConv2dProbePass::BACKWARD_FILTER};
+    std::printf("  cuDNN by the plan contest (operands cold): GPU us a run, the host's time to queue one, and the winning plan\n");
+    for (int pass = 0; pass < 3; ++pass) {
+        spec.pass = passes[pass];
+        std::vector<float> packedResult, before, after;
+        for (int row = 0; row < 3; ++row) {
+            const bool grouped = row == 0, inPlace = row == 2;
+            spec.channels_in = spec.channels_out = grouped ? c : group;
+            spec.filter_channels = group;
+            try {
+                // The written operand afresh; the read ones as they are.
+                Impl::Tensor x = pass == 1 ? deviceBf16(grouped || inPlace ? wideDims : groupDims, 7, 3.0f) : (grouped || inPlace ? xWide : xOne);
+                Impl::Tensor y = pass == 0 ? deviceBf16(grouped || inPlace ? wideDims : groupDims, 7, 3.0f) : (grouped || inPlace ? dyWide : dyOne);
+                Impl::Tensor w = pass == 2 ? deviceBf16(grouped ? std::vector<uint64_t>{c, 3, 3, group} : std::vector<uint64_t>{group, 3, 3, group}, 7, 3.0f)
+                                           : (grouped ? wGrouped : wOne);
+                const Impl::Tensor& written = pass == 0 ? y : pass == 1 ? x : w;
+                if (inPlace && pass != 2)
+                    before = hostFloats(written.getMemPtr<void>(), written.getTotalNumElements(), 1);
+                const Impl::CudnnFusedConv1dProbeResult result = Impl::probeCudnnChannelSliceConv2d(spec, x, w, y, stream);
+                if (!result.supported) {
+                    std::printf("    %-20s %-3s  cuDNN does not run it: %s (%ld plans, %zu built)\n", rows[row].name, passNames[pass],
+                                result.message.c_str(), static_cast<long>(result.plans), result.candidates);
+                    continue;
+                }
+                rows[row].us[pass] = result.us;
+                std::printf("    %-20s %-3s %9s us, host %s us a run  (%ld plans, %zu built) %s\n", rows[row].name, passNames[pass],
+                            fmt(result.us).c_str(), fmt(result.host_us).c_str(), static_cast<long>(result.plans), result.candidates,
+                            result.winner.c_str());
+                if (row == 1)
+                    packedResult = hostFloats(written.getMemPtr<void>(), written.getTotalNumElements(), 1);
+                if (!inPlace || packedResult.empty())
+                    continue;
+                // In place against packed: the group's channels (dW: the whole filter gradient), and the wide tensor's others.
+                after = hostFloats(written.getMemPtr<void>(), written.getTotalNumElements(), 1);
+                double difference = 0.0, largest = 0.0;
+                uint64_t changed = 0;
+                if (pass == 2) {
+                    for (size_t i = 0; i < after.size(); ++i) {
+                        difference = std::max(difference, std::fabs(static_cast<double>(after[i]) - packedResult[i]));
+                        largest = std::max(largest, std::fabs(static_cast<double>(packedResult[i])));
+                    }
+                } else {
+                    for (uint64_t position = 0; position < positions; ++position) {
+                        for (uint64_t channel = 0; channel < c; ++channel) {
+                            const float value = after[position * c + channel];
+                            if (channel < group) {
+                                const float packed = packedResult[position * group + channel];
+                                difference = std::max(difference, std::fabs(static_cast<double>(value) - packed));
+                                largest = std::max(largest, std::fabs(static_cast<double>(packed)));
+                            } else if (!(value == before[position * c + channel])) {
+                                ++changed;
+                            }
+                        }
+                    }
+                }
+                std::printf("    %-20s %-3s  against packed: largest difference %.3g of values up to %.3g", "", passNames[pass], difference, largest);
+                if (pass != 2)
+                    std::printf("; of the tensor's other %lu channels, %lu values changed (0 is right)", c - group, changed);
+                std::printf("\n");
+            } catch (const std::exception& e) {
+                std::printf("    %-20s %-3s  failed: %s\n", rows[row].name, passNames[pass], e.what());
+            }
+            std::fflush(stdout);
+        }
+    }
+    const double g = static_cast<double>(groups);
+    for (int row = 1; row < 3; ++row) {
+        std::printf("  cuDNN %s, times the %lu groups, against grouped:", rows[row].name, groups);
+        for (int pass = 0; pass < 3; ++pass)
+            std::printf(" %s %s of %s us (%.2f)%s", passNames[pass], fmt(g * rows[row].us[pass]).c_str(), fmt(rows[0].us[pass]).c_str(),
+                        g * rows[row].us[pass] / rows[0].us[pass], pass == 2 ? "\n" : ",");
+    }
+    std::fflush(stdout);
+}
+
+void runGrouped(const Options& o) {
+    std::printf("\nGrouped 3x3 engines: batch %lu, %lux%lu, BF16 in and out, no bias, no activation; us a plan (warm)\n", o.batch, o.size, o.size);
+    for (const std::string& kind : o.blocks) {
+        if (kind != "resnext50" && kind != "regnet") {
+            std::printf("  %s has no grouped 3x3 (resnext50, regnet)\n", kind.c_str());
+            continue;
+        }
+        const uint64_t c = o.channels.at(kind), groups = blockGroups(kind, c, o.groupWidth), group = c / groups;
+        EngineShape shape{kind, "group_3x3", c, c, 3, 1, groups};
+        const uint64_t rows = shape.rows(o);
+        const double xMb = 2.0 * static_cast<double>(rows) * static_cast<double>(c) / 1.0e6;
+        std::printf("  %s group_3x3: C %lu in %lu groups of %lu, %.1f GFLOP forward; x and y %.1f MB each, the planes %.1f MB (an unfold reads x and "
+                    "writes them, a fold reads them and writes dX)\n",
+                    kind.c_str(), c, groups, group,
+                    2.0 * static_cast<double>(rows) * static_cast<double>(shape.gemmIn()) * static_cast<double>(c) / 1.0e9, xMb, 9.0 * xMb);
+        const std::optional<EngineResult> cudnn = runEngine(o, shape, "conv2d", Impl::ConvNdLayerKernels::CUDNN, "conv2d (cudnn)");
+        const std::optional<EngineResult> direct = runEngine(o, shape, "conv2d", Impl::ConvNdLayerKernels::DIRECT, "conv2d (direct)");
+        const std::optional<EngineResult> placed = runEngine(o, shape, "conv2d", Impl::ConvNdLayerKernels::RULE, "conv2d (placed)");
+        const std::optional<GroupedGemms> gemms = runGroupedGemms(o, shape);
+        const EngineShape one{kind, "one group", group, group, 3, 1, 1};
+        const std::optional<EngineResult> oneBf16 = runEngine(o, one, "gemm_bf16");
+        const std::optional<EngineResult> oneFp8 = runEngine(o, one, "gemm_fp8");
+        const auto probes = [&]() {
+            try {
+                runGroupedCudnnProbes(o, c, groups);
+            } catch (const std::exception& e) {
+                std::printf("  cuDNN by the plan contest: failed: %s\n", e.what());
+            }
+            std::fflush(stdout);
+        };
+        if (!cudnn.has_value()) {
+            probes();
+            continue;
+        }
+        const double f = cudnn->forward.compute, b = cudnn->backward.compute;
+        const auto against = [&](const char* name, double forward, double backward) {
+            std::printf("  %s against conv2d (cudnn): fwd %s of %s us (%.2f), dX+dW %s of %s us (%.2f), both %.2f\n", name, fmt(forward).c_str(),
+                        fmt(f).c_str(), forward / f, fmt(backward).c_str(), fmt(b).c_str(), backward / b, (forward + backward) / (f + b));
+        };
+        if (direct.has_value())
+            against("conv2d (direct)", direct->forward.compute, direct->backward.compute);
+        if (placed.has_value())
+            against("conv2d (placed)", placed->forward.compute, placed->backward.compute);
+        if (gemms.has_value())
+            against("gemms_bf16, the GEMMs alone,", gemms->forward, gemms->dw + gemms->dx);
+        const double g = static_cast<double>(groups);
+        if (oneBf16.has_value())
+            against("gemm_bf16, one group's GEMMs times the groups,", g * oneBf16->forward.compute, g * oneBf16->backward.compute);
+        if (oneFp8.has_value()) {
+            against("gemm_fp8, one group's GEMMs times the groups,", g * oneFp8->forward.compute, g * oneFp8->backward.compute);
+            against("gemm_fp8, with its stores, times the groups,", g * (oneFp8->forward.compute + oneFp8->forward.stores),
+                    g * (oneFp8->backward.compute + oneFp8->backward.stores));
+        }
+        probes();
     }
 }
 
@@ -2447,6 +2758,7 @@ std::vector<std::string> splitList(const std::string& text) {
 
 Options parse(int argc, char** argv) {
     Options o;
+    bool blocksGiven = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         const auto valueOf = [&](const std::string& prefix) -> std::optional<std::string> {
@@ -2456,6 +2768,7 @@ Options parse(int argc, char** argv) {
         };
         if (auto v = valueOf("--blocks=")) {
             o.blocks = splitList(v.value());
+            blocksGiven = true;
         } else if (auto v = valueOf("--batch=")) {
             o.batch = std::stoull(v.value());
         } else if (auto v = valueOf("--size=")) {
@@ -2491,6 +2804,10 @@ Options parse(int argc, char** argv) {
             o.fold = true;
         } else if (arg == "--bias-1x1") {
             o.bias1x1 = true;
+        } else if (arg == "--grouped") {
+            o.grouped = true;
+        } else if (auto v = valueOf("--group-width=")) {
+            o.groupWidth = std::stoull(v.value());
         } else if (auto v = valueOf("--placements=")) {
             o.placements = std::max(1, std::stoi(v.value()));
         } else if (arg == "--other-norms") {
@@ -2505,9 +2822,11 @@ Options parse(int argc, char** argv) {
             throw std::invalid_argument("unknown argument '" + arg + "'");
         }
     }
+    if (o.grouped && !blocksGiven)
+        o.blocks = {"resnext50", "regnet"};
     for (const std::string& kind : o.blocks)
         if (!o.channels.count(kind))
-            throw std::invalid_argument("unknown block '" + kind + "' (mobilenetv2, convnext, resnet50, resnet50down)");
+            throw std::invalid_argument("unknown block '" + kind + "' (mobilenetv2, convnext, resnet50, resnet50down, resnext50, regnet)");
     if (o.batch == 0 || o.size == 0 || o.batches == 0 || o.runs <= 0 || o.samples <= 0)
         throw std::invalid_argument("--batch, --size, --batches, --runs and --samples must be positive");
     return o;
@@ -2527,6 +2846,10 @@ int main(int argc, char** argv) {
         }
         if (o.bias1x1) {
             runBias1x1(o);
+            return 0;
+        }
+        if (o.grouped) {
+            runGrouped(o);
             return 0;
         }
         if (!o.enginesOnly && !o.normsOnly)

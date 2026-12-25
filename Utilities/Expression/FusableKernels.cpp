@@ -83,11 +83,12 @@ FusableKernel fusablePointwise(const std::string& label,
         const auto found = inputs.find(input.name);
         if (found == inputs.end() || input.kind != NamedInput::Kind::Tensor || input.slot >= value_of_slot.size()) refuse("no tensor for its input " + input.name);
         const FusableTensor& tensor = found->second;
-        const bool by_channel = channels != 0 && tensor.elements == channels && elements != channels;
-        if (!by_channel && tensor.elements != elements) refuse("its input " + input.name + " is neither of its elements nor of its channels");
+        const bool by_row = tensor.by_row && tensor.elements != 0 && tensor.elements < elements && elements % tensor.elements == 0;
+        const bool by_channel = !by_row && channels != 0 && tensor.elements == channels && elements != channels;
+        if (!by_row && !by_channel && tensor.elements != elements) refuse("its input " + input.name + " is neither of its elements nor of its channels or rows");
         const std::string port = "in" + std::to_string(input.slot);
         value_of_slot[input.slot] = "{" + port + "}";
-        kernel.inputs.push_back({port, tensor.tensor, tensor.dtype, by_channel ? PortAccess::Channel : PortAccess::Elementwise, tensor.elements});
+        kernel.inputs.push_back({port, tensor.tensor, tensor.dtype, by_row ? PortAccess::Row : by_channel ? PortAccess::Channel : PortAccess::Elementwise, tensor.elements});
         if (by_channel) kernel.channels = channels;
     }
     for (size_t o = 0; o < expression.outputs.size(); ++o) {

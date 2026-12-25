@@ -5,6 +5,7 @@
 #include "DeepLearning/Implementation/Tensor/StridedSpan.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Stream.h"
+#include "Utilities/TensorOperations/Reduction/KR/KRSegments.h"
 #include "Utilities/TensorOperations/Reduction/Kernels/StridedRLaunch.h"
 #include "Utilities/TensorOperations/Reduction/Layout/ReductionGeometry.h"
 #include "Utilities/TensorOperations/Reduction/Layout/ViewSplit.h"
@@ -225,6 +226,20 @@ class StampedReducer {
     [[nodiscard]] std::vector<std::vector<uint32_t>> getComposedStageAxes() const;
     [[nodiscard]] size_t getWorkspaceSizeInBytes() const { return temp_storage_bytes; }
     [[nodiscard]] float getOutputScale() const { return output_scale; }
+
+    /** The one R / KR pass this reduction is, where it is a sum to FP32: what a kernel that makes the input as it is added
+     *  up takes (KR/FusableKRSum.h). `shape` is the selected one, in bytes of the input's dtype. Nothing for any other. */
+    struct FusableSum {
+        ReductionInternal::KR::KRSegmentShape shape;
+        float output_scale = 1.0f;
+    };
+    [[nodiscard]] std::optional<FusableSum> fusableSum() const;
+    /** New memory for a Split's partials, as a fused kernel writes them. Allocates: at placement only. */
+    [[nodiscard]] Tensor fusedSumPartials() const;
+    /** The rest of such a reduction once a fused kernel has written its values: a Split's finishing kernel on `partials`
+     *  (FP32, KR::krScratchBytes(shape, false) bytes) at runtime_output_scale; nothing for the other shapes, whose fused
+     *  kernel wrote the output, scaled. */
+    void finishFusedSumOn(const Tensor& partials, Stream& run_stream, float runtime_output_scale) const;
 
     /** True when ordinary dense execution is represented as a flat ordered physical-pass plan. */
     [[nodiscard]] bool usesDenseExecutablePlan() const { return !dense_executable_plan.passes.empty(); }

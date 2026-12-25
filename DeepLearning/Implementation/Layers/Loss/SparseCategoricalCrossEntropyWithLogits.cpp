@@ -170,9 +170,13 @@ void SparseCategoricalCrossEntropyWithLogits::compileImpl() {
     THOR_THROW_IF_FALSE(featureOutput.has_value());
     THOR_THROW_IF_FALSE(labelsInput.has_value());
     THOR_THROW_IF_FALSE(featureInput.value().getPlacement().getMemDevice() == TensorPlacement::MemDevices::GPU);
-    THOR_THROW_IF_FALSE(featureInput.value().getDescriptor().getDataType() == DataType::FP16 ||
-                        featureInput.value().getDescriptor().getDataType() == DataType::BF16 ||
-                        featureInput.value().getDescriptor().getDataType() == DataType::FP32);
+    const DataType logitsDataType = featureInput.value().getDescriptor().getDataType();
+    if (logitsDataType != DataType::FP16 && logitsDataType != DataType::BF16 && logitsDataType != DataType::FP32 &&
+        !LossDType::isFp8DType(logitsDataType))
+        throw invalid_argument("SparseCategoricalCrossEntropyWithLogits: logits are FP8 (E4M3, E5M2), FP16, BF16 or FP32.");
+    // FP8 logits have no smoothed kernels (the public loss widens smoothed FP8 logits to FP16).
+    if (LossDType::isFp8DType(logitsDataType) && labelSmoothing != 0.0f)
+        throw invalid_argument("SparseCategoricalCrossEntropyWithLogits: label smoothing takes FP16, BF16 or FP32 logits, not FP8.");
     THOR_THROW_IF_FALSE(featureOutput.value().getDescriptor().getDataType() == LOSS_DATA_TYPE);
 
     const DataType labelsDataType = labelsInput.value().getDescriptor().getDataType();
@@ -228,7 +232,8 @@ void SparseCategoricalCrossEntropyWithLogits::compileImpl() {
 
     if (probabilitiesOutput.has_value()) {
         THOR_THROW_IF_FALSE(probabilitiesOutput.value().isInitialized());
-        THOR_THROW_IF_FALSE(probabilitiesOutput.value().getDescriptor() == featureInput.value().getDescriptor());
+        THOR_THROW_IF_FALSE(probabilitiesOutput.value().getDescriptor().getDimensions() == featureInput.value().getDescriptor().getDimensions());
+        THOR_THROW_IF_FALSE(probabilitiesOutput.value().getDataType() == LossDType::probabilitiesDTypeOf(logitsDataType));
         THOR_THROW_IF_FALSE(probabilitiesOutput.value().getPlacement() == featureInput.value().getPlacement());
     }
 }
@@ -281,7 +286,7 @@ void SparseCategoricalCrossEntropyWithLogits::backProp(optional<Tensor> labels, 
     (void)stream;
     THOR_THROW_IF_FALSE(lossGradient.has_value());
     THOR_THROW_IF_FALSE(lossGradient.value().getDataType() == DataType::FP32 || lossGradient.value().getDataType() == DataType::FP16 ||
-                        lossGradient.value().getDataType() == DataType::BF16);
+                        lossGradient.value().getDataType() == DataType::BF16 || LossDType::isFp8DType(lossGradient.value().getDataType()));
 }
 
 void SparseCategoricalCrossEntropyWithLogits::forward(optional<Tensor> inputTensor, bool validationPass, uint32_t validExampleCount) {

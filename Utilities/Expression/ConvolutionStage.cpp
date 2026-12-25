@@ -1,4 +1,6 @@
 #include "Utilities/Expression/ConvolutionStage.h"
+#include "Utilities/Expression/CudnnChannelSliceConv2dProbe.h"
+#include "Utilities/Expression/CudnnConvNdPassProbe.h"
 #include "Utilities/Expression/CudnnFusedConv1dProbe.h"
 
 #include "Utilities/Common/CudnnFrontendInclude.h"
@@ -2715,6 +2717,154 @@ CudnnFusedConv1dProbeResult probeCudnnConv1dBackwardFilter(const CudnnFusedConv1
     const std::vector<FrontendConvolutionAutotuneBinding> bindings = {
         {CUDNN_FRONTEND_CONV_X_UID, x, true}, {CUDNN_FRONTEND_CONV_Y_UID, dy, true}, {CUDNN_FRONTEND_CONV_W_UID, dw, true}};
     return runFusedConv1dProbeGraph(*graph, bindings, spec, stream, "conv1d backward-filter probe");
+}
+
+// One convolution pass as a graph of its own on operands described to cuDNN by extents and strides, by the plan contest
+// (runFusedConv1dProbeGraph): the probes below.
+struct ConvolutionPassProbe {
+    CudnnConv2dProbePass pass = CudnnConv2dProbePass::FORWARD;
+    FrontendConvolutionDescriptor x, w, y;
+    std::vector<int64_t> stride, dilation, pre_padding, post_padding;
+    DataType dtype = DataType::BF16;
+    DataType compute_dtype = DataType::FP32;
+    const char* forward_name = "";
+    const char* backward_data_name = "";
+    const char* backward_filter_name = "";
+};
+
+static CudnnFusedConv1dProbeResult runConvolutionPassProbe(const ConvolutionPassProbe& probe, Tensor& x, Tensor& w, Tensor& y, const Stream& stream) {
+    CudnnFusedConv1dProbeSpec types;  // the graph's and the contest's types
+    types.dtype = probe.dtype;
+    types.compute_dtype = probe.compute_dtype;
+    auto graph = fusedConv1dProbeGraph(types);
+    const auto input = [&](const char* name, int64_t uid, const FrontendConvolutionDescriptor& described) {
+        return graph->tensor(fe::graph::Tensor_attributes()
+                                 .set_name(name)
+                                 .set_uid(uid)
+                                 .set_dim(described.dims)
+                                 .set_stride(described.strides)
+                                 .set_data_type(toFrontendDataType(probe.dtype)));
+    };
+    const auto output = [&](const std::shared_ptr<fe::graph::Tensor_attributes>& tensor,
+                            const char* name,
+                            int64_t uid,
+                            const FrontendConvolutionDescriptor& described) {
+        tensor->set_output(true)
+            .set_name(name)
+            .set_uid(uid)
+            .set_dim(described.dims)
+            .set_stride(described.strides)
+            .set_data_type(toFrontendDataType(probe.dtype));
+    };
+    const auto configure = [&](auto attributes, const char* name) {
+        attributes.set_name(name)
+            .set_stride(probe.stride)
+            .set_dilation(probe.dilation)
+            .set_compute_data_type(toFrontendDataType(probe.compute_dtype))
+            .set_convolution_mode(fe::ConvolutionMode_t::CROSS_CORRELATION);
+        attributes.set_pre_padding(probe.pre_padding);
+        attributes.set_post_padding(probe.post_padding);
+        return attributes;
+    };
+    const char* op_name = probe.forward_name;
+    switch (probe.pass) {
+        case CudnnConv2dProbePass::FORWARD: {
+            auto x_tensor = input("probe_x", CUDNN_FRONTEND_CONV_X_UID, probe.x);
+            auto w_tensor = input("probe_w", CUDNN_FRONTEND_CONV_W_UID, probe.w);
+            output(graph->conv_fprop(x_tensor, w_tensor, configure(fe::graph::Conv_fprop_attributes(), "probe_fprop")), "probe_y",
+                   CUDNN_FRONTEND_CONV_Y_UID, probe.y);
+            break;
+        }
+        case CudnnConv2dProbePass::BACKWARD_DATA: {
+            auto dy_tensor = input("probe_dy", CUDNN_FRONTEND_CONV_Y_UID, probe.y);
+            auto w_tensor = input("probe_w", CUDNN_FRONTEND_CONV_W_UID, probe.w);
+            output(graph->conv_dgrad(dy_tensor, w_tensor, configure(fe::graph::Conv_dgrad_attributes(), "probe_dgrad")), "probe_dx",
+                   CUDNN_FRONTEND_CONV_X_UID, probe.x);
+            op_name = probe.backward_data_name;
+            break;
+        }
+        case CudnnConv2dProbePass::BACKWARD_FILTER: {
+            auto x_tensor = input("probe_x", CUDNN_FRONTEND_CONV_X_UID, probe.x);
+            auto dy_tensor = input("probe_dy", CUDNN_FRONTEND_CONV_Y_UID, probe.y);
+            output(graph->conv_wgrad(dy_tensor, x_tensor, configure(fe::graph::Conv_wgrad_attributes(), "probe_wgrad")), "probe_dw",
+                   CUDNN_FRONTEND_CONV_W_UID, probe.w);
+            op_name = probe.backward_filter_name;
+            break;
+        }
+    }
+    const std::vector<FrontendConvolutionAutotuneBinding> bindings = {
+        {CUDNN_FRONTEND_CONV_X_UID, x, true}, {CUDNN_FRONTEND_CONV_W_UID, w, true}, {CUDNN_FRONTEND_CONV_Y_UID, y, true}};
+    return runFusedConv1dProbeGraph(*graph, bindings, types, stream, op_name);
+}
+
+CudnnFusedConv1dProbeResult probeCudnnChannelSliceConv2d(const CudnnChannelSliceConv2dProbeSpec& spec,
+                                                         Tensor& x,
+                                                         Tensor& w,
+                                                         Tensor& y,
+                                                         const Stream& stream) {
+    const std::vector<uint64_t> xd = x.getDimensions(), wd = w.getDimensions(), yd = y.getDimensions();
+    const auto probed = [&](const Tensor& tensor) {
+        return tensor.getDataType() == spec.dtype && tensor.getPlacement().getMemDevice() == TensorPlacement::MemDevices::GPU;
+    };
+    if (xd.size() != 4 || wd.size() != 4 || yd.size() != 4 || !probed(x) || !probed(w) || !probed(y) || spec.filter_channels == 0 ||
+        spec.channels_in % spec.filter_channels != 0 || spec.channels_out % (spec.channels_in / spec.filter_channels) != 0 ||
+        xd[3] < spec.channels_in || yd[3] < spec.channels_out || xd[0] != yd[0] ||
+        wd != std::vector<uint64_t>{spec.channels_out, spec.kernel_height, spec.kernel_width, spec.filter_channels}) {
+        throw std::invalid_argument("cuDNN channel slice probe: x, w and y do not match the spec (dims, dtype, GPU).");
+    }
+    // The first `channels` channels of a channels-last tensor: cuDNN's [N, C, H, W] extents with the strides of the tensor
+    // they lie in. For all of the tensor's channels that is its packed description, as the stage gives it.
+    const auto firstChannels = [](const std::vector<uint64_t>& tensor, uint64_t channels) {
+        const auto i64 = [](uint64_t v) { return static_cast<int64_t>(v); };
+        FrontendConvolutionDescriptor described;
+        described.dims = {i64(tensor[0]), i64(channels), i64(tensor[1]), i64(tensor[2])};
+        described.strides = {i64(tensor[1] * tensor[2] * tensor[3]), 1, i64(tensor[2] * tensor[3]), i64(tensor[3])};
+        return described;
+    };
+    ConvolutionPassProbe probe;
+    probe.pass = spec.pass;
+    probe.x = firstChannels(xd, spec.channels_in);
+    probe.w = firstChannels(wd, spec.filter_channels);
+    probe.y = firstChannels(yd, spec.channels_out);
+    probe.stride = convolutionFrontendStrides(spec.spatial);
+    probe.dilation = convolutionFrontendDilations(spec.spatial);
+    probe.pre_padding = convolutionFrontendPrePadding(spec.spatial);
+    probe.post_padding = convolutionFrontendPostPadding(spec.spatial);
+    probe.dtype = spec.dtype;
+    probe.compute_dtype = spec.compute_dtype;
+    probe.forward_name = "conv2d channel slice forward probe";
+    probe.backward_data_name = "conv2d channel slice backward-data probe";
+    probe.backward_filter_name = "conv2d channel slice backward-filter probe";
+    return runConvolutionPassProbe(probe, x, w, y, stream);
+}
+
+CudnnFusedConv1dProbeResult probeCudnnConvNdPass(const CudnnConvNdPassProbeSpec& spec, Tensor& x, Tensor& w, Tensor& y, const Stream& stream) {
+    const std::vector<uint64_t> xd = x.getDimensions(), wd = w.getDimensions(), yd = y.getDimensions();
+    const size_t axes = spec.stride.size();
+    const auto probed = [&](const Tensor& tensor) {
+        return tensor.getDimensions().size() == axes + 2 && tensor.getDataType() == spec.dtype &&
+               tensor.getPlacement().getMemDevice() == TensorPlacement::MemDevices::GPU;
+    };
+    if ((axes != 2 && axes != 3) || spec.dilation.size() != axes || spec.pre_padding.size() != axes || spec.post_padding.size() != axes ||
+        !probed(x) || !probed(w) || !probed(y) || xd.front() != yd.front() || wd.front() != yd.back() || wd.back() == 0 ||
+        xd.back() % wd.back() != 0 || yd.back() % (xd.back() / wd.back()) != 0) {
+        throw std::invalid_argument("cuDNN convNd pass probe: x, w and y do not match the spec (rank, dims, dtype, GPU).");
+    }
+    ConvolutionPassProbe probe;
+    probe.pass = spec.pass;
+    probe.x = frontendConvolutionDescriptor(xd, "probe_x");
+    probe.w = frontendConvolutionDescriptor(wd, "probe_w");
+    probe.y = frontendConvolutionDescriptor(yd, "probe_y");
+    probe.stride = spec.stride;
+    probe.dilation = spec.dilation;
+    probe.pre_padding = spec.pre_padding;
+    probe.post_padding = spec.post_padding;
+    probe.dtype = spec.dtype;
+    probe.compute_dtype = spec.compute_dtype;
+    probe.forward_name = "convNd forward probe";
+    probe.backward_data_name = "convNd backward-data probe";
+    probe.backward_filter_name = "convNd backward-filter probe";
+    return runConvolutionPassProbe(probe, x, w, y, stream);
 }
 
 }  // namespace ThorImplementation

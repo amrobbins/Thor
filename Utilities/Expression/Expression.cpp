@@ -3587,7 +3587,8 @@ Expression Expression::conv3d(const Expression& input,
                               ConvolutionSpatial3d spatial,
                               std::optional<DataType> compute_dtype,
                               std::optional<DataType> output_dtype,
-                              uint64_t groups) {
+                              uint64_t groups,
+                              const std::optional<Expression>& forward) {
     if (spatial.stride_d <= 0 || spatial.stride_h <= 0 || spatial.stride_w <= 0) {
         throw std::runtime_error("conv3d stride must be positive.");
     }
@@ -3612,7 +3613,51 @@ Expression Expression::conv3d(const Expression& input,
     if (output_dtype.has_value()) {
         semantics.output_dtype = output_dtype.value();
     }
-    return binaryOp(input, filter, std::move(semantics));
+    if (!forward.has_value()) {
+        return binaryOp(input, filter, std::move(semantics));
+    }
+    // The value computed another way is the node's beta (ExprOperandRole::ForwardValue), as a direct convolution's.
+    if (!input.node || !filter.node || !forward->node) {
+        throw std::runtime_error("Cannot combine empty expressions");
+    }
+    std::vector<LogicalDependency> dependencies{
+        {LogicalDependencyKind::Lhs, 0, input.node},
+        {LogicalDependencyKind::Rhs, 0, filter.node},
+        {LogicalDependencyKind::Beta, 0, forward->node},
+    };
+    return Expression(LogicalExpressionNode::create(std::move(semantics), std::move(dependencies)));
+}
+
+Expression Expression::conv3dBackwardData(const Expression& filter,
+                                          const Expression& grad_output,
+                                          ConvolutionSpatial3d spatial,
+                                          std::optional<DataType> compute_dtype,
+                                          std::optional<DataType> output_dtype,
+                                          uint64_t groups) {
+    if (spatial.stride_d <= 0 || spatial.stride_h <= 0 || spatial.stride_w <= 0 || spatial.dilation_d <= 0 || spatial.dilation_h <= 0 ||
+        spatial.dilation_w <= 0) {
+        throw std::runtime_error("conv3dBackwardData strides and dilations must be positive.");
+    }
+    if (spatial.pre_padding_d < 0 || spatial.post_padding_d < 0 || spatial.pre_padding_h < 0 || spatial.post_padding_h < 0 ||
+        spatial.pre_padding_w < 0 || spatial.post_padding_w < 0) {
+        throw std::runtime_error("conv3dBackwardData padding must be non-negative.");
+    }
+    if (groups == 0) {
+        throw std::runtime_error("conv3dBackwardData groups must be positive.");
+    }
+
+    // As BackwardGraphBuilder::conv3dBackwardData builds it: the filter, then the output's gradient; no explicit shape.
+    ExprNode semantics{};
+    semantics.op = ExprOp::CONV3D_BACKWARD_DATA;
+    semantics.conv_spatial_3d = spatial;
+    semantics.conv_groups = groups;
+    if (compute_dtype.has_value()) {
+        semantics.compute_dtype = compute_dtype.value();
+    }
+    if (output_dtype.has_value()) {
+        semantics.output_dtype = output_dtype.value();
+    }
+    return binaryOp(filter, grad_output, std::move(semantics));
 }
 
 Expression Expression::conv3d(const Expression& input,

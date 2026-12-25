@@ -4,7 +4,9 @@
 // copies turned off (THOR_FP8_INPUT_COPIES=0), where the reading layer quantizes its input itself: same weights, same
 // batches, so both train to the same weights (the copies are the same bytes; the GEMMs may pick other algorithms).
 
+#include "DeepLearning/Api/Layers/Activations/Gelu.h"
 #include "DeepLearning/Api/Layers/Activations/Relu.h"
+#include "DeepLearning/Api/Layers/Activations/Swiglu.h"
 #include "DeepLearning/Api/Layers/Learning/FullyConnected.h"
 #include "DeepLearning/Api/Layers/Loss/MeanSquaredError.h"
 #include "DeepLearning/Api/Layers/Utility/Add.h"
@@ -558,4 +560,238 @@ TEST(Fp8BlockCopies, AnInferenceOnlyLayerQuantizesItsWeightsOnceAndAgainWhenThey
     EXPECT_LE(normalizedDifference(afterCopy, otherOutput), 1e-6);
     EXPECT_GT(normalizedDifference(afterCopy, infer(everyBatch, 4)), 1e-3) << "the copy changed the weights";
     EXPECT_EQ(onceFc->fp8WeightQuantizationsForDiagnostics(), 2u);
+}
+
+namespace {
+
+// [batch, tokens, features] tensors, as in a transformer's feed-forward block: features [T, H] -> FC up (FP8, H -> 2F)
+// -> SwiGLU -> h [T, F] -> FC down (FP8, F -> H) -> MSE; or, with gelu, FC up (FP8, H -> F, GELU) -> h -> FC down.
+// FP32 throughout, two SGD steps.
+constexpr uint32_t kTokenBatch = 8;
+constexpr uint64_t kTokens = 32;
+constexpr uint64_t kModel = 64;
+constexpr uint64_t kFfn = 96;
+
+struct TokenRun {
+    std::vector<std::vector<float>> weightsAfter;  // FC up's weights (and biases), then FC down's
+    long producerForwardStores = -1;               // the layer computing h: the SwiGLU, or FC up with its GELU
+    long readerForwardStores = -1;
+    long readerBackwardStores = -1;
+    bool producerWritesH = true;
+    int copiesOnHandle = 0;
+    bool hReleased = false;
+    // With a layer before FC up (trainTokens' gradientUpstream), so that FC up's backward computes dX too.
+    long upBackwardStores = -1;
+    long gluBackwardStores = -1;
+    bool gluWritesGradient = true;
+    int gradientCopiesOnHandle = 0;  // of dY of FC up: the SwiGLU's input gradient
+};
+
+TokenRun trainTokens(bool copies, bool gelu, bool gradientUpstream = false) {
+    const Impl::DataType fp32 = Impl::DataType::FP32;
+    if (!copies)
+        setenv("THOR_FP8_INPUT_COPIES", "0", 1);
+    TokenRun run;
+    Thor::Network network(copies ? "fp8_token_copies" : "fp8_token_copies_reference");
+    Thor::NetworkInput features =
+        Thor::NetworkInput::Builder().network(network).name("features").dimensions({kTokens, kModel}).dataType(fp32).build();
+    Thor::NetworkInput labels =
+        Thor::NetworkInput::Builder().network(network).name("labels").dimensions({kTokens, kModel}).dataType(fp32).build();
+    const Impl::Expression::Fp8MatmulRecipe fp8{.forward = true, .lhs_gradient = true, .rhs_gradient = true};
+    Thor::Tensor x = features.getFeatureOutput().value();
+    std::vector<uint64_t> trained;
+    if (gradientUpstream) {
+        Thor::FullyConnected in = Thor::FullyConnected::Builder()
+                                      .network(network)
+                                      .featureInput(x)
+                                      .numOutputFeatures(kModel)
+                                      .preserveInputPrefixDimensions(true)
+                                      .hasBias(false)
+                                      .noActivation()
+                                      .build();
+        x = in.getFeatureOutput().value();
+        trained.push_back(in.getId());
+    }
+    Thor::FullyConnected::Builder upBuilder;
+    upBuilder.network(network)
+        .featureInput(x)
+        .numOutputFeatures(gelu ? kFfn : 2 * kFfn)
+        .preserveInputPrefixDimensions(true)
+        .hasBias(gelu)
+        .fp8BlockScaling(fp8);
+    if (gelu)
+        upBuilder.activation(Thor::Gelu::Builder().build());
+    else
+        upBuilder.noActivation();
+    Thor::FullyConnected up = upBuilder.build();
+    Thor::Tensor h = up.getFeatureOutput().value();
+    uint64_t producerId = up.getId();
+    if (!gelu) {
+        std::shared_ptr<Thor::Activation> swiglu = Thor::Swiglu::Builder().network(network).featureInput(h).build();
+        h = swiglu->getFeatureOutput().value();
+        producerId = swiglu->getId();
+    }
+    Thor::FullyConnected down = Thor::FullyConnected::Builder()
+                                    .network(network)
+                                    .featureInput(h)
+                                    .numOutputFeatures(kModel)
+                                    .preserveInputPrefixDimensions(true)
+                                    .hasBias(false)
+                                    .noActivation()
+                                    .fp8BlockScaling(fp8)
+                                    .build();
+    Thor::MSE loss =
+        Thor::MSE::Builder().network(network).predictions(down.getFeatureOutput().value()).labels(labels.getFeatureOutput().value()).build();
+    Thor::NetworkOutput::Builder().network(network).name("loss").inputTensor(loss.getLoss()).dataType(fp32).build();
+    (void)Thor::Sgd::Builder().network(network).initialLearningRate(1.0e-2f).decay(0.0f).momentum(0.0f).build();
+
+    std::shared_ptr<Thor::PlacedNetwork> placed = network.place(kTokenBatch, false, std::vector<int32_t>{0}, 1);
+    unsetenv("THOR_FP8_INPUT_COPIES");
+    Stream stream(0);
+    uint64_t salt = 0;
+    std::vector<std::shared_ptr<Impl::PhysicalParameter>> parameters;
+    trained.push_back(up.getId());
+    trained.push_back(down.getId());
+    for (uint64_t id : trained) {
+        std::shared_ptr<Impl::Parameterizable> layer =
+            std::dynamic_pointer_cast<Impl::Parameterizable>(placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(id));
+        EXPECT_NE(layer, nullptr);
+        if (layer == nullptr)
+            return run;
+        for (const std::string& name : layer->listParameters()) {
+            std::shared_ptr<Impl::PhysicalParameter> parameter = layer->getParameter(name);
+            Impl::Tensor device = parameter->getStorage().value();
+            Impl::Tensor host = device.clone(Impl::TensorPlacement(Impl::TensorPlacement::MemDevices::CPU));
+            const std::vector<float> v = values(device.getTotalNumElements(), salt++, 0.12f);
+            std::copy(v.begin(), v.end(), host.getMemPtr<float>());
+            device.copyFromAsync(host, stream);
+            parameters.push_back(parameter);
+        }
+    }
+    stream.synchronize();
+    for (uint64_t batchIndex = 0; batchIndex < 2; ++batchIndex) {
+        const Impl::TensorPlacement cpu(Impl::TensorPlacement::MemDevices::CPU);
+        Impl::Tensor featuresHost(cpu, Impl::TensorDescriptor(fp32, {kTokenBatch, kTokens, kModel}));
+        Impl::Tensor labelsHost(cpu, Impl::TensorDescriptor(fp32, {kTokenBatch, kTokens, kModel}));
+        const std::vector<float> x = values(kTokenBatch * kTokens * kModel, 100 + batchIndex, 1.0f);
+        const std::vector<float> y = values(kTokenBatch * kTokens * kModel, 200 + batchIndex, 0.5f);
+        std::copy(x.begin(), x.end(), featuresHost.getMemPtr<float>());
+        std::copy(y.begin(), y.end(), labelsHost.getMemPtr<float>());
+        const Batch inputs(std::map<std::string, Impl::Tensor>{{"features", featuresHost}, {"labels", labelsHost}});
+        std::map<std::string, Impl::Tensor> outputs;
+        std::map<std::string, Event> ready;
+        Event done = placed->submitBatch(0, inputs, outputs, ready, /*isInferenceOnly=*/false);
+        done.synchronize();
+        placed->synchronize();
+    }
+    for (const std::shared_ptr<Impl::PhysicalParameter>& parameter : parameters) {
+        Impl::Tensor device = parameter->getStorage().value();
+        Impl::Tensor host = device.clone(Impl::TensorPlacement(Impl::TensorPlacement::MemDevices::CPU));
+        host.copyFromAsync(device, stream);
+        stream.synchronize();
+        run.weightsAfter.emplace_back(host.getMemPtr<float>(), host.getMemPtr<float>() + host.getTotalNumElements());
+    }
+    const Impl::CustomLayer::StampedPlansForDiagnostics producer = physical(placed, producerId)->stampedPlansForDiagnostics();
+    const Impl::CustomLayer::StampedPlansForDiagnostics reader = physical(placed, down.getId())->stampedPlansForDiagnostics();
+    run.producerForwardStores = stores(producer.forward);
+    run.readerForwardStores = stores(reader.forward);
+    run.readerBackwardStores = stores(reader.backward);
+    const std::vector<std::optional<Impl::Tensor>> readerInputs = physical(placed, down.getId())->getFeatureInputs();
+    if (!readerInputs.empty() && readerInputs[0].has_value()) {
+        run.hReleased = readerInputs[0]->valuesReleased();
+        for (const bool alongRows : {true, false}) {
+            const std::optional<Impl::Tensor> copy = readerInputs[0]->getFp8BlockCopy({alongRows, Impl::DataType::FP8_E4M3});
+            // A copy of [batch, tokens, F] is its matrix [batch * tokens, F].
+            if (copy.has_value() && copy->hasFp8BlockScales() &&
+                copy->getDimensions() == std::vector<uint64_t>{kTokenBatch * kTokens, kFfn})
+                ++run.copiesOnHandle;
+        }
+    }
+    if (producer.forward != nullptr) {
+        const std::vector<std::string> names = producer.forward->outputNames();
+        run.producerWritesH = std::find(names.begin(), names.end(), std::string("feature_output")) != names.end();
+    }
+    run.upBackwardStores = stores(physical(placed, up.getId())->stampedPlansForDiagnostics().backward);
+    if (!gelu) {
+        const Impl::CustomLayer::StampedPlansForDiagnostics glu = physical(placed, producerId)->stampedPlansForDiagnostics();
+        run.gluBackwardStores = stores(glu.backward);
+        if (glu.backward != nullptr) {
+            const std::vector<std::string> names = glu.backward->outputNames();
+            run.gluWritesGradient = std::find(names.begin(), names.end(), std::string("feature_input_grad")) != names.end();
+        }
+        const std::vector<std::optional<Impl::Tensor>> incoming = physical(placed, up.getId())->getErrorInputs();
+        if (!incoming.empty() && incoming[0].has_value()) {
+            for (const bool alongRows : {true, false}) {
+                const std::optional<Impl::Tensor> copy = incoming[0]->getFp8BlockCopy({alongRows, Impl::DataType::FP8_E4M3});
+                if (copy.has_value() && copy->hasFp8BlockScales() &&
+                    copy->getDimensions() == std::vector<uint64_t>{kTokenBatch * kTokens, 2 * kFfn})
+                    ++run.gradientCopiesOnHandle;
+            }
+        }
+    }
+    return run;
+}
+
+}  // namespace
+
+// A [batch, tokens, features] tensor's copies are of its matrix [batch * tokens, features], as the FullyConnected
+// reading it flattens it. The SwiGLU computing h stores both copies and does not write h: its one store kernel computes
+// the SwiGLU from the two halves of its input where they are. So does FC up with its GELU. FC down stores only its own
+// weights forward, and dY both ways and W along its rows backward. Both train to the same weights as with the copies
+// turned off.
+TEST(Fp8BlockCopies, ATokensTensorsCopiesAreOfItsRowsAndAGatedUnitStoresThem) {
+    if (!gpuRunsFp8BlockScales())
+        GTEST_SKIP() << "32-element UE8M0 block scales need compute capability 10 or later.";
+    for (const bool gelu : {false, true}) {
+        SCOPED_TRACE(gelu ? "FC up with GELU" : "SwiGLU");
+        const TokenRun given = trainTokens(true, gelu);
+        const TokenRun itself = trainTokens(false, gelu);
+        ASSERT_EQ(given.weightsAfter.size(), itself.weightsAfter.size());
+        ASSERT_FALSE(given.weightsAfter.empty());
+        // h both ways; FC up also quantizes its own input (a NetworkInput's, which stores no copies) and its weights.
+        EXPECT_EQ(given.producerForwardStores, gelu ? 3 : 1);
+        EXPECT_EQ(itself.producerForwardStores, gelu ? 2 : 0);
+        EXPECT_EQ(given.readerForwardStores, 1);
+        EXPECT_EQ(itself.readerForwardStores, 2);
+        EXPECT_EQ(given.readerBackwardStores, 2);
+        EXPECT_EQ(itself.readerBackwardStores, 3);
+        EXPECT_FALSE(given.producerWritesH);
+        EXPECT_TRUE(itself.producerWritesH);
+        EXPECT_EQ(given.copiesOnHandle, 2);
+        EXPECT_EQ(itself.copiesOnHandle, 0);
+        EXPECT_TRUE(given.hReleased);
+        EXPECT_FALSE(itself.hReleased);
+        double worst = 0.0;
+        for (size_t i = 0; i < given.weightsAfter.size(); ++i)
+            worst = std::max(worst, normalizedDifference(given.weightsAfter[i], itself.weightsAfter[i]));
+        std::printf("  [batch, tokens, features] copies given against quantized in place, %s: worst parameter difference %.3g\n",
+                    gelu ? "GELU" : "SwiGLU", worst);
+        EXPECT_LE(worst, 1e-4);
+    }
+}
+
+// The backward too: FC up's dX and dW GEMMs read dY, the SwiGLU's input gradient [batch, tokens, 2F], as its matrix,
+// along its rows and down its columns. The SwiGLU's backward stores both copies and does not write dY: its one store
+// kernel computes the two halves' gradients, each in its column window. FC up's backward then quantizes only its weights
+// (its input's copies are the first layer's). Both train to the same weights as with the copies turned off.
+TEST(Fp8BlockCopies, AGatedUnitsBackwardStoresTheCopiesOfItsGradient) {
+    if (!gpuRunsFp8BlockScales())
+        GTEST_SKIP() << "32-element UE8M0 block scales need compute capability 10 or later.";
+    const TokenRun given = trainTokens(true, false, true);
+    const TokenRun itself = trainTokens(false, false, true);
+    ASSERT_EQ(given.weightsAfter.size(), itself.weightsAfter.size());
+    ASSERT_EQ(given.weightsAfter.size(), 3u);
+    EXPECT_EQ(given.gluBackwardStores, 1);
+    EXPECT_EQ(itself.gluBackwardStores, 0);
+    EXPECT_FALSE(given.gluWritesGradient);
+    EXPECT_TRUE(itself.gluWritesGradient);
+    EXPECT_EQ(given.gradientCopiesOnHandle, 2);
+    EXPECT_EQ(itself.gradientCopiesOnHandle, 0);
+    EXPECT_EQ(given.upBackwardStores, 1);  // W
+    EXPECT_EQ(itself.upBackwardStores, 3);  // dY both ways, W, x down its columns
+    double worst = 0.0;
+    for (size_t i = 0; i < given.weightsAfter.size(); ++i)
+        worst = std::max(worst, normalizedDifference(given.weightsAfter[i], itself.weightsAfter[i]));
+    std::printf("  a gradient's copies stored by the SwiGLU's backward against quantized by FC up: worst parameter difference %.3g\n", worst);
+    EXPECT_LE(worst, 1e-4);
 }

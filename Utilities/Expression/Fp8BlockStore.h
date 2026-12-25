@@ -2,12 +2,14 @@
 
 // The block-quantizing epilogue (Fp8BlockStoreSource.h), compiled for a device and launched.
 
+#include "DeepLearning/Implementation/Tensor/StridedSpan.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Expression/DirectConv1d.h"
 #include "Utilities/Expression/Fp8BlockStoreSource.h"
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace ThorImplementation {
@@ -32,12 +34,27 @@ class Fp8BlockStoreKernel {
 
     // z [rows, columns] through the epilogue into the outputs. Channel operands are [columns], value operands
     // [rows, columns], in the epilogue's order. rows is the K of the GEMM that reads the tensor stored along columns.
+    // Dense tensors: the spec's pitches are the columns.
     void run(const Tensor& z,
              const std::vector<Tensor>& channel_operands,
              const std::vector<Tensor>& value_operands,
              const Outputs& outputs,
              uint64_t rows,
              Stream& stream) const;
+    // The same on spans: z and each value operand `rows` rows of the columns at the spec's pitch for it (rowPitch), from
+    // an address on 16 bytes; a channel operand a dense row of the columns. A dense tensor is a span of pitch columns.
+    // With windows (Spec::windows) z is not read (pass an empty span) and a value operand is rows of the windows' width.
+    void runOnSpans(const StridedSpan& z,
+                    const std::vector<StridedSpan>& channel_operands,
+                    const std::vector<StridedSpan>& value_operands,
+                    const Outputs& outputs,
+                    uint64_t rows,
+                    Stream& stream) const;
+
+    // The elements between a span's rows where it is rows of its last dimension, each dense, at one pitch: its leading
+    // axes together walk its rows at that pitch (a dense tensor's is its last dimension; a GLU half's that of the
+    // tensor it is half of). Nothing for any other layout.
+    [[nodiscard]] static std::optional<uint64_t> rowPitch(const StridedSpan& span);
 
     // The launch of a kernel with no epilogue operands on addresses, for a caller whose tensors lie in one allocation:
     // each as large as run asks, null exactly where the spec stores nothing.

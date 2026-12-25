@@ -827,7 +827,8 @@ StageIoDiagnostic StampedEquation::ioDiagnostic() const {
 }
 
 detail::StampedExecutionSchedule detail::buildStampedExecutionSchedule(const std::vector<StampedExecutionStage>& steps,
-                                                                        uint32_t caller_gpu_num) {
+                                                                        uint32_t caller_gpu_num,
+                                                                        bool in_order) {
     StampedExecutionSchedule schedule;
     schedule.stage_lane_indices.resize(steps.size());
     schedule.stage_has_downstream_dependency.assign(steps.size(), false);
@@ -847,6 +848,14 @@ detail::StampedExecutionSchedule detail::buildStampedExecutionSchedule(const std
             }
             children[dep_stage_idx].push_back(stage_idx);
         }
+    }
+
+    if (in_order && std::all_of(steps.begin(), steps.end(), [&](const StampedExecutionStage& step) { return step.gpu_num == caller_gpu_num; })) {
+        // Lane 0 for every stage: stream order is the whole dependency mechanism, as for a linear plan.
+        for (uint32_t stage_idx = 0; stage_idx < steps.size(); ++stage_idx) {
+            for (uint32_t dep_stage_idx : steps[stage_idx].dependency_stage_indices) schedule.stage_has_downstream_dependency[dep_stage_idx] = true;
+        }
+        return schedule;
     }
 
     // At a fork, exactly one child continues on the producer's lane. Other children receive new lanes and therefore
@@ -932,6 +941,11 @@ detail::StampedExecutionSchedule detail::buildStampedExecutionSchedule(const std
     }
 
     return schedule;
+}
+
+void StampedExecutionPlan::runStagesInOrder() {
+    stages_in_order = true;
+    execution_schedule = detail::buildStampedExecutionSchedule(steps, static_cast<uint32_t>(stream.getGpuNum()), /*in_order=*/true);
 }
 
 void StampedExecutionPlan::run() { runOn(stream); }
@@ -1039,6 +1053,9 @@ void StampedExecutionPlan::runFused(const PlanFusion& fusion, const std::unorder
     if (fusion.stages.size() != steps.size()) {
         throw std::logic_error("StampedExecutionPlan::runFused: this plan was not fused that way.");
     }
+    if (own_fusion != nullptr) {
+        throw std::logic_error("StampedExecutionPlan::runFused: this plan has fused its own reductions.");
+    }
     poisonBeforeRunOn(stream);
     runScheduledOn(stream, runtime_scalars, &fusion);
 }
@@ -1088,7 +1105,8 @@ void StampedExecutionPlan::runOn(Stream& run_stream, const std::unordered_map<st
         }
     }
 
-    runScheduledOn(run_stream, runtime_scalars, nullptr);
+    // A fused kernel is of the stamping stream's GPU.
+    runScheduledOn(run_stream, runtime_scalars, run_stream.getGpuNum() == stream.getGpuNum() ? own_fusion.get() : nullptr);
 }
 
 void StampedExecutionPlan::runScheduledOn(Stream& run_stream,
@@ -1113,7 +1131,7 @@ void StampedExecutionPlan::runScheduledOn(Stream& run_stream,
     std::optional<detail::StampedExecutionSchedule> alternate_schedule;
     const detail::StampedExecutionSchedule* schedule_ptr = &execution_schedule;
     if (run_stream.getGpuNum() != stream.getGpuNum()) {
-        alternate_schedule = detail::buildStampedExecutionSchedule(steps, static_cast<uint32_t>(run_stream.getGpuNum()));
+        alternate_schedule = detail::buildStampedExecutionSchedule(steps, static_cast<uint32_t>(run_stream.getGpuNum()), stages_in_order);
         schedule_ptr = &alternate_schedule.value();
     }
     const detail::StampedExecutionSchedule& schedule = *schedule_ptr;

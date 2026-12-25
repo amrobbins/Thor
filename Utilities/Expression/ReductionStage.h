@@ -72,6 +72,8 @@ struct CompiledReduction : public CompiledStagePayload {
                                                   size_t input_idx,
                                                   const StridedSpan& span) const override;
     void stampStage(StageStampRequest& request) const override;
+    // (Whether a stage is fused at all is StampedReduction::stageFusion's.)
+    [[nodiscard]] bool restFinishesFused() const noexcept override { return true; }
 };
 
 struct CompiledArgMinMax : public CompiledStagePayload {
@@ -250,6 +252,15 @@ class StampedReduction final : public StampedStage {
     void run();
     void runOn(Stream& run_stream) const override;
 
+    // A sum to FP32 by one R / KR kernel takes part in fusing: what makes its input is made as it is added up
+    // (KR/FusableKRSum.h), by the kernel and shape the reducer selected. A Split's finishing kernel is the rest.
+    [[nodiscard]] StageFusion stageFusion(const CompiledExecutionStage& stage,
+                                          const std::vector<StageFusionTensor>& inputs,
+                                          const std::vector<StageFusionTensor>& outputs) const override;
+    [[nodiscard]] std::vector<Tensor> alsoWrites() const override;  // a Split's partials, as a fused kernel writes them
+    void runRestOn(Stream& run_stream) const override;
+    void releaseFusionMemory() const override { fused_partials = Tensor(); }
+
     uint32_t gpuNum() const override { return output.getPlacement().getDeviceNum(); }
 
     Tensor getOutputTensor() const { return output; }
@@ -313,6 +324,7 @@ class StampedReduction final : public StampedStage {
     std::shared_ptr<StampedReducer> cub_reduction;
     std::shared_ptr<StampedArgReducer> arg_reduction;
     std::optional<Tensor> winner_indices;
+    mutable Tensor fused_partials;
     Stream stream;
 };
 

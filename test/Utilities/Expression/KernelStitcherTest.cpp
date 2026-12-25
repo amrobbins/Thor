@@ -201,11 +201,11 @@ std::vector<float> valuesOf(const Tensor& gpu, Stream& stream) {
     return values;
 }
 
-// The planner's stage for a pointwise expression of BF16 inputs, resolved, and what it answers for [32, 8] tensors but for
+// The planner's stage for a pointwise expression of BF16 inputs, resolved, and what it answers for [rows, 8] tensors but for
 // the inputs of these names, which are [8].
 // A stage's own answer says nothing of an opt out: that is the expression's, and is put on the stage's kernels where it is
 // stamped (NetworkKernelFusion's tests).
-StageFusion fusionOf(const Expression& y, DataType stored = DataType::BF16, const std::set<std::string>& by_channel = {}) {
+StageFusion fusionOf(const Expression& y, DataType stored = DataType::BF16, const std::set<std::string>& by_channel = {}, uint64_t rows = 32) {
     PhysicalOutputs outputs = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(outputs, std::vector<DataType>(outputs.expr->numInputs(), DataType::BF16));
     const std::vector<PhysicalExecutionStage> stages = planStagesForTest(outputs);
@@ -215,9 +215,9 @@ StageFusion fusionOf(const Expression& y, DataType stored = DataType::BF16, cons
     std::vector<StageFusionTensor> inputs(stage.expr.inputs.size());
     for (const NamedInput& input : stage.expr.inputs) {
         const std::string name = outputs.expr->inputs.at(stage.input_value_ids.at(input.slot)).name;  // a root value's id is its slot
-        inputs[input.slot] = {name, DataType::BF16, by_channel.contains(name) ? std::vector<uint64_t>{8} : std::vector<uint64_t>{32, 8}};
+        inputs[input.slot] = {name, DataType::BF16, by_channel.contains(name) ? std::vector<uint64_t>{8} : std::vector<uint64_t>{rows, 8}};
     }
-    return payload->stageFusion(stage, inputs, {{"y", stored, {32, 8}}});
+    return payload->stageFusion(stage, inputs, {{"y", stored, {rows, 8}}});
 }
 
 }  // namespace
@@ -636,6 +636,19 @@ TEST(StitchedKernels, AFusedGradientIsWhatItsKernelsComputeInTurn) {
         for (size_t i = 0; i < got.size(); ++i)
             ASSERT_TRUE(result[i] > 0.0f || got[i] == 0.0f) << i;
     }
+}
+
+// A convolution's layer adds its bias unsqueezed to the sums' rank. Read as a value a row it is not one a channel.
+TEST(StageFusion, AnInputIsReadThroughItsAxes) {
+    const Expression x = Expression::input("x"), b = Expression::input("b");
+    const StageFusion bias = fusionOf((x + b.unsqueeze({0})).relu(), DataType::BF16, {"b"});
+    ASSERT_TRUE(bias.fusable()) << bias.why_not;
+    const std::vector<KernelStitcher::KernelPort>& ports = bias.kernels[0].source.inputs;
+    EXPECT_EQ(std::count_if(ports.begin(), ports.end(), [](const auto& port) { return port.access == KernelStitcher::PortAccess::Channel; }), 1);
+    const StageFusion by_row = fusionOf(x + b.unsqueeze({1}), DataType::BF16, {"b"}, 8);
+    ASSERT_TRUE(by_row.fusable()) << by_row.why_not;
+    const std::vector<KernelStitcher::KernelPort>& row_ports = by_row.kernels[0].source.inputs;
+    EXPECT_EQ(std::count_if(row_ports.begin(), row_ports.end(), [](const auto& port) { return port.access == KernelStitcher::PortAccess::Row; }), 1);
 }
 
 // A plan's own stages, asked for their kernels and joined, compute what the plan computes.

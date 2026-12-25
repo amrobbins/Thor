@@ -12,7 +12,7 @@ dataset, not shuffled. SGD with momentum 0.9 (or --optimizer adam).
 
 Variants (--variants, default all of these):
   base      device_storage="off", loss reported every batch, submit coordinator on, max_in_flight_batches=4
-  device    as base, device_storage="best_effort" (the dataset lives on the GPU; batches load device to device)
+  device    as base, device_storage="best_effort" (the dataset lives on the GPU; batches are gathered into the inputs)
   noloss    as base, scalar_tensors_to_report=[] (the completion callback reads no loss)
   nocoord   as base, THOR_TRAINING_GPU_SUBMIT_COORDINATOR=0 (submits on the scheduler thread, no hand-off; since
             1769 a run alone on its GPU submits on its scheduler thread anyway, so this should match base)

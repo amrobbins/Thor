@@ -71,10 +71,10 @@ std::string batchNormEpilogueKernelName(BatchNormEpilogueKernel kernel) {
     throw std::invalid_argument("Unknown batch normalization epilogue kernel.");
 }
 
-std::string batchNormEpilogueKernelSource(const DirectConv1d::Epilogue& epilogue,
-                                          DataType dtype,
-                                          BatchNormKernelForm form,
-                                          BatchNormEpilogueKernel kernel) {
+namespace {
+
+// The epilogue as the kernels take it (BatchNormKernels.cuh, EPILOGUE).
+std::string epilogueText(const DirectConv1d::Epilogue& epilogue) {
     if (!epilogue.channel_operands.empty() || !epilogue.value_operands.empty())
         throw std::invalid_argument("A batch normalization epilogue takes no operands: it reads only the normalized value.");
     std::ostringstream ss;
@@ -95,9 +95,18 @@ std::string batchNormEpilogueKernelSource(const DirectConv1d::Epilogue& epilogue
     }
     ss << "    }\n";
     ss << "};\n\n";
+    return ss.str();
+}
+
+}  // namespace
+
+std::string batchNormEpilogueKernelSource(const DirectConv1d::Epilogue& epilogue,
+                                          DataType dtype,
+                                          BatchNormKernelForm form,
+                                          BatchNormEpilogueKernel kernel) {
     KernelStitcher::KernelSource source = annotatedKernel(thor::batchnorm::kHeaderSource, textName(kernel),
                                                           {batchNormElementType(dtype), std::to_string(packetElements(dtype, form)), "Epilogue"});
-    source.prelude = ss.str() + source.prelude;
+    source.prelude = epilogueText(epilogue) + source.prelude;
     return standaloneSource(source, batchNormEpilogueKernelName(kernel), {dtype});
 }
 
@@ -109,6 +118,7 @@ BatchNormEpilogueKernels::BatchNormEpilogueKernels(const Expression& epilogue,
     : dtype_(dtype), form_(form), deviceNum_(deviceNum), withBackward_(withBackward) {
     // No bias: the normalization's shift is in z already.
     const DirectConv1d::Epilogue text = directConv1dKernelEpilogue(epilogue, DirectConv1dBias{0.0});
+    epilogue_ = epilogueText(text);
     const auto compile = [&](BatchNormEpilogueKernel kernel, uint32_t tensors) {
         return compileDirectKernel(batchNormEpilogueKernelSource(text, dtype, form, kernel), batchNormEpilogueKernelName(kernel), tensors,
                                    deviceNum, kThreadsPerBlock);
@@ -137,12 +147,18 @@ void BatchNormEpilogueKernels::requirePlan(const BatchNormKernelPlan& plan) cons
         throw std::invalid_argument("Thor batch normalization: the plan is not of the epilogue kernels' type, form and GPU.");
 }
 
-// The caller has checked the plan. y = epilogue(a * (x - mean) + beta) from the workspace's coefficients.
-void BatchNormEpilogueKernels::launchApply(const BatchNormKernelPlan& plan,
-                                           const Tensor& x,
-                                           Tensor& y,
-                                           const Tensor& workspace,
-                                           Stream& stream) const {
+FusableKernel BatchNormEpilogueKernels::fusableApply(const BatchNormKernelPlan& plan, const BatchNormApplyFusion& apply) const {
+    requirePlan(plan);
+    return fusableBatchNormApply(plan, apply, epilogue_);
+}
+
+FusableKernel BatchNormEpilogueKernels::fusableBackwardApply(const BatchNormKernelPlan& plan, const BatchNormBackwardApplyFusion& apply) const {
+    requirePlan(plan);
+    return fusableBatchNormBackwardApply(plan, apply, epilogue_);
+}
+
+void BatchNormEpilogueKernels::apply(const BatchNormKernelPlan& plan, const Tensor& x, Tensor& y, const Tensor& workspace, Stream stream) const {
+    requirePlan(plan);
     requireBatchNormRows(plan, x, x, "x");
     requireBatchNormRows(plan, y, x, "y");
     const BatchNormWorkspaceView view = batchNormWorkspaceView(plan, workspace, x);
@@ -173,7 +189,7 @@ void BatchNormEpilogueKernels::forwardTraining(const BatchNormKernelPlan& plan,
     requireBatchNormRows(plan, y, x, "y");
     launchBatchNormStatistics(plan, x, gamma, beta, runningMean, runningVariance, saveMean, saveInvStd, exponentialAverageFactor, epsilon,
                               workspace, stream);
-    launchApply(plan, x, y, workspace, stream);
+    apply(plan, x, y, workspace, stream);
 }
 
 void BatchNormEpilogueKernels::instanceNormForward(const BatchNormKernelPlan& plan,
@@ -189,7 +205,7 @@ void BatchNormEpilogueKernels::instanceNormForward(const BatchNormKernelPlan& pl
     requirePlan(plan);
     requireBatchNormRows(plan, y, x, "y");
     launchBatchNormSampleStatistics(plan, x, gamma, beta, saveMean, saveInvStd, epsilon, workspace, stream);
-    launchApply(plan, x, y, workspace, stream);
+    apply(plan, x, y, workspace, stream);
 }
 
 void BatchNormEpilogueKernels::forwardInference(const BatchNormKernelPlan& plan,
@@ -206,7 +222,7 @@ void BatchNormEpilogueKernels::forwardInference(const BatchNormKernelPlan& plan,
     requireBatchNormRows(plan, x, x, "x");
     requireBatchNormRows(plan, y, x, "y");
     launchBatchNormInferenceCoefficients(plan, x, gamma, beta, runningMean, runningVariance, epsilon, workspace, stream);
-    launchApply(plan, x, y, workspace, stream);
+    apply(plan, x, y, workspace, stream);
 }
 
 void BatchNormEpilogueKernels::backward(const BatchNormKernelPlan& plan,

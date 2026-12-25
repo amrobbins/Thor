@@ -891,12 +891,18 @@ std::vector<uint64_t> PlacedNetwork::getActiveTrainingRawLossOriginalIdsForDebug
 void PlacedNetwork::configureBatchInputSources(
     const std::map<std::string, BatchFieldSourceDescription> &sourcesByNetworkInput) {
     for (ThorImplementation::StampedNetwork &stampedNetwork : stampedNetworks) {
+        // Sources are named by the public input: a ragged input's applies to the physical input of its packed values.
+        std::map<std::string, std::string> raggedInputByValuesInput;
+        for (const auto &[raggedName, binding] : stampedNetwork.raggedInputNamedShared)
+            raggedInputByValuesInput.emplace(binding.valuesInputName, raggedName);
         for (const std::shared_ptr<ThorImplementation::NetworkInput> &input : stampedNetwork.getInputs()) {
             THOR_THROW_IF_FALSE(input != nullptr);
             if (input->isPassThrough()) {
                 continue;
             }
-            const auto source = sourcesByNetworkInput.find(input->getName());
+            const auto raggedName = raggedInputByValuesInput.find(input->getName());
+            const auto source = sourcesByNetworkInput.find(
+                raggedName == raggedInputByValuesInput.end() ? input->getName() : raggedName->second);
             input->configureBatchInputSource(
                 source == sourcesByNetworkInput.end()
                     ? BatchFieldSourceDescription::materialized()

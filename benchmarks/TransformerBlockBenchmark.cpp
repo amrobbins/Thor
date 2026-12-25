@@ -29,13 +29,24 @@
 // writes where the stage says (fused kernels and matmuls). A tensor is "sN" where stage N of the same plan wrote it last,
 // else "in". The buffers are the plan's: a plan's temporaries share storage, so the last writer is the one named.
 //
+// --gradient-streams=on|off|on,off: the training placements with gradient work on streams of its own (on, Thor's
+// default) or on the layers' data streams (Network::setGradientStreamsEnabled); both, one after the other, each
+// layout's runs with its own header. THOR_GRADIENT_STREAMS=0 makes them all off. --profile takes the first.
+//
 // --profile=train|infer: for nsys --capture-range=cudaProfilerApi. One placement of the first --blocks entry in the first
 // --layouts entry, its --batches gated batches between cudaProfilerStart and cudaProfilerStop, and nothing else timed.
 // benchmarks/nsys_gpu_batch.py reads the export: every kernel a batch runs, and one batch's kernels in order.
+// --attribute (with --profile): after the gated batches, still in the capture, every layer's stamped plans of that pass
+// run by themselves, as the per-layer table times them: once to warm, then kAloneRuns times in an NVTX range named
+// "alone <block>.<layer> <fwd|bwd> x<runs>", the device synchronized before and after. An NVTX mark "gated batches N"
+// says how many batches the gated part holds. benchmarks/nsys_batch_attribution.py reads that export and takes "other"
+// apart: what the batch runs that no plan run alone does (fanout sums, copies, the rivet, fused groups), what the plans'
+// own kernels cost more or less in the batch than alone, the batch's idle time, and the streams' overlap. Needs NVTX
+// (nvtx3/nvToolsExt.h); nsys must trace it (--trace=cuda,nvtx).
 //
 // Usage: thor_transformer_block_benchmark [--blocks=llama,gpt] [--layouts=bf16,bf16-adds,fp8] [--batch=8] [--sequence=1024]
 //            [--hidden=llama:2048,gpt:1024] [--ffn=llama:5632,gpt:4096] [--heads=llama:16,gpt:16] [--layers=2]
-//            [--batches=16] [--runs=10] [--samples=5] [--profile=train|infer]
+//            [--batches=16] [--runs=10] [--samples=5] [--gradient-streams=on|off|on,off] [--profile=train|infer [--attribute]]
 
 #include "benchmarks/PlacedNetworkTiming.h"
 
@@ -54,6 +65,13 @@
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
 
 #include "cuda_profiler_api.h"
+
+#if __has_include(<nvtx3/nvToolsExt.h>)
+#include <nvtx3/nvToolsExt.h>
+#define THOR_TRANSFORMER_BLOCK_NVTX 1
+#else
+#define THOR_TRANSFORMER_BLOCK_NVTX 0
+#endif
 
 #include <sstream>
 
@@ -74,7 +92,13 @@ struct Options {
     int runs = 10;
     int samples = 5;
     std::string profile;  // "train" or "infer": that placement alone, its gated batches inside cudaProfilerStart/Stop
+    bool attribute = false;  // with profile: each layer's plans alone after the gated batches, in NVTX ranges
+    std::vector<bool> gradientStreamsList = {true};  // --gradient-streams
+    bool gradientStreams = true;                     // the run's: Network::setGradientStreamsEnabled
 };
+
+// The runs of a plan in its NVTX range under --attribute.
+inline constexpr int kAloneRuns = 3;
 
 struct NamedLayer {
     std::string name;
@@ -189,6 +213,7 @@ BuiltNetwork buildNetwork(const Options& o, const std::string& kind, const std::
     BuiltNetwork built;
     built.network = std::make_unique<Thor::Network>("transformer_block_" + kind + "_" + layout + (inference ? "_infer" : "_train"));
     Thor::Network& network = *built.network;
+    network.setGradientStreamsEnabled(o.gradientStreams);
     const std::vector<uint64_t> dims = {o.sequence, o.hidden.at(kind)};
 
     Thor::NetworkInput tokens = Thor::NetworkInput::Builder().network(network).name("tokens").dimensions(dims).dataType(bf16).build();
@@ -223,7 +248,10 @@ struct Placement {
     uint32_t batches = 0;      // the batches that time is of
 };
 
-// Builds, places, warms and times one placement; `profiled`: its gated batches inside cudaProfilerStart/Stop.
+void runPlansAlone(const Placement& p, bool inference);
+
+// Builds, places, warms and times one placement; `profiled`: its gated batches inside cudaProfilerStart/Stop, and with
+// --attribute each layer's plans by themselves after them.
 Placement placeAndTime(const Options& o, const std::string& kind, const std::string& layout, bool inference, bool profiled) {
     Placement p;
     p.built = buildNetwork(o, kind, layout, inference);
@@ -243,9 +271,60 @@ Placement placeAndTime(const Options& o, const std::string& kind, const std::str
     p.batches = runner.lastGatedBatches;
     if (profiled) {
         checkCuda(cudaDeviceSynchronize(), "synchronize");
+        if (o.attribute) {
+#if THOR_TRANSFORMER_BLOCK_NVTX
+            nvtxMarkA(("gated batches " + std::to_string(p.batches)).c_str());
+#endif
+            runPlansAlone(p, inference);
+        }
         checkCuda(cudaProfilerStop(), "cudaProfilerStop");
     }
     return p;
+}
+
+// Every layer's stamped plans of the pass, each by itself on its stamping stream as timePlan runs it: once to warm,
+// then kAloneRuns times inside an NVTX range "alone <block>.<layer> <fwd|bwd> x<runs>". The device is synchronized
+// before each range opens and before it closes, so the GPU work of a range lies inside it.
+void runPlansAlone(const Placement& p, bool inference) {
+#if THOR_TRANSFORMER_BLOCK_NVTX
+    const auto alone = [](const std::string& label,
+                          const std::shared_ptr<Impl::StampedExecutionPlan>& plan,
+                          const std::unordered_map<std::string, float>& scalars) {
+        if (plan == nullptr)
+            return;
+        Stream stream = plan->stampingStream();
+        const auto runOnce = [&]() {
+            if (scalars.empty())
+                plan->runOn(stream);
+            else
+                plan->runOn(stream, scalars);
+        };
+        runOnce();
+        checkCuda(cudaDeviceSynchronize(), "synchronize");
+        nvtxRangePushA(("alone " + label + " x" + std::to_string(kAloneRuns)).c_str());
+        for (int r = 0; r < kAloneRuns; ++r)
+            runOnce();
+        checkCuda(cudaDeviceSynchronize(), "synchronize");
+        nvtxRangePop();
+    };
+    for (size_t i = 0; i < p.built.layers.size(); ++i) {
+        const NamedLayer& layer = p.built.layers[i];
+        const std::shared_ptr<Impl::CustomLayer> custom = customLayerOf(p.placed, layer.id);
+        if (custom == nullptr)
+            continue;
+        const std::string name = std::to_string(i / p.built.layersPerBlock) + "." + layer.name;
+        if (inference) {
+            alone(name + " fwd", custom->stampedPlansForDiagnostics(/*evaluation=*/true).forward, {});
+            continue;
+        }
+        const Impl::CustomLayer::StampedPlansForDiagnostics plans = custom->stampedPlansForDiagnostics();
+        alone(name + " fwd", plans.forward, {});
+        alone(name + " bwd", plans.backward, plans.backward_runtime_scalars);
+    }
+#else
+    (void)p;
+    (void)inference;
+#endif
 }
 
 std::string usOrWhy(const std::optional<double>& us) { return us.has_value() ? fmt(us.value()) : "- (the gate opened early)"; }
@@ -296,7 +375,7 @@ void timeStages(const Options& o,
 }
 
 void runLayout(const Options& o, const std::string& kind, const std::string& layout) {
-    std::printf("\n%s, %s: batch %lu x %lu tokens, H %lu, F %lu, %lu heads, %u blocks\n",
+    std::printf("\n%s, %s: batch %lu x %lu tokens, H %lu, F %lu, %lu heads, %u blocks, gradient streams %s\n",
                 kind.c_str(),
                 layout.c_str(),
                 o.batch,
@@ -304,7 +383,8 @@ void runLayout(const Options& o, const std::string& kind, const std::string& lay
                 o.hidden.at(kind),
                 o.ffn.at(kind),
                 o.heads.at(kind),
-                o.layers);
+                o.layers,
+                o.gradientStreams && gradientStreamsAllowed() ? "on" : "off");
     std::fflush(stdout);
     const Placement train = placeAndTime(o, kind, layout, /*inference=*/false, /*profiled=*/false);
     const Placement infer = placeAndTime(o, kind, layout, /*inference=*/true, /*profiled=*/false);
@@ -425,6 +505,18 @@ Options parse(int argc, char** argv) {
             o.samples = std::stoi(value);
         else if (key == "--profile")
             o.profile = value;
+        else if (key == "--attribute" && equals == std::string::npos)
+            o.attribute = true;
+        else if (key == "--gradient-streams") {
+            o.gradientStreamsList.clear();
+            for (const std::string& setting : splitList(value)) {
+                if (setting != "on" && setting != "off")
+                    throw std::invalid_argument("--gradient-streams takes on, off or both, not '" + setting + "'");
+                o.gradientStreamsList.push_back(setting == "on");
+            }
+            if (o.gradientStreamsList.empty())
+                throw std::invalid_argument("--gradient-streams takes on, off or both");
+        }
         else
             throw std::invalid_argument("unknown argument '" + arg + "'");
     }
@@ -438,6 +530,10 @@ Options parse(int argc, char** argv) {
         throw std::invalid_argument("--blocks and --layouts must name something, and the counts must be positive");
     if (!o.profile.empty() && o.profile != "train" && o.profile != "infer")
         throw std::invalid_argument("--profile takes train or infer");
+    if (o.attribute && o.profile.empty())
+        throw std::invalid_argument("--attribute goes with --profile=train or --profile=infer");
+    if (o.attribute && !THOR_TRANSFORMER_BLOCK_NVTX)
+        throw std::invalid_argument("--attribute needs NVTX (nvtx3/nvToolsExt.h), which this build did not find");
     return o;
 }
 
@@ -445,28 +541,34 @@ Options parse(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     try {
-        const Options o = parse(argc, argv);
+        Options o = parse(argc, argv);
+        o.gradientStreams = o.gradientStreamsList.front();
         cudaDeviceProp prop{};
         checkCuda(cudaGetDeviceProperties(&prop, 0), "device properties");
         std::printf("%s; runs %d, samples %d\n", prop.name, o.runs, o.samples);
         if (!o.profile.empty()) {
             const Placement p = placeAndTime(o, o.blocks[0], o.layouts[0], o.profile == "infer", /*profiled=*/true);
-            std::printf("profiled %s, %s, %s: %u batches, %s us a batch (a retry's batches are in the capture too)\n",
+            std::printf("profiled %s, %s, %s, gradient streams %s: %u batches, %s us a batch (a retry's batches are in the capture too)%s\n",
                         o.blocks[0].c_str(),
                         o.layouts[0].c_str(),
                         o.profile.c_str(),
+                        o.gradientStreams && gradientStreamsAllowed() ? "on" : "off",
                         p.batches,
-                        usOrWhy(p.us).c_str());
+                        usOrWhy(p.us).c_str(),
+                        o.attribute ? "; then each layer's plans alone" : "");
             return 0;
         }
         for (const std::string& kind : o.blocks) {
             for (const std::string& layout : o.layouts) {
-                try {
-                    runLayout(o, kind, layout);
-                } catch (const std::exception& e) {
-                    // One layout that does not place says why; the others still run.
-                    std::printf("  failed: %s\n", e.what());
-                    std::fflush(stdout);
+                for (const bool gradientStreams : o.gradientStreamsList) {
+                    o.gradientStreams = gradientStreams;
+                    try {
+                        runLayout(o, kind, layout);
+                    } catch (const std::exception& e) {
+                        // One layout that does not place says why; the others still run.
+                        std::printf("  failed: %s\n", e.what());
+                        std::fflush(stdout);
+                    }
                 }
             }
         }

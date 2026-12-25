@@ -1033,6 +1033,10 @@ thor_embed_jit_header(Utilities/Expression/PackedLayerNormBackwardKernels.cuh
 # Utilities/Expression/BatchNormEpilogueKernels.cpp (those with an activation) take the same way.
 thor_embed_jit_header(Utilities/TensorOperations/DeepLearning/BatchNormKernels.cuh
         Utilities/TensorOperations/DeepLearning/BatchNormKernelsText.h thor::batchnorm ThorBatchNormKernels)
+# KRValueKernels.cuh: the R / KR reducers' value kernels. The library compiles them too (KR.cu); FusableKRSum.cpp takes
+# them out of the text where what makes a reduction's input is fused into it.
+thor_embed_jit_header(Utilities/TensorOperations/Reduction/Kernels/KRValueKernels.cuh
+        Utilities/TensorOperations/Reduction/Kernels/KRValueText.h thor::krvalue ThorKRValueKernels)
 
 # cuDNN frontend specializes nlohmann::adl_serializer<float> (floats as hex strings). A source that includes it compiles
 # nlohmann in its own ABI namespace, so its nlohmann symbols cannot replace the rest of Thor's at link time (see
@@ -2771,20 +2775,8 @@ target_compile_options(thor_convnd_kernel_benchmark PRIVATE
 
 # Thor's norm kernels (LayerNorm, RMSNorm, AdaptiveLayerNorm, BatchNorm, InstanceNorm) over a wide sweep of shapes and
 # types, each pass against the device's copy rate at the same tensor size, to find the weak points. Measures only.
-# --precompiled: the batch, instance and group normalizations beside the precompiled kernels they were until 2457, kept for
-# that comparison alone and compiled as the library compiled them (whole-program, no device LTO).
-add_library(thor_precompiled_batch_norm OBJECT EXCLUDE_FROM_ALL benchmarks/PrecompiledBatchNorm.cu)
-set_target_properties(thor_precompiled_batch_norm PROPERTIES
-        CUDA_STANDARD ${THOR_CUDA_CXX_STANDARD}
-        CUDA_SEPARABLE_COMPILATION OFF
-        INTERPROCEDURAL_OPTIMIZATION_RELEASE FALSE
-)
-target_link_libraries(thor_precompiled_batch_norm PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
-target_link_libraries(thor_precompiled_batch_norm PRIVATE PkgConfig::LIBURING)
-target_compile_options(thor_precompiled_batch_norm PRIVATE $<$<CONFIG:Release>:-O3> $<$<CONFIG:RelWithDebInfo>:-O3>)
 add_executable(thor_norm_sweep_benchmark EXCLUDE_FROM_ALL
         benchmarks/NormSweepBenchmark.cpp
-        $<TARGET_OBJECTS:thor_precompiled_batch_norm>
 )
 thor_apply_linker_settings(thor_norm_sweep_benchmark)
 thor_enable_release_no_semantic_interposition(thor_norm_sweep_benchmark)
@@ -2807,6 +2799,21 @@ target_link_libraries(thor_fused_convolution_benchmark PRIVATE Thor ${THOR_CUDA_
 target_link_libraries(thor_fused_convolution_benchmark PRIVATE OpenMP::OpenMP_CXX)
 target_link_libraries(thor_fused_convolution_benchmark PRIVATE PkgConfig::LIBURING)
 target_compile_options(thor_fused_convolution_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0 -ggdb>
+)
+
+# What fusing a reducer with the pointwise kernel before it could give (element-wise losses, metrics), on kernels of the
+# benchmark's own, against the expression's kernel and then Thor's Reducer.
+add_executable(thor_fused_reduction_benchmark EXCLUDE_FROM_ALL
+        benchmarks/FusedReductionBenchmark.cpp
+)
+thor_apply_linker_settings(thor_fused_reduction_benchmark)
+target_link_libraries(thor_fused_reduction_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_fused_reduction_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_fused_reduction_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_fused_reduction_benchmark PRIVATE
         $<$<CONFIG:Release>:-O3>
         $<$<CONFIG:RelWithDebInfo>:-O3>
         $<$<CONFIG:Debug>:-O0 -ggdb>

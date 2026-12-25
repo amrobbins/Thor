@@ -232,6 +232,7 @@ static constexpr double kMinimumEpsilon = 1.0e-5;
 
 void BatchNormalization::compileImpl() {
     TrainableLayer::compileImpl();
+    normCompiled();
 
     THOR_THROW_IF_FALSE(!featureInputs.empty());
     THOR_THROW_IF_FALSE(!featureOutputs.empty());
@@ -336,7 +337,8 @@ void BatchNormalization::compileImpl() {
             epilogueKernels[i] = std::make_shared<const BatchNormEpilogueKernels>(activation.value(), plan.dtype, plan.form, plan.gpuNum,
                                                                                   !isInferenceOnly());
         }
-        prepareBatchNormKernels(plan, {.statistics = !isInferenceOnly(), .runningStatistics = true, .backward = !isInferenceOnly(), .epilogue = activation.has_value()});
+        prepareBatchNormKernels(plan, {.statistics = !isInferenceOnly(), .runningStatistics = true, .backward = !isInferenceOnly(), .epilogue = activation.has_value(),
+                                       .backwardMayFuse = ScopedKernelFusion::active()});
         const uint64_t workspaceBytes = plan.workspaceBytes;
         forwardWorkspaces.push_back(StageScratch::leased(streams[i], workspaceBytes, "batchnorm_physical", "forward"));
         if (isInferenceOnly()) {
@@ -387,6 +389,7 @@ void BatchNormalization::forward(std::optional<Tensor> featureInput,
     forwardUsedTrainingStatistics.at(connectionNumber) =
         !isInferenceOnly() && !isValidation &&
         resolvedValidExampleCount == batchSize;
+    forwardPass = isInferenceOnly() || isValidation ? LayerPass::Evaluation : LayerPass::Training;
 
     TrainableLayer::forward(featureInput,
                             isValidation,
@@ -448,57 +451,55 @@ void BatchNormalization::computeFeatureOut(uint32_t connectionNumber) {
     const std::shared_ptr<const BatchNormEpilogueKernels> kernels =
         connectionNumber < epilogueKernels.size() ? epilogueKernels[connectionNumber] : nullptr;
     THOR_THROW_IF_FALSE(activation.has_value() == (kernels != nullptr));
-    if (kernels != nullptr && useTrainingStatistics) {
-        kernels->forwardTraining(plan,
-                                 inputTensor.value(),
-                                 outputTensor.value(),
-                                 weights,
-                                 biases,
-                                 resultRunningMean,
-                                 resultRunningVariance,
-                                 resultSaveMean[connectionNumber],
-                                 resultSaveInvVariance[connectionNumber],
-                                 effectiveRunningAverageFactor,
-                                 epsilon,
-                                 workspace.value(),
-                                 stream);
-    } else if (kernels != nullptr) {
-        kernels->forwardInference(plan,
-                                  inputTensor.value(),
-                                  outputTensor.value(),
-                                  weights,
-                                  biases,
-                                  resultRunningMean,
-                                  resultRunningVariance,
-                                  epsilon,
-                                  workspace.value(),
-                                  stream);
-    } else if (useTrainingStatistics) {
-        launchBatchNormForwardTraining(plan,
-                                       inputTensor.value(),
-                                       outputTensor.value(),
-                                       weights,
-                                       biases,
-                                       resultRunningMean,
-                                       resultRunningVariance,
-                                       resultSaveMean[connectionNumber],
-                                       resultSaveInvVariance[connectionNumber],
-                                       effectiveRunningAverageFactor,
-                                       epsilon,
-                                       workspace.value(),
-                                       stream);
+    const Tensor& x = inputTensor.value();
+    // The apply's coefficients, then the apply, by itself or in a kernel fused with other layers'.
+    if (useTrainingStatistics) {
+        launchBatchNormStatistics(plan, x, weights, biases, resultRunningMean, resultRunningVariance, resultSaveMean[connectionNumber],
+                                  resultSaveInvVariance[connectionNumber], effectiveRunningAverageFactor, epsilon, workspace.value(), stream);
     } else {
-        launchBatchNormForwardInference(plan,
-                                        inputTensor.value(),
-                                        outputTensor.value(),
-                                        weights,
-                                        biases,
-                                        resultRunningMean,
-                                        resultRunningVariance,
-                                        epsilon,
-                                        workspace.value(),
-                                        stream);
+        launchBatchNormInferenceCoefficients(plan, x, weights, biases, resultRunningMean, resultRunningVariance, epsilon, workspace.value(), stream);
     }
+    if (applyIsFused(forwardPass))
+        return launchFusedApply(forwardPass, stream);
+    if (kernels != nullptr) {
+        kernels->apply(plan, x, outputTensor.value(), workspace.value(), stream);
+    } else {
+        launchBatchNormApply(plan, x, outputTensor.value(), workspace.value(), stream);
+    }
+}
+
+std::optional<FusableNormApply::NormInPass> BatchNormalization::normIn(LayerPass pass) const {
+    if (isFolded() || kernelPlans.size() != 1 || !kernelPlans[0].has_value() || !featureOutputs.at(0).has_value())
+        return std::nullopt;
+    const Tensor x = featureInputs[0].value();
+    NormInPass norm{.plan = &kernelPlans[0].value(), .epilogue = epilogueKernels.at(0).get(), .rows = {x}, .read_before = {weights, biases}};
+    if (pass == LayerPass::Backward) {
+        if (isInferenceOnly() || !errorInputs.at(0).has_value() || !errorOutputs.at(0).has_value())
+            return std::nullopt;
+        norm.rows.push_back(errorInputs[0].value());
+        norm.result = errorOutputs[0].value();
+        norm.read_before.insert(norm.read_before.end(), {x, errorInputs[0].value(), resultSaveMean.at(0), resultSaveInvVariance.at(0)});
+        norm.written_before = {scratchDScale.at(0), scratchDBias.at(0)};
+        norm.workspace = backwardWorkspaces.at(0);
+        norm.stream = gradientUpdateStream.has_value() ? gradientUpdateStream.value() : streams.at(0);
+        norm.next = previousLayers.at(0);
+        return norm;
+    }
+    norm.result = featureOutputs[0].value();
+    norm.workspace = forwardWorkspaces.at(0);
+    norm.stream = streams.at(0);
+    norm.next = nextLayers.at(0);
+    norm.read_before.insert(norm.read_before.end(), {resultRunningMean, resultRunningVariance});
+    if (pass == LayerPass::Training) {
+        norm.read_before.push_back(x);
+        norm.written_before = {resultRunningMean, resultRunningVariance, resultSaveMean.at(0), resultSaveInvVariance.at(0)};
+    }
+    return norm;
+}
+
+void BatchNormalization::replaceErrorInput(std::optional<Tensor> oldErrorInput, std::optional<Tensor> newErrorInput) {
+    TrainableLayer::replaceErrorInput(oldErrorInput, newErrorInput);
+    normGradientsChanged();
 }
 
 // Error in is up-to-date by the end of the gradient stream.
@@ -521,7 +522,13 @@ std::optional<detail::ProducerCompletionEvent> BatchNormalization::computeErrorO
         validateBatchNormIoTensors(featureInputs[connectionNumber].value(), errorInputs[connectionNumber].value());
         const std::shared_ptr<const BatchNormEpilogueKernels> kernels =
             connectionNumber < epilogueKernels.size() ? epilogueKernels[connectionNumber] : nullptr;
-        if (kernels != nullptr) {
+        if (applyIsFused(LayerPass::Backward)) {
+            // The kernel fused for the training backward, on the running statistics' coefficients.
+            const Tensor workspace = backwardWorkspaces[connectionNumber].tensorFor(streams[connectionNumber], "BatchNormalization backward").value();
+            launchBatchNormRunningBackwardCoefficients(kernelPlans[connectionNumber].value(), featureInputs[connectionNumber].value(), weights, biases,
+                                                       resultRunningMean, resultRunningVariance, epsilon, workspace, streams[connectionNumber]);
+            launchFusedApply(LayerPass::Backward, streams[connectionNumber]);
+        } else if (kernels != nullptr) {
             // With an activation dx needs its derivative at the forward's pre-activation, from x. The forward's workspace
             // serves: it is leased on this stream, and nothing in it outlives a call.
             THOR_THROW_IF_FALSE(connectionNumber < kernelPlans.size() && kernelPlans[connectionNumber].has_value());
@@ -587,6 +594,9 @@ std::optional<detail::ProducerCompletionEvent> BatchNormalization::computeErrorO
     std::optional<Tensor> errorOut = needInputGradient ? errorOutputs[connectionNumber] : std::nullopt;
     if (errorOut.has_value())
         validateBatchNormIoTensors(featureInputs[connectionNumber].value(), errorOut.value());
+    const bool fused = applyIsFused(LayerPass::Backward);
+    if (fused)
+        errorOut.reset();  // dx is a fused kernel's, launched after the rest
     validateBatchNormIoTensors(featureInputs[connectionNumber].value(), errorInputs[connectionNumber].value());
 
     Tensor dscaleOutput = needWeightsGradient && clearWeightsGradientFirstIfFused
@@ -635,6 +645,8 @@ std::optional<detail::ProducerCompletionEvent> BatchNormalization::computeErrorO
                                 dbiasOutput,
                                 workspace.value(),
                                 executionStream);
+    if (fused)
+        launchFusedApply(LayerPass::Backward, executionStream);
 
     if (needWeightsGradient && !clearWeightsGradientFirstIfFused) {
         launchAccumulateBatchNormGradientFp32(weightsGradient->getMemPtr<float>(),

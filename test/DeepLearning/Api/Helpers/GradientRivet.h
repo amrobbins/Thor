@@ -31,13 +31,16 @@ class GradientRivet : public Layer {
         assert(initialized);
         assert(connectingApiTensor == getFeatureInput());
 
-        std::shared_ptr<ThorImplementation::GradientRivet> gradientRivet = std::make_shared<ThorImplementation::GradientRivet>();
+        std::shared_ptr<ThorImplementation::GradientRivet> gradientRivet = std::make_shared<ThorImplementation::GradientRivet>(passThrough);
         return gradientRivet;
     }
 
     virtual uint64_t getFirstInstanceMemRequirementInBytes(uint32_t batchSize, ThorImplementation::TensorPlacement tensorPlacement) const {
         return 0;
     }
+
+    // The physical rivet's output is its input tensor (no copy in forward); see ThorImplementation::GradientRivet.
+    bool passThrough = false;
 };
 
 class GradientRivet::Builder {
@@ -49,6 +52,7 @@ class GradientRivet::Builder {
         GradientRivet gradientRivet;
         gradientRivet.featureInput = _tensor;
         gradientRivet.featureOutput = _tensor.value().clone();
+        gradientRivet.passThrough = _passThrough;
         gradientRivet.initialized = true;
         gradientRivet.addToNetwork(_network.value());
         return gradientRivet;
@@ -66,9 +70,16 @@ class GradientRivet::Builder {
         return *this;
     }
 
+    // The physical output is the input tensor itself: forward copies nothing. Not serialized (a benchmark's option).
+    virtual GradientRivet::Builder &passThrough() {
+        this->_passThrough = true;
+        return *this;
+    }
+
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _tensor;
+    bool _passThrough = false;
 };
 
 }  // namespace Thor

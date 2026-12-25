@@ -10,12 +10,20 @@
 //   bce         predictions (probabilities) in [0.05, 0.95], labels 0 / 1, in --dtypes
 //   cce         logits [F classes] in --dtypes, dense one-hot labels in the same dtype (the fused loss)
 //   scce        logits [F classes] in --dtypes, labels UINT32 [1] (the fused loss)
-// Shapes: batch (one value), per_example (one an example), none (no report; the raw loss is still the training root).
+// Shapes: batch (one value), per_example (one an example), none (no report: the gradient alone).
+//
+// No copies (patch 2462): the loss runs at memory speed, so a copy in front of it is a whole operation of its own. The
+// inputs' values are written once, before the runs, into the network's own input tensors, and each batch hands the
+// inputs a device reference that writes nothing (as a layer before the loss, or a data pipeline gathering into place,
+// would have written them); the rivet passes the predictions tensor itself on (GradientRivet::Builder::passThrough).
+// Through zip 2461 each batch also copied both inputs into the network's tensors and the rivet copied the predictions:
+// three copies of a [B, F] tensor (two for scce): 1.5 of the 2.5 GB that mse FP32 8192^2 none moved. Numbers from 2462 on
+// are not comparable with 2449 / 2451 / 2461. Inputs that fit in L2 (1024^2) are read from it every batch, as a
+// producer's output just written would be.
 //
 // train_us: the GPU's time a batch, the host out of it (ConvBlockBenchmark's and SmallNetworkStepBenchmark's gate): a
-// gate kernel holds the input streams while the host queues --batches batches (GPU-resident inputs, queue depth 4),
-// then the GPU runs them back to back, from the gate's release to the last batch's end. The input staging (a device
-// copy of each input into its slot) is in it on both sides of a comparison. TB/s: the bytes a fused loss step needs
+// gate kernel holds the input streams while the host queues --batches batches (the inputs in place, queue depth 4),
+// then the GPU runs them back to back, from the gate's release to the last batch's end. TB/s: the bytes a fused loss step needs
 // at the least (predictions and labels read, the gradient written in the predictions' dtype) over train_us.
 //
 // Options: --losses mse,huber,bce,cce,scce  --dtypes fp32,bf16,fp16 (also fp8_e4m3, fp8_e5m2)  --shapes batch,per_example,none
@@ -24,6 +32,7 @@
 
 #include "DeepLearning/Api/Data/Batch.h"
 #include "DeepLearning/Api/Data/BatchFieldSource.h"
+#include "DeepLearning/Api/Data/DeviceBatchReference.h"
 #include "DeepLearning/Api/Layers/Loss/BinaryCrossEntropy.h"
 #include "DeepLearning/Api/Layers/Loss/CategoricalCrossEntropy.h"
 #include "DeepLearning/Api/Layers/Loss/HuberLoss.h"
@@ -207,22 +216,56 @@ Impl::Tensor deviceTensor(DataType dtype, const std::vector<uint64_t>& dims, con
 
 float smooth(uint64_t i, float salt) { return std::sin(0.37f * static_cast<float>(i % 100003) + salt); }
 
+// An input whose values are already in the network's own input tensor: its materialization writes nothing. The values
+// are put there once (Runner), so every batch reads them where a producer would have written them.
+class InPlaceInputMaterializer final : public Thor::DeviceBatchMaterializer {
+   public:
+    explicit InPlaceInputMaterializer(Impl::Tensor destination) : destination(std::move(destination)) {}
+
+    Impl::TensorDescriptor getOutputDescriptor() const override { return destination.getDescriptor(); }
+    Impl::TensorPlacement getOutputPlacement() const override { return destination.getPlacement(); }
+
+    void enqueueMaterialization(Impl::Tensor& to, Stream& stream) const override {
+        (void)stream;
+        if (to != destination)
+            throw std::logic_error("InPlaceInputMaterializer: the values were placed in another input tensor");
+    }
+
+   private:
+    Impl::Tensor destination;
+};
+
 // A placed network driven as the native queued runner drives it, and its GPU time a batch behind a gate
-// (ConvBlockBenchmark's Runner).
+// (ConvBlockBenchmark's Runner). Each input's values are copied once into its NetworkInput's tensor; batches hand it an
+// InPlaceInputMaterializer reference, so no batch copies an input.
 class Runner {
    public:
-    Runner(std::shared_ptr<Thor::PlacedNetwork> placed, std::map<std::string, Impl::Tensor> inputs)
-        : placed(std::move(placed)), inputs(std::move(inputs)) {
+    Runner(std::shared_ptr<Thor::PlacedNetwork> placed, const std::map<std::string, Impl::Tensor>& values) : placed(std::move(placed)) {
         const Impl::TensorPlacement gpu(Impl::TensorPlacement::MemDevices::GPU, 0);
         this->placed->preallocateOutputSlots(kQueueDepth);
         std::map<std::string, Thor::BatchFieldSourceDescription> sources;
-        for (const auto& [name, tensor] : this->inputs) {
+        for (const auto& [name, tensor] : values) {
             (void)tensor;
-            sources.emplace(name, Thor::BatchFieldSourceDescription::materialized(gpu));
+            sources.emplace(name, Thor::BatchFieldSourceDescription::deviceReference(gpu));
         }
         this->placed->configureBatchInputSources(sources);
         this->placed->preallocateInputSlots(kQueueDepth);
         this->placed->synchronize();
+        Impl::StampedNetwork& stamp = this->placed->getStampedNetwork(0);
+        Stream setup(0);
+        for (const auto& [name, tensor] : values) {
+            const std::shared_ptr<Impl::NetworkInput> input = stamp.getNamedInput(name);
+            if (input == nullptr || !input->isDeviceReferenceLoad() || !input->getFeatureOutput().has_value())
+                throw std::runtime_error("input '" + name + "' is not a device-reference NetworkInput");
+            Impl::Tensor destination = input->getFeatureOutput().value();
+            if (destination.getDescriptor() != tensor.getDescriptor())
+                throw std::runtime_error("input '" + name + "' has another descriptor than its values");
+            destination.copyFromAsync(tensor, setup);
+            references.emplace(name,
+                               Thor::DeviceBatchReference(std::make_shared<InPlaceInputMaterializer>(destination),
+                                                          static_cast<uint32_t>(destination.getDimensions().front())));
+        }
+        setup.synchronize();
         processingFinished.resize(kQueueDepth);
         outputReady.resize(kQueueDepth);
         busy.assign(kQueueDepth, false);
@@ -283,7 +326,7 @@ class Runner {
    private:
     void submit(uint32_t slot) {
         ::Batch batch;
-        for (const auto& [name, tensor] : inputs) batch.insert(name, tensor);
+        for (const auto& [name, reference] : references) batch.insert(name, reference);
         std::map<std::string, Impl::Tensor> outputs;
         outputReady[slot].clear();
         (void)placed->submitBatch(0,
@@ -315,7 +358,7 @@ class Runner {
     }
 
     std::shared_ptr<Thor::PlacedNetwork> placed;
-    std::map<std::string, Impl::Tensor> inputs;
+    std::map<std::string, Thor::DeviceBatchReference> references;
     std::vector<Event> processingFinished;
     std::vector<std::map<std::string, Event>> outputReady;
     std::vector<bool> busy;
@@ -368,7 +411,7 @@ CaseResult runCase(const Options& opts, const CaseConfig& c) {
                                            .value();
     const Thor::Tensor labels =
         Thor::NetworkInput::Builder().network(network).name("labels").dimensions(labelDims).dataType(labelsDType).build().getFeatureOutput().value();
-    const Thor::Tensor predictions = Thor::GradientRivet::Builder().network(network).tensor(predictionsIn).build().getFeatureOutput().value();
+    const Thor::Tensor predictions = Thor::GradientRivet::Builder().network(network).tensor(predictionsIn).passThrough().build().getFeatureOutput().value();
 
     std::optional<Thor::Tensor> reported;
     if (c.loss == "mse") {

@@ -75,6 +75,20 @@ def after_last_gate(work: list[Work]) -> list[Work]:
     return [w for w in work if w.start >= opened]
 
 
+def before_alone_runs(path: str, work: list[Work]) -> list[Work]:
+    """The work before thor_transformer_block_benchmark --attribute's first "alone ..." NVTX range: what comes after it
+    is the layers' plans run by themselves (nsys_batch_attribution.py reads those)."""
+    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    try:
+        if not _columns(db, "NVTX_EVENTS"):
+            return work
+        text = "COALESCE(text, (SELECT value FROM StringIds WHERE id = textId))" if "textId" in _columns(db, "NVTX_EVENTS") else "text"
+        (first,) = db.execute(f"SELECT MIN(start) FROM NVTX_EVENTS WHERE {text} LIKE 'alone %'").fetchone()
+    finally:
+        db.close()
+    return work if first is None else [w for w in work if w.start < first]
+
+
 def busy_ns(work: list[Work]) -> int:
     busy, reached = 0, None
     for w in work:
@@ -101,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.batches < 1:
         parser.error("--batches must be positive")
 
-    work = after_last_gate(load(args.sqlite))
+    work = before_alone_runs(args.sqlite, after_last_gate(load(args.sqlite)))
     if not work:
         print("nothing ran on the GPU after the gate", file=sys.stderr)
         return 1

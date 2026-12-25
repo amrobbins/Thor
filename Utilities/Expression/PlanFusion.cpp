@@ -39,12 +39,15 @@ StageFusion StageFusionOffer::fusion(const TensorName& nameRead, const TensorNam
         for (Tensor& tensor : stamped->alsoWrites()) writes.push_back(std::move(tensor));
     }
     const std::vector<StageFusionTensor> read = described(reads, nameRead), written = described(writes, nameWritten);
-    StageFusion fusion = stamped != nullptr ? stamped->stageFusion(*stage, read, written) : stage->payload->stageFusion(*stage, read, written);
+    StageFusion fusion = own_kernel != nullptr ? own_kernel(read, written)
+                         : stamped != nullptr  ? stamped->stageFusion(*stage, read, written)
+                                               : stage->payload->stageFusion(*stage, read, written);
     for (FusableKernel& kernel : fusion.kernels) kernel.source.opted_out = kernel.source.opted_out || opted_out;
     return fusion;
 }
 
 std::vector<Tensor> StageFusionOffer::fusedOutputs() const {
+    if (own_kernel != nullptr) return outputs;
     const std::optional<size_t> only = stage->payload->onlyFusedOutput(*stage);
     return only.has_value() ? std::vector<Tensor>{outputs.at(*only)} : outputs;
 }

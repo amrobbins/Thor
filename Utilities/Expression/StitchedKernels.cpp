@@ -126,7 +126,8 @@ std::vector<Kernel> build(const std::vector<FusableKernel>& sequence,
         const size_t scalars = static_cast<size_t>(std::count_if(kernel.text.arguments.begin(), kernel.text.arguments.end(), [](const auto& argument) { return argument.is_scalar; }));
         if (kernel.launch.scalars.size() != scalars) throw std::invalid_argument("Stitched kernels: " + kernel.text.name + "'s launch has other scalars than its source.");
         if (kernel.launch.blocks == 0 || kernel.launch.blocks > kMaxBlocks) throw std::invalid_argument("Stitched kernels: " + kernel.text.name + " has no launch of 1 to 2^31 blocks.");
-        if (kernel.launch.layers == 0 || kernel.launch.layers > kMaxLayers) throw std::invalid_argument("Stitched kernels: " + kernel.text.name + " has no launch of 1 to 65535 layers.");
+        for (const uint64_t extent : {kernel.launch.lines, kernel.launch.layers})
+            if (extent == 0 || extent > kMaxLayers) throw std::invalid_argument("Stitched kernels: " + kernel.text.name + " has no launch of 1 to 65535 lines and layers.");
         kernels.push_back(std::move(kernel));
     }
     return kernels;
@@ -427,6 +428,7 @@ StitchedKernels::Bound::Bound(const std::vector<Kernel>& kernels, const std::uno
         launch.module = kernel.compiled.module;
         launch.function = kernel.compiled.function;
         launch.blocks = static_cast<unsigned int>(kernel.launch.blocks);
+        launch.lines = static_cast<unsigned int>(kernel.launch.lines);
         launch.layers = static_cast<unsigned int>(kernel.launch.layers);
         launch.block_threads = kernel.text.block_threads;
         launch.scalars = kernel.launch.scalars;
@@ -467,7 +469,7 @@ StitchedKernels::Bound::Bound(const std::vector<Kernel>& kernels, const std::uno
 void StitchedKernels::Bound::run(Stream& stream) const {
     ScopedGpu scoped(stream.getGpuNum());
     for (const Launch& launch : launches_) {
-        CU_CHECK(cuLaunchKernel(launch.function, launch.blocks, 1, launch.layers, launch.block_threads, 1, 1, 0, stream.getStream(),
+        CU_CHECK(cuLaunchKernel(launch.function, launch.blocks, launch.lines, launch.layers, launch.block_threads, 1, 1, 0, stream.getStream(),
                                 const_cast<void**>(launch.arguments.data()), nullptr));
     }
 }

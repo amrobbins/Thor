@@ -23,31 +23,10 @@ namespace ThorImplementation::ReductionInternal {
 // MIN kernel with the byte fold of Fp8ExtremumFold (MAX negates through output_scale; |x| / x^2 fold into the bytes).
 namespace {
 
-constexpr uint32_t FP8_KR_UNROLL = 4;
-constexpr uint32_t FP8_KR_WARP_LANES = 32;
-constexpr uint32_t FP8_KR_WARPS = KR::KR_THREADS / FP8_KR_WARP_LANES;
 constexpr uint64_t FP8_KR_MAX_GRID_BLOCKS = 2147483647ULL;
-static_assert(KR::KR_THREADS == 256 && FP8_KR_WARPS == 8);
 
-// Byte offsets on the word grid (the input's misalignment `head` included).
-struct Fp8KRSegmentBounds {
-    uint64_t begin;
-    uint64_t end;
-    uint64_t row_begin;
-};
-
-__device__ __forceinline__ Fp8KRSegmentBounds fp8KRSegmentBounds(uint64_t segment,
-                                                                 uint64_t chunks,
-                                                                 uint64_t row_bytes,
-                                                                 uint64_t chunk_bytes,
-                                                                 uint32_t head) {
-    const uint64_t row = chunks == 1 ? segment : segment / chunks;
-    const uint64_t offset = (segment - row * chunks) * chunk_bytes;
-    const uint64_t remaining = row_bytes - offset;
-    const uint64_t length = remaining < chunk_bytes ? remaining : chunk_bytes;
-    const uint64_t row_begin = static_cast<uint64_t>(head) + row * row_bytes;
-    return {row_begin + offset, row_begin + offset + length, row_begin};
-}
+// Group, Split and Block for a value, the segments' bounds and the block-wide combine.
+#include "Utilities/TensorOperations/Reduction/Kernels/KRValueKernels.cuh"
 
 __device__ __forceinline__ bool fp8KRByteInside(uint64_t byte, const Fp8KRSegmentBounds& bounds) {
     return byte >= bounds.begin && byte < bounds.end;
@@ -110,14 +89,6 @@ __device__ __forceinline__ float2 f16KRDecodeWord(uint32_t word, const Fp8Extrem
     }
     return value;
 }
-
-template <typename InputT>
-inline constexpr bool IS_F16_KR_INPUT = std::is_same_v<InputT, __half> || std::is_same_v<InputT, __nv_bfloat16>;
-
-// The KR input element types: FP8 (four per word), FP32 (one per word) and FP16 / BF16 (two per word).
-template <typename InputT>
-inline constexpr bool IS_KR_INPUT =
-    sizeof(InputT) == 1 || std::is_same_v<InputT, float> || IS_F16_KR_INPUT<InputT>;
 
 template <int FixedOp>
 __device__ __forceinline__ void fp8KRStoreValue(void* output, DataType output_dtype, uint64_t index, float value,
@@ -249,45 +220,6 @@ __device__ __forceinline__ void fp8KRArgAccumulateWords(const uint32_t* __restri
                                       (index << 1) | static_cast<uint64_t>(word_best & 1U);
                 best = fp8ArgMin(best, wide);
             }
-        }
-    }
-}
-
-// ---- Group: G lanes per row. The loop bound is block-uniform, so every lane reaches the group shuffles.
-template <typename InputT, int FixedOp, int FixedInputTransform>
-__global__ __launch_bounds__(KR::KR_THREADS) void krValueGroupKernel(const uint32_t* __restrict__ words,
-                                                                                uint32_t head,
-                                                                                uint64_t rows,
-                                                                                uint64_t row_bytes,
-                                                                                uint32_t group_shift,
-                                                                                Fp8ExtremumFold fold,
-                                                                                void* output,
-                                                                                DataType output_dtype,
-                                                                                AdditiveFinalizeFp32 output_finalize,
-                                                                                float output_scale) {
-    static_assert(IS_KR_INPUT<InputT>);
-    const Fp8TypedReductionOp<FixedOp> combine{};
-    const uint32_t group_lanes = 1U << group_shift;
-    const uint32_t lane = threadIdx.x & (group_lanes - 1U);
-    const uint64_t group = threadIdx.x >> group_shift;
-    const uint64_t groups_per_block = KR::KR_THREADS >> group_shift;
-    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * groups_per_block;
-    for (uint64_t base = static_cast<uint64_t>(blockIdx.x) * groups_per_block; base < rows; base += block_stride) {
-        const uint64_t row = base + group;
-        float even = combine.identity();
-        float odd = combine.identity();
-        if (row < rows) {
-            const Fp8KRSegmentBounds bounds = fp8KRSegmentBounds(row, 1, row_bytes, row_bytes, head);
-            fp8KRAccumulateWords<InputT, FixedOp, FixedInputTransform>(words, (bounds.begin >> 2) + lane,
-                                                                       (bounds.end + 3) >> 2, group_lanes, bounds,
-                                                                       fold, even, odd);
-        }
-        float total = combine(even, odd);
-        for (uint32_t offset = group_lanes >> 1; offset != 0; offset >>= 1) {
-            total = combine(total, __shfl_xor_sync(0xffffffffU, total, static_cast<int>(offset)));
-        }
-        if (lane == 0 && row < rows) {
-            fp8KRStoreValue<FixedOp>(output, output_dtype, row, total, fold, output_finalize, output_scale);
         }
     }
 }
@@ -614,25 +546,6 @@ bool dispatchF16KRVectorRowBytes(uint64_t row_bytes, const LaunchT& launch) {
     }
 }
 
-// Block-wide combine of one value per thread (warp shuffles, then warp 0 over the warp totals). Thread 0 gets the
-// total. Every thread of the block must call it; `scratch` is reused only after a __syncthreads.
-template <int FixedOp>
-__device__ __forceinline__ float fp8KRBlockCombine(float value, float (&scratch)[FP8_KR_WARPS]) {
-    const Fp8TypedReductionOp<FixedOp> combine{};
-    for (uint32_t offset = FP8_KR_WARP_LANES / 2; offset != 0; offset >>= 1) {
-        value = combine(value, __shfl_xor_sync(0xffffffffU, value, static_cast<int>(offset)));
-    }
-    const uint32_t warp = threadIdx.x / FP8_KR_WARP_LANES;
-    if ((threadIdx.x % FP8_KR_WARP_LANES) == 0) scratch[warp] = value;
-    __syncthreads();
-    float total = combine.identity();
-    if (threadIdx.x == 0) {
-#pragma unroll
-        for (uint32_t w = 0; w < FP8_KR_WARPS; ++w) total = combine(total, scratch[w]);
-    }
-    return total;
-}
-
 __device__ __forceinline__ uint64_t fp8KRBlockArgMin(uint64_t value, uint64_t (&scratch)[FP8_KR_WARPS]) {
     for (uint32_t offset = FP8_KR_WARP_LANES / 2; offset != 0; offset >>= 1) {
         const uint64_t other =
@@ -650,35 +563,7 @@ __device__ __forceinline__ uint64_t fp8KRBlockArgMin(uint64_t value, uint64_t (&
     return total;
 }
 
-// ---- Split: one CTA per (row, chunk) writes the chunk's partial (MIN / MAX in the folded MIN domain); the finishing
-// kernel gives each row one CTA, which combines the row's partials in chunk order (thread t takes chunks t, t + 256, ...,
-// then the fixed block combine), unfolds, finalizes and stores once. No atomics; the result is deterministic.
-template <typename InputT, int FixedOp, int FixedInputTransform>
-__global__ __launch_bounds__(KR::KR_THREADS) void krValueSplitKernel(const uint32_t* __restrict__ words,
-                                                                                uint32_t head,
-                                                                                uint64_t rows,
-                                                                                uint64_t row_bytes,
-                                                                                uint64_t chunk_bytes,
-                                                                                uint64_t chunks,
-                                                                                Fp8ExtremumFold fold,
-                                                                                float* __restrict__ partials) {
-    static_assert(IS_KR_INPUT<InputT>);
-    __shared__ float warp_totals[FP8_KR_WARPS];
-    const Fp8TypedReductionOp<FixedOp> combine{};
-    const uint64_t segments = rows * chunks;
-    for (uint64_t segment = blockIdx.x; segment < segments; segment += gridDim.x) {
-        const Fp8KRSegmentBounds bounds = fp8KRSegmentBounds(segment, chunks, row_bytes, chunk_bytes, head);
-        float even = combine.identity();
-        float odd = combine.identity();
-        fp8KRAccumulateWords<InputT, FixedOp, FixedInputTransform>(words, (bounds.begin >> 2) + threadIdx.x,
-                                                                   (bounds.end + 3) >> 2, KR::KR_THREADS,
-                                                                   bounds, fold, even, odd);
-        const float chunk_total = fp8KRBlockCombine<FixedOp>(combine(even, odd), warp_totals);
-        if (threadIdx.x == 0) partials[segment] = chunk_total;
-        __syncthreads();  // warp_totals is rewritten by the next segment
-    }
-}
-
+// The Split kernel's finish (KRValueKernels.cuh): one CTA per row over its partials.
 template <int FixedOp>
 __global__ __launch_bounds__(KR::KR_THREADS) void krValueFinishKernel(const float* __restrict__ partials,
                                                                                  uint64_t rows,
@@ -710,36 +595,6 @@ __global__ __launch_bounds__(KR::KR_THREADS) void krValueFinishKernel(const floa
             fp8KRStoreValue<FixedOp>(output, output_dtype, row, row_total, fold, output_finalize, output_scale);
         }
         __syncthreads();
-    }
-}
-
-// ---- Block: one CTA per whole row, stored directly (the Split partial kernel's mapping with one chunk, no
-// scratch, no finishing launch).
-template <typename InputT, int FixedOp, int FixedInputTransform>
-__global__ __launch_bounds__(KR::KR_THREADS) void krValueBlockKernel(const uint32_t* __restrict__ words,
-                                                                                uint32_t head,
-                                                                                uint64_t rows,
-                                                                                uint64_t row_bytes,
-                                                                                Fp8ExtremumFold fold,
-                                                                                void* output,
-                                                                                DataType output_dtype,
-                                                                                AdditiveFinalizeFp32 output_finalize,
-                                                                                float output_scale) {
-    static_assert(IS_KR_INPUT<InputT>);
-    __shared__ float warp_totals[FP8_KR_WARPS];
-    const Fp8TypedReductionOp<FixedOp> combine{};
-    for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
-        const Fp8KRSegmentBounds bounds = fp8KRSegmentBounds(row, 1, row_bytes, row_bytes, head);
-        float even = combine.identity();
-        float odd = combine.identity();
-        fp8KRAccumulateWords<InputT, FixedOp, FixedInputTransform>(words, (bounds.begin >> 2) + threadIdx.x,
-                                                                   (bounds.end + 3) >> 2, KR::KR_THREADS,
-                                                                   bounds, fold, even, odd);
-        const float row_total = fp8KRBlockCombine<FixedOp>(combine(even, odd), warp_totals);
-        if (threadIdx.x == 0) {
-            fp8KRStoreValue<FixedOp>(output, output_dtype, row, row_total, fold, output_finalize, output_scale);
-        }
-        __syncthreads();  // warp_totals is rewritten by the next row
     }
 }
 
@@ -1556,11 +1411,13 @@ void launchKRValueTyped(const ReductionStageSemantics& semantics, const StridedS
                 break;
             case KR::KRFamily::Split: {
                 auto* partials = static_cast<float*>(scratch);
-                krValueSplitKernel<InputT, FixedOp, FixedInputTransform>
-                    <<<launch.blocks, KR::KR_THREADS, 0, stream.getStream()>>>(
-                        launch.words, launch.head, shape.rows, shape.row_bytes, shape.chunk_bytes, shape.chunks(),
-                        fold, partials);
-                CUDA_CHECK(cudaGetLastError());
+                if (stages != KR::KRSplitStages::FinishOnly) {
+                    krValueSplitKernel<InputT, FixedOp, FixedInputTransform>
+                        <<<launch.blocks, KR::KR_THREADS, 0, stream.getStream()>>>(
+                            launch.words, launch.head, shape.rows, shape.row_bytes, shape.chunk_bytes, shape.chunks(),
+                            fold, partials);
+                    CUDA_CHECK(cudaGetLastError());
+                }
                 if (stages == KR::KRSplitStages::PartialsOnly) break;
                 krValueFinishKernel<FixedOp><<<fp8KRFinishBlocks(shape.rows), KR::KR_THREADS, 0,
                                                   stream.getStream()>>>(partials, shape.rows, shape.chunks(), fold,

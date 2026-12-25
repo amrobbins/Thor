@@ -313,8 +313,8 @@ bool Tensor::fp8BlocksRunAlongRows() const {
 void Tensor::requestFp8BlockCopies(const std::set<Fp8BlockCopyKey> &copies) {
     THOR_THROW_IF_FALSE(!uninitialized());
     if (copies.empty()) return;
-    if (descriptor.getNumDimensions() != 2) {
-        throw std::invalid_argument("Tensor::requestFp8BlockCopies: block-scaled FP8 copies are of a [rows, columns] tensor, not " +
+    if (descriptor.getNumDimensions() < 2) {
+        throw std::invalid_argument("Tensor::requestFp8BlockCopies: block-scaled FP8 copies are of a [..., columns] tensor, not " +
                                     descriptor.toString() + ".");
     }
     if (backingMemory->fp8BlockState == nullptr) backingMemory->fp8BlockState = std::make_shared<Fp8BlockState>();
@@ -329,9 +329,11 @@ std::set<Fp8BlockCopyKey> Tensor::getFp8BlockCopyRequests() const {
 void Tensor::setFp8BlockCopy(const Tensor &copy) {
     THOR_THROW_IF_FALSE(!uninitialized());
     THOR_THROW_IF_FALSE(!copy.uninitialized());
-    if (!copy.hasFp8BlockScales() || copy.getDimensions() != descriptor.getDimensions() || copy.getPlacement() != placement) {
+    if (!copy.hasFp8BlockScales() || descriptor.getNumDimensions() < 2 ||
+        copy.getDimensions() != fp8BlockMatrixDimensions(descriptor.getDimensions()) || copy.getPlacement() != placement) {
         throw std::invalid_argument(
-            "Tensor::setFp8BlockCopy: a copy is a block-scaled FP8 tensor (its scales set) of this tensor's dimensions and placement.");
+            "Tensor::setFp8BlockCopy: a copy is a block-scaled FP8 tensor (its scales set) of this tensor's matrix "
+            "(fp8BlockMatrixDimensions) on its placement.");
     }
     if (backingMemory->fp8BlockState == nullptr) backingMemory->fp8BlockState = std::make_shared<Fp8BlockState>();
     backingMemory->fp8BlockState->copies.insert_or_assign(Fp8BlockCopyKey{copy.fp8BlocksRunAlongRows(), copy.getDataType()}, copy);

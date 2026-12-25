@@ -22,7 +22,7 @@ class BinaryFocalLoss(thor.losses.Loss):
     per-example/batch reporting uses active tokens only.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, gamma: float = 2.0, alpha: float = 0.25, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, gamma: float = 2.0, alpha: float = 0.25, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
         """Construct a dense or rank-1 ragged binary focal loss."""
 
     def get_predictions(self) -> object: ...
@@ -61,7 +61,7 @@ class CategoricalFocalLoss(thor.losses.Loss):
     this dense-target loss.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, gamma: float = 2.0, alpha: float = 1.0, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, gamma: float = 2.0, alpha: float = 1.0, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
         """
         Construct a dense or rank-1 ragged categorical focal loss from logits and dense targets.
         """

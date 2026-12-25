@@ -2,10 +2,12 @@
 
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Stream.h"
+#include "Utilities/Expression/StageFusion.h"
 
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 
 namespace ThorImplementation {
 
@@ -108,6 +110,7 @@ struct BatchNormKernelUse {
     bool runningStatistics = false;  // a forward on the running statistics
     bool backward = false;           // of those
     bool epilogue = false;           // BatchNormEpilogueKernels has the apply, the backward sums and the backward apply
+    bool backwardMayFuse = false;    // the backward apply may be in a kernel with other layers' (fusableBatchNormBackwardApply)
 };
 // Compiles now the kernels those launches take, so that no batch waits for one.
 void prepareBatchNormKernels(const BatchNormKernelPlan& plan, const BatchNormKernelUse& use);
@@ -181,6 +184,21 @@ void launchBatchNormRunningBackwardCoefficients(const BatchNormKernelPlan& plan,
                                                 double epsilon,
                                                 const Tensor& workspace,
                                                 Stream stream);
+// The coefficients in the workspace as a tensor, FP32 [samples * 3 * channels], or the backward apply's [samples * 6 *
+// channels]: its start.
+[[nodiscard]] Tensor batchNormApplyCoefficients(const BatchNormKernelPlan& plan, const Tensor& workspace, bool backward = false);
+// The applies in the kernel stitcher's form (KernelStitcher.h), their tensors so named. Kernels before the forward's are
+// fused at its load of x, kernels after either at its store. Before the backward's there are none: the backward sums read dy
+// too. epilogue: an activation's text, a struct Epilogue as BatchNormEpilogueKernels writes it (empty: none).
+struct BatchNormApplyFusion {
+    std::string x, coefficients, y;
+};
+struct BatchNormBackwardApplyFusion {
+    std::string x, dy, coefficients, dx;
+};
+[[nodiscard]] FusableKernel fusableBatchNormApply(const BatchNormKernelPlan& plan, const BatchNormApplyFusion& apply, const std::string& epilogue = {});
+[[nodiscard]] FusableKernel fusableBatchNormBackwardApply(const BatchNormKernelPlan& plan, const BatchNormBackwardApplyFusion& apply,
+                                                          const std::string& epilogue = {});
 // y = a * (x - mean) + beta from the workspace's coefficients (no activation).
 void launchBatchNormApply(const BatchNormKernelPlan& plan, const Tensor& x, Tensor& y, const Tensor& workspace, Stream stream);
 // dGamma, dBeta (written, not added to) and the backward apply's coefficients, from the backward sums in the workspace.

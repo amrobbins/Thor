@@ -17,7 +17,7 @@ class ContrastiveLoss(thor.losses.Loss):
     The predictions tensor is expected to contain non-negative distances; Thor does not clamp it.
     """
 
-    def __init__(self, network: thor.Network, predictions: thor.Tensor, labels: thor.Tensor, margin: float = 1.0, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: thor.Tensor, labels: thor.Tensor, margin: float = 1.0, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
         """Construct a distance-based contrastive loss."""
 
     @property
@@ -39,7 +39,7 @@ class CosineEmbeddingLoss(thor.losses.Loss):
     non-differentiable input.
     """
 
-    def __init__(self, network: thor.Network, input1: thor.Tensor, input2: thor.Tensor, target: thor.Tensor, margin: float = 0.0, eps: float = 9.99999993922529e-09, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, input1: thor.Tensor, input2: thor.Tensor, target: thor.Tensor, margin: float = 0.0, eps: float = 9.99999993922529e-09, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
         """
         Construct a CosineEmbeddingLoss over two embedding tensors and a target label tensor.
         """
@@ -70,7 +70,7 @@ class InfoNCELoss(thor.losses.Loss):
     entry selects the matching candidate for each batch item.
     """
 
-    def __init__(self, network: thor.Network, predictions: thor.Tensor, labels: thor.Tensor, temperature: float = 1.0, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: thor.Tensor, labels: thor.Tensor, temperature: float = 1.0, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
         """Construct an InfoNCE loss from similarity logits and dense targets."""
 
     @property
@@ -88,7 +88,7 @@ class TripletLoss(thor.losses.Loss):
     mining is intentionally separate from the loss.
     """
 
-    def __init__(self, network: thor.Network, anchor: thor.Tensor, positive: thor.Tensor, negative: thor.Tensor, margin: float = 1.0, eps: float = 9.999999974752427e-07, reported_loss_shape: thor.losses.LossShape | None = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
+    def __init__(self, network: thor.Network, anchor: thor.Tensor, positive: thor.Tensor, negative: thor.Tensor, margin: float = 1.0, eps: float = 9.999999974752427e-07, reported_loss_shape: thor.losses.LossShape = thor.losses.LossShape.batch, *, loss_weight: float | None = None) -> None:
         """
         Construct a Triplet margin loss over anchor, positive, and negative embeddings.
         """

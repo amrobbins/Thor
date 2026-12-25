@@ -30,6 +30,12 @@ inline const char* floatingDTypeNames() { return "fp8_e4m3, fp8_e5m2, fp16, bf16
 
 inline bool isPredictionDType(DataType dtype) { return isFloatingDType(dtype); }
 
+inline bool isFp8DType(DataType dtype) { return dtype == DataType::FP8_E4M3 || dtype == DataType::FP8_E5M2; }
+
+// The dtype of a loss's probabilities output (softmax of its logits): the logits', FP16 for FP8 logits (a probability
+// in FP8 would keep 2 or 3 bits; FP16 holds what the cross-entropy kernels compute from FP8 logits to about 3 digits).
+inline DataType probabilitiesDTypeOf(DataType logitsDType) { return isFp8DType(logitsDType) ? DataType::FP16 : logitsDType; }
+
 // Throws "Unsupported <lossName> <what> dtype: <dtype>. ..." unless the dtype is one of the floating dtypes.
 inline void validateFloatingDType(const std::string& lossName, const std::string& what, DataType dtype) {
     if (!isFloatingDType(dtype)) {

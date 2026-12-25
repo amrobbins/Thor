@@ -191,6 +191,22 @@ class Network:
 
     def is_kernel_fusion_enabled(self) -> bool: ...
 
+    def set_gradient_streams_enabled(self, enabled: bool) -> None:
+        """
+        Set whether a training placement of this network gives gradient work streams of its own (on by default). On, a layer
+        updates its parameters on one of three gradient-update streams the model shares, beside the backward of the layers
+        before it, and a layer's backward runs its independent stages (the weights' gradients beside the input's) on helper
+        streams. Off, both run on the layer's data stream: the updates right after its backward, and the backward's stages one
+        after another.
+
+        Each kernel computes the same either way; the order of work on the GPU, and so what is in the L2 cache, is not. A
+        network composed from several networks is placed with them off where any of them has them off. The setting applies to
+        future placements and is not serialized. The environment variable THOR_GRADIENT_STREAMS=0 turns them off for every
+        network of the process.
+        """
+
+    def is_gradient_streams_enabled(self) -> bool: ...
+
     def get_num_training_dropout_controllable_layers(self) -> int: ...
 
     def get_trainable_parameter_references(self, training_enabled_only: bool = True) -> list[parameters.ParameterReference]: ...

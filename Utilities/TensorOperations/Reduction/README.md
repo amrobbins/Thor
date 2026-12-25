@@ -19,9 +19,9 @@ ranker for a GPU is in `benchmarks/FP8_RANKER_RETRAINING.md`.
 | `Planner/` | The dense planner: the canonical problem (`DenseReductionPlanning`), the pass planner (`DenseReductionPlanner`), the per-site router (`DenseReductionPhysicalSelector`), its context, the one selection cache (`DenseReductionSelectionCache`) and device identity, the executable plan and pass execution |
 | `Contest/` | The stamp-time contest every selector uses (`ReductionAutotuning::autotune`), its depth plan and the per-device GPU measurement lock |
 | `Arg/` | The ordered ARG keys (`Fp8ArgKey.h`, `F16ArgKey.h`, `Fp32ArgKey.cuh`), the FP8 and FP32 ARG pass plans, the carried-index contest input |
-| `KR/` | R / KR (contiguous rows): the shape vocabulary, pools and features (`KRSegments`), the pass plan; the selectors per dtype in `Fp8/`, `Fp32/`, `F16/` |
+| `KR/` | R / KR (contiguous rows): the shape vocabulary, pools and features (`KRSegments`), the pass plan; the selectors per dtype in `Fp8/`, `Fp32/`, `F16/`; a sum as the kernel stitcher takes it (`FusableKRSum`, section 3.12) |
 | `RK/` | RK (strided rows `[outer, R, K]`): physical identities, launch limits, per-family adapters, the RK pass plan, the FP8 cache-miss measurement (`RKSelectedContinuation`, `RKIsolatedSite`); the FP8 policies and selector in `Fp8/`, the FP32 and FP16 / BF16 candidates and selectors in `Fp32/`, `F16/` |
-| `Kernels/` | The dense CUDA kernels by family (`KR.cu`, `RKOneWindow.cu`, `RKDeepRSmallK.cu`, `RKAlignedK.cu`, `RKRuntimeK.cu`), `StridedR.cu`, what they share (`KernelCommon.cuh`, `ReductionOperation.cuh`, `ScalarOps.cuh`, `StageSemantics.h`) and the launcher declarations (`KernelLaunchers.h`) |
+| `Kernels/` | The dense CUDA kernels by family (`KR.cu` with `KRValueKernels.cuh`, `RKOneWindow.cu`, `RKDeepRSmallK.cu`, `RKAlignedK.cu`, `RKRuntimeK.cu`), `StridedR.cu`, what they share (`KernelCommon.cuh`, `ReductionOperation.cuh`, `ScalarOps.cuh`, `StageSemantics.h`) and the launcher declarations (`KernelLaunchers.h`) |
 | `Ragged/` | The ragged kernels (one object per family and dtype), their launchers, finishers, host / device walks and the ragged selector (`RaggedStampAutotuner`) |
 | `Rankers/` | The generated ranker models (do not edit by hand) |
 
@@ -273,6 +273,22 @@ production planner then chooses each later pass from the actual next problem. A 
 per stage, so the first stamp of a multi-pass shape costs more (FP8 multi-pass: median 47 ms against 18) and later
 stamps reuse it. A caller that times staged candidates (sweeps, smokes) must give its selection context the original
 operation and reduction size.
+
+### 3.12 Fused sums
+
+Where an expression makes a sum's input and nothing else reads it, the two can be one kernel, and the input is never
+written: a batch metric's, two stages of one plan (`StampedExecutionPlan::fuseReductions`), and a loss's batch or
+per-example sum, which its `LossShaper` reports (`StampedExecutionPlan::fusionWithSumOf`, `Loss::fuseSum`; in training
+the kernel also writes the gradient). Both only where the network fuses kernels. A partial batch's loss runs apart, for
+its raw values are zeroed past the valid examples before they are added up. Selection does not change: the reducer is stamped as always, and if its plan is one FP32, FP16 or BF16 R / KR sum to FP32 by Group,
+Block or Split, `StampedReducer::fusableSum` gives that shape to the kernel stitcher. The kernel is the same text
+(`KRValueKernels.cuh`) compiled by NVRTC with the expression in place of its loads, taking slots of 4 bytes of the
+narrowest operand. A Split's finishing kernel is `KR.cu`'s. The values are added in FP32, not rounded to the input's
+dtype. A reduction by itself always runs the kernel nvcc compiled.
+
+An edit of `KRValueKernels.cuh` changes both. Compare the SASS of `KR.cu` before and after on sm_89 and sm_120: patch 2482
+moved the FP32 loop into the kernels and all 251 kernels came out identical on both; an array of one value in place of a
+plain float added 150 instructions to Split and Block on sm_89 only.
 
 ## 4. Views
 
@@ -529,8 +545,9 @@ The steps, in order:
 
 1. **Audit first.** Time the current production stamps (R, KR and RK, VALUE and ARG) in TB/s with
    `thor_dense_production_audit --dtype=...` and `benchmarks/dense_production_audit.py`, and keep the run: it is the
-   baseline every later step is compared with (`--compare`). Break regressions down by geometry (K parity, row
-   length) before tuning anything.
+   baseline every later step is compared with (`--compare`; section 8 is the gate, by each cell's fastest sample: medians
+   of one build differ by up to 45% a cell between runs). Break regressions down by geometry (K parity, row length)
+   before tuning anything.
 2. **Kernels**, templated on the element, transform and combine; staged passes write FP32 partials; ARG writes its
    ordered keys. Transform once, finalize once, finish in a fixed order.
 3. **Host policy**: legality, scratch and the pool, CUDA-free and unit-tested (`RKLaunchLimitsTest`,
