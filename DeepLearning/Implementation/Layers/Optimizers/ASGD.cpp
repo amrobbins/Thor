@@ -1,6 +1,5 @@
 #include "DeepLearning/Implementation/Layers/Optimizers/ASGD.h"
 
-#include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Expression/Expression.h"
 
@@ -73,10 +72,10 @@ CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<
         auto lambdEta = context.runtimeScalar("lambdEta", DataType::FP32, DataType::FP32);
         auto averagingScale = context.runtimeScalar("averagingScale", DataType::FP32, DataType::FP32);
         auto weightDecay = context.runtimeScalar("weightDecay", DataType::FP32, DataType::FP32);
-        auto invBatchLossScale = context.runtimeScalar("invBatchLossScale", DataType::FP32, DataType::FP32);
+        auto invBatchSize = context.runtimeScalar("invBatchSize", DataType::FP32, DataType::FP32);
 
         auto w = context.weights(DataType::FP32, DataType::FP32);
-        auto g = context.gradient() * invBatchLossScale;
+        auto g = context.gradient() * invBatchSize;
         auto averagedWeights = context.state("averaged_weights", DataType::FP32, DataType::FP32);
 
         Expression one = Expression::constantScalar(1.0f);
@@ -95,8 +94,6 @@ CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<
 CustomOptimizer::RuntimeScalarBuilder makeRuntimeScalarBuilder(shared_ptr<ASGD::RuntimeState> state) {
     return [state](uint32_t batchSize, const string& namePrefix) {
         THOR_THROW_IF_FALSE(batchSize > 0);
-        const float lossScalingFactor = Loss::getLossScalingFactor();
-        THOR_THROW_IF_FALSE(lossScalingFactor > 0.0f);
 
         state->t += 1.0f;
 
@@ -108,13 +105,13 @@ CustomOptimizer::RuntimeScalarBuilder makeRuntimeScalarBuilder(shared_ptr<ASGD::
         const float eta = static_cast<float>(eta64);
         const float lambdEta = static_cast<float>(lambd * eta64);
         const float averagingScale = state->t >= state->t0 ? 1.0f / (state->t - state->t0 + 1.0f) : 0.0f;
-        const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * lossScalingFactor);
+        const float invBatchSize = 1.0f / static_cast<float>(batchSize);
 
         return unordered_map<string, float>{{namePrefix + "eta", eta},
                                             {namePrefix + "lambdEta", lambdEta},
                                             {namePrefix + "averagingScale", averagingScale},
                                             {namePrefix + "weightDecay", state->weightDecay},
-                                            {namePrefix + "invBatchLossScale", invBatchLossScale}};
+                                            {namePrefix + "invBatchSize", invBatchSize}};
     };
 }
 

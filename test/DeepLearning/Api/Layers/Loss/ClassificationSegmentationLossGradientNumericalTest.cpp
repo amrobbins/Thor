@@ -14,7 +14,6 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Common/Stream.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
-#include "test/DeepLearning/Api/Layers/Loss/LossNumericalTestTolerance.h"
 
 #include "gtest/gtest.h"
 
@@ -25,6 +24,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace std;
@@ -180,12 +180,6 @@ vector<float> finiteDifferenceGradient(const vector<float>& predictions, const f
     return gradient;
 }
 
-void scaleByLossScalingFactor(vector<float>& values) {
-    const float scale = Impl::Loss::getLossScalingFactor();
-    for (float& value : values)
-        value *= scale;
-}
-
 void expectClose(const vector<float>& actual, const vector<float>& expected, float tolerance) {
     ASSERT_EQ(actual.size(), expected.size());
     for (size_t i = 0; i < actual.size(); ++i) {
@@ -329,10 +323,9 @@ TEST(BinaryFocalLossApi, NumericalRawLossAndBackwardGradientMatchReference) {
     vector<float> expectedLoss = referenceBinaryFocalRawLoss(predictions, labels, gamma, alpha);
     vector<float> expectedGradient = finiteDifferenceGradient(
         predictions, [&](const vector<float>& perturbed) { return sumAsDouble(referenceBinaryFocalRawLoss(perturbed, labels, gamma, alpha)); });
-    scaleByLossScalingFactor(expectedGradient);
 
     expectClose(actual.loss, expectedLoss, 1.0e-5f);
-    expectClose(actual.predictionGradient, expectedGradient, ThorTest::lossScaleAwareGradientTolerance(1.0e-2f));
+    expectClose(actual.predictionGradient, expectedGradient, 1.0e-2f);
 }
 
 TEST(BinaryFocalLossApi, VectorNumericalRawLossAndBackwardGradientMatchReference) {
@@ -362,10 +355,64 @@ TEST(BinaryFocalLossApi, VectorNumericalRawLossAndBackwardGradientMatchReference
     vector<float> expectedLoss = referenceBinaryFocalRawLoss(predictions, labels, gamma, alpha);
     vector<float> expectedGradient = finiteDifferenceGradient(
         predictions, [&](const vector<float>& perturbed) { return sumAsDouble(referenceBinaryFocalRawLoss(perturbed, labels, gamma, alpha)); });
-    scaleByLossScalingFactor(expectedGradient);
 
     expectClose(actual.loss, expectedLoss, 1.0e-5f);
-    expectClose(actual.predictionGradient, expectedGradient, ThorTest::lossScaleAwareGradientTolerance(1.0e-2f));
+    expectClose(actual.predictionGradient, expectedGradient, 1.0e-2f);
+}
+
+// BinaryFocalLoss's loss and gradient element by element against double precision, over logits from -80 to 80 and labels 0, 1
+// and in between: gamma 2 and 3 (raised by multiplication), 1.5 (by pow) and 0. The bounds follow how the error grows: BCE's
+// few ulp, and (gamma + 1) times what 1 - pt loses to cancellation where pt is near 1, over m = max(1 - pt, 1e-7). An FP32
+// emulation of the kernel's arithmetic comes to at most a sixth of them.
+TEST(BinaryFocalLossApi, Width100RawLossAndGradientAreWithinUlpsOfDoublePrecision) {
+    const vector<uint64_t> featureDims = {100};
+    const vector<float> magnitudes = {0.0f, 1.0e-3f, 0.125f, 0.5f, 1.0f, 1.7f, 3.0f, 6.5f, 12.0f, 16.5f, 24.0f, 40.0f, 63.0f, 80.0f};
+    const vector<float> labelValues = {0.0f, 1.0f, 0.3f, 0.9f};
+    vector<float> predictions(kBatchSize * 100), labels(kBatchSize * 100);
+    for (size_t i = 0; i < predictions.size(); ++i) {
+        const float magnitude = magnitudes[(i / 2) % magnitudes.size()] * (1.0f + 0.01f * static_cast<float>(i % 7));
+        predictions[i] = (i % 2 == 0 ? 1.0f : -1.0f) * magnitude;
+        labels[i] = labelValues[(i / 3) % labelValues.size()];
+    }
+    const double ulp = std::ldexp(1.0, -23);
+    for (const auto& [gamma, alpha] : vector<pair<float, float>>{{2.0f, 0.25f}, {3.0f, 0.75f}, {1.5f, 0.5f}, {0.0f, 0.35f}}) {
+        SCOPED_TRACE("gamma " + to_string(gamma) + ", alpha " + to_string(alpha));
+        RawCustomLossRunResult actual = runRawCustomLossNetwork(
+            "binary_focal_loss_ulps", featureDims, predictions, labels, [=](Api::Network& network, Api::Tensor predictionsTensor, Api::Tensor labelsTensor) {
+                return Api::BinaryFocalLoss::Builder()
+                    .network(network)
+                    .predictions(predictionsTensor)
+                    .labels(labelsTensor)
+                    .focusingParameter(gamma)
+                    .alpha(alpha)
+                    .reportsRawLoss()
+                    .build()
+                    .getLoss();
+            });
+        ASSERT_EQ(actual.loss.size(), predictions.size());
+        ASSERT_EQ(actual.predictionGradient.size(), predictions.size());
+        for (size_t i = 0; i < predictions.size(); ++i) {
+            const double x = predictions[i], y = labels[i], a = alpha, g = gamma;
+            const double t = std::exp(-std::fabs(x));
+            const double bce = std::max(x, 0.0) - x * y + std::log1p(t);
+            const double sigmoid = x >= 0.0 ? 1.0 / (1.0 + t) : t / (1.0 + t);
+            const double alphaFactor = y * a + (1.0 - y) * (1.0 - a);
+            double loss = alphaFactor * bce, gradient = alphaFactor * (sigmoid - y), weightSum = 1.0, ulps = 8.0;
+            if (gamma != 0.0f) {
+                const double pt = std::exp(-bce), m = std::max(1.0 - pt, kOverlapEpsilon);
+                const double weight = std::pow(m, g);
+                const double slope = 1.0 - pt > kOverlapEpsilon ? g * bce * pt * std::pow(m, g - 1.0) : 0.0;
+                loss *= weight;
+                weightSum = weight + slope;
+                gradient *= weightSum;
+                ulps = 16.0 + (g + 1.0) * (pt * (8.0 * bce + 2.0) + 1.0) / m;
+            }
+            EXPECT_LE(std::fabs(actual.loss[i] - loss), ulps * ulp * std::fabs(loss) + 1.0e-37) << "loss at x = " << x << ", y = " << y;
+            const double gradientBound = ulp * (ulps * std::fabs(gradient) + 6.0 * std::fabs(alphaFactor) * std::max(sigmoid, std::fabs(y)) * weightSum);
+            EXPECT_LE(std::fabs(actual.predictionGradient[i] - gradient), gradientBound + 1.0e-37)
+                << "gradient at x = " << x << ", y = " << y;
+        }
+    }
 }
 
 TEST(CategoricalFocalLossApi, NumericalRawLossAndBackwardGradientMatchReference) {
@@ -393,10 +440,9 @@ TEST(CategoricalFocalLossApi, NumericalRawLossAndBackwardGradientMatchReference)
     vector<float> expectedGradient = finiteDifferenceGradient(predictions, [&](const vector<float>& perturbed) {
         return sumAsDouble(referenceCategoricalFocalRawLoss(perturbed, labels, kBatchSize, numClasses, gamma, alpha));
     });
-    scaleByLossScalingFactor(expectedGradient);
 
     expectClose(actual.loss, expectedLoss, 1.0e-5f);
-    expectClose(actual.predictionGradient, expectedGradient, ThorTest::lossScaleAwareGradientTolerance(1.0e-2f));
+    expectClose(actual.predictionGradient, expectedGradient, 1.0e-2f);
 }
 
 TEST(DiceLossApi, NumericalRawLossAndBackwardGradientMatchReference) {
@@ -423,10 +469,9 @@ TEST(DiceLossApi, NumericalRawLossAndBackwardGradientMatchReference) {
     vector<float> expectedGradient = finiteDifferenceGradient(predictions, [&](const vector<float>& perturbed) {
         return sumAsDouble(referenceDiceRawLoss(perturbed, labels, kBatchSize, channels, spatial, smooth));
     });
-    scaleByLossScalingFactor(expectedGradient);
 
     expectClose(actual.loss, expectedLoss, 1.0e-5f);
-    expectClose(actual.predictionGradient, expectedGradient, ThorTest::lossScaleAwareGradientTolerance(1.0e-2f));
+    expectClose(actual.predictionGradient, expectedGradient, 1.0e-2f);
 }
 
 TEST(TverskyLossApi, NumericalRawLossAndBackwardGradientMatchReference) {
@@ -457,10 +502,9 @@ TEST(TverskyLossApi, NumericalRawLossAndBackwardGradientMatchReference) {
     vector<float> expectedGradient = finiteDifferenceGradient(predictions, [&](const vector<float>& perturbed) {
         return sumAsDouble(referenceTverskyRawLoss(perturbed, labels, kBatchSize, channels, spatial, alpha, beta, smooth));
     });
-    scaleByLossScalingFactor(expectedGradient);
 
     expectClose(actual.loss, expectedLoss, 1.0e-5f);
-    expectClose(actual.predictionGradient, expectedGradient, ThorTest::lossScaleAwareGradientTolerance(1.0e-2f));
+    expectClose(actual.predictionGradient, expectedGradient, 1.0e-2f);
 }
 
 TEST(FocalTverskyLossApi, NumericalRawLossAndBackwardGradientMatchReference) {
@@ -493,8 +537,7 @@ TEST(FocalTverskyLossApi, NumericalRawLossAndBackwardGradientMatchReference) {
     vector<float> expectedGradient = finiteDifferenceGradient(predictions, [&](const vector<float>& perturbed) {
         return sumAsDouble(referenceTverskyRawLoss(perturbed, labels, kBatchSize, channels, spatial, alpha, beta, smooth, gamma));
     });
-    scaleByLossScalingFactor(expectedGradient);
 
     expectClose(actual.loss, expectedLoss, 1.0e-5f);
-    expectClose(actual.predictionGradient, expectedGradient, ThorTest::lossScaleAwareGradientTolerance(1.0e-2f));
+    expectClose(actual.predictionGradient, expectedGradient, 1.0e-2f);
 }

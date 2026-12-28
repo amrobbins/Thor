@@ -1,6 +1,7 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Implementation/Layers/Loss/LossDType.h"
 #include "DeepLearning/Api/Layers/Loss/BinaryCrossEntropy.h"
+#include "DeepLearning/Api/Layers/Loss/BinaryCrossEntropyMath.h"
 
 #include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
@@ -8,26 +9,72 @@
 #include "Utilities/Expression/DynamicExpression.h"
 #include "Utilities/Expression/Expression.h"
 
+#include <iterator>
+
 using namespace std;
 using json = nlohmann::json;
 
 namespace Thor {
+
+using ThorImplementation::Expression;
+
+namespace BinaryCrossEntropyMath {
+
+// With BCE's own gradient it brings BCE's fused loss and sum from 76 instructions an element to 51 (BF16;
+// plans/Thor_Reducer_Fusion_Log8_2026-12-25.md).
+Expression log1pOnUnitInterval(const Expression &t) {
+    static constexpr double kCoefficients[] = {1.0,
+                                               -0.4999990165233612,
+                                               0.3332997262477875,
+                                               -0.24954210221767426,
+                                               0.19676291942596436,
+                                               -0.15306547284126282,
+                                               0.10605211555957794,
+                                               -0.056974586099386215,
+                                               0.019859399646520615,
+                                               -0.00324578327126801};
+    constexpr size_t degree = std::size(kCoefficients) - 1;
+    Expression polynomial(kCoefficients[degree]);
+    for (size_t k = degree; k-- > 0;) polynomial = polynomial * t + Expression(kCoefficients[k]);
+    return polynomial * t;
+}
+
+Expression withLogits(const Expression &logits, const Expression &labels) {
+    const Expression zero(0.0);
+    return logits.max(zero) - (logits * labels) + log1pOnUnitInterval((-logits.abs()).exp());
+}
+
+// Autodiff of withLogits gives the same value through max's and abs's ties, and as 1 - t / (1 + t) where x > 0, in 8
+// instructions an element more; this rounds once less.
+Expression gradientWithLogits(const Expression &logits, const Expression &labels) {
+    const Expression zero(0.0), one(1.0);
+    const Expression t = (-logits.abs()).exp();
+    const Expression r = one / (one + t);
+    return Expression::where(logits >= zero, r, t * r) - labels;
+}
+
+}  // namespace BinaryCrossEntropyMath
+
 namespace {
 
 constexpr const char *kPredictionsName = "predictions";
 constexpr const char *kLabelsName = "labels";
 constexpr const char *kLossName = "loss";
+constexpr const char *kGradientName = "predictions_grad";
 
 ThorImplementation::DynamicExpression makeBinaryCrossEntropyLossExpression() {
-    ThorImplementation::Expression logits = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression zero(0.0);
+    const Expression logits = Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
+    const Expression labels = Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
+    const Expression loss = BinaryCrossEntropyMath::withLogits(logits, labels).withOutputDType(DataType::FP32);
+    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(Expression::outputs({{kLossName, loss}}));
+    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
+}
 
-    // Numerically stable BCE-with-logits:
-    //   max(x, 0) - x * y + log1p(exp(-abs(x)))
-    ThorImplementation::Expression loss = (logits.max(zero) - (logits * labels) + (-logits.abs()).exp().log1p()).withOutputDType(DataType::FP32);
-    ThorImplementation::ExpressionDefinition definition =
-        ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
+ThorImplementation::DynamicExpression makeBinaryCrossEntropyGradientExpression(DataType predictionsDataType) {
+    const Expression logits = Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
+    const Expression labels = Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
+    const Expression gradient = BinaryCrossEntropyMath::gradientWithLogits(logits, labels).withOutputDType(predictionsDataType);
+    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(Expression::outputs({{kGradientName, gradient}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
@@ -42,6 +89,7 @@ void BinaryCrossEntropy::buildSupportLayersAndAddToNetwork() {
         RaggedCustomLoss rawBinaryCrossEntropy = RaggedCustomLoss::Builder()
                                                      .network(*network)
                                                      .lossExpression(makeBinaryCrossEntropyLossExpression())
+                                                     .gradientExpression(makeBinaryCrossEntropyGradientExpression(predictionsTensor.getDataType()))
                                                      .predictions(raggedPredictionsTensor.value())
                                                      .labels(raggedLabelsTensor.value())
                                                      .predictionsName(kPredictionsName)
@@ -80,6 +128,7 @@ void BinaryCrossEntropy::buildSupportLayersAndAddToNetwork() {
     CustomLoss rawBinaryCrossEntropy = CustomLoss::Builder()
                                            .network(*network)
                                            .lossExpression(makeBinaryCrossEntropyLossExpression())
+                                           .gradientExpression(makeBinaryCrossEntropyGradientExpression(predictionsTensor.getDataType()))
                                            .predictions(predictionsTensor)
                                            .labels(labelsTensor)
                                            .predictionsName(kPredictionsName)

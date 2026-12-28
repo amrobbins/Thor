@@ -256,13 +256,15 @@ bool directConvNdBackwardCovers(const std::vector<uint64_t>& input_dims,
                                 DataType input_dtype,
                                 DataType filter_dtype,
                                 DataType output_dtype,
-                                const DirectConvNd::Epilogue& epilogue) {
+                                const DirectConvNd::Epilogue& epilogue,
+                                bool input_gradient) {
     try {
         DirectConvNd::GradientSpec gradient;
         gradient.forward = coveredForwardSpec(input_dims, filter_dims, spatial, groups, input_dtype, filter_dtype, output_dtype, epilogue);
         gradient.store_dz = !epilogue.derivative.empty();
         gradient.filter_gradient = true;
-        (void)DirectConvNd::gradientParts(gradient);
+        (void)DirectConvNd::gradientParts(gradient);  // the most a stage of the parameters' gradients asks for (gradientSpecOf)
+        if (!input_gradient) return true;
         for (const DirectConvNd::ForwardSpec& dx : DirectConvNd::inputGradientSpecs(gradient.forward)) {
             for (const DirectConvNd::ForwardSpec& part : DirectConvNd::forwardParts(dx)) (void)DirectConvNd::forwardLayout(part);
         }
@@ -437,7 +439,8 @@ bool directConvNdLayerCovers(const std::vector<uint64_t>& input_dims,
                              uint64_t output_channels,
                              DataType dtype,
                              bool has_bias,
-                             const Expression& epilogue) {
+                             const Expression& epilogue,
+                             bool input_gradient) {
     try {
         if (input_dims.empty() || filter_taps.size() + 1 != input_dims.size()) return false;
         const uint64_t channels = input_dims.back();
@@ -450,7 +453,7 @@ bool directConvNdLayerCovers(const std::vector<uint64_t>& input_dims,
         const DirectConvNd::Epilogue kernel_epilogue =
             directConv1dKernelEpilogue(epilogue, has_bias ? DirectConv1dBias{dtype} : DirectConv1dBias{0.0});
         return directConvNdForwardCovers(x_dims, filter_dims, spatial, groups, dtype, dtype, dtype) &&
-               directConvNdBackwardCovers(x_dims, filter_dims, spatial, groups, dtype, dtype, dtype, kernel_epilogue);
+               directConvNdBackwardCovers(x_dims, filter_dims, spatial, groups, dtype, dtype, dtype, kernel_epilogue, input_gradient);
     } catch (const std::exception&) {
         return false;
     }
@@ -463,17 +466,19 @@ ConvNdLayerChoice directConvNdLayerChoice(const std::vector<uint64_t>& input_dim
                                           uint64_t output_channels,
                                           DataType dtype,
                                           bool has_bias,
-                                          const Expression& epilogue) {
+                                          const Expression& epilogue,
+                                          bool input_gradient) {
     const ConvNdLayerKernels kernels = convNdLayerKernels();
     if (kernels == ConvNdLayerKernels::CUDNN ||
-        !directConvNdLayerCovers(input_dims, filter_taps, spatial, groups, output_channels, dtype, has_bias, epilogue)) {
+        !directConvNdLayerCovers(input_dims, filter_taps, spatial, groups, output_channels, dtype, has_bias, epilogue,
+                                 input_gradient)) {
         return ConvNdLayerChoice::CUDNN;
     }
     if (kernels == ConvNdLayerKernels::MIXED) return ConvNdLayerChoice::MIXED;
     // Depthwise at rank 2 and 3 is the kernels' by the rule (cuDNN's grouped engines are never near them there). At
     // rank 1 the depthwise layers measured are DirectConv1d's, which Convolution1d takes first; what is left of
     // them comes here unmeasured, and is timed as the groups are.
-    const bool depthwise = groups == input_dims.back() && output_channels == input_dims.back() && input_dims.size() > 2;
+    const bool depthwise = input_gradient && groups == input_dims.back() && output_channels == input_dims.back() && input_dims.size() > 2;
     return kernels == ConvNdLayerKernels::DIRECT || depthwise ? ConvNdLayerChoice::DIRECT : ConvNdLayerChoice::CONTEST;
 }
 

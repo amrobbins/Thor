@@ -452,10 +452,13 @@ void BatchNormalization::computeFeatureOut(uint32_t connectionNumber) {
         connectionNumber < epilogueKernels.size() ? epilogueKernels[connectionNumber] : nullptr;
     THOR_THROW_IF_FALSE(activation.has_value() == (kernels != nullptr));
     const Tensor& x = inputTensor.value();
-    // The apply's coefficients, then the apply, by itself or in a kernel fused with other layers'.
+    // The sums, the apply's coefficients, then the apply, the first and the last by themselves or in kernels fused with other
+    // layers'. (A partial batch has no sums, but the kernel fused with them makes x.)
+    const bool summed = sumsAreFused(forwardPass);
+    if (summed) launchFusedSums(forwardPass, stream);
     if (useTrainingStatistics) {
         launchBatchNormStatistics(plan, x, weights, biases, resultRunningMean, resultRunningVariance, resultSaveMean[connectionNumber],
-                                  resultSaveInvVariance[connectionNumber], effectiveRunningAverageFactor, epsilon, workspace.value(), stream);
+                                  resultSaveInvVariance[connectionNumber], effectiveRunningAverageFactor, epsilon, workspace.value(), stream, summed);
     } else {
         launchBatchNormInferenceCoefficients(plan, x, weights, biases, resultRunningMean, resultRunningVariance, epsilon, workspace.value(), stream);
     }
@@ -478,7 +481,8 @@ std::optional<FusableNormApply::NormInPass> BatchNormalization::normIn(LayerPass
             return std::nullopt;
         norm.rows.push_back(errorInputs[0].value());
         norm.result = errorOutputs[0].value();
-        norm.read_before.insert(norm.read_before.end(), {x, errorInputs[0].value(), resultSaveMean.at(0), resultSaveInvVariance.at(0)});
+        norm.read_before.insert(norm.read_before.end(), {resultSaveMean.at(0), resultSaveInvVariance.at(0)});
+        norm.read_by_sums = norm.read_before;
         norm.written_before = {scratchDScale.at(0), scratchDBias.at(0)};
         norm.workspace = backwardWorkspaces.at(0);
         norm.stream = gradientUpdateStream.has_value() ? gradientUpdateStream.value() : streams.at(0);
@@ -490,8 +494,8 @@ std::optional<FusableNormApply::NormInPass> BatchNormalization::normIn(LayerPass
     norm.stream = streams.at(0);
     norm.next = nextLayers.at(0);
     norm.read_before.insert(norm.read_before.end(), {resultRunningMean, resultRunningVariance});
-    if (pass == LayerPass::Training) {
-        norm.read_before.push_back(x);
+    norm.sums = pass == LayerPass::Training;
+    if (norm.sums) {
         norm.written_before = {resultRunningMean, resultRunningVariance, resultSaveMean.at(0), resultSaveInvVariance.at(0)};
     }
     return norm;
@@ -619,6 +623,9 @@ std::optional<detail::ProducerCompletionEvent> BatchNormalization::computeErrorO
     THOR_THROW_IF_FALSE(connectionNumber < kernelPlans.size() && kernelPlans[connectionNumber].has_value());
     const std::shared_ptr<const BatchNormEpilogueKernels> kernels =
         connectionNumber < epilogueKernels.size() ? epilogueKernels[connectionNumber] : nullptr;
+    const bool summed = sumsAreFused(LayerPass::Backward);
+    if (summed)
+        launchFusedSums(LayerPass::Backward, executionStream);
     if (kernels != nullptr)
         kernels->backward(kernelPlans[connectionNumber].value(),
                           featureInputs[connectionNumber].value(),
@@ -631,7 +638,8 @@ std::optional<detail::ProducerCompletionEvent> BatchNormalization::computeErrorO
                           dscaleOutput,
                           dbiasOutput,
                           workspace.value(),
-                          executionStream);
+                          executionStream,
+                          summed);
     else
         launchBatchNormBackward(kernelPlans[connectionNumber].value(),
                                 featureInputs[connectionNumber].value(),
@@ -644,7 +652,8 @@ std::optional<detail::ProducerCompletionEvent> BatchNormalization::computeErrorO
                                 dscaleOutput,
                                 dbiasOutput,
                                 workspace.value(),
-                                executionStream);
+                                executionStream,
+                                summed);
     if (fused)
         launchFusedApply(LayerPass::Backward, executionStream);
 

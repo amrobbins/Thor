@@ -120,6 +120,7 @@ class StampedScan final : public StampedStage {
 
     void run();
     void runOn(Stream& run_stream) const override;
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override;
 
     uint32_t gpuNum() const override { return output.getPlacement().getDeviceNum(); }
 
@@ -155,6 +156,7 @@ class StampedScanMinMaxBackward final : public StampedStage {
 
     void run();
     void runOn(Stream& run_stream) const override;
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override;
 
     uint32_t gpuNum() const override { return output.getPlacement().getDeviceNum(); }
 

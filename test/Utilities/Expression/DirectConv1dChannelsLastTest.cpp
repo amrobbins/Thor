@@ -138,6 +138,7 @@ struct Case {
     uint32_t values_per_step = 0;  // 0: the rule
     uint32_t max_packet_elements = 8;
     uint32_t threads_per_block = 0;  // 0: the class's own
+    uint32_t sums_together = 0;      // 0: the rule
 };
 
 uint64_t outputWidth(const Case& c) {
@@ -160,6 +161,7 @@ ChannelsLastForwardSpec specOf(const Case& c) {
     spec.epilogue = c.epilogue == 0 ? Epilogue::none() : c.epilogue == 1 ? Epilogue::bias(c.input_dtype) : Epilogue::biasRelu(c.input_dtype);
     spec.values_per_step = c.values_per_step;
     spec.max_packet_elements = c.max_packet_elements;
+    spec.sums_together = c.sums_together;
     return spec;
 }
 
@@ -256,6 +258,7 @@ struct Gradients {
     std::optional<uint32_t> sum_taps_per_group;  // not set: the rule; 0: the sums in registers
     bool packet_rule = false;      // the packet preferredMaxPacketElements gives, for the case's own limit
     bool every_pass_checked = false;
+    bool split = false;            // a kernel a gradient, and one for dZ before them (ChannelsLastDirectConv1dBackwardKernels)
     int finish = -1;               // 0 or 1: whether the case must take the second launch; -1: either
 };
 
@@ -298,11 +301,20 @@ BackwardResult runBackwardCase(const Case& c, const Gradients& g, uint32_t seed)
     spec.sum_taps_per_group = g.sum_taps_per_group;
     spec.every_pass_checked = g.every_pass_checked;
     if (g.packet_rule) spec.forward.max_packet_elements = DirectConv1d::preferredMaxPacketElements(spec);
-    ChannelsLastDirectConv1dBackward conv(spec, 0);
-    conv.setMinValuesPerLane(c.min_values_per_lane);
-    EXPECT_EQ(conv.biasGradient(), g.filter && c.epilogue != 0);
-    if (g.values_per_pass != 0) EXPECT_EQ(conv.valuesPerPass(), g.values_per_pass);
-    if (g.finish >= 0) EXPECT_EQ(conv.needsFinish(c.active), g.finish == 1);
+    // One kernel, or as many as there are gradients; run as the layer runs them.
+    const ChannelsLastDirectConv1dBackwardKernels kernels(spec, 0, g.split);
+    const bool as_forward = g.split && g.input && c.stride == 1;  // dX by the forward kernel
+    EXPECT_EQ(kernels.inputGradient() != nullptr, as_forward);
+    EXPECT_EQ(kernels.gradients().size(), (g.split && g.input && g.filter ? 2U : 1U) - (as_forward ? 1U : 0U));
+    EXPECT_EQ(kernels.preactivationGradient() != nullptr, g.split && c.epilogue == 2);
+    bool finishes = false;
+    for (const auto& gradient : kernels.gradients()) {
+        gradient->setMinValuesPerLane(c.min_values_per_lane);
+        EXPECT_EQ(gradient->biasGradient(), gradient->spec().filter_gradient && c.epilogue != 0);
+        if (g.values_per_pass != 0) EXPECT_EQ(gradient->valuesPerPass(), g.values_per_pass);
+        finishes = finishes || gradient->needsFinish(c.active);
+    }
+    if (g.finish >= 0) EXPECT_EQ(finishes, g.finish == 1);
 
     Tensor gpu_x = toGpu(c.input_dtype, {c.batch, W, C}, x, stream);
     Tensor gpu_dy = toGpu(c.output_dtype, {c.batch, W_out, C}, dy, stream);
@@ -312,11 +324,11 @@ BackwardResult runBackwardCase(const Case& c, const Gradients& g, uint32_t seed)
     Tensor gpu_dx = toGpu(c.input_dtype, {c.batch, W, C}, std::vector<float>(c.batch * W * C, kUntouched), stream);
     Tensor gpu_dw = toGpu(g.filter_dtype, {C, R, 1}, std::vector<float>(C * R, kUntouched), stream);
     Tensor gpu_dbias = toGpu(g.bias_dtype, {C}, std::vector<float>(C, kUntouched), stream);
-    const uint64_t scratch_elements = conv.scratchElements(c.active);
-    EXPECT_EQ(scratch_elements != 0, conv.needsFinish(c.active));
+    const uint64_t scratch_elements = kernels.scratchElements(c.active);
+    EXPECT_EQ(scratch_elements != 0, finishes || kernels.preactivationGradient() != nullptr);
     Tensor gpu_scratch(gpuPlacement, TensorDescriptor(DataType::FP32, {std::max<uint64_t>(scratch_elements, 4)}));
 
-    conv.run(gpu_x, gpu_dy, gpu_filter, operands, gpu_dx, gpu_dw, gpu_dbias, gpu_scratch, c.active, stream);
+    kernels.run(gpu_x, gpu_dy, gpu_filter, operands, gpu_dx, gpu_dw, gpu_dbias, gpu_scratch, c.active, stream);
     stream.synchronize();
     BackwardResult result{fromGpu(gpu_dx, stream), fromGpu(gpu_dw, stream), fromGpu(gpu_dbias, stream)};
 
@@ -439,6 +451,34 @@ TEST(DirectConv1dChannelsLast, StrideOneMatchesTheReference) {
         runCase({"same 31 taps " + d, dtype, dtype, dtype, 24, 150, 31, 1, 1, 15, 15, 1, 2, 2, 0}, seed++);
         runCase({"same 63 taps " + d, dtype, dtype, dtype, 16, 150, 63, 1, 1, 31, 31, 2, 2, 2, 0}, seed++);
         runCase({"64 taps, more padding after " + d, dtype, dtype, dtype, 8, 90, 64, 1, 1, 20, 50, 1, 2, 2, 0}, seed++);
+    }
+}
+
+// Past 64 taps, to the most a strand holds: 16 outputs a pass, fewer at a stride whose window is longer.
+TEST(DirectConv1dChannelsLast, FiltersPast64TapsMatchTheReference) {
+    REQUIRE_CUDA_DEVICE();
+    uint32_t seed = 3050;
+    for (const DataType dtype : {F32, B16, F16}) {
+        const std::string d = TensorDescriptor::getElementTypeName(dtype);
+        runCase({"same 75 taps " + d, dtype, dtype, dtype, 24, 400, 75, 1, 1, 37, 37, 1, 3, 2, 0}, seed++);
+        runCase({"87 taps at dilation 2 " + d, dtype, dtype, dtype, 16, 400, 87, 1, 2, 86, 86, 2, 2, 2, 0}, seed++);
+        runCase({"96 taps causal, rows shorter than the filter " + d, dtype, dtype, dtype, 8, 60, 96, 1, 1, 95, 0, 0, 2, 2, 0}, seed++);
+        runCase({"96 taps at stride 2 " + d, dtype, dtype, dtype, 8, 300, 96, 2, 1, 47, 48, 1, 2, 2, 0}, seed++);
+        runCase({"75 taps, 8 outputs a pass " + d, dtype, dtype, dtype, 8, 200, 75, 1, 1, 0, 0, 2, 2, 2, 0, 8}, seed++);
+    }
+}
+
+// The forward's sums side by side, any number of them, in lanes that end inside a pass and at a stride.
+TEST(DirectConv1dChannelsLast, SumsSideBySideMatchTheReference) {
+    REQUIRE_CUDA_DEVICE();
+    uint32_t seed = 3080;
+    for (const DataType dtype : {F32, B16}) {
+        for (const uint32_t together : {1U, 2U, 4U, 8U, 16U}) {
+            const std::string d = std::to_string(together) + " " + TensorDescriptor::getElementTypeName(dtype);
+            runCase({"31 taps " + d, dtype, dtype, dtype, 24, 150, 31, 1, 1, 15, 15, 1, 2, 2, 13, 0, 8, 0, together}, seed++);
+            runCase({"75 taps " + d, dtype, dtype, dtype, 16, 200, 75, 1, 1, 37, 37, 2, 2, 2, 0, 0, 8, 0, together}, seed++);
+            runCase({"3 taps, packets " + d, dtype, dtype, dtype, 64, 90, 3, 2, 1, 1, 1, 2, 2, 2, 5, 0, 8, 0, together}, seed++);
+        }
     }
 }
 
@@ -612,14 +652,15 @@ TEST(DirectConv1dChannelsLast, RejectsWhatItDoesNotCover) {
     bad([](ChannelsLastForwardSpec& s) { s.input_width = 0; });
     bad([](ChannelsLastForwardSpec& s) { s.output_width = 0; });
     bad([](ChannelsLastForwardSpec& s) { s.kernel_width = 0; });
-    bad([](ChannelsLastForwardSpec& s) { s.kernel_width = DirectConv1d::kMaxKernelWidth + 1; });
+    bad([](ChannelsLastForwardSpec& s) { s.kernel_width = DirectConv1d::kMaxChannelsLastKernelWidth + 1; });
     bad([](ChannelsLastForwardSpec& s) { s.stride = 0; });
     bad([](ChannelsLastForwardSpec& s) { s.dilation = 0; });
     bad([](ChannelsLastForwardSpec& s) { s.pre_padding = 3; });  // more zeros before a row than the filter reaches
     bad([](ChannelsLastForwardSpec& s) { s.values_per_step = 3; });
     bad([](ChannelsLastForwardSpec& s) { s.max_packet_elements = 3; });
+    bad([](ChannelsLastForwardSpec& s) { s.sums_together = 3; });
     bad([](ChannelsLastForwardSpec& s) { s.input_dtype = DataType::FP8_E4M3; });
-    bad([](ChannelsLastForwardSpec& s) { s.epilogue.value_operands = {DataType::FP32}; });
+    bad([](ChannelsLastForwardSpec& s) { s.epilogue.value_operands = {DataType::FP8_E4M3}; });
 }
 
 // A launch covers every lane: rows, times the phases, times the runs a phase is cut into.
@@ -715,6 +756,129 @@ TEST(DirectConv1dChannelsLast, BackwardStrideOneMatchesTheDefinition) {
         runBackwardCase({"same 31 taps " + d, dtype, dtype, dtype, 24, 150, 31, 1, 1, 15, 15, 2, 2, 2, 0}, {}, seed++);
         runBackwardCase({"64 taps, more padding after " + d, dtype, dtype, dtype, 8, 90, 64, 1, 1, 20, 50, 1, 2, 2, 0}, {}, seed++);
     }
+}
+
+// A kernel for each gradient, after the forward that makes dZ where the epilogue has a derivative: the layer's backward past
+// 64 taps, and the same gradients at any tap count.
+TEST(DirectConv1dChannelsLast, BackwardByAKernelAGradientMatchesTheDefinition) {
+    REQUIRE_CUDA_DEVICE();
+    uint32_t seed = 4050;
+    Gradients split;
+    split.split = true;
+    for (const DataType dtype : {F32, B16, F16}) {
+        const std::string d = TensorDescriptor::getElementTypeName(dtype);
+        for (const int epilogue : {0, 1, 2}) {
+            const std::string e = " epilogue " + std::to_string(epilogue) + " " + d;
+            runBackwardCase({"same 75 taps" + e, dtype, dtype, dtype, 24, 400, 75, 1, 1, 37, 37, epilogue, 3, 2, 0}, split, seed++);
+            runBackwardCase({"87 taps at dilation 2" + e, dtype, dtype, dtype, 16, 400, 87, 1, 2, 86, 86, epilogue, 2, 2, 0}, split, seed++);
+        }
+        runBackwardCase({"96 taps causal, short rows " + d, dtype, dtype, dtype, 8, 60, 96, 1, 1, 95, 0, 2, 2, 2, 0}, split, seed++);
+        runBackwardCase({"96 taps at stride 2 " + d, dtype, dtype, dtype, 8, 300, 96, 2, 1, 47, 48, 2, 2, 2, 0}, split, seed++);
+        runBackwardCase({"75 taps, more strands than a block " + d, dtype, dtype, dtype, 264, 300, 75, 1, 1, 37, 37, 2, 2, 2, 0}, split, seed++);
+        // Packets of several channels, dZ's narrower than dY's in the 16-bit types.
+        runBackwardCase({"3 taps " + d, dtype, dtype, dtype, 64, 100, 3, 1, 1, 1, 1, 2, 3, 2, 0}, split, seed++);
+        Gradients one = split;
+        one.filter = false;
+        runBackwardCase({"75 taps, dX alone " + d, dtype, dtype, dtype, 24, 200, 75, 1, 1, 37, 37, 2, 2, 2, 0}, one, seed++);
+        one = split;
+        one.input = false;
+        runBackwardCase({"75 taps, dW alone " + d, dtype, dtype, dtype, 24, 200, 75, 1, 1, 37, 37, 2, 2, 2, 0}, one, seed++);
+    }
+}
+
+// dX at stride 1 as a forward on dZ with the filter reversed: padding on one side, on both and none (dX wider than dZ),
+// under a dilation, and the bits of the backward's own dX (each position's terms run through the taps in the same order).
+TEST(DirectConv1dChannelsLast, TheInputGradientIsAForwardWithTheFilterReversed) {
+    REQUIRE_CUDA_DEVICE();
+    uint32_t seed = 4090;
+    for (const DataType dtype : {F32, B16}) {
+        const std::string d = TensorDescriptor::getElementTypeName(dtype);
+        for (const Case& c : {Case{"5 taps causal " + d, dtype, dtype, dtype, 24, 90, 5, 1, 1, 4, 0, 1, 3, 2, 0},
+                              Case{"17 taps valid " + d, dtype, dtype, dtype, 16, 120, 17, 1, 1, 0, 0, 2, 2, 2, 0},
+                              Case{"9 taps at dilation 3 " + d, dtype, dtype, dtype, 16, 130, 9, 1, 3, 12, 12, 0, 2, 2, 0},
+                              Case{"51 taps " + d, dtype, dtype, dtype, 24, 200, 51, 1, 1, 25, 25, 2, 2, 2, 0}}) {
+            Gradients split;
+            split.split = true;
+            runBackwardCase(c, split, seed++);
+        }
+    }
+}
+
+// The plan: one kernel to 64 taps; past them dZ in FP32 where there is a derivative, then dX, then dW with dBias.
+TEST(DirectConv1dChannelsLast, TheBackwardsPlanIsAKernelAGradientPast64Taps) {
+    ChannelsLastBackwardSpec spec;
+    spec.forward.input_dtype = spec.forward.filter_dtype = spec.forward.output_dtype = B16;
+    spec.forward.channels = 512;
+    spec.forward.input_width = spec.forward.output_width = 800;
+    spec.forward.pre_padding = 31;
+    spec.forward.epilogue = Epilogue::biasRelu(B16);
+    spec.forward.kernel_width = 64;
+    DirectConv1d::ChannelsLastBackwardPlan plan = DirectConv1d::planChannelsLastBackward(spec);
+    EXPECT_FALSE(plan.preactivation_gradient.has_value());
+    ASSERT_EQ(plan.gradients.size(), 1U);
+    EXPECT_FALSE(plan.gradients[0].forward.epilogue.derivative.empty());
+
+    spec.forward.kernel_width = 65;
+    plan = DirectConv1d::planChannelsLastBackward(spec);
+    ASSERT_TRUE(plan.preactivation_gradient.has_value());
+    EXPECT_EQ(plan.preactivation_gradient->output_dtype, F32);
+    EXPECT_EQ(plan.preactivation_gradient->epilogue.value_operands, std::vector<DataType>{B16});
+    // dX is a forward on dZ: the filter reversed, and before a row the zeros the convolution has after it.
+    ASSERT_TRUE(plan.input_gradient.has_value());
+    EXPECT_TRUE(plan.input_gradient->reversed_filter);
+    EXPECT_EQ(plan.input_gradient->input_dtype, F32);
+    EXPECT_EQ(plan.input_gradient->output_dtype, B16);
+    EXPECT_EQ(plan.input_gradient->pre_padding, 64U - 31U);
+    EXPECT_TRUE(plan.input_gradient->epilogue.channel_operands.empty());
+    ASSERT_EQ(plan.gradients.size(), 1U);
+    EXPECT_TRUE(!plan.gradients[0].input_gradient && plan.gradients[0].filter_gradient);
+    for (const ChannelsLastBackwardSpec& gradient : plan.gradients) {
+        EXPECT_EQ(gradient.forward.output_dtype, F32);  // it reads dZ
+        EXPECT_EQ(gradient.forward.input_dtype, B16);
+        EXPECT_TRUE(gradient.forward.epilogue.derivative.empty());
+        EXPECT_EQ(gradient.forward.epilogue.bias_operand, 0);
+    }
+    // Without a derivative dZ is dY.
+    spec.forward.epilogue = Epilogue::none();
+    plan = DirectConv1d::planChannelsLastBackward(spec);
+    EXPECT_FALSE(plan.preactivation_gradient.has_value());
+    ASSERT_EQ(plan.gradients.size(), 1U);
+    EXPECT_EQ(plan.gradients[0].forward.output_dtype, B16);
+    EXPECT_EQ(plan.input_gradient->input_dtype, B16);
+    // 16 steps a pass with the sums in registers to the widest filter.
+    for (const uint32_t taps : {65U, 75U, 87U, DirectConv1d::kMaxChannelsLastKernelWidth}) {
+        spec.forward.kernel_width = taps;
+        EXPECT_EQ(DirectConv1d::preferredValuesPerStep(spec.forward), 16U) << taps;
+        for (const ChannelsLastBackwardSpec& gradient : DirectConv1d::planChannelsLastBackward(spec).gradients) {
+            EXPECT_EQ(DirectConv1d::preferredValuesPerPass(gradient), 16U) << taps;
+            EXPECT_EQ(DirectConv1d::preferredSumTapsPerGroup(gradient), 0U) << taps;
+        }
+    }
+    // To 64 taps it splits in the 16-bit types without a derivative, past 48 taps.
+    const auto splits = [&](DataType dtype, uint32_t taps, const Epilogue& epilogue) {
+        ChannelsLastBackwardSpec s = spec;
+        s.forward.input_dtype = s.forward.filter_dtype = s.forward.output_dtype = dtype;
+        s.forward.kernel_width = taps;
+        s.forward.epilogue = epilogue;
+        const bool split = DirectConv1d::channelsLastBackwardSplits(s);
+        EXPECT_EQ(DirectConv1d::planChannelsLastBackward(s).input_gradient.has_value(), split);
+        return split;
+    };
+    EXPECT_FALSE(splits(B16, 48, Epilogue::none()));
+    EXPECT_TRUE(splits(B16, 49, Epilogue::none()));
+    EXPECT_TRUE(splits(B16, 63, Epilogue::bias(B16)));
+    EXPECT_FALSE(splits(B16, 64, Epilogue::biasRelu(B16)));
+    EXPECT_FALSE(splits(F32, 64, Epilogue::none()));
+    EXPECT_TRUE(splits(F32, 65, Epilogue::none()));
+    EXPECT_EQ(DirectConv1d::planChannelsLastBackward(spec, false).gradients.size(), 1U);
+    // At stride 2 dX is the backward's own kernel, and the widest filter's window is 126 floats at 16 outputs: 8.
+    spec.forward.stride = 2;
+    spec.forward.output_width = 400;
+    plan = DirectConv1d::planChannelsLastBackward(spec);
+    EXPECT_FALSE(plan.input_gradient.has_value());
+    ASSERT_EQ(plan.gradients.size(), 2U);
+    EXPECT_TRUE(plan.gradients[0].input_gradient && !plan.gradients[0].filter_gradient);
+    EXPECT_EQ(DirectConv1d::preferredValuesPerStep(spec.forward), 8U);
 }
 
 // A stride: a step's dX is of `stride` positions, each with the terms of the outputs that read it; where the stride is

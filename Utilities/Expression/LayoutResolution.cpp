@@ -563,6 +563,10 @@ static std::unordered_map<uint32_t, std::set<std::vector<uint64_t>>> collectEffe
         case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::POOL:
+        case ExprOp::POOL_BACKWARD:
+        case ExprOp::UPSAMPLE:
+        case ExprOp::UPSAMPLE_BACKWARD:
         case ExprOp::DIRECT_CONVND:
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
@@ -855,20 +859,6 @@ enum class RuntimeAliasLayoutKind : uint8_t {
     NonDenseStorageAlias,
 };
 
-static bool dimensionsAndStridesAreDenseContiguous(const std::vector<uint64_t>& dims,
-                                                    const std::vector<uint64_t>& strides) {
-    if (dims.size() != strides.size()) {
-        throw std::runtime_error("Tensor dimensions and strides must have the same rank.");
-    }
-    std::vector<uint64_t> dense_strides(dims.size(), 1ULL);
-    if (!dims.empty()) {
-        for (size_t axis = dims.size() - 1; axis > 0; --axis) {
-            dense_strides[axis - 1] = dense_strides[axis] * dims[axis];
-        }
-    }
-    return strides == dense_strides;
-}
-
 static RuntimeAliasLayoutKind runtimeAliasLayoutKindForNode(
     const PhysicalExpression& expr,
     const std::vector<std::vector<uint64_t>>& node_dims,
@@ -889,12 +879,9 @@ static RuntimeAliasLayoutKind runtimeAliasLayoutKindForNode(
                        : RuntimeAliasLayoutKind::DenseStorageAlias;
         }
         case ExprOp::STRIDED_VIEW:
-            if (node.view_dims.size() != node.view_strides.size()) {
-                throw std::runtime_error("Strided-view alias dimensions and strides must have the same rank.");
-            }
-            return dimensionsAndStridesAreDenseContiguous(node.view_dims, node.view_strides)
-                       ? RuntimeAliasLayoutKind::DenseStorageAlias
-                       : RuntimeAliasLayoutKind::NonDenseStorageAlias;
+            // A view inside a stage is an index mapping of its emitter's (emitStridedViewSourceIndex), and so is a reshape of
+            // it: no tensor has its layout.
+            return RuntimeAliasLayoutKind::ComputedValue;
         case ExprOp::UNSQUEEZE:
         case ExprOp::SQUEEZE:
             return runtimeAliasLayoutKindForNode(expr, node_dims, node.lhs, stage_inputs);

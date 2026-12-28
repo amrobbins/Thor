@@ -71,11 +71,12 @@ struct DirectConv1dKernel {
 // larger: the FP32 7 tap forward's 3 tap part holds 170 registers and 8 blocks an SM where 168 hold 12, and the forward
 // takes 317 us for 256 (zips 2316 and 2317's runs, RTX 5090).
 // A kernel compiled with the trim (compileDirectKernel's register_trim: the N-d family's kernels on ragged rows, the
-// ones measured) that comes to at most `reach` registers above a step is linked a second time with the step's
-// registers as the most a thread may hold (EquationCompiler::linkToCubin's max_registers), and the second module is
-// the kernel's where directConvRegisterTrimKeeps says so; else the first stays. One more link for each kernel tried,
-// at its compile (30 to 45 ms for a 3 tap forward); a kernel further from a step, or one the registers do not limit,
-// is linked once.
+// ones measured; and the dense channels-last forward with the kernels made of its walk, whose 51 tap forward holds 130
+// registers where 128 hold a third more strands) that comes to at most `reach` registers above a step is linked a second
+// time with the step's registers as the most a thread may hold (EquationCompiler::linkToCubin's max_registers), and the
+// second module is the kernel's where directConvRegisterTrimKeeps says so; else the first stays. One more link for each
+// kernel tried, at its compile (30 to 45 ms for a 3 tap forward); a kernel further from a step, or one the registers do not
+// limit, is linked once.
 // THOR_DIRECT_CONV_REGISTER_TRIM=<reach>, 0 ... 16: 0 turns the trim off; not set or empty is the rule's reach, 16.
 // Anything else throws std::invalid_argument.
 inline constexpr uint32_t kDirectConvRegisterTrimMaxReach = 16;
@@ -178,6 +179,40 @@ struct DirectConvRegisterFile {
                                                      bool register_trim = false,
                                                      uint32_t max_registers = 0);
 void releaseDirectKernel(DirectConv1dKernel& kernel);
+
+// Kernels compiled ahead, several at once on threads of their own, into the module cache compileDirectKernel looks in,
+// and held there while this lives: a compileDirectKernel of one of them meanwhile is the cache's. For the kernels a
+// contest or a pass then compiles one after another, which compile as fast as the slowest of them instead of as all of
+// them together. One that does not compile is left to that compile, which throws as it would have. A placement's memory
+// census does not count the modules loaded on the other threads (GpuMemoryDiagnostics: its session is the thread's).
+class DirectKernelsCompiledAhead final {
+   public:
+    struct Request {
+        std::string source;
+        std::string kernel_name;
+        uint32_t tensor_inputs = 0;
+        int device_num = 0;
+        uint32_t threads_per_block = 0;
+        uint32_t max_registers = 0;  // as compileDirectKernel's; no register trim
+    };
+    DirectKernelsCompiledAhead() = default;
+    // Equal requests are one. Returns once every one is compiled or has failed.
+    explicit DirectKernelsCompiledAhead(const std::vector<Request>& requests);
+    DirectKernelsCompiledAhead(DirectKernelsCompiledAhead&&) = default;
+    DirectKernelsCompiledAhead& operator=(DirectKernelsCompiledAhead&&) = default;
+
+    [[nodiscard]] size_t held() const { return modules_.size(); }  // in the cache, compiled now or before
+    [[nodiscard]] size_t compiled() const { return compiled_; }   // compiled now
+    [[nodiscard]] size_t failed() const { return failed_; }
+    // The threads a batch is compiled on, at most one a kernel: THOR_JIT_COMPILE_THREADS (1: one after another, on the
+    // caller's), else the processors the process may run on (nproc's count). Each NVRTC compile holds a few hundred MB of
+    // host memory while it runs; a machine short of it sets fewer.
+    [[nodiscard]] static uint32_t threads();
+
+   private:
+    std::vector<std::shared_ptr<const DirectConv1dModule>> modules_;
+    size_t compiled_ = 0, failed_ = 0;
+};
 // Throws std::invalid_argument unless tensor is of dtype, on device_num's GPU, and at least min_elements long.
 void requireDirectKernelTensor(const Tensor& tensor, int device_num, DataType dtype, uint64_t min_elements, const char* what);
 
@@ -251,7 +286,8 @@ class RaggedDirectConv1dForward {
 
     // The launch run() makes for active_values: one lane per resident strand slot when the values allow it. Lanes
     // are no shorter than kDefaultMinValuesPerLane, except that a launch within one block per SM shortens them down
-    // to one value. A wide filter's lanes are no shorter than two of its passes (2 * values_per_step) instead.
+    // to one value. A wide filter's lanes are no shorter than two of its passes (2 * values_per_step) instead, and walk
+    // taps' no shorter than that or a pass for each of the lane's `dilation` runs.
     [[nodiscard]] Launch launchFor(uint64_t active_values) const;
 
     // Tuning: a fixed minimum lane length in place of the rule above; 0 restores the rule. Longer lanes read the
@@ -470,12 +506,15 @@ class ChannelsLastDirectConv1dForward {
     //   y                 at least active_rows * W_out * C elements: [N, W_out, C], 16-byte aligned
     //   filter            C * R elements: [C, R, 1]
     //   channel_operands  one [C] tensor per epilogue channel operand
-    void run(const Tensor& x,
+    //   value_operands    one as y per epilogue value operand, of its own dtype
+    // x and y may be spans of a stage's scratch.
+    void run(const TensorSpan& x,
              const Tensor& filter,
              const std::vector<Tensor>& channel_operands,
-             Tensor& y,
+             const TensorSpan& y,
              uint64_t active_rows,
-             Stream& stream) const;
+             Stream& stream,
+             const std::vector<Tensor>& value_operands = {}) const;
 
     // The launch run() makes. A lane is a run of one row's walk steps (outputs dilation / gcd(stride, dilation)
     // apart), laneSlots() threads: DirectConv1d::channelsLastLaneSteps of the shortest lane, which is the even split of
@@ -544,14 +583,15 @@ class ChannelsLastDirectConv1dBackward {
     //            read or written without filter_gradient.
     //   scratch  FP32, at least scratchElements(active_rows), 16-byte aligned: the sets of sums between the two
     //            launches. Not read or written when scratchElements(active_rows) is 0.
+    // dy and scratch may be spans of a stage's scratch.
     void run(const Tensor& x,
-             const Tensor& dy,
+             const TensorSpan& dy,
              const Tensor& filter,
              const std::vector<Tensor>& channel_operands,
              Tensor& dx,
              Tensor& dw,
              Tensor& dbias,
-             Tensor& scratch,
+             const TensorSpan& scratch,
              uint64_t active_rows,
              Stream& stream) const;
 
@@ -616,13 +656,54 @@ class ChannelsLastDirectConv1dBackward {
     uint32_t launch_blocks_per_sm_ = 0;  // 0: the budget's blocks
 };
 
+// The same gradients by the kernels of DirectConv1d::planChannelsLastBackward, run in its order: one
+// ChannelsLastDirectConv1dBackward, or where it splits (DirectConv1d::channelsLastBackwardSplits, or as split says) one for
+// each gradient (dX at stride 1 is a forward's), after the forward that makes dZ where the epilogue has a derivative. What a
+// layer's backward runs.
+class ChannelsLastDirectConv1dBackwardKernels {
+   public:
+    ChannelsLastDirectConv1dBackwardKernels(const DirectConv1d::ChannelsLastBackwardSpec& spec,
+                                            int device_num,
+                                            std::optional<bool> split = std::nullopt);
+
+    // As ChannelsLastDirectConv1dBackward::run. scratch also holds dZ, in front of the sets of sums.
+    void run(const Tensor& x,
+             const Tensor& dy,
+             const Tensor& filter,
+             const std::vector<Tensor>& channel_operands,
+             Tensor& dx,
+             Tensor& dw,
+             Tensor& dbias,
+             const TensorSpan& scratch,
+             uint64_t active_rows,
+             Stream& stream) const;
+    // FP32 elements of scratch run(active_rows) needs, with the kernels' current grid settings.
+    [[nodiscard]] uint64_t scratchElements(uint64_t active_rows) const;
+
+    [[nodiscard]] const ChannelsLastDirectConv1dForward* preactivationGradient() const { return preactivation_gradient_.get(); }  // or null
+    [[nodiscard]] const ChannelsLastDirectConv1dForward* inputGradient() const { return input_gradient_.get(); }  // or null: a kernel of gradients()
+    [[nodiscard]] const std::vector<std::unique_ptr<ChannelsLastDirectConv1dBackward>>& gradients() const { return gradients_; }
+    // The kernels' sources, one after another (without the finish).
+    [[nodiscard]] const std::string& source() const { return source_; }
+
+   private:
+    [[nodiscard]] uint64_t preactivationGradientElements(uint64_t active_rows) const;
+
+    std::unique_ptr<ChannelsLastDirectConv1dForward> preactivation_gradient_;
+    std::unique_ptr<ChannelsLastDirectConv1dForward> input_gradient_;
+    std::vector<std::unique_ptr<ChannelsLastDirectConv1dBackward>> gradients_;
+    std::string source_;
+};
+
 // Depthwise, backward, on packed ragged values: dX, dW and dBias from x and dY. The main kernel stores one set of sums
 // of dW and dBias per lane, or per block where a block holds several lanes. One launch where that is a single set;
 // otherwise a small second one adds the sets in a fixed order.
 //
 // Past kMaxKernelWidth taps (DirectConv1d::isWide) the backward is the kernels of DirectConv1d::RaggedWideBackwardPlan
 // instead: the filter copied by tap, dZ to scratch where the epilogue has a derivative, dX, and dW with dBias, a
-// launch each and no finish. Its scratch holds the filter by tap and dZ, so it grows with the active values.
+// launch each and no finish. Its scratch holds the filter by tap and dZ, so it grows with the active values. With walk
+// taps (DirectConv1d::Taps::WALK) it is that plan's too, without the filter by tap, and dW's kernel stores a set of sums
+// per lane, which its finish adds: scratch holds dZ, then the sets.
 class RaggedDirectConv1dBackward {
    public:
     using Launch = DirectConv1dLaunch;
@@ -643,7 +724,7 @@ class RaggedDirectConv1dBackward {
     //   dbias       C elements of the bias gradient dtype; written when biasGradient()
     //   scratch     FP32, at least scratchElements(active_values): the strands' sums between the two launches (stream
     //               scratch pool material). Not read or written when scratchElements(active_values) is 0. A wide
-    //               backward's: the filter by tap and dZ.
+    //               backward's: the filter by tap and dZ; with walk taps dZ and the sets of sums.
     // Tensors a spec or a launch does not use may be uninitialized. A wide backward takes x, dy and dx 16-byte aligned.
     void run(const Tensor& x,
              const Tensor& dy,
@@ -664,10 +745,10 @@ class RaggedDirectConv1dBackward {
     // The main kernel's launch. A wide backward's: that of its first forward-shaped kernel (dZ's, else dX's), or one
     // lane of every value where it is the filter gradient alone.
     [[nodiscard]] Launch launchFor(uint64_t active_values) const;
-    // Whether a run on active_values values takes the second launch. Never for a wide backward.
+    // Whether a run on active_values values takes the second launch. Never for a wide backward but walk taps'.
     [[nodiscard]] bool needsFinish(uint64_t active_values) const;
-    // FP32 elements of scratch a run on active_values values needs (0 when !needsFinish(active_values); a wide
-    // backward's filter by tap and dZ).
+    // FP32 elements of scratch a run on active_values values needs: the sets of sums where needsFinish(active_values),
+    // after a wide backward's filter by tap and dZ.
     [[nodiscard]] uint64_t scratchElements(uint64_t active_values) const;
     // The most scratchElements gives for any active count up to max_active_values, with the current grid settings (a
     // cap only lowers it). Only a wide backward reads max_active_values, and needs it.
@@ -676,7 +757,9 @@ class RaggedDirectConv1dBackward {
     [[nodiscard]] uint64_t sumSets(uint64_t active_values) const;
     [[nodiscard]] uint32_t lanesPerSum() const { return source_.lanes_per_sum; }
     // A wide backward's filter gradient: the lanes its blocks add (a power of two, at most 8) for active_values.
+    // 0 for walk taps, whose lanes are sumSets().
     [[nodiscard]] uint32_t wideGradientLanes(uint64_t active_values) const;
+    // Whether the backward is a plan's kernels (DirectConv1d::RaggedWideBackwardPlan).
     [[nodiscard]] bool wide() const { return wide_ != nullptr; }
 
     // Tuning, as on RaggedDirectConv1dForward. A wide backward takes the lane length and the grid multiple; a cap on
@@ -708,6 +791,8 @@ class RaggedDirectConv1dBackward {
 
    private:
     void launchFinish(const void* scratch_pointer, void* dw_pointer, void* dbias_pointer, uint64_t sets, Stream& stream) const;
+    [[nodiscard]] Launch walkGradientLaunch(uint64_t active_values) const;  // walk taps' filter gradient
+    [[nodiscard]] uint64_t sumsOffset(uint64_t active_values) const;        // elements of scratch in front of the sets of sums
     void runWide(const Tensor& x,
                  const Tensor& dy,
                  const Tensor& offsets,
@@ -728,6 +813,7 @@ class RaggedDirectConv1dBackward {
         DirectConv1d::RaggedForwardSource preactivation_gradient_source;
         DirectConv1d::RaggedForwardSource input_gradient_source;
         DirectConv1d::RaggedWideFilterGradientSource filter_gradient_source;
+        DirectConv1d::RaggedWalkFilterGradientSource walk_filter_gradient_source;  // with walk taps, in place of the one above
         DirectConv1dKernel by_tap;
         DirectConv1dKernel preactivation_gradient;
         DirectConv1dKernel input_gradient;

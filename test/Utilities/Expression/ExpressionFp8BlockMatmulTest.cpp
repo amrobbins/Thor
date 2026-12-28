@@ -13,6 +13,7 @@
 #include "Utilities/Expression/Fp8BlockCopies.h"
 #include "Utilities/Expression/Fp8BlockLowering.h"
 #include "Utilities/Expression/Fp8BlockStoreStage.h"
+#include "Utilities/Expression/NormStage.h"
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/ExpressionTestHooks.h"
 #include "Utilities/Expression/FusedEquation.h"
@@ -24,6 +25,7 @@
 #include "gtest/gtest.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -135,8 +137,8 @@ TEST(ExpressionFp8BlockMatmul, AnOperandReadsTheCopyWhoseBlocksRunAlongItsK) {
     }
 }
 
-// What the planner refuses, by name: a quantized tensor as an output, read by anything but a matmul, a matmul with one
-// operand quantized, two E5M2 operands; and the builder refuses an element type that is not FP8.
+// What the planner refuses, by name: a quantized tensor as an output, read by anything but a matmul, two E5M2 operands
+// (quantized, or one stored as E5M2 and taken as it is); and the builder refuses an element type that is not FP8.
 TEST(ExpressionFp8BlockMatmul, WhatTheLoweringRefuses) {
     const Expression x = Expression::input("x", DataType::BF16, DataType::BF16);
     const Expression w = Expression::input("w", DataType::BF16, DataType::BF16);
@@ -150,13 +152,109 @@ TEST(ExpressionFp8BlockMatmul, WhatTheLoweringRefuses) {
     };
     refused(Expression::outputs({{"q", x.quantizeFp8Blocks()}}), "cannot be an output");
     refused(Expression::outputs({{"y", x.quantizeFp8Blocks().cast(DataType::BF16)}}), "read only as a matmul's operand");
-    refused(Expression::outputs({{"y", Expression::matmul(x.quantizeFp8Blocks(), w.cast(DataType::FP8_E4M3), false, false, std::nullopt,
-                                                          DataType::BF16)}}),
-            "quantizes both operands");
+    refused(Expression::outputs({{"y", Expression::matmul(x.quantizeFp8Blocks(DataType::FP8_E5M2), w.cast(DataType::FP8_E5M2), false, false,
+                                                          std::nullopt, DataType::BF16)}}),
+            "FP8_E5M2");
     refused(Expression::outputs({{"y", Expression::matmul(x.quantizeFp8Blocks(DataType::FP8_E5M2), w.quantizeFp8Blocks(DataType::FP8_E5M2),
                                                           false, false, std::nullopt, DataType::BF16)}}),
             "FP8_E5M2");
     EXPECT_THROW((void)x.quantizeFp8Blocks(DataType::BF16), std::invalid_argument);
+}
+
+// The owner's rule (27 Dec 2026): in a matmul reading FP8, a tensor stored as FP8 is taken for what it is (read as
+// stored, no store, no scales of its own: UINT32_MAX, every block 2^0) and a wider one is block-scaled and quantized
+// (E4M3, along its K), whether or not quantizeFp8Blocks names it; quantizeFp8Blocks of a tensor stored as FP8 is the
+// tensor. Two tensors stored as FP8 stay the unscaled GEMM. A block-scaled GEMM computes in FP32, and no matmul writes
+// FP8.
+TEST(ExpressionFp8BlockMatmul, AnFp8TensorIsReadAsItIsAndAWiderOneIsQuantized) {
+    const Expression x8 = Expression::input("x8", DataType::FP8_E4M3, DataType::FP8_E4M3);
+    const Expression w8 = Expression::input("w8", DataType::FP8_E4M3, DataType::FP8_E4M3);
+    const Expression w = Expression::input("w", DataType::BF16, DataType::BF16);
+    const Expression dy = Expression::input("dy", DataType::FP32, DataType::FP32);
+    const auto lowered = [](const Expression& y) {
+        PhysicalOutputs outputs = resolvedForPlanningTest(Expression::outputs({{"y", y}}).physicalOutputs());
+        lowerFp8BlockQuantization(*outputs.expr, outputs.outputs);
+        return outputs;
+    };
+    const auto name_of = [](const PhysicalOutputs& outputs, uint32_t node) {
+        const ExprNode& input = outputs.expr->nodes.at(node);
+        return input.op == ExprOp::INPUT ? outputs.expr->inputs.at(input.input_slot).name : std::string(opName(input.op));
+    };
+    const auto matmul_of = [](const PhysicalOutputs& outputs) -> const ExprNode& {
+        for (const ExprNode& node : outputs.expr->nodes)
+            if (node.op == ExprOp::MATMUL) return node;
+        throw std::runtime_error("no matmul");
+    };
+
+    for (const bool named : {false, true}) {
+        SCOPED_TRACE(named ? "both named by quantizeFp8Blocks" : "neither named");
+        // y = x8 w: x8 as stored, w down its columns.
+        const PhysicalOutputs forward =
+            lowered(named ? Expression::matmul(x8.quantizeFp8Blocks(), w.quantizeFp8Blocks(), false, false, std::nullopt, DataType::BF16)
+                          : Expression::matmul(x8, w, false, false, std::nullopt, DataType::BF16));
+        const ExprNode& y = matmul_of(forward);
+        EXPECT_EQ(name_of(forward, y.lhs), "x8");
+        EXPECT_EQ(y.matmul_block_scales_lhs_node, UINT32_MAX);
+        EXPECT_EQ(forward.expr->nodes.at(y.rhs).op, ExprOp::FP8_BLOCKS_ALONG_COLUMNS);
+        EXPECT_EQ(forward.expr->nodes.at(y.rhs).output_dtype, DataType::FP8_E4M3);
+        ASSERT_NE(y.matmul_block_scales_rhs_node, UINT32_MAX);
+        EXPECT_EQ(forward.expr->nodes.at(y.matmul_block_scales_rhs_node).op, ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS);
+        EXPECT_EQ(y.compute_dtype, DataType::FP32);
+        EXPECT_EQ(y.output_dtype, DataType::BF16);
+        for (const ExprNode& node : forward.expr->nodes) EXPECT_NE(node.op, ExprOp::FP8_QUANTIZE_BLOCKS);
+    }
+
+    // dx = dy w8^T: dy (FP32) along its rows, w8 as stored, read transposed.
+    const PhysicalOutputs input_gradient = lowered(Expression::matmul(dy, w8, false, true, std::nullopt, DataType::FP32));
+    const ExprNode& dx = matmul_of(input_gradient);
+    EXPECT_EQ(input_gradient.expr->nodes.at(dx.lhs).op, ExprOp::FP8_BLOCKS_ALONG_ROWS);
+    EXPECT_NE(dx.matmul_block_scales_lhs_node, UINT32_MAX);
+    EXPECT_EQ(name_of(input_gradient, dx.rhs), "w8");
+    EXPECT_EQ(dx.matmul_block_scales_rhs_node, UINT32_MAX);
+    EXPECT_TRUE(dx.transpose_rhs);
+
+    // y = x8 w8: the unscaled FP8 GEMM, no scales; quantizeFp8Blocks of either is the tensor itself.
+    const PhysicalOutputs unscaled = lowered(Expression::matmul(x8.quantizeFp8Blocks(), w8, false, false, std::nullopt, DataType::BF16));
+    const ExprNode& both = matmul_of(unscaled);
+    EXPECT_EQ(name_of(unscaled, both.lhs), "x8");
+    EXPECT_EQ(name_of(unscaled, both.rhs), "w8");
+    EXPECT_EQ(both.matmul_block_scales_lhs_node, UINT32_MAX);
+    EXPECT_EQ(both.matmul_block_scales_rhs_node, UINT32_MAX);
+
+    // A matmul's output is FP16, BF16 or FP32: an FP8 one is refused when the stage is compiled.
+    for (const Expression& y : {Expression::matmul(x8, w, false, false, std::nullopt, DataType::FP8_E4M3),
+                                Expression::matmul(x8, w8, false, false, std::nullopt, DataType::FP8_E5M2)}) {
+        try {
+            (void)planForTest(Expression::outputs({{"y", y}}).physicalOutputs());
+            ADD_FAILURE() << "an FP8 matmul output was not refused";
+        } catch (const std::runtime_error& e) {
+            EXPECT_NE(std::string(e.what()).find("write no FP8"), std::string::npos) << e.what();
+        }
+    }
+
+    // A matmul of FP8 operands with no output dtype of its own writes BF16 (an FP8 GEMM's default output).
+    const PhysicalOutputs defaulted = resolvedForPlanningTest(Expression::outputs({{"y", Expression::matmul(x8, w8)}}).physicalOutputs());
+    EXPECT_EQ(defaulted.expr->nodes.at(defaulted.outputs.at(0).node_idx).output_dtype, DataType::BF16);
+
+    // Planned: a store for w only, and one matmul stage reading x8, w's copy and that copy's scales.
+    const detail::EquationCompilerPlanForTests plan =
+        planForTest(Expression::outputs({{"y", Expression::matmul(x8, w, false, false, std::nullopt, DataType::BF16)}}).physicalOutputs());
+    size_t stores = 0;
+    for (const PhysicalExecutionStage& stage : plan.stages) {
+        if (stage.kind == PhysicalExecutionStage::Kind::Fp8BlockStore) {
+            ++stores;
+        } else if (stage.kind == PhysicalExecutionStage::Kind::Matmul) {
+            const ExprNode& matmul = stage.expr.nodes.at(stage.expr.output_node);
+            EXPECT_EQ(stage.input_value_ids.size(), 3u);  // x8, w's copy, its scales
+            EXPECT_EQ(stage.expr.nodes.at(matmul.lhs).input_tensor_dtype, DataType::FP8_E4M3);
+            EXPECT_EQ(matmul.matmul_block_scales_lhs_node, UINT32_MAX);
+            ASSERT_NE(matmul.matmul_block_scales_rhs_node, UINT32_MAX);
+            EXPECT_EQ(stage.expr.nodes.at(matmul.matmul_block_scales_rhs_node).input_tensor_dtype, DataType::UINT8);
+        } else {
+            ADD_FAILURE() << "unexpected stage " << executionStageKindName(stage.kind);
+        }
+    }
+    EXPECT_EQ(stores, 1u);
 }
 
 namespace {
@@ -185,13 +283,41 @@ Tensor gpuBf16(const std::vector<float>& values, uint64_t rows, uint64_t columns
     return device;
 }
 
+// E4M3 values (exact in BF16 too) from bf16Values, and a device tensor holding them as stored.
+std::vector<float> e4m3Values(uint64_t rows, uint64_t columns, uint32_t salt) {
+    std::vector<float> values = bf16Values(rows, columns, salt);
+    for (float& v : values) v = static_cast<float>(thor::rounding::toE4m3(v));
+    return values;
+}
+
+Tensor gpuE4m3(const std::vector<float>& values, uint64_t rows, uint64_t columns, Stream& stream) {
+    Tensor host(cpuPlacement, TensorDescriptor(DataType::FP8_E4M3, {rows, columns}));
+    for (uint64_t i = 0; i < values.size(); ++i) host.getMemPtr<__nv_fp8_e4m3>()[i] = thor::rounding::toE4m3(values[i]);
+    Tensor device(gpuPlacement, host.getDescriptor());
+    device.copyFromAsync(host, stream);
+    stream.synchronize();
+    return device;
+}
+
 std::vector<float> hostFloats(const Tensor& device, Stream& stream) {
     Tensor host = device.clone(cpuPlacement);
     host.copyFromAsync(device, stream);
     stream.synchronize();
     std::vector<float> values(host.getTotalNumElements());
     for (uint64_t i = 0; i < values.size(); ++i) {
-        values[i] = host.getDataType() == DataType::BF16 ? __bfloat162float(host.getMemPtr<__nv_bfloat16>()[i]) : host.getMemPtr<float>()[i];
+        switch (host.getDataType()) {
+            case DataType::BF16:
+                values[i] = __bfloat162float(host.getMemPtr<__nv_bfloat16>()[i]);
+                break;
+            case DataType::FP8_E4M3:
+                values[i] = static_cast<float>(host.getMemPtr<__nv_fp8_e4m3>()[i]);
+                break;
+            case DataType::FP8_E5M2:
+                values[i] = static_cast<float>(host.getMemPtr<__nv_fp8_e5m2>()[i]);
+                break;
+            default:
+                values[i] = host.getMemPtr<float>()[i];
+        }
     }
     return values;
 }
@@ -299,6 +425,66 @@ TEST(ExpressionFp8BlockMatmul, ALayersThreeGemmsRunFromOneExpression) {
             EXPECT_LE(unquantized, 0.12);
         }
     }
+}
+
+// A layer's three GEMMs with one operand stored as FP8 and the other wider, from one expression with no
+// quantizeFp8Blocks in it: y = X8 W (X8 as stored, W quantized), dx = dY W8^T (dY FP32 quantized, W8 as stored), dw =
+// X8^T dY. Each against the product of X8's values as they are and the wider operand's quantized values, to D's
+// precision; and y8 = X8 W8, the unscaled GEMM, into BF16. 200 rows (not a multiple of 32) and 160 outputs (past one
+// tile of 128).
+TEST(ExpressionFp8BlockMatmul, AnFp8TensorAndAWiderOneRunOneBlockScaledGemm) {
+    if (!gpuRunsFp8BlockScales()) GTEST_SKIP() << "32-element UE8M0 block scales need compute capability 10 or later.";
+    Stream stream(0);
+    const uint64_t rows = 200, in = 96, out = 160;
+    const std::vector<float> x8 = e4m3Values(rows, in, 11);
+    const std::vector<float> w = bf16Values(in, out, 12);
+    const std::vector<float> w8 = e4m3Values(in, out, 13);
+    const std::vector<float> dy = bf16Values(rows, out, 14);  // exact in FP32 too
+    const Expression x8_in = Expression::input("x8", DataType::FP8_E4M3, DataType::FP8_E4M3);
+    const Expression w_in = Expression::input("w", DataType::BF16, DataType::BF16);
+    const Expression w8_in = Expression::input("w8", DataType::FP8_E4M3, DataType::FP8_E4M3);
+    const Expression dy_in = Expression::input("dy", DataType::FP32, DataType::FP32);
+    const Outputs outputs = Expression::outputs({{"y", Expression::matmul(x8_in, w_in, false, false, std::nullopt, DataType::BF16)},
+                                                 {"dx", Expression::matmul(dy_in, w8_in, false, true, std::nullopt, DataType::FP32)},
+                                                 {"dw", Expression::matmul(x8_in, dy_in, true, false, std::nullopt, DataType::FP32)},
+                                                 {"y8", Expression::matmul(x8_in, w8_in, false, false, std::nullopt, DataType::BF16)}});
+    Tensor dy_device(gpuPlacement, TensorDescriptor(DataType::FP32, {rows, out}));
+    {
+        Tensor host(cpuPlacement, dy_device.getDescriptor());
+        std::copy(dy.begin(), dy.end(), host.getMemPtr<float>());
+        dy_device.copyFromAsync(host, stream);
+        stream.synchronize();
+    }
+    FusedEquation equation = FusedEquation::compile(outputs.physicalOutputs(), 0);
+    StampedExecutionPlan plan = equation.stamp({{"x8", gpuE4m3(x8, rows, in, stream)},
+                                                {"w", gpuBf16(w, in, out, stream)},
+                                                {"w8", gpuE4m3(w8, in, out, stream)},
+                                                {"dy", dy_device}},
+                                               stream);
+    plan.run();
+    stream.synchronize();
+
+    struct Gemm {
+        const char* output;
+        std::vector<double> want;
+        double precision;
+    };
+    const std::vector<Gemm> gemms = {
+        {"y", product(x8, quantized(w, in, out, false), rows, in, out, false, false), 8e-3},
+        {"dx", product(quantized(dy, rows, out, true), w8, rows, out, out, false, true), 1e-4},
+        {"dw", product(x8, quantized(dy, rows, out, false), rows, in, out, true, false), 1e-4},
+    };
+    for (const Gemm& g : gemms) {
+        const double error = normalizedError(hostFloats(plan.output(g.output), stream), g.want);
+        std::printf("  fp8 x wider block-scaled matmul, %s: against the values as held %.3g\n", g.output, error);
+        EXPECT_LE(error, g.precision) << g.output;
+    }
+    // y8: the unscaled GEMM of the two tensors as they are, into BF16.
+    const Tensor y8 = plan.output("y8");
+    EXPECT_EQ(y8.getDataType(), DataType::BF16);
+    const double y8_error = normalizedError(hostFloats(y8, stream), product(x8, w8, rows, in, out, false, false));
+    std::printf("  fp8 x fp8 unscaled matmul, y8: %.3g\n", y8_error);
+    EXPECT_LE(y8_error, 8e-3);
 }
 
 namespace {
@@ -788,6 +974,71 @@ TEST(ExpressionFp8BlockMatmul, ALayersBackwardAsksForTheCopiesOfItsIncomingGradi
                                         PhysicalExecutionStage::Kind::Fp8BlockStore);
         }
         EXPECT_EQ(stores[true] + 1, stores[false]) << "dY's store";
+    }
+}
+
+// A norm's rows stored as the FP8 copy along rows alone (what an inference FP8 GEMM reads), and not written: the norm's
+// stage writes the copy and its scales itself (NormFp8Rows), and there is no store. Both copies (a training GEMM's) stay a
+// norm and a store, as does the copy along rows with THOR_NORM_FP8_ROWS=0.
+TEST(ExpressionFp8BlockMatmul, ANormWritesItsRowsCopyAlongRowsItself) {
+    const uint64_t batch = 2, tokens = 96, hidden = 256;
+    const Fp8BlockCopyKey rows{true, DataType::FP8_E4M3};
+    const Fp8BlockCopyKey columns{false, DataType::FP8_E4M3};
+    const TensorPlacement cpu(TensorPlacement::MemDevices::CPU);
+    for (const bool layer : {false, true}) {
+        for (const int variant : {0, 1, 2}) {  // the copy along rows; both copies; the copy along rows with the setting off
+            SCOPED_TRACE(std::string(layer ? "LayerNorm" : "RMSNorm") + " variant " + std::to_string(variant));
+            const Expression in = Expression::input("feature_input", DataType::BF16, DataType::BF16).reshape({batch * tokens, hidden});
+            const Expression w = Expression::input("weights", DataType::FP32, DataType::FP32);
+            const Expression norm = layer ? Expression::layerNorm(in, w, Expression::input("bias", DataType::FP32, DataType::FP32), hidden, 1e-5, DataType::FP32, DataType::BF16)
+                                          : Expression::rmsNorm(in, w, hidden, 1e-5, DataType::FP32, DataType::BF16);
+            PhysicalOutputs outputs = withFp8BlockCopyOutputs(Expression::outputs({{"feature_output", norm.reshape({batch, tokens, hidden})}}).physicalOutputs(),
+                                                              "feature_output", variant == 1 ? std::set<Fp8BlockCopyKey>{rows, columns} : std::set<Fp8BlockCopyKey>{rows});
+            outputs.forward_unwritten_outputs.insert("feature_output");
+            const Tensor x(cpu, TensorDescriptor(DataType::BF16, {batch, tokens, hidden})), p(cpu, TensorDescriptor(DataType::FP32, {hidden}));
+            PhysicalOutputs optimized = detail::optimizeGemmPatternsForTests(outputs, {{"feature_input", x}, {"weights", p}, {"bias", p}});
+            optimized = resolvedForPlanningTest(optimized);
+            std::erase_if(optimized.outputs, [](const NamedOutput& output) { return output.name == "feature_output"; });
+            if (variant == 2) setenv("THOR_NORM_FP8_ROWS", "0", 1);
+            const std::vector<PhysicalExecutionStage> stages = planForTest(optimized).stages;
+            unsetenv("THOR_NORM_FP8_ROWS");
+            const PhysicalExecutionStage::Kind kind = layer ? PhysicalExecutionStage::Kind::LayerNorm : PhysicalExecutionStage::Kind::RmsNorm;
+            ASSERT_FALSE(stages.empty());
+            EXPECT_EQ(stages[0].kind, kind);
+            if (variant != 0) {
+                ASSERT_EQ(stages.size(), 2u);
+                EXPECT_EQ(stages[1].kind, PhysicalExecutionStage::Kind::Fp8BlockStore);
+                continue;
+            }
+            ASSERT_EQ(stages.size(), 1u);
+            ASSERT_EQ(stages[0].outputs.size(), 2u) << "the copy and its scales, and not the rows";
+            std::optional<NormFp8Rows> fp8;
+            if (layer) {
+                const std::shared_ptr<CompiledLayerNorm> compiled = EquationCompiler::compileLayerNorm(stages[0].expr, stages[0].outputs);
+                fp8 = compiled->fp8_rows;
+                const CompiledExecutionStage stage(compiled, stages[0].input_value_ids, stages[0].outputs, stages[0].parameter_fan_overrides);
+                compiled->checkStageArity(stage);
+                const std::vector<std::vector<uint64_t>> dims = {{batch * tokens, hidden}, {hidden}, {hidden}};
+                EXPECT_EQ(compiled->stageOutputDType(stage, fp8.value().copy_output), DataType::FP8_E4M3);
+                EXPECT_EQ(compiled->stageOutputDims(stage, fp8.value().copy_output, dims), (std::vector<uint64_t>{batch * tokens, hidden}));
+                EXPECT_EQ(compiled->stageOutputDType(stage, fp8.value().scales_output), DataType::UINT8);
+                EXPECT_EQ(compiled->stageOutputDims(stage, fp8.value().scales_output, dims),
+                          (std::vector<uint64_t>{thor::rounding::ue8m0ScaleBytes(batch * tokens, hidden)}));
+                EXPECT_FALSE(compiled->stageFusion(stage, {}, {}).fusable());
+            } else {
+                const std::shared_ptr<CompiledRmsNorm> compiled = EquationCompiler::compileRmsNorm(stages[0].expr, stages[0].outputs);
+                fp8 = compiled->fp8_rows;
+                const CompiledExecutionStage stage(compiled, stages[0].input_value_ids, stages[0].outputs, stages[0].parameter_fan_overrides);
+                compiled->checkStageArity(stage);
+                const std::vector<std::vector<uint64_t>> dims = {{batch * tokens, hidden}, {hidden}};
+                EXPECT_EQ(compiled->stageOutputDType(stage, fp8.value().copy_output), DataType::FP8_E4M3);
+                EXPECT_EQ(compiled->stageOutputDims(stage, fp8.value().scales_output, dims),
+                          (std::vector<uint64_t>{thor::rounding::ue8m0ScaleBytes(batch * tokens, hidden)}));
+                EXPECT_FALSE(compiled->stageFusion(stage, {}, {}).fusable());
+            }
+            ASSERT_TRUE(fp8.has_value());
+            EXPECT_FALSE(fp8->values_output.has_value());
+        }
     }
 }
 

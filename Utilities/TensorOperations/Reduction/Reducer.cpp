@@ -7,6 +7,9 @@
 #include "Utilities/Exceptions.h"
 #include "Utilities/Common/TensorRequirements.h"
 #include "Utilities/TensorOperations/Reduction/FrontEnd.h"
+#include "Utilities/TensorOperations/Reduction/Joined/JoinedPass.h"
+#include "Utilities/TensorOperations/Reduction/Joined/JoinedReduction.h"
+#include "Utilities/TensorOperations/Reduction/KR/FusableKRSum.h"
 #include "Utilities/TensorOperations/Reduction/KR/KRPhysicalPlan.h"
 #include "Utilities/TensorOperations/Reduction/Kernels/KernelLaunchers.h"
 #include "Utilities/TensorOperations/Reduction/Kernels/StridedReduction.h"
@@ -86,6 +89,9 @@ using namespace ReductionFrontEnd;
             } else if (const auto kr = std::dynamic_pointer_cast<const KRPhysicalPlan>(
                     step.selected_candidate.physical_plan); kr) {
                 strategy_chain->append(retainedKRFamilyPrefix(kr->input_dtype) + KR::krShapeName(kr->shape));
+            } else if (const auto joined = std::dynamic_pointer_cast<const Joined::JoinedPhysicalPlan>(
+                    step.selected_candidate.physical_plan); joined) {
+                strategy_chain->append(joined->name());
             } else {
                 throw std::logic_error("Dense VALUE plan selected a physical pass without a retained executor");
             }
@@ -610,6 +616,10 @@ std::vector<DensePhysicalPassDiagnostic> StampedReducer::getDensePhysicalPassDia
                           ReductionInternal::KR::krShapeName(kr->shape);
             info.block_threads = ReductionInternal::KR::KR_THREADS;
             info.shards_per_output = kr->shape.chunks();
+        } else if (const auto* joined = dynamic_cast<const ReductionInternal::Joined::JoinedPhysicalPlan*>(
+                       pass.physical_plan.get())) {
+            info.family = joined->name();
+            info.shards_per_output = 1;
         } else {
             throw std::logic_error("Dense VALUE pass without a retained physical plan");
         }
@@ -648,14 +658,68 @@ std::optional<StampedReducer::FusableSum> StampedReducer::fusableSum() const {
     if (op != ReductionOp::Sum || output.getDataType() != DataType::FP32 || !input.isDenseContiguous() || dense_executable_plan.passes.size() != 1) return std::nullopt;
     const auto* const kr = dynamic_cast<const ReductionInternal::KRPhysicalPlan*>(dense_executable_plan.passes.front().physical_plan.get());
     if (kr == nullptr) return std::nullopt;
-    return FusableSum{kr->shape, output_scale};
+    return FusableSum{fused_sum_shape.value_or(kr->shape), output_scale};
+}
+
+std::optional<StampedReducer::FusableJoined> StampedReducer::fusableJoined() const {
+    if (!input.isDenseContiguous() || dense_executable_plan.passes.size() != 1) return std::nullopt;
+    const ReductionInternal::DenseExecutablePass& pass = dense_executable_plan.passes.front();
+    const auto* const joined = dynamic_cast<const ReductionInternal::Joined::JoinedPhysicalPlan*>(pass.physical_plan.get());
+    if (joined == nullptr) return std::nullopt;
+    return FusableJoined{joined->shape, ReductionInternal::makeValueReductionStageSemantics(op, pass.role, semantic_total_reduction_size),
+                         static_cast<uint32_t>(pass.input.alignmentBytes(ReductionInternal::Joined::kSlotBytes)),
+                         static_cast<uint32_t>(pass.output_span.alignmentBytes(ReductionInternal::Joined::kSlotBytes)), output_scale};
+}
+
+std::optional<StampedReducer::FusableRows> StampedReducer::fusableRows() const {
+    namespace Joined = ReductionInternal::Joined;
+    if (op != ReductionOp::Sum || !input.isDenseContiguous() || dense_executable_plan.passes.empty() || fusableJoined().has_value()) return std::nullopt;
+    // [outer, rows, inner]: one run of reduced axes, and kept ones after it.
+    uint64_t outer = 1, rows = 1, inner = 1;
+    const std::vector<uint64_t> dimensions = input.getDimensions();
+    for (size_t axis = 0; axis < dimensions.size(); ++axis) {
+        if (dimensions[axis] == 1) continue;
+        const bool reduced = std::find(geometry.axes.begin(), geometry.axes.end(), axis) != geometry.axes.end();
+        if (reduced && inner != 1) return std::nullopt;
+        (reduced ? rows : rows == 1 ? outer : inner) *= dimensions[axis];
+    }
+    if (rows == 1 || inner == 1) return std::nullopt;
+    int multiprocessors = 0;
+    if (cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, static_cast<int>(gpuNum())) != cudaSuccess || multiprocessors <= 0) return std::nullopt;
+    const uint32_t alignment = static_cast<uint32_t>(input.alignmentBytes(Joined::kSlotBytes));
+    const uint32_t slot = Joined::joinedSlotElements(inner, input.getDataType(), alignment, DataType::FP32, Joined::kSlotBytes);
+    const std::optional<Joined::RowsInShards> shape = Joined::rowsInShards(outer, rows, inner, input.getDataType(), slot, static_cast<uint32_t>(multiprocessors));
+    if (!shape.has_value()) return std::nullopt;
+    return FusableRows{*shape, alignment, output_scale};
+}
+
+std::vector<ReductionInternal::KR::KRSegmentShape> StampedReducer::fusedSumShapes() const {
+    if (op != ReductionOp::Sum || output.getDataType() != DataType::FP32 || !input.isDenseContiguous() || dense_executable_plan.passes.size() != 1) return {};
+    const auto* const kr = dynamic_cast<const ReductionInternal::KRPhysicalPlan*>(dense_executable_plan.passes.front().physical_plan.get());
+    if (kr == nullptr) return {};
+    int multiprocessors = 0;
+    if (cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, static_cast<int>(gpuNum())) != cudaSuccess || multiprocessors <= 0) return {kr->shape};
+    return ReductionInternal::KR::fusedKRSumShapes(kr->shape, static_cast<uint32_t>(multiprocessors));
+}
+
+void StampedReducer::useFusedSumShape(const ReductionInternal::KR::KRSegmentShape& shape) const {
+    if (fused_sum_shape.has_value()) {
+        if (*fused_sum_shape != shape) throw std::logic_error("StampedReducer: a fused sum's shape is chosen once.");
+        return;
+    }
+    const std::vector<ReductionInternal::KR::KRSegmentShape> shapes = fusedSumShapes();
+    if (std::find(shapes.begin(), shapes.end(), shape) == shapes.end()) throw std::invalid_argument("StampedReducer: a fused sum's shape is one of fusedSumShapes.");
+    fused_sum_shape = shape;
 }
 
 Tensor StampedReducer::fusedSumPartials() const {
     const std::optional<FusableSum> sum = fusableSum();
     if (!sum.has_value() || !sum->shape.staged()) throw std::logic_error("StampedReducer: this reduction has no partials that a fused kernel writes.");
+    uint64_t bytes = ReductionInternal::KR::krScratchBytes(sum->shape, false);
+    if (!fused_sum_shape.has_value())
+        for (const ReductionInternal::KR::KRSegmentShape& shape : fusedSumShapes()) bytes = std::max(bytes, ReductionInternal::KR::krScratchBytes(shape, false));
     const ScopedGpuAllocationContext allocation_context("reduction_fused_partials");
-    return Tensor(output.getPlacement(), TensorDescriptor(DataType::FP32, {ReductionInternal::KR::krScratchBytes(sum->shape, false) / sizeof(float)}));
+    return Tensor(output.getPlacement(), TensorDescriptor(DataType::FP32, {bytes / sizeof(float)}));
 }
 
 void StampedReducer::finishFusedSumOn(const Tensor& partials, Stream& run_stream, float runtime_output_scale) const {

@@ -11,7 +11,12 @@ Prints, per batch: the GPU's busy time (the union of everything running on it) a
 by name and size with its launches and time; and one batch from the middle of the capture in the order it ran (when each
 started, how long it took, its stream, and the gap in front of it when the GPU was idle).
 
-Usage: python3 benchmarks/nsys_gpu_batch.py capture.sqlite [--batches 16] [--name-width 90] [--no-sequence]
+With --every-gate, for a capture of a whole gated benchmark (thor_loss_step_benchmark --repeats 1 under
+nsys profile --trace=cuda): a line a gate, in the order the cases ran, with its batches' span, GPU busy and idle time a
+batch and its longest kernel. A case whose time the benchmark reports high while its line here is not was not slow on the
+GPU.
+
+Usage: python3 benchmarks/nsys_gpu_batch.py capture.sqlite [--batches 16] [--name-width 90] [--no-sequence] [--every-gate]
 """
 
 from __future__ import annotations
@@ -75,6 +80,42 @@ def after_last_gate(work: list[Work]) -> list[Work]:
     return [w for w in work if w.start >= opened]
 
 
+def gated_runs(work: list[Work], pause_ns: int = 500_000) -> list[list[Work]]:
+    """The work of each gated run, a list a gate kernel: from the gate's end to the next gate or the GPU's first pause longer
+    than `pause_ns` (the host has drained the run, and goes on to place the next case)."""
+    gates = [w for w in work if GATE in w.name]
+    runs: list[list[Work]] = []
+    for n, gate in enumerate(gates):
+        until = gates[n + 1].start if n + 1 < len(gates) else None
+        run: list[Work] = []
+        reached = None
+        for w in work:
+            if w.start < gate.end or GATE in w.name:
+                continue
+            if (until is not None and w.start >= until) or (reached is not None and w.start - reached > pause_ns):
+                break
+            run.append(w)
+            reached = w.end if reached is None else max(reached, w.end)
+        runs.append(run)
+    return runs
+
+
+def gate_line(number: int, run: list[Work], batches: int, name_width: int) -> str:
+    if not run:
+        return f"gate {number:3d}: nothing ran after it"
+    span = max(w.end for w in run) - run[0].start
+    busy = busy_ns(run)
+    per_batch = 1000.0 * batches
+    totals: dict[tuple[str, str], list[int]] = defaultdict(lambda: [0, 0])
+    for w in run:
+        total = totals[(w.name, w.size)]
+        total[0] += w.end - w.start
+        total[1] += 1
+    (name, size), (ns, count) = max(totals.items(), key=lambda item: item[1][0])
+    return (f"gate {number:3d}: per batch {span / per_batch:7.1f} us, GPU busy {busy / per_batch:7.1f}, idle {(span - busy) / per_batch:6.1f}, "
+            f"{len(run) / batches:5.2f} launches; longest {ns / 1000.0 / count:7.2f} us each  {short(name, name_width)}  {size}")
+
+
 def before_alone_runs(path: str, work: list[Work]) -> list[Work]:
     """The work before thor_transformer_block_benchmark --attribute's first "alone ..." NVTX range: what comes after it
     is the layers' plans run by themselves (nsys_batch_attribution.py reads those)."""
@@ -111,9 +152,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--batches", type=int, default=16, help="the batches captured (what the benchmark printed)")
     parser.add_argument("--name-width", type=int, default=90)
     parser.add_argument("--no-sequence", action="store_true")
+    parser.add_argument("--every-gate", action="store_true", help="a line for each gated run of the capture, not the last one in full")
     args = parser.parse_args(argv)
     if args.batches < 1:
         parser.error("--batches must be positive")
+
+    if args.every_gate:
+        runs = gated_runs(load(args.sqlite))
+        if not runs:
+            print("no gate kernel in the capture", file=sys.stderr)
+            return 1
+        for number, run in enumerate(runs, start=1):
+            print(gate_line(number, run, args.batches, args.name_width))
+        return 0
 
     work = before_alone_runs(args.sqlite, after_last_gate(load(args.sqlite)))
     if not work:

@@ -509,3 +509,26 @@ TEST(CublasFp8BlockScaledGemm, WhatABlockScaledGemmRefuses) {
     EXPECT_THROW(launch(Fp8MatmulScales::blocks(s, nullptr)), std::invalid_argument);
     stream.synchronize();
 }
+
+// FP8 GEMMs run on Blackwell only (compute capability 10 or later): below it the GEMM picker refuses one, naming who asked
+// and the GPU, before it asks cuBLASLt for an algorithm. On Blackwell nothing is refused.
+TEST(CublasFp8BlockScaledGemm, AnFp8GemmIsRefusedBelowBlackwellNamingTheGpu) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0) {
+        GTEST_SKIP() << "no GPU";
+    }
+    const int gpuNum = 0;
+    const std::optional<std::string> problem = CublasMatrixMultiply::fp8GemmDeviceProblem(gpuNum, "a test's GEMM");
+    if (CublasMatrixMultiply::deviceRunsFp8Gemms(gpuNum)) {
+        EXPECT_FALSE(problem.has_value());
+        EXPECT_NO_THROW(CublasMatrixMultiply::requireDeviceRunsFp8Gemms(gpuNum, "a test's GEMM"));
+        return;
+    }
+    ASSERT_TRUE(problem.has_value());
+    EXPECT_NE(problem->find("a test's GEMM"), std::string::npos) << *problem;
+    EXPECT_NE(problem->find("Blackwell"), std::string::npos) << *problem;
+    EXPECT_NE(problem->find("compute capability"), std::string::npos) << *problem;
+    const MatmulDataTypes dataTypes = MatmulDataTypes::fp8BlockScaled(DataType::FP8_E4M3, DataType::FP8_E4M3, DataType::BF16);
+    EXPECT_THROW(CublasMatrixMultiply::instance().chooseOptimalGemmKernel(gpuNum, 64, 64, 64, 64, 64, 64, 64, 64, false, false, false, dataTypes, false),
+                 std::invalid_argument);
+}

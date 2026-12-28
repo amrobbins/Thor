@@ -56,6 +56,7 @@ struct DeviceConvolutionValidationProblem {
     int32_t rhs_dtype = static_cast<int32_t>(DataType::FP32);
     int32_t output_dtype = static_cast<int32_t>(DataType::FP32);
     int32_t compute_dtype = static_cast<int32_t>(DataType::FP32);
+    int32_t rounded_to = static_cast<int32_t>(DataType::FP32);
     uint32_t max_reduction_terms = 0;
 };
 
@@ -313,7 +314,8 @@ __device__ __forceinline__ void recordReferenceSum(DeviceConvolutionValidationSt
     const float exact_sum = validationScaledProductSumAsFloat(exact_scaled_sum);
     const float expected = quantizeValidationExpected(exact_sum, p.output_dtype);
     const float actual = loadValidationValue(candidate, p.output_dtype, output_index);
-    const float tolerance = convolutionValidationTolerance(expected, p.output_dtype, p.compute_dtype, p.max_reduction_terms);
+    const float tolerance =
+        convolutionValidationTolerance(expected, p.output_dtype, p.compute_dtype, p.max_reduction_terms) + storageAbsoluteTolerance(expected, p.rounded_to);
     recordValidationResult(stats, output_index, actual, expected, tolerance);
 }
 
@@ -823,6 +825,7 @@ DeviceConvolutionValidationProblem makeDeviceProblem(const Tensor& lhs,
     p.rhs_dtype = static_cast<int32_t>(rhs.getDataType());
     p.output_dtype = static_cast<int32_t>(output.getDataType());
     p.compute_dtype = static_cast<int32_t>(spec.compute_dtype);
+    p.rounded_to = static_cast<int32_t>(spec.rounded_to);
 
     // Channels-last: data [N, (D,) H, W, C], filters [K, (T,) R, S, C / groups].
     auto dimD = [&](const std::vector<uint64_t>& dims) -> uint32_t {

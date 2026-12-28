@@ -35,6 +35,7 @@
 #include "Utilities/Expression/ReductionStage.h"
 #include "Utilities/Expression/SoftmaxStage.h"
 #include "Utilities/Expression/ConvolutionStage.h"
+#include "Utilities/Expression/Fp16TensorStoreStage.h"
 #include "Utilities/Expression/Fp8ConvolutionStage.h"
 #include "Utilities/Expression/NormStage.h"
 #include "Utilities/Expression/PlanFusion.h"
@@ -429,6 +430,10 @@ struct StampedExecutionSchedule {
                                                                       uint32_t caller_gpu_num,
                                                                       bool in_order = false);
 
+// Whether `reader`, which waits for `stage`, also waits for work that the schedule may run at the same time as `stage`: what
+// `stage` launches would then start later at the reader's turn than at its own.
+[[nodiscard]] bool readerWaitsForWorkBeside(const std::vector<StampedExecutionStage>& steps, const StampedExecutionSchedule& schedule, size_t stage, size_t reader);
+
 }  // namespace detail
 
 // A final output destination is part of the public execution contract. The
@@ -489,6 +494,7 @@ class StampedExecutionPlan {
     void runStagesInOrder();
     [[nodiscard]] bool stageTakesRuntimeScalars(size_t stage_index) const { return !steps.at(stage_index).runtimeScalarNames().empty(); }
     [[nodiscard]] size_t stageCount() const { return steps.size(); }
+    [[nodiscard]] StampedStageKind stageKind(size_t stage_index) const { return steps.at(stage_index).kind; }
     // Whether a stage reads, or writes, some of the tensor's memory. Unknown: the kind of stage does not describe itself
     // (StampedStage::ioDiagnostic).
     enum class StageAccess { No, Yes, Unknown };
@@ -506,15 +512,30 @@ class StampedExecutionPlan {
         return offer != nullptr && !offer->within_plan ? offer : nullptr;
     }
     // From now on each reduction runs as one kernel with the expression that makes its input, where the two can be fused
-    // (ReductionFusion.cpp): the input is then not written. Of a plan stamped under a ScopedKernelFusion, once, before it
+    // (ReductionFusion.cpp): the input is then not written. Where one expression alone reads the reduction, a value at a time
+    // (a mean's division), it is in that kernel too, or in a Split's finishing one, and the reduction is not written either: the
+    // first only where that expression waits for nothing that runs beside the reduction. Of a plan stamped under a ScopedKernelFusion, once, before it
     // runs, and one that no other pass fuses (runFused): a metric's. Returns how many. THOR_EXPRESSION_PLAN_AUDIT says why
-    // one is not.
-    size_t fuseReductions();
+    // one is not. `just_written`: what the layer before writes just before the plan runs (a metric's predictions), which a
+    // timed choice of the fused kernel finds in the cache as far as it fits; the plan's other operands, cold.
+    size_t fuseReductions(const std::vector<Tensor>& just_written);
+    // How many of those are one with what reads them.
+    [[nodiscard]] size_t reductionsFusedWithTheirReader() const;
+    // How the plan runs (runFused) with its convolution of cuDNN's and the one kernel behind it, its next stage, as one graph of
+    // cuDNN's (CudnnFusedConvolution.h), as a network runs a layer's: where cuDNN has the kernel's operations and is faster so,
+    // which is timed once a configuration, by the same cudnnFusedGraphSetting. The sums between them are written only where they
+    // are an output (a value the backward reads is one). Null where they run apart, and of a plan stamped under no
+    // ScopedKernelFusion. `just_written` as fuseReductions' (the layer's input).
+    [[nodiscard]] std::shared_ptr<const PlanFusion> fusionWithConvolution(const std::vector<Tensor>& just_written) const;
     // How the plan runs (runFused) where `sum`, a reduction of its output `values`, is made as they are: one kernel in place of
     // the stage that makes them writes that stage's other outputs and `sums` (StampedReducer::fusableSum's, at `scale`), and
     // not `values`. For a loss and its shaper (Loss::fuseSum). Null where the two cannot be fused;
-    // THOR_EXPRESSION_PLAN_AUDIT says why.
-    [[nodiscard]] std::shared_ptr<const PlanFusion> fusionWithSumOf(const Tensor& values, const StampedReducer& sum, const Tensor& sums, float scale) const;
+    // THOR_EXPRESSION_PLAN_AUDIT says why. `just_written` as fuseReductions' (a loss's predictions).
+    [[nodiscard]] std::shared_ptr<const PlanFusion> fusionWithSumOf(const Tensor& values,
+                                                                    const StampedReducer& sum,
+                                                                    const Tensor& sums,
+                                                                    float scale,
+                                                                    const std::vector<Tensor>& just_written) const;
 
     // The plan's temporaries live in its stamping stream's PlanTemporaryArena, which the stream's other plans reuse,
     // so it runs only on that stream.
@@ -749,6 +770,17 @@ class StampedExecutionPlan {
         return out;
     }
 
+    // The plan's stores of tensor-scaled FP16 copies (Fp16TensorStoreStage.h).
+    [[nodiscard]] std::vector<const StampedFp16TensorStore*> fp16TensorStores() const {
+        std::vector<const StampedFp16TensorStore*> out;
+        for (const StampedExecutionStage& step : steps) {
+            if (const StampedFp16TensorStore* const store = step.stageAs<StampedFp16TensorStore>(); store != nullptr) {
+                out.push_back(store);
+            }
+        }
+        return out;
+    }
+
     [[nodiscard]] std::vector<StampedMatmulStageDiagnostic> matmulStageDiagnostics() const {
         std::vector<StampedMatmulStageDiagnostic> out;
         for (size_t stage_index = 0; stage_index < steps.size(); ++stage_index) {
@@ -894,8 +926,15 @@ class StampedExecutionPlan {
     void runScheduledOn(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars, const PlanFusion* fusion) const;
     void materializeOutputsOn(Stream& run_stream) const;
     // Fuses the reduction at `sum` with the stage that makes its input, into `fusion`. Returns why it cannot; empty: it did.
-    [[nodiscard]] std::string fuseReduction(size_t sum, PlanFusion& fusion) const;
-    [[nodiscard]] std::string fuseSumOf(const Tensor& values, const StampedReducer& sum, const Tensor& sums, float scale, PlanFusion& fusion) const;
+    [[nodiscard]] std::string fuseReduction(size_t sum, const std::vector<Tensor>& just_written, PlanFusion& fusion) const;
+    // The stage that alone reads the reduction at `sum`, whose input the stage at `values` makes, where it may be fused with them.
+    [[nodiscard]] std::optional<size_t> readerOfSums(size_t sum, size_t values, const PlanFusion& fusion) const;
+    [[nodiscard]] std::string fuseSumOf(const Tensor& values,
+                                        const StampedReducer& sum,
+                                        const Tensor& sums,
+                                        float scale,
+                                        const std::vector<Tensor>& just_written,
+                                        PlanFusion& fusion) const;
 
     const std::vector<StampedExecutionStage> steps;
     std::unordered_map<std::string, Tensor> final_outputs;

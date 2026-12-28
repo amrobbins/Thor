@@ -32,7 +32,9 @@
 #include "Utilities/Expression/SoftmaxStage.h"
 #include "Utilities/Expression/SqueezeAxes.h"
 #include "Utilities/Expression/StampedEquation.h"
+#include "Utilities/Expression/PoolingStage.h"
 #include "Utilities/Expression/TakeAlongAxisBackwardStage.h"
+#include "Utilities/Expression/UpsamplingStage.h"
 
 namespace ThorImplementation {
 
@@ -95,6 +97,10 @@ struct CompiledExecutionStage {
     const std::shared_ptr<CompiledDirectConvNd> direct_convnd = nullptr;
     const std::shared_ptr<CompiledDirectConvNdBackward> direct_convnd_backward = nullptr;
     const std::shared_ptr<CompiledTakeAlongAxisBackward> take_along_axis_backward = nullptr;
+    // A pooling stage, a POOL's or a POOL_BACKWARD's.
+    const std::shared_ptr<CompiledPooling> pooling = nullptr;
+    // An upsampling stage, an UPSAMPLE's or an UPSAMPLE_BACKWARD's.
+    const std::shared_ptr<CompiledUpsampling> upsampling = nullptr;
     const std::shared_ptr<CompiledFp8BlockStore> fp8_block_store = nullptr;
     // An einsum stage, forward (Kind::Einsum) or one operand's gradient (Kind::EinsumBackward).
     const std::shared_ptr<CompiledEinsum> einsum = nullptr;
@@ -445,6 +451,28 @@ struct CompiledExecutionStage {
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
 
+    CompiledExecutionStage(const std::shared_ptr<CompiledPooling>& pooling,
+                           std::vector<uint32_t> input_value_ids,
+                           std::vector<CompiledStageOutput> outputs,
+                           std::vector<ParameterFanOverride> parameter_fan_overrides = {})
+        : kind(Kind::Pooling),
+          pooling(pooling),
+          payload(pooling),
+          input_value_ids(std::move(input_value_ids)),
+          outputs(std::move(outputs)),
+          parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
+
+    CompiledExecutionStage(const std::shared_ptr<CompiledUpsampling>& upsampling,
+                           std::vector<uint32_t> input_value_ids,
+                           std::vector<CompiledStageOutput> outputs,
+                           std::vector<ParameterFanOverride> parameter_fan_overrides = {})
+        : kind(Kind::Upsampling),
+          upsampling(upsampling),
+          payload(upsampling),
+          input_value_ids(std::move(input_value_ids)),
+          outputs(std::move(outputs)),
+          parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
+
     CompiledExecutionStage(const std::shared_ptr<CompiledFp8BlockStore>& fp8_block_store,
                            std::vector<uint32_t> input_value_ids,
                            std::vector<CompiledStageOutput> outputs,
@@ -687,6 +715,8 @@ class FusedEquation {
     // primal/state required by backward. The caller must run the returned
     // forward plan before the returned backward plan. No forward subtree is
     // reconstructed inside the backward expression.
+    // The gradient of ReLU and its like is taken at the forward's output, as a layer's is (gradientAtResultInputNames): the
+    // output has to stay what the forward wrote until the backward has run.
     [[nodiscard]] std::pair<StampedExecutionPlan, StampedExecutionPlan> stampForwardBackwardPair(
         const std::unordered_map<std::string, Tensor>& inputs,
         const Stream& stream,
@@ -860,8 +890,11 @@ class FusedEquation {
                                                                Tensor& scale,
                                                                const std::optional<Tensor>& preallocatedOutput,
                                                                const Stream& stream,
-                                                               const std::optional<Tensor>& rowPartitionOffsets = std::nullopt) const;
+                                                               const std::optional<Tensor>& rowPartitionOffsets = std::nullopt,
+                                                               const std::optional<NormFp8RowsTensors>& fp8Rows = std::nullopt) const;
 
+    // fp8Rows: the copy and its scales of a stage that writes its rows so (CompiledLayerNorm::fp8_rows); the rows are
+    // then made only where the stage outputs them.
     [[nodiscard]] std::shared_ptr<StampedLayerNorm> stampLayerNorm(
         const std::shared_ptr<CompiledLayerNorm>& compiledStage,
         Tensor& input,
@@ -869,7 +902,8 @@ class FusedEquation {
         Tensor& bias,
         const std::optional<Tensor>& preallocatedOutput,
         const Stream& stream,
-        const std::optional<Tensor>& rowPartitionOffsets = std::nullopt) const;
+        const std::optional<Tensor>& rowPartitionOffsets = std::nullopt,
+        const std::optional<NormFp8RowsTensors>& fp8Rows = std::nullopt) const;
 
     [[nodiscard]] std::shared_ptr<StampedLayerNormBackward> stampLayerNormBackward(
         const std::shared_ptr<CompiledLayerNormBackward>& compiledStage,

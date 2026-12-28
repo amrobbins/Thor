@@ -57,11 +57,20 @@ struct CompiledMatmul : public CompiledStagePayload {
     // ExprNode::matmul_column_groups: 1, or the groups of a packed-row MATMUL by column group.
     const uint32_t column_groups;
     // A block-scaled FP8 MATMUL (Fp8BlockLowering.h): the stage inputs holding its lhs's and rhs's UINT8 block scales,
-    // which it passes to cuBLASLt (CublasFp8Scaling::Blocks32Ue8m0). UINT32_MAX on every other matmul.
+    // which it passes to cuBLASLt (CublasFp8Scaling::Blocks32Ue8m0). UINT32_MAX on every other matmul, and on the
+    // operand of a block-scaled one that is a tensor stored as FP8, taken for what it is: the stamped stage gives that
+    // operand scales of its own, every block 2^0.
+    // A MATMUL of tensor-scaled FP16 copies (Fp16TensorScale.h) holds its operands' scales in the same slots: each a
+    // UINT32 Fp16TensorScale::Scale, UINT32_MAX for an operand stored as FP16 and read as it is. The stamped stage folds
+    // them into the GEMM's alpha.
     const uint32_t lhs_block_scales_input_slot;
     const uint32_t rhs_block_scales_input_slot;
 
-    [[nodiscard]] bool fp8BlockScaled() const noexcept { return lhs_block_scales_input_slot != UINT32_MAX; }
+    [[nodiscard]] bool hasOperandScales() const noexcept {
+        return lhs_block_scales_input_slot != UINT32_MAX || rhs_block_scales_input_slot != UINT32_MAX;
+    }
+    [[nodiscard]] bool fp16TensorScaled() const noexcept { return hasOperandScales() && lhs_dtype == DataType::FP16; }
+    [[nodiscard]] bool fp8BlockScaled() const noexcept { return hasOperandScales() && !fp16TensorScaled(); }
 
     [[nodiscard]] constexpr RaggedPartitionRequirement raggedPartitionRequirement() const noexcept override {
         return ragged_offsets_input_slot != UINT32_MAX ? RaggedPartitionRequirement::HOST_EXTENT
@@ -304,8 +313,15 @@ class StampedMatmul final : public StampedStage {
     // a host value joining a device one, or (in a conditional graph) a host runtime scalar the conditional writes.
     const std::optional<Tensor> alpha_device_scratch;
     const std::optional<Tensor> beta_device_scratch;
-    // A block-scaled FP8 MATMUL's lhs and rhs scales (CompiledMatmul::fp8BlockScaled).
+    // A block-scaled FP8 MATMUL's lhs and rhs scales (CompiledMatmul::fp8BlockScaled); or a tensor-scaled FP16 MATMUL's
+    // (CompiledMatmul::fp16TensorScaled), each a Fp16TensorScale::Scale, and not initialized for an operand that has
+    // none.
     const std::optional<std::pair<Tensor, Tensor>> block_scales;
+    // A block-scaled FP8 MATMUL's, as cuBLASLt takes them, bound to the stage's kernel once (CublasKernel::bindFp8Scales).
+    const CublasFp8MatmulScales fp8_scales;
+    // A tensor-scaled FP16 MATMUL's alpha and beta on the device (Fp16TensorScale::kGemmFactorElements FP32), which a
+    // launch of one thread makes of its operands' scales before each GEMM (launchFp16ScaledGemmFactors).
+    std::optional<Tensor> fp16_gemm_factors;
 };
 
 // A plain MATMUL whose matrices are a row by a column (M = N = 1), stamped as Thor's batched dot product
@@ -324,6 +340,7 @@ class StampedBatchedDot final : public StampedStage {
 
     void run() { runOn(stream); }
     void runOn(Stream& run_stream) const override { launchBatchedDot(plan, lhs, rhs, output, run_stream); }
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override;
 
     uint32_t gpuNum() const override { return output.getPlacement().getDeviceNum(); }
     Tensor getOutputTensor() const { return output; }

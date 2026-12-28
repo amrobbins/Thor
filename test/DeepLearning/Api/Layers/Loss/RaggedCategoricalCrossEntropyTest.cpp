@@ -116,12 +116,11 @@ Reference referenceToken(Kind kind, const float* logits, const float* labels, fl
     const vector<float> p = softmax3(logits);
     vector<float> resultLoss(3);
     vector<float> resultGradient(3);
-    const float lossScale = Impl::Loss::getLossScalingFactor();
 
     if (kind == Kind::SOFT_TARGET || kind == Kind::CATEGORICAL_CE) {
         for (size_t c = 0; c < 3; ++c) {
             resultLoss[c] = -labels[c] * log(p[c]);
-            resultGradient[c] = (p[c] - labels[c]) * lossScale;
+            resultGradient[c] = p[c] - labels[c];
         }
         return {resultLoss, resultGradient};
     }
@@ -144,7 +143,7 @@ Reference referenceToken(Kind kind, const float* logits, const float* labels, fl
         weightedSum += weighted[c];
     }
     for (size_t c = 0; c < 3; ++c)
-        resultGradient[c] = (weighted[c] - p[c] * weightedSum) * lossScale;
+        resultGradient[c] = weighted[c] - p[c] * weightedSum;
     return {resultLoss, resultGradient};
 }
 

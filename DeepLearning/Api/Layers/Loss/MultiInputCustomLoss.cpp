@@ -229,7 +229,9 @@ void MultiInputCustomLoss::validateGradientTensors() const {
             continue;
         const string gradientName = ThorImplementation::lossGradientName(input.name);
         Tensor inferredGradientTensor = inferExpressionTensor(gradient, gradientName, "gradient");
-        if (inferredGradientTensor.getDataType() != input.tensor.getDataType() ||
+        // In the input's dtype, or its gradient's (BF16 for FP8: gradientDataTypeOf), which the loss stores it in.
+        if ((inferredGradientTensor.getDataType() != input.tensor.getDataType() &&
+             inferredGradientTensor.getDataType() != ThorImplementation::gradientDataTypeOf(input.tensor.getDataType())) ||
             inferredGradientTensor.getDimensions() != input.tensor.getDimensions()) {
             throw runtime_error("MultiInputCustomLoss gradient output '" + gradientName +
                                 "' must match input '" + input.name + "'. Expected " + input.tensor.getDescriptorString() + ", got " +

@@ -4386,7 +4386,8 @@ TEST(ExpressionConvenienceOps, StridedViewBackwardBroadcastChildHonorsRuntimeStr
                 9.0f, 0.0f, 0.0f, 9.0f});
 }
 
-TEST(ExpressionConvenienceOps, DenseReshapeAliasRejectsNonDenseStridedSourceView) {
+// A reshape of a view that is not dense is no alias of the view's storage: the kernel that reads it reads the view's elements.
+TEST(ExpressionConvenienceOps, ReshapeOfANonDenseStridedViewReadsTheViewsElements) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);
 
@@ -4397,9 +4398,14 @@ TEST(ExpressionConvenienceOps, DenseReshapeAliasRejectsNonDenseStridedSourceView
     auto expressionOutputs = Expression::outputs({{"y", view + Expression::constantScalar(1.0)}});
     FusedEquation eq = FusedEquation::compile(expressionOutputs.physicalOutputs(), 0);
 
-    EXPECT_THROW((void)eq.stamp({{"x", storage}}, stream), std::runtime_error);
+    // storage[:, 0] + 1
+    const StampedExecutionPlan plan = eq.stamp({{"x", storage}}, stream);
+    EXPECT_EQ(plan.stageKindNames(), (std::vector<std::string>{"FusedKernel"}));
+    plan.runOn(stream);
+    expectNear(copyToCpuValues(plan.getFinalOutputs().at("y"), stream), {1.0f, 5.0f});
     Tensor y(gpuPlacement, TensorDescriptor(DataType::FP32, {1, 2}));
-    EXPECT_THROW(eq.run({{"x", storage}}, y, stream), std::runtime_error);
+    eq.run({{"x", storage}}, y, stream);
+    expectNear(copyToCpuValues(y, stream), {1.0f, 5.0f});
 }
 
 TEST(ExpressionConvenienceOps, PreallocatedOutputAliasingInputWaitsForSiblingReaders) {

@@ -245,7 +245,7 @@ void runRuntimeCase(LossKind kind, DataType offsetsDType) {
             }
         }
         numerator += raw;
-        expectedGradients.push_back(grad * Impl::Loss::getLossScalingFactor());
+        expectedGradients.push_back(grad);
     }
 
     const vector<float> reported = copyFp32ToHost(outputs.at("loss"));

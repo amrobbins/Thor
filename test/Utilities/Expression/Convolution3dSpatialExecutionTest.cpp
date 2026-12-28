@@ -69,8 +69,8 @@ std::vector<float> copyToCpu(const Tensor& gpu, Stream& stream) {
     return values;
 }
 
-// FP32-compute convolutions may run on TF32 tensor cores (owner\'s decision, 2026-11-29), so FP32 results are checked
-// to TF32 accuracy.
+// FP32-compute convolutions may run on TF32 tensor cores (owner's decision, 2026-11-29), which keep ten bits of an operand's
+// mantissa. The operands here are multiples of a power of two, exact in them.
 void expectAllClose(const std::vector<float>& actual, const std::vector<float>& expected, float tolerance = 1.0e-3F) {
     ASSERT_EQ(actual.size(), expected.size());
     for (size_t i = 0; i < actual.size(); ++i) {
@@ -433,13 +433,13 @@ void runConv3dExecutionCase(const Conv3dExecutionCase& test_case) {
                               test_case.filter_w);
     std::vector<float> grad_output(test_case.n_count * test_case.k_count * output_d * output_h * output_w);
     for (size_t i = 0; i < input.size(); ++i) {
-        input[i] = static_cast<float>(static_cast<int>((i * 3) % 17) - 8) * 0.075F;
+        input[i] = static_cast<float>(static_cast<int>((i * 3) % 17) - 8) * 0.0625F;
     }
     for (size_t i = 0; i < filter.size(); ++i) {
-        filter[i] = static_cast<float>(static_cast<int>((i * 5) % 13) - 6) * 0.09F;
+        filter[i] = static_cast<float>(static_cast<int>((i * 5) % 13) - 6) * 0.125F;
     }
     for (size_t i = 0; i < grad_output.size(); ++i) {
-        grad_output[i] = static_cast<float>(static_cast<int>((i * 7) % 19) - 9) * 0.06F;
+        grad_output[i] = static_cast<float>(static_cast<int>((i * 7) % 19) - 9) * 0.0625F;
     }
 
     Tensor input_gpu = makeGpuTensor(
@@ -621,9 +621,9 @@ TEST(ExpressionConv3dSpatial, AValueComputedAnotherWayKeepsTheConvolutionsGradie
     spatial.pre_padding_w = spatial.post_padding_w = 1;
 
     std::vector<float> input(n * d * h * w * c), filter(k * t * t * t * (c / groups)), grad_output(n * d * h * w * k);
-    for (size_t i = 0; i < input.size(); ++i) input[i] = static_cast<float>(static_cast<int>((i * 3) % 17) - 8) * 0.075F;
-    for (size_t i = 0; i < filter.size(); ++i) filter[i] = static_cast<float>(static_cast<int>((i * 5) % 13) - 6) * 0.09F;
-    for (size_t i = 0; i < grad_output.size(); ++i) grad_output[i] = static_cast<float>(static_cast<int>((i * 7) % 19) - 9) * 0.06F;
+    for (size_t i = 0; i < input.size(); ++i) input[i] = static_cast<float>(static_cast<int>((i * 3) % 17) - 8) * 0.0625F;
+    for (size_t i = 0; i < filter.size(); ++i) filter[i] = static_cast<float>(static_cast<int>((i * 5) % 13) - 6) * 0.125F;
+    for (size_t i = 0; i < grad_output.size(); ++i) grad_output[i] = static_cast<float>(static_cast<int>((i * 7) % 19) - 9) * 0.0625F;
     const std::vector<float> filter_other_way = forwardAsBackwardDataFilter(filter, k, t * t * t, c / groups, groups);
 
     const std::unordered_map<std::string, Tensor> tensors = {

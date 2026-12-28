@@ -257,6 +257,28 @@ void runTypedCase(const TypedCase &testCase) {
         for (uint64_t byte = 0; byte < packedAhead; ++byte) wrongBytes += typedValues[byte] != sentinel;
         for (uint64_t byte = 0; byte < untouched.size(); ++byte) wrongBytes += typedValues[packedAhead + byte] != referenceValues[byte];
         EXPECT_EQ(wrongBytes, 0U) << "concatenate";
+
+        if (std::find(nullSource.begin(), nullSource.end(), true) != nullSource.end()) {
+            // The null sources' spans left to what writes them elsewhere: the others are written, and those are not touched.
+            Tensor partlyPacked = makeGpuStore(packedAhead, untouched, sentinel, stream);
+            launchConcatenate(partlyPacked.getMemPtr<uint8_t>() + packedAhead, testCase.packedType, typedSources, testCase.types, testCase.outerSlices,
+                              testCase.spanElements, stream, NullSources::AreWrittenElsewhere);
+            stream.synchronize();
+            const std::vector<uint8_t> partlyValues = copyGpuBytes(partlyPacked, stream);
+            uint64_t wrong = 0;
+            uint64_t before = 0;
+            for (size_t a = 0; a < arrays; ++a) {
+                const uint64_t spanBytes = testCase.spanElements[a] * packedElementBytes;
+                for (uint64_t slice = 0; slice < outerCapacity; ++slice) {
+                    for (uint64_t byte = 0; byte < spanBytes; ++byte) {
+                        const uint64_t at = slice * packedSliceBytes + before + byte;
+                        wrong += partlyValues[packedAhead + at] != (nullSource[a] ? sentinel : referenceValues[at]);
+                    }
+                }
+                before += spanBytes;
+            }
+            EXPECT_EQ(wrong, 0U) << "concatenate with spans written elsewhere";
+        }
     }
 
     {

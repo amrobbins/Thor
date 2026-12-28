@@ -95,10 +95,12 @@ Geometry transposed(const Geometry& g) {
     return t;
 }
 
+// Small multiples of 1/16 and 1/8, so that every product and sum is exact on any of cuDNN's plans: an FP32 convolution may run on TF32
+// tensor cores (barFrontendConvolutionPlans), which cut an operand to 10 bits of mantissa. A wrong sum is off by 1/128 at least.
 struct Operands {
     explicit Operands(const Geometry& g)
-        : x(pattern(g.positions() * g.c, 3, 17, 0.075F)),
-          w(pattern(g.k * g.taps() * g.groupInputs(), 5, 11, 0.11F)),
+        : x(pattern(g.positions() * g.c, 3, 17, 0.0625F)),
+          w(pattern(g.k * g.taps() * g.groupInputs(), 5, 11, 0.125F)),
           y(forwardReference(g, x, w)),
           w_transposed(forwardAsBackwardDataFilter(w, g.k, g.taps(), g.groupInputs(), g.groups)) {}
     std::vector<float> x, w, y, w_transposed;
@@ -165,6 +167,20 @@ void expectTheForwardBothWays(const Geometry& g) {
     EXPECT_GT(forward.us, 0.0);
     expectClose(copyToCpu(y, stream), o.y);
 
+    // With a step that does nothing behind it, and of any size, where cuDNN takes that graph: the same values.
+    for (const CudnnBehindPass step : {CudnnBehindPass::NOTHING, CudnnBehindPass::IDENTITY, CudnnBehindPass::ZERO_BIAS}) {
+        for (const bool any_size : {false, true}) {
+            SCOPED_TRACE("step " + std::to_string(static_cast<int>(step)) + (any_size ? ", of any size" : ""));
+            CudnnConvNdPassProbeSpec with_step = specOf(g, CudnnConv2dProbePass::FORWARD);
+            with_step.behind = step;
+            with_step.any_size = any_size;
+            y = makeGpuTensor(dataDims(g, g.k), std::vector<float>(o.y.size(), 9.0F), stream);
+            const CudnnFusedConv1dProbeResult behind = probeCudnnConvNdPass(with_step, x, w, y, stream);
+            if (behind.supported) expectClose(copyToCpu(y, stream), o.y);
+            else EXPECT_FALSE(behind.message.empty());
+        }
+    }
+
     // The same values as the backward-data pass of the convolution the other way round: x where its dY is, the result
     // where its dX is, the filter transposed.
     Tensor w_transposed = makeGpuTensor(filterDims(g, g.c, g.groupOutputs()), o.w_transposed, stream);
@@ -173,6 +189,14 @@ void expectTheForwardBothWays(const Geometry& g) {
         probeCudnnConvNdPass(specOf(g, CudnnConv2dProbePass::BACKWARD_DATA), y_again, w_transposed, x, stream);
     ASSERT_TRUE(as_backward_data.supported) << as_backward_data.message;
     expectClose(copyToCpu(y_again, stream), o.y);
+
+    // Nothing is asked of cuDNN behind a grouped backward-data pass, nor behind a filter gradient.
+    CudnnConvNdPassProbeSpec refused = specOf(g, CudnnConv2dProbePass::BACKWARD_DATA);
+    refused.behind = CudnnBehindPass::ZERO_BIAS;
+    EXPECT_FALSE(probeCudnnConvNdPass(refused, y_again, w_transposed, x, stream).supported);
+    refused = specOf(g, CudnnConv2dProbePass::BACKWARD_FILTER);
+    refused.behind = CudnnBehindPass::ZERO_BIAS;
+    EXPECT_FALSE(probeCudnnConvNdPass(refused, x, w, y, stream).supported);
 }
 
 }  // namespace

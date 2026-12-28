@@ -111,7 +111,7 @@ The dense update is:
 - ``square_average <- rho * square_average + (1 - rho) * g * g``
 - ``w <- w - alpha * g / (sqrt(square_average) + epsilon)``
 
-where ``g`` is Thor's batch/loss-scale normalized gradient.
+where ``g`` is the batch's gradient divided by the batch size.
 
 For sparse-row embedding updates, the same expression is applied to the touched rows.
 

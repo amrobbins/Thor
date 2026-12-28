@@ -64,7 +64,7 @@ class Flatten : public Layer {
 
         THOR_THROW_IF_FALSE(featureInput.has_value());
         THOR_THROW_IF_FALSE(featureOutput.has_value());
-        THOR_THROW_IF_FALSE(newErrorInput.value().getDescriptor() == featureOutput.value().getDescriptor());
+        THOR_THROW_IF_FALSE(isGradientDescriptorOf(newErrorInput.value().getDescriptor(), featureOutput.value().getDescriptor()));
 
         Tensor reshapedErrorOutput = newErrorInput.value();
         reshapedErrorOutput.reshape(featureInput.value().getDimensions());

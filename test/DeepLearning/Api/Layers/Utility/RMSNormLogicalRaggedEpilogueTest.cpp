@@ -281,7 +281,6 @@ TEST(RMSNormLogicalRaggedEpilogue, SavedTrainingB2AndB7FiniteDifferenceAndWeight
         ASSERT_TRUE(physical->getErrorOutputs()[0].has_value());
         const auto dx=downloadFloats(physical->getErrorOutputs()[0].value());
         const auto newWeights=downloadFloats(physical->getParameterStorage("weights"));
-        const float lossScale=Impl::Loss::getLossScalingFactor();
         vector<float> dw(kHidden,0.f);
         for (uint64_t t=0;t<rowOffsets(b).back();++t) {
             vector<float> x(kHidden);
@@ -294,7 +293,7 @@ TEST(RMSNormLogicalRaggedEpilogue, SavedTrainingB2AndB7FiniteDifferenceAndWeight
                 plus[c]+=step; minus[c]-=step;
                 const float expected=(tokenLoss(plus,oldWeights)-tokenLoss(minus,oldWeights))/(2.f*step);
                 ASSERT_GT(dx.size(),t*kHidden+c);
-                EXPECT_NEAR(dx[t*kHidden+c]/lossScale,expected,3e-2f);
+                EXPECT_NEAR(dx[t*kHidden+c],expected,3e-2f);
             }
         }
         bool updated=false;

@@ -21,6 +21,13 @@ def _numpy_storage_dtype(dtype: thor.DataType) -> np.dtype:
     return numpy_dtypes.from_thor(dtype)
 
 
+def _gradient_dtype(dtype: thor.DataType) -> thor.DataType:
+    # A gradient of an FP8 value is BF16 by default (C++ gradientDataTypeOf); every other dtype's is in that dtype.
+    if dtype in (thor.DataType.fp8_e4m3, thor.DataType.fp8_e5m2):
+        return thor.DataType.bf16
+    return dtype
+
+
 def _numpy_compute_dtype(dtype: thor.DataType) -> np.dtype:
     if dtype == thor.DataType.fp8_e4m3:
         return numpy_dtypes.fp16
@@ -1236,6 +1243,7 @@ def test_compile_backward_reduce_min_preallocated_output_numerical(dtype: thor.D
     assert bwd_eq.output_names() == ["x_grad"]
 
     storage_dtype = _numpy_storage_dtype(dtype)
+    grad_dtype = _gradient_dtype(dtype)  # x_grad's: BF16 for FP8 x
     x_np = np.array(
         [[3.0, 1.0, 4.0], [2.0, -5.0, 0.0]],
         dtype=np.float32,
@@ -1244,7 +1252,7 @@ def test_compile_backward_reduce_min_preallocated_output_numerical(dtype: thor.D
     expected = np.array(
         [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
         dtype=np.float32,
-    ).astype(storage_dtype)
+    ).astype(_numpy_storage_dtype(grad_dtype))
 
     stream = Stream(gpu_num=0)
     inputs_gpu = {
@@ -1252,7 +1260,7 @@ def test_compile_backward_reduce_min_preallocated_output_numerical(dtype: thor.D
     }
 
     out_name = bwd_eq.output_names()[0]
-    out_gpu = _gpu_tensor(list(x_np.shape), dtype, gpu_num=0)
+    out_gpu = _gpu_tensor(list(x_np.shape), grad_dtype, gpu_num=0)
 
     stamped = bwd_eq.stamp(
         inputs_gpu,
@@ -1263,13 +1271,13 @@ def test_compile_backward_reduce_min_preallocated_output_numerical(dtype: thor.D
     )
     stamped.run()
 
-    out_host = _cpu_tensor(list(out_gpu.dimensions), dtype)
+    out_host = _cpu_tensor(list(out_gpu.dimensions), grad_dtype)
     out_host.copy_from_async(out_gpu, stream)
     stream.synchronize()
     got = out_host.numpy().copy()
 
     assert got.shape == expected.shape
-    _assert_close(got, expected, dtype)
+    _assert_close(got, expected, grad_dtype)
 
 
 @pytest.mark.cuda
@@ -1284,6 +1292,7 @@ def test_compile_backward_reduce_max_preallocated_output_numerical(dtype: thor.D
     assert bwd_eq.output_names() == ["x_grad"]
 
     storage_dtype = _numpy_storage_dtype(dtype)
+    grad_dtype = _gradient_dtype(dtype)  # x_grad's: BF16 for FP8 x
     x_np = np.array(
         [[3.0, 1.0, 4.0], [2.0, -5.0, 0.0]],
         dtype=np.float32,
@@ -1292,7 +1301,7 @@ def test_compile_backward_reduce_max_preallocated_output_numerical(dtype: thor.D
     expected = np.array(
         [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
         dtype=np.float32,
-    ).astype(storage_dtype)
+    ).astype(_numpy_storage_dtype(grad_dtype))
 
     stream = Stream(gpu_num=0)
     inputs_gpu = {
@@ -1300,7 +1309,7 @@ def test_compile_backward_reduce_max_preallocated_output_numerical(dtype: thor.D
     }
 
     out_name = bwd_eq.output_names()[0]
-    out_gpu = _gpu_tensor(list(x_np.shape), dtype, gpu_num=0)
+    out_gpu = _gpu_tensor(list(x_np.shape), grad_dtype, gpu_num=0)
 
     stamped = bwd_eq.stamp(
         inputs_gpu,
@@ -1311,13 +1320,13 @@ def test_compile_backward_reduce_max_preallocated_output_numerical(dtype: thor.D
     )
     stamped.run()
 
-    out_host = _cpu_tensor(list(out_gpu.dimensions), dtype)
+    out_host = _cpu_tensor(list(out_gpu.dimensions), grad_dtype)
     out_host.copy_from_async(out_gpu, stream)
     stream.synchronize()
     got = out_host.numpy().copy()
 
     assert got.shape == expected.shape
-    _assert_close(got, expected, dtype)
+    _assert_close(got, expected, grad_dtype)
 
 
 @pytest.mark.cuda

@@ -1,6 +1,5 @@
 #include "DeepLearning/Implementation/Layers/Optimizers/Adagrad.h"
 
-#include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Expression/Expression.h"
 
@@ -42,10 +41,10 @@ CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<
         // optimizer expression. The raw gradient is normalized here so one
         // expression works for dense, dense-fused, sparse-row, and sparse-row-fused updates.
         auto alpha = context.runtimeScalar("alpha", DataType::FP32, DataType::FP32);
-        auto invBatchLossScale = context.runtimeScalar("invBatchLossScale", DataType::FP32, DataType::FP32);
+        auto invBatchSize = context.runtimeScalar("invBatchSize", DataType::FP32, DataType::FP32);
 
         auto w = context.weights(DataType::FP32, DataType::FP32);
-        auto g = context.gradient() * invBatchLossScale;
+        auto g = context.gradient() * invBatchSize;
         auto accumulator = context.state("accumulator", DataType::FP32, DataType::FP32);
 
         Expression epsilonExpr = Expression::constantScalar(state->epsilon);
@@ -63,13 +62,11 @@ CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<
 CustomOptimizer::RuntimeScalarBuilder makeRuntimeScalarBuilder(shared_ptr<Adagrad::RuntimeState> state) {
     return [state](uint32_t batchSize, const string& namePrefix) {
         THOR_THROW_IF_FALSE(batchSize > 0);
-        const float lossScalingFactor = Loss::getLossScalingFactor();
-        THOR_THROW_IF_FALSE(lossScalingFactor > 0.0f);
 
-        const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * lossScalingFactor);
+        const float invBatchSize = 1.0f / static_cast<float>(batchSize);
 
         return unordered_map<string, float>{{namePrefix + "alpha", state->alpha},
-                                            {namePrefix + "invBatchLossScale", invBatchLossScale}};
+                                            {namePrefix + "invBatchSize", invBatchSize}};
     };
 }
 

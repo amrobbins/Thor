@@ -45,6 +45,7 @@ using AttentionMaskKind = ThorImplementation::AttentionMaskKind;
 using AttentionOptions = ThorImplementation::AttentionOptions;
 using ConvolutionSpatial2d = ThorImplementation::ConvolutionSpatial2d;
 using ScanOp = ThorImplementation::ScanOp;
+using UpsamplingKind = ThorImplementation::UpsamplingKind;
 using RotaryScalingKind = ThorImplementation::RotaryScalingKind;
 using RotaryPositionEmbeddingOptions = ThorImplementation::RotaryPositionEmbeddingOptions;
 using PreparedDynamicExpression = ThorImplementation::PreparedDynamicExpression;
@@ -802,6 +803,98 @@ source tensor's visible base pointer, and indexes the requested shape using the
 provided element strides. Fused elementwise kernels read views directly.
 Attention operands must be dense tensors, so a view cannot be passed to
 scaled_dot_product_attention.
+)nbdoc");
+
+    // A pooling of a channels-last expression [N, spatial..., C]: a stride of 1 and no padding along an axis not given.
+    const auto pooled = [](const Expression& self,
+                           bool average,
+                           const std::vector<uint64_t>& window,
+                           const std::optional<std::vector<uint64_t>>& stride,
+                           const std::optional<std::vector<uint64_t>>& padding,
+                           const std::optional<std::vector<uint64_t>>& padding_after) -> Expression {
+        if (padding_after.has_value() && !padding.has_value()) {
+            throw nb::value_error("padding_after is given with padding, which is then the padding before each axis.");
+        }
+        const std::vector<uint64_t> strides = stride.value_or(std::vector<uint64_t>(window.size(), 1));
+        const std::vector<uint64_t> before = padding.value_or(std::vector<uint64_t>(window.size(), 0));
+        const std::vector<uint64_t> after = padding_after.value_or(before);
+        return average ? self.averagePool(window, strides, before, after) : self.maxPool(window, strides, before, after);
+    };
+    const char* pooling_doc = R"nbdoc(
+Pool this channels-last expression ``[N, spatial..., C]`` over its one to three
+spatial axes.
+
+``window`` has an entry for each spatial axis, outermost first; ``stride``
+(1 along each axis if not given) and ``padding`` (0 if not given) have the same
+length. ``padding`` is on both sides of an axis unless ``padding_after`` is
+given, ``padding`` then being the padding before it. An axis has the windows
+that fit in its padded input.
+
+Padding is not part of a window: a maximum is of the input positions inside it
+and an average divides by how many are inside it. Of equal maxima the first in
+row order takes the gradient. The output has the input's dtype.
+)nbdoc";
+    expr.def(
+        "max_pool",
+        [pooled](const Expression& self,
+                 const std::vector<uint64_t>& window,
+                 const std::optional<std::vector<uint64_t>>& stride,
+                 const std::optional<std::vector<uint64_t>>& padding,
+                 const std::optional<std::vector<uint64_t>>& padding_after) { return pooled(self, false, window, stride, padding, padding_after); },
+        "window"_a,
+        "stride"_a.none() = nb::none(),
+        "padding"_a.none() = nb::none(),
+        "padding_after"_a.none() = nb::none(),
+        pooling_doc);
+    expr.def(
+        "average_pool",
+        [pooled](const Expression& self,
+                 const std::vector<uint64_t>& window,
+                 const std::optional<std::vector<uint64_t>>& stride,
+                 const std::optional<std::vector<uint64_t>>& padding,
+                 const std::optional<std::vector<uint64_t>>& padding_after) { return pooled(self, true, window, stride, padding, padding_after); },
+        "window"_a,
+        "stride"_a.none() = nb::none(),
+        "padding"_a.none() = nb::none(),
+        "padding_after"_a.none() = nb::none(),
+        pooling_doc);
+
+    expr.def(
+        "upsample",
+        [](const Expression& self,
+           const std::optional<std::vector<uint64_t>>& scale,
+           const std::optional<std::vector<uint64_t>>& size,
+           const std::string& mode,
+           bool align_corners) -> Expression {
+            if (scale.has_value() == size.has_value()) {
+                throw nb::value_error("upsample takes either scale, a whole factor for each spatial axis, or size.");
+            }
+            if (mode != "nearest" && mode != "linear") {
+                throw nb::value_error("upsample's mode is 'nearest' or 'linear'.");
+            }
+            const UpsamplingKind kind = mode == "linear" ? UpsamplingKind::Linear : UpsamplingKind::Nearest;
+            return scale.has_value() ? self.upsample(scale.value(), kind, align_corners) : self.upsampleTo(size.value(), kind, align_corners);
+        },
+        "scale"_a.none() = nb::none(),
+        "size"_a.none() = nb::none(),
+        "mode"_a = "nearest",
+        "align_corners"_a = false,
+        R"nbdoc(
+Upsample this channels-last expression ``[N, spatial..., C]`` over its one to
+three spatial axes.
+
+Give one of ``scale``, a whole factor for each spatial axis, and ``size``, the
+output's length along each (any, shorter than the input's too), outermost axis
+first.
+
+``mode="nearest"`` repeats the input at ``floor(output * input_size / output_size)``.
+``mode="linear"`` interpolates between the two inputs around each output along
+every axis (bilinear over two axes, trilinear over three), on half-pixel
+centres; ``align_corners=True`` puts the first and last output positions on the
+first and last input positions. The output has the input's dtype.
+
+A nearest upsampling by whole factors is a broadcast: it fuses with what reads
+it. The others run on Thor's upsampling kernels and take fp32, fp16 and bf16.
 )nbdoc");
 
     expr.def(
@@ -1743,7 +1836,14 @@ rhs_gradient : bool, default True
 ``Fp8MatmulRecipe()`` runs all three in FP8;
 ``Fp8MatmulRecipe(lhs_gradient=False, rhs_gradient=False)`` runs the forward
 in FP8 and the backward in the operands' dtype.
+
+``thor.physical.Fp16MatmulRecipe`` is this class under another name: the same
+three choices for GEMMs on tensor-scaled FP16 copies (a layer's
+``fp16_tensor_scaling``), where each GEMM reads FP16 copies of its operands,
+each under one power-of-2 scale for the whole tensor, on any GPU.
 )nbdoc";
+    // The recipe of tensor-scaled FP16 GEMMs (Expression::Fp16MatmulRecipe) is the same struct.
+    physical.attr("Fp16MatmulRecipe") = fp8_matmul_recipe;
 
     expr.def_static(
         "quantize_fp8_blocks",
@@ -1809,6 +1909,78 @@ recipe : thor.physical.Fp8MatmulRecipe or None, default None
 output_dtype : thor.DataType or None, default None
 
 Requires compute capability 10 or later to run.
+)nbdoc");
+
+    // GEMMs on tensor-scaled FP16 copies (Utilities/Expression/Fp16TensorScale.h): the quantized operand, and the matmul
+    // with a recipe. The recipe is Fp8MatmulRecipe's struct (thor.physical.Fp16MatmulRecipe).
+    expr.def_static(
+        "quantize_fp16_tensor_scaled",
+        [](const Expression& x) { return x.quantizeFp16TensorScaled(); },
+        "x"_a,
+        R"nbdoc(
+Return the matrix x ([rows, columns]) as FP16 under one power-of-2 scale for
+the whole tensor, for a matmul on FP16 tensor cores to read.
+
+The copy holds ``x * 2**e``, with e chosen so that the tensor's largest
+magnitude sits well inside FP16's range (in [32, 64)), and the matmul takes the
+two operands' powers back out of its result. Values FP16 itself cannot hold
+(a gradient near 1e-9, weights past 65504) keep 11 bits.
+
+e is the one the previous write of the tensor gave: a write stores under the
+exponent of the largest magnitude the write before it saw, and records its
+own. A tensor's first write is made twice, so that it is under its own. A value
+that outgrows FP16 between two writes is stored as the largest FP16 value.
+
+Only ``Expression.matmul`` reads it, as either operand; the other operand is
+quantized alike where it is FP32 or BF16, and read as it is where it is FP16.
+One copy serves every matmul that reads the tensor. Its gradient is the
+incoming gradient itself (straight through).
+
+Parameters
+----------
+x : thor.physical.Expression
+    An FP32 or BF16 matrix (an FP16 one is read as it is).
+
+Runs on any GPU.
+)nbdoc");
+
+    expr.def_static(
+        "fp16_scaled_matmul",
+        [](const Expression& a,
+           const Expression& b,
+           bool transpose_a,
+           bool transpose_b,
+           std::optional<Fp8MatmulRecipe> recipe,
+           nb::object output_dtype_obj) {
+            const std::optional<DataType> output_dtype = optionalDataTypeFromPython(output_dtype_obj, "output_dtype argument");
+            return Expression::fp16ScaledMatmul(a, b, transpose_a, transpose_b, recipe.value_or(Fp8MatmulRecipe{}), output_dtype);
+        },
+        "a"_a,
+        "b"_a,
+        "transpose_a"_a = false,
+        "transpose_b"_a = false,
+        "recipe"_a.none() = nb::none(),
+        "output_dtype"_a.none() = nb::none(),
+        R"nbdoc(
+``a @ b`` with the GEMMs the recipe names on tensor-scaled FP16 copies of their
+operands.
+
+The forward reads a and b quantized (``Expression.quantize_fp16_tensor_scaled``),
+and the backward quantizes the operands of the gradient GEMMs the recipe names.
+The other GEMMs run in the operands' own dtype. Each such GEMM runs on FP16
+tensor cores and sums in FP32: TF32's accuracy at close to BF16's speed.
+
+Parameters
+----------
+a, b : thor.physical.Expression
+    FP32 matrices (BF16 ones are quantized too; FP16 ones are read as they are).
+transpose_a, transpose_b : bool, default False
+recipe : thor.physical.Fp16MatmulRecipe or None, default None
+    None runs all three GEMMs on scaled copies.
+output_dtype : thor.DataType or None, default None
+    FP32 where the forward is quantized and none is given.
+
+Runs on any GPU.
 )nbdoc");
 
     expr.def_static(
@@ -1951,6 +2123,7 @@ stable for every x, to within a few FP32 ulps. Its gradient is written from its 
     expr.def_static("relu6", [](const Expression& x) { return x.relu6(); }, "x"_a);
     expr.def_static("hard_tanh", [](const Expression& x, double min_value, double max_value) { return x.hardTanh(min_value, max_value); }, "x"_a, "min_value"_a = -1.0, "max_value"_a = 1.0);
     expr.def_static("hard_swish", [](const Expression& x) { return x.hardSwish(); }, "x"_a);
+    expr.def_static("leaky_relu", [](const Expression& x, double negative_slope) { return x.leakyRelu(negative_slope); }, "x"_a, "negative_slope"_a = 0.01);
     expr.def_static("threshold", [](const Expression& x, double threshold, double value) { return x.threshold(threshold, value); }, "x"_a, "threshold"_a = 0.0, "value"_a = 0.0);
     expr.def_static("swish", [](const Expression& x) { return x.swish(); }, "x"_a);
 

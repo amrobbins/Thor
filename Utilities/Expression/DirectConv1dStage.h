@@ -31,23 +31,14 @@ namespace ThorImplementation {
 
 // A DIRECT_CONV1D stage as compiled: what the node fixes. The channel counts and widths of a dense stage come from its
 // tensors when it is stamped.
-// The filter width from which a ragged depthwise backward stage runs the wide form's kernels
-// (DirectConv1d::wideBackwardPreferred): DirectConv1d::kWideBackwardMinTaps, or what a test or the benchmark set
-// (any width from DirectConv1d::kWideTapChunk; above 64 for never below the widths that need it; std::nullopt restores
-// the measured one). Read when a backward stage is stamped.
-[[nodiscard]] uint32_t raggedWideBackwardMinTaps();
-void setRaggedWideBackwardMinTapsForTests(std::optional<uint32_t> taps);
-
 // Which kernels a dense stage is stamped with: the dense channels-last ones (ChannelsLastDirectConv1dForward and
-// ChannelsLastDirectConv1dBackward, up to DirectConv1d::kMaxKernelWidth taps, any stride and padding; the backward at a
-// stride and a dilation with no common factor) or the ragged kernels on uniform rows (any width, stride 1 with the
+// ChannelsLastDirectConv1dBackwardKernels, up to DirectConv1d::kMaxChannelsLastKernelWidth taps, any stride and padding;
+// the backward at a stride and a dilation with no common factor) or the ragged kernels on uniform rows (any width, stride 1 with the
 // width kept). Where the ragged kernels cannot run a stage (DirectConv1d::denseDepthwiseCovers' second case) it is
 // the dense kernels'.
 //   MEASURED  the faster where both can, as measured on an RTX 5090.
-//             Forward: the dense kernel up to DirectConv1d::kChannelsLastSharedShapeMaxTaps taps (the numbers are
-//             beside it), and at every width it has under a dilation.
-//             Backward: the dense kernels at every width they have (the numbers are beside
-//             DirectConv1d::channelsLastBackwardCovers).
+//             Forward and backward: the dense kernels at every width they have (the numbers are beside
+//             DirectConv1d::ChannelsLastForwardSpec and DirectConv1d::channelsLastBackwardCovers).
 //   DENSE     the dense kernels wherever they can
 //   RAGGED    the ragged kernels wherever they can
 // For measuring one against the other: THOR_DIRECT_CONV1D_DENSE_FORWARD and THOR_DIRECT_CONV1D_DENSE_BACKWARD, =dense
@@ -60,7 +51,7 @@ void setDenseForwardKernelsForTests(std::optional<DenseKernels> kernels);
 void setDenseBackwardKernelsForTests(std::optional<DenseKernels> kernels);
 // Whether a dense forward of kernel_width taps is stamped with the dense kernel. ragged_kernels_can: stride 1 and the
 // output as wide as the input.
-[[nodiscard]] bool denseForwardTakesTheDenseKernel(uint64_t kernel_width, uint64_t dilation, bool ragged_kernels_can);
+[[nodiscard]] bool denseForwardTakesTheDenseKernel(uint64_t kernel_width, bool ragged_kernels_can);
 // The same for a dense backward, which the dense kernels have only where the stride and the dilation share no factor.
 [[nodiscard]] bool denseBackwardTakesTheDenseKernel(uint64_t kernel_width, uint64_t stride, uint64_t dilation, bool ragged_kernels_can);
 
@@ -420,7 +411,7 @@ class StampedDirectConv1dBackward final : public StampedStage {
     std::optional<Tensor> input_grad_unused;
     Stream stream;
     // A dense stage's kernels where denseBackwardTakesTheDenseKernel().
-    std::shared_ptr<ChannelsLastDirectConv1dBackward> dense_backward;
+    std::shared_ptr<ChannelsLastDirectConv1dBackwardKernels> dense_backward;
     // A depthwise stage's kernels, ragged or dense (N uniform rows, as StampedDirectConv1d) where dense_backward is not.
     std::shared_ptr<RaggedDirectConv1dBackward> ragged_backward;
     std::optional<Tensor> uniform_offsets;

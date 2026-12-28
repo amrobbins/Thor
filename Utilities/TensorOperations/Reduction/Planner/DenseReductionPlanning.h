@@ -16,6 +16,7 @@ enum class DenseReducerFamily : uint8_t {
     R = 0,
     KR = 1,
     RK = 2,
+    Joined = 3,  // every reduced run of the problem at once (Joined/JoinedPass.h); the others reduce one
 };
 
 /** Aggregate semantics carried between physical passes. */
@@ -111,7 +112,7 @@ struct DenseReductionPhysicalPlan {
 /** Common family-independent result of proposing one physical pass for one nominated site. */
 struct DenseReductionCandidate {
     DenseReducerFamily family = DenseReducerFamily::R;
-    DenseReductionSite site;
+    DenseReductionSite site;  // of a Joined pass, the first of its sites
     std::shared_ptr<const DenseReductionPhysicalPlan> physical_plan;
     DenseReductionProblem next_problem;
     uint64_t next_bytes = 0;

@@ -732,7 +732,7 @@ TEST(ConcatenateLogicalRagged, SavedThreeInputBackpropagatesEveryValuesPortAtTwo
                         const uint64_t outputIndex = token * 18 + outputRow * 3 + col;
                         const uint64_t portIndex = token * widths[port] * 3 + row * 3 + col;
                         const float delta = concatUpstreamDifference(token, outputRow, col);
-                        const float expectedGradient = 2.0f * delta * Impl::Loss::getLossScalingFactor();
+                        const float expectedGradient = 2.0f * delta;
                         sawPositive |= expectedGradient > 0.0f;
                         sawNegative |= expectedGradient < 0.0f;
                         sawDifferentMagnitudes |= abs(delta) > 0.3f;

@@ -1183,14 +1183,14 @@ def _build_alexnet_imagenet100(name: str, *, num_classes: int, dtype=thor.DataTy
         network, x, 64, 11, 11, vertical_stride=4, horizontal_stride=4,
         padding=(2, 2, 2, 2), has_bias=True, activation=thor.activations.Relu())
     x = conv1.get_feature_output()
-    pool1 = thor.layers.Pooling(network, x, thor.layers.Pooling.Type.max, 3, 3, 2, 2)
+    pool1 = thor.layers.Pooling(network, x, thor.layers.Pooling.Type.max, [3, 3], stride=[2, 2])
     x = pool1.get_feature_output()
 
     conv2 = thor.layers.Convolution2d(
         network, x, 192, 5, 5, vertical_stride=1, horizontal_stride=1,
         padding=(2, 2, 2, 2), has_bias=True, activation=thor.activations.Relu())
     x = conv2.get_feature_output()
-    pool2 = thor.layers.Pooling(network, x, thor.layers.Pooling.Type.max, 3, 3, 2, 2)
+    pool2 = thor.layers.Pooling(network, x, thor.layers.Pooling.Type.max, [3, 3], stride=[2, 2])
     x = pool2.get_feature_output()
 
     conv3 = thor.layers.Convolution2d(
@@ -1205,7 +1205,7 @@ def _build_alexnet_imagenet100(name: str, *, num_classes: int, dtype=thor.DataTy
         network, x, 256, 3, 3, vertical_stride=1, horizontal_stride=1,
         padding=(1, 1, 1, 1), has_bias=True, activation=thor.activations.Relu())
     x = conv5.get_feature_output()
-    pool5 = thor.layers.Pooling(network, x, thor.layers.Pooling.Type.max, 3, 3, 2, 2)
+    pool5 = thor.layers.Pooling(network, x, thor.layers.Pooling.Type.max, [3, 3], stride=[2, 2])
     x = pool5.get_feature_output()
 
     flat = thor.layers.Flatten(network, x, 1)
@@ -1233,14 +1233,14 @@ def _build_resnet18_imagenet100(name: str, *, num_classes: int, dtype=thor.DataT
     labels = thor.layers.NetworkInput(network, "labels", [num_classes], dtype)
 
     x = _conv_bn_relu(network, examples.get_feature_output(), 64, 7, stride=2, padding=3, dtype=dtype)
-    pool = thor.layers.Pooling(network, x, thor.layers.Pooling.Type.max, 3, 3, 2, 2, 1, 1)
+    pool = thor.layers.Pooling(network, x, thor.layers.Pooling.Type.max, [3, 3], stride=[2, 2], padding=[1, 1])
     x = pool.get_feature_output()
 
     for out_channels, strides in ((64, (1, 1)), (128, (2, 1)), (256, (2, 1)), (512, (2, 1))):
         for stride in strides:
             x = _resnet18_basic_block(network, x, out_channels, stride=stride, dtype=dtype)
 
-    avgpool = thor.layers.Pooling(network, x, thor.layers.Pooling.Type.average, 7, 7, 1, 1)
+    avgpool = thor.layers.Pooling(network, x, thor.layers.Pooling.Type.average, [7, 7])
     x = avgpool.get_feature_output()
     flat = thor.layers.Flatten(network, x, 1)
     x = flat.get_feature_output()
@@ -1254,8 +1254,8 @@ def _build_resnet18_imagenet100(name: str, *, num_classes: int, dtype=thor.DataT
 
 
 def _global_average_pool_2d(network: thor.Network, x: thor.Tensor) -> thor.Tensor:
-    _, height, width = x.get_dimensions()
-    pool = thor.layers.Pooling(network, x, thor.layers.Pooling.Type.average, height, width, 1, 1)
+    height, width, _ = x.get_dimensions()  # channels-last: [H, W, C]
+    pool = thor.layers.Pooling(network, x, thor.layers.Pooling.Type.average, [height, width])
     return pool.get_feature_output()
 
 
@@ -1272,10 +1272,10 @@ def _build_tiny_voc2012_box_detector(
     image = examples.get_feature_output()
 
     x = _conv_bn_relu(network, image, 32, 3, padding=1, dtype=dtype)
-    pool1 = thor.layers.Pooling(network, x, thor.layers.Pooling.Type.max, 2, 2, 2, 2)
+    pool1 = thor.layers.Pooling(network, x, thor.layers.Pooling.Type.max, [2, 2], stride=[2, 2])
     x = pool1.get_feature_output()
     x = _conv_bn_relu(network, x, 64, 3, padding=1, dtype=dtype)
-    pool2 = thor.layers.Pooling(network, x, thor.layers.Pooling.Type.max, 2, 2, 2, 2)
+    pool2 = thor.layers.Pooling(network, x, thor.layers.Pooling.Type.max, [2, 2], stride=[2, 2])
     x = pool2.get_feature_output()
     x = _conv_bn_relu(network, x, 128, 3, padding=1, dtype=dtype)
     x = _global_average_pool_2d(network, x)

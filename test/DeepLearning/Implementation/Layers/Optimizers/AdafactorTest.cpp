@@ -161,10 +161,10 @@ void applyFactoredAdafactorReferenceStep(FactoredReferenceState& state,
     ASSERT_EQ(state.column_second_moment.size(), columns);
     ASSERT_GT(batchSize, 0u);
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     std::vector<float> g(rawGradient.size());
     for (uint64_t i = 0; i < rawGradient.size(); ++i)
-        g[i] = rawGradient[i] * invBatchLossScale;
+        g[i] = rawGradient[i] * invBatchSize;
 
     for (uint64_t r = 0; r < rows; ++r) {
         float mean = 0.0f;
@@ -208,9 +208,9 @@ void applyUnfactoredAdafactorReferenceStep(UnfactoredReferenceState& state,
     ASSERT_EQ(state.second_moment.size(), rawGradient.size());
     ASSERT_GT(batchSize, 0u);
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
-        const float g = rawGradient[i] * invBatchLossScale;
+        const float g = rawGradient[i] * invBatchSize;
         state.second_moment[i] = beta2 * state.second_moment[i] + (1.0f - beta2) * g * g;
         const float update = g / std::sqrt(state.second_moment[i] + epsilon);
         state.weights[i] -= alpha * weightDecay * state.weights[i] + alpha * update;
@@ -232,13 +232,13 @@ void applySparseUnfactoredAdafactorReferenceStep(UnfactoredReferenceState& state
     ASSERT_EQ(state.weights.size(), state.second_moment.size());
     ASSERT_GT(batchSize, 0u);
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     for (uint64_t u = 0; u < numRows; ++u) {
         const uint64_t row = rows[u];
         for (uint64_t d = 0; d < embeddingDim; ++d) {
             const uint64_t denseIndex = row * embeddingDim + d;
             ASSERT_LT(denseIndex, state.weights.size());
-            const float g = sparseGradientValues[u * embeddingDim + d] * invBatchLossScale;
+            const float g = sparseGradientValues[u * embeddingDim + d] * invBatchSize;
             state.second_moment[denseIndex] = beta2 * state.second_moment[denseIndex] + (1.0f - beta2) * g * g;
             const float update = g / std::sqrt(state.second_moment[denseIndex] + epsilon);
             state.weights[denseIndex] -= alpha * weightDecay * state.weights[denseIndex] + alpha * update;
@@ -468,18 +468,18 @@ TEST(AdafactorTest, SparseRowsUseUnfactoredStateAndOnlyUpdateTouchedRows) {
     expectAllClose(copyGpuFp32TensorToValues(secondMoment, stream), expected.second_moment, 5e-5f, 5e-5f);
 }
 
-TEST(AdafactorTest, RuntimeScalarsIncludeLossScalingAndDecoupledWeightDecay) {
+TEST(AdafactorTest, RuntimeScalarsIncludeTheBatchSizeAndDecoupledWeightDecay) {
     Adafactor adafactor(4, 0.03f, 0.9f, 1e-6f, 0.2f, true);
 
     std::unordered_map<std::string, float> dense = adafactor.denseUpdateRuntimeScalars(/*batchSize=*/5, "__test__");
     ASSERT_EQ(dense.size(), 3u);
     expectMapHasValue(dense, "__test__alpha", 0.03f);
     expectMapHasValue(dense, "__test__alphaWeightDecay", 0.006f);
-    expectMapHasValue(dense, "__test__invBatchLossScale", 1.0f / (5.0f * Loss::getLossScalingFactor()));
+    expectMapHasValue(dense, "__test__invBatchSize", 1.0f / 5.0f);
 
     std::unordered_map<std::string, float> sparse = adafactor.sparseRowUpdateRuntimeScalars(/*batchSize=*/7);
     ASSERT_EQ(sparse.size(), 3u);
     expectMapHasValue(sparse, "alpha", 0.03f);
     expectMapHasValue(sparse, "alphaWeightDecay", 0.006f);
-    expectMapHasValue(sparse, "invBatchLossScale", 1.0f / (7.0f * Loss::getLossScalingFactor()));
+    expectMapHasValue(sparse, "invBatchSize", 1.0f / 7.0f);
 }

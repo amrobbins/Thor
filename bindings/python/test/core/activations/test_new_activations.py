@@ -15,6 +15,8 @@ import thor
         (thor.activations.HardSwish, ()),
         (thor.activations.HardTanh, ()),
         (thor.activations.HardTanh, (-0.5, 0.5)),
+        (thor.activations.LeakyRelu, ()),
+        (thor.activations.LeakyRelu, (0.2,)),
         (thor.activations.Threshold, ()),
         (thor.activations.Threshold, (0.25, -1.0)),
     ],
@@ -29,6 +31,11 @@ def test_new_activation_constructs(cls, args):
 def test_hard_tanh_rejects_invalid_range():
     with pytest.raises(ValueError):
         thor.activations.HardTanh(1.0, -1.0)
+
+
+def test_leaky_relu_rejects_a_non_finite_slope():
+    with pytest.raises(ValueError):
+        thor.activations.LeakyRelu(float("inf"))
 
 
 @pytest.mark.parametrize(

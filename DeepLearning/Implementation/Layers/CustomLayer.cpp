@@ -314,6 +314,9 @@ bool inputIsReadOnlyAsMatmulOperand(const PhysicalOutputs& outputs, const std::s
 // The dtype each parameter's gradient is computed and stored in, where it is not the parameter's own, by name; the
 // optimizer's dense gradient buffer is made in it and the backward writes `<parameter>_grad` in it.
 //   - What the parameter's input declares (Expression::input's gradient_dtype).
+//   - Else FP32 for an FP8 parameter, whatever reads it: its gradient holds a sum over the batch (the optimizer applies
+//     1/batch), which FP8 would saturate at its largest value and lose below its smallest, and the update rounds into
+//     the FP8 weights itself (stochastically, where that is on).
 //   - Else FP32 for a BF16 or FP16 parameter whose gradient is a GEMM's output (inputIsReadOnlyAsMatmulOperand): the
 //     weight-gradient GEMM writes FP32 itself for 16-bit and FP8 operands alike (within about 1% of a 16-bit output,
 //     Log 131), and the optimizer's update reads the gradient at FP32 precision.
@@ -332,6 +335,10 @@ std::unordered_map<std::string, DataType> parameterGradientDataTypesOf(const Phy
             continue;
         }
         const DataType storageDataType = parameter->getStorage()->getDataType();
+        if (storageDataType == DataType::FP8_E4M3 || storageDataType == DataType::FP8_E5M2) {
+            dtypes.emplace(parameter->getName(), DataType::FP32);
+            continue;
+        }
         if ((storageDataType == DataType::BF16 || storageDataType == DataType::FP16) &&
             inputIsReadOnlyAsMatmulOperand(unresolvedOutputs, parameter->getName())) {
             dtypes.emplace(parameter->getName(), DataType::FP32);
@@ -369,10 +376,12 @@ void applyCustomLayerInputGradientStorageContractInPlace(PhysicalOutputs& output
                 declaredBySlot.emplace(input.slot, declared->second);
             }
         }
+        // A feature input's gradient is in its gradient dtype: BF16 for an FP8 input (gradientDataTypeOf, the owner's rule
+        // of 27 Dec 2026), as its error output is made.
         for (ExprNode& node : outputs.expr->nodes) {
             if (node.op == ExprOp::INPUT && node.input_tensor_dtype.has_value()) {
                 const auto declared = declaredBySlot.find(node.input_slot);
-                node.backward_output_dtype = declared != declaredBySlot.end() ? declared->second : node.input_tensor_dtype.value();
+                node.backward_output_dtype = declared != declaredBySlot.end() ? declared->second : gradientDataTypeOf(node.input_tensor_dtype.value());
             }
         }
         return;
@@ -943,6 +952,14 @@ CustomLayer::StampedPlansForDiagnostics CustomLayer::stampedPlansForDiagnostics(
                      : variant.nativeSharedBackward != nullptr     ? variant.nativeSharedBackward
                                                                    : variant.backwardError;
     plans.backward_runtime_scalars = variant.fusedOptimizerRuntimeScalars;
+    const auto fusionIn = [&](Pass pass, const std::shared_ptr<StampedExecutionPlan>& plan) {
+        const auto fused = fusions.find(pass);
+        return fused != fusions.end() && fused->second.plan == plan ? fused->second.fusion : nullptr;
+    };
+    plans.forward_fusion = fusionIn(evaluation ? Pass::Evaluation : Pass::Training, plans.forward);
+    plans.backward_fusion = fusionIn(Pass::Backward, plans.backward);
+    if (fp8WeightCopies != nullptr)
+        plans.fp8_weights = fp8WeightCopies->plan;
     return plans;
 }
 
@@ -1403,9 +1420,9 @@ BackwardBuildResult CustomLayer::buildBackwardOutputsForApplicationImpl(
         upstreamInputDTypesByOutput.emplace(outputName, errorInputs[flat].value().getDataType());
     }
     for (const auto& [outputName, fused] : app.fusedCustomLossGradientsByOutput) {
-        // CustomLoss validates that its gradient tensor has the same descriptor as
-        // predictions, so the prediction dtype is the exact synthetic seed dtype.
-        upstreamInputDTypesByOutput.emplace(outputName, fused.predictionsTensor.getDataType());
+        // CustomLoss validates that its gradient tensor is the predictions' (isGradientDescriptorOf), in their gradient
+        // dtype (BF16 for FP8 predictions), so that is the exact synthetic seed dtype.
+        upstreamInputDTypesByOutput.emplace(outputName, gradientDataTypeOf(fused.predictionsTensor.getDataType()));
     }
 
     // Every CustomLayer contribution differentiates the same retention-aware
@@ -1711,6 +1728,14 @@ BackwardBuildResult CustomLayer::buildBackwardOutputsForApplicationImpl(
     return seededBackwardBuild;
 }
 
+// The one plan of an application's backward, which reads its error inputs alone: not where an embedding table's training
+// reads them too.
+void CustomLayer::letBackwardWriteOverErrorInputs(uint32_t applicationIndex, const PhysicalOutputs& backwardOutputs, ScopedPlanTemporaries& planTemporaries) const {
+    if (!embeddingTableParameterNames.empty() || backwardOutputs.isConditional()) return;
+    for (const auto& [name, tensor] : applications[applicationIndex].backwardAdditionalInputsByName)
+        if (errorInputIdsToWriteOver.contains(tensor.getTensorId())) planTemporaries.mayWriteOver(tensor.getTensorId());
+}
+
 std::shared_ptr<StampedExecutionPlan> CustomLayer::stampBackwardForApplication(
     uint32_t applicationIndex,
     DynamicExpressionVariantId variantId,
@@ -1770,6 +1795,7 @@ std::shared_ptr<StampedExecutionPlan> CustomLayer::stampBackwardForApplication(
     // graph-level conditionals, defer child CUDA-graph capture until those links
     // are installed so no unlinked RMSNorm/LayerNorm/Attention backward operation is ever
     // captured or executed.
+    letBackwardWriteOverErrorInputs(applicationIndex, backwardBuild.outputs, planTemporaries);
     auto backwardPlan = std::make_shared<StampedExecutionPlan>(
         backwardEquation.stampForImmediateCrossPlanBackwardLinking(filteredStampInputs,
                                                                    runStream,
@@ -1975,6 +2001,7 @@ std::shared_ptr<StampedExecutionPlan> CustomLayer::buildGenericSharedBackwardWit
         filterTensorScalarInputsForPhysicalOutputs(
             app.forwardPrepared->tensorScalarInputsForVariant(variantId), physicalOutputs);
     FusedEquation equation = FusedEquation::compile(physicalOutputs, placement.getDeviceNum());
+    letBackwardWriteOverErrorInputs(applicationIndex, physicalOutputs, planTemporaries);
     auto plan = std::make_shared<StampedExecutionPlan>(
         equation.stampForImmediateCrossPlanBackwardLinking(
             filteredStampInputs, runStream, filteredTensorScalarInputs, preallocatedOutputs));
@@ -2243,8 +2270,8 @@ PreparedDynamicExpression::TensorMap CustomLayer::buildBackwardInputGradOutputs(
                     throw runtime_error("CustomLayer backward gradient output placement does not match logical input placement for port '" +
                                         inputNames[inputPort] + "'.");
                 }
-                if (gradOutput.getDescriptor().getDataType() != logicalInput.getDescriptor().getDataType()) {
-                    throw runtime_error("CustomLayer backward gradient output dtype does not match logical input dtype for port '" +
+                if (gradOutput.getDescriptor().getDataType() != gradientDataTypeOf(logicalInput.getDescriptor().getDataType())) {
+                    throw runtime_error("CustomLayer backward gradient output dtype is not the logical input's gradient dtype for port '" +
                                         inputNames[inputPort] + "'.");
                 }
                 if (gradOutput.getDescriptor().getTotalNumElements() != logicalInput.getDescriptor().getTotalNumElements()) {
@@ -3673,7 +3700,7 @@ void CustomLayer::compileImpl() {
         }
     }
 
-    // The plan that writes the weights' FP8 copies, where this inference-only layer quantizes them once.
+    // The plan that writes the weights' FP8 copies, where this layer quantizes them once (once a step in training).
     if (applications.size() == 1) {
         stampFp8WeightQuantization();
     }
@@ -3717,7 +3744,8 @@ std::optional<Tensor> CustomLayer::createErrorOutputTensor(bool backPropagateErr
     THOR_THROW_IF_FALSE(flat < featureInputs.size());
     THOR_THROW_IF_FALSE(featureInputs[flat].has_value());
     ScopedGpuAllocationContext allocationLabel("error_output: " + getLayerType());
-    return featureInputs[flat].value().clone();
+    // In the input's gradient dtype: BF16 for an FP8 input (gradientDataTypeOf).
+    return gradientTensorLike(featureInputs[flat].value());
 }
 
 std::optional<Tensor> CustomLayer::connectToPreviousLayer(
@@ -3742,6 +3770,14 @@ std::optional<Tensor> CustomLayer::connectToPreviousLayer(
 
     ensureNoDeviceCrossing(placement);
     return errorOutputs[flat];
+}
+
+bool CustomLayer::givesInputGradient(uint32_t inputPort) const {
+    THOR_THROW_IF_FALSE(inputPort < inputNames.size());
+    for (size_t flat = inputPort; flat < errorOutputs.size(); flat += inputNames.size()) {
+        if (errorOutputs[flat].has_value()) return true;
+    }
+    return false;
 }
 
 void CustomLayer::connectToNextLayer(Layer* nextLayer, int driverConnectionType, int loaderConnectionType) {
@@ -4004,6 +4040,10 @@ std::map<uint32_t, std::set<Fp8BlockCopyKey>> CustomLayer::fp8BlockCopyRequestsB
                 prepared.equationForVariant(variantId).physicalOutputs(), inputName, !isInferenceOnly(), input.getDimensions());
             copies.insert(read.begin(), read.end());
         }
+        // A tensor stored as FP16 is what a tensor-scaled FP16 GEMM reads: it has no FP16 copy.
+        if (input.getDataType() == DataType::FP16) {
+            std::erase_if(copies, isFp16TensorCopy);
+        }
         if (!copies.empty()) {
             requests[inputPort] = std::move(copies);
         }
@@ -4061,10 +4101,7 @@ std::string CustomLayer::grantFp8BlockCopiesBeforeCompile(uint32_t outputPort, c
             continue;
         }
         ScopedGpuAllocationContext label("fp8_block_copies: " + getLayerType());
-        const uint64_t scaleBytes = thor::rounding::ue8m0ScaleBytes(key.along_rows ? rows : columns, key.along_rows ? columns : rows);
-        Tensor copy(output.getPlacement(), TensorDescriptor(key.element_dtype, {rows, columns}));
-        copy.setFp8BlockScales(key.along_rows, Tensor(output.getPlacement(), TensorDescriptor(DataType::UINT8, {scaleBytes})));
-        output.setFp8BlockCopy(copy);
+        output.setFp8BlockCopy(newFp8BlockCopyTensor(output.getPlacement(), key, rows, columns));
     }
     Fp8BlockCopyState::Edge& stored = fp8BlockCopyState().stored[outputNames[outputPort]];
     stored.tensor = output;
@@ -4098,7 +4135,7 @@ void CustomLayer::grantRequestedFp8BlockCopiesBeforeCompile(const Fp8BlockCopyNo
             preparedBeforeCompile.reset();
             refusal = std::string("its expression did not prepare (") + e.what() + ")";
         }
-        note(this, outputNames[outputPort] + (refusal.empty() ? ": stores " + std::to_string(requested.size()) + " FP8 copies on its tensor"
+        note(this, outputNames[outputPort] + (refusal.empty() ? ": stores " + fp8BlockCopiesText(requested) + " on its tensor"
                                                                : ": stores no FP8 copies: " + refusal));
     }
 }
@@ -4290,11 +4327,22 @@ std::vector<std::shared_ptr<const PhysicalExpression>> CustomLayer::forwardExpre
     return expressions;
 }
 
-bool CustomLayer::isDirectConvolutionBeforeCompile() {
+bool CustomLayer::hasForwardNodeBeforeCompile(const std::function<bool(const ExprNode&)>& test) {
     const std::vector<std::shared_ptr<const PhysicalExpression>> expressions = forwardExpressionsBeforeCompile();
-    return std::any_of(expressions.begin(), expressions.end(), [](const auto& expression) {
-        return std::any_of(expression->nodes.begin(), expression->nodes.end(), [](const auto& node) { return isDirectConvNdForwardOp(node.op); });
-    });
+    return std::any_of(expressions.begin(), expressions.end(),
+                       [&](const auto& expression) { return std::any_of(expression->nodes.begin(), expression->nodes.end(), test); });
+}
+
+bool CustomLayer::isDirectConvolutionBeforeCompile() {
+    return hasForwardNodeBeforeCompile([](const ExprNode& node) { return isDirectConvNdForwardOp(node.op); });
+}
+
+bool CustomLayer::isResamplingBeforeCompile() {
+    return hasForwardNodeBeforeCompile([](const ExprNode& node) { return isUpsampleOp(node.op) || isPoolOp(node.op); });
+}
+
+bool CustomLayer::makesGradientsInLibraryKernelsBeforeCompile() {
+    return hasForwardNodeBeforeCompile([](const ExprNode& node) { return isMatmulOp(node.op) || isEinsumOp(node.op) || isConvolutionForwardOp(node.op) || isAttentionForwardOp(node.op); });
 }
 
 bool CustomLayer::isPointwiseBeforeCompile() {
@@ -4453,7 +4501,7 @@ uint32_t CustomLayer::shareFp8BlockCopiesBeforeCompile(const std::vector<CustomL
             continue;
         }
         request.layer->readFp8BlockCopiesBeforeCompile(request.inputPort, stored);
-        note(request.layer, inputName + ": reads " + std::to_string(stored.size()) + " FP8 copies off its tensor");
+        note(request.layer, inputName + ": reads " + fp8BlockCopiesText(stored) + " off its tensor");
         ++reading;
     }
 
@@ -4591,6 +4639,9 @@ std::map<uint32_t, std::set<Fp8BlockCopyKey>> CustomLayer::fp8BlockGradientCopyR
                 fp8BlockCopiesReadOfInput(backward, errorInputNameForOutput(outputPort), /*training=*/false, errorInputs[flat]->getDimensions());
             copies.insert(read.begin(), read.end());
         }
+        if (errorInputs[flat]->getDataType() == DataType::FP16) {
+            std::erase_if(copies, isFp16TensorCopy);  // read as it is
+        }
         if (!copies.empty()) {
             requests[outputPort] = std::move(copies);
         }
@@ -4657,16 +4708,12 @@ void CustomLayer::grantRequestedFp8BlockGradientCopiesBeforeCompile(const Fp8Blo
                 continue;
             }
             ScopedGpuAllocationContext label("fp8_block_gradient_copies: " + getLayerType());
-            const uint64_t scaleBytes =
-                thor::rounding::ue8m0ScaleBytes(key.along_rows ? matrix[0] : matrix[1], key.along_rows ? matrix[1] : matrix[0]);
-            Tensor copy(gradient.getPlacement(), TensorDescriptor(key.element_dtype, matrix));
-            copy.setFp8BlockScales(key.along_rows, Tensor(gradient.getPlacement(), TensorDescriptor(DataType::UINT8, {scaleBytes})));
-            gradient.setFp8BlockCopy(copy);
+            gradient.setFp8BlockCopy(newFp8BlockCopyTensor(gradient.getPlacement(), key, matrix[0], matrix[1]));
         }
         Fp8BlockCopyState::Edge& stored = fp8BlockCopyState().gradient_stored[name];
         stored.tensor = gradient;
         stored.copies.insert(requested.begin(), requested.end());
-        note(this, name + ": its backward stores " + std::to_string(requested.size()) + " FP8 copies on its tensor");
+        note(this, name + ": its backward stores " + fp8BlockCopiesText(requested) + " on its tensor");
     }
 }
 
@@ -4803,7 +4850,7 @@ uint32_t CustomLayer::shareFp8BlockGradientCopiesBeforeCompile(const std::vector
                 continue;
             }
             request.layer->readFp8BlockGradientCopiesBeforeCompile(request.outputPort, stored);
-            note(request.layer, name + ": reads " + std::to_string(stored.size()) + " FP8 copies off its tensor");
+            note(request.layer, name + ": reads " + fp8BlockCopiesText(stored) + " off its tensor");
             ++reading;
         }
         // 4. A gradient whose values no layer reads is not written.
@@ -4876,7 +4923,7 @@ uint32_t CustomLayer::quantizeFp8WeightsOnceBeforeCompile(const std::vector<Cust
 
 uint32_t CustomLayer::quantizeFp8WeightsOnceBeforeCompile(const Fp8BlockCopyNote& note) {
     constexpr uint32_t applicationIndex = 0;
-    if (!isInferenceOnly() || isCompiled() || parameters.empty() || applications.size() != 1 ||
+    if (isCompiled() || parameters.empty() || applications.size() != 1 ||
         !applicationHasAllInputPortsConnected(applicationIndex)) {
         return 0;
     }
@@ -4895,6 +4942,13 @@ uint32_t CustomLayer::quantizeFp8WeightsOnceBeforeCompile(const Fp8BlockCopyNote
 
     // A parameter read only as a quantized matmul operand: a dense FP32, BF16 or FP16 matrix on the GPU, bound as it is
     // (not one the forward reads through a derived input: the copies would be the parameter's, not what is read).
+    // Training too (the owner, 27 Dec 2026): the copies are then the forward's and those the recipe's gradient GEMM reads
+    // (dX = dY W^T reads W along its other axis), written by one store before the forward, and the backward quantizes W
+    // no more: quantizeFp8BlocksLike reads the forward's stored copies. Training or not, W is quantized once a step at
+    // most: again only after its values changed (quantizeFp8WeightsIfChanged).
+    // The same for a parameter read only as a tensor-scaled FP16 matmul operand (Expression::fp16ScaledMatmul): its one
+    // FP16 copy, which the forward and the gradient GEMM both read, is stored once a step with its scale.
+    const bool training = !isInferenceOnly();
     const PreparedDynamicExpression::TensorMap derived =
         derivedInputs != nullptr ? derivedInputs->tensors() : PreparedDynamicExpression::TensorMap{};
     std::vector<std::pair<std::shared_ptr<PhysicalParameter>, std::set<Fp8BlockCopyKey>>> found;
@@ -4915,8 +4969,11 @@ uint32_t CustomLayer::quantizeFp8WeightsOnceBeforeCompile(const Fp8BlockCopyNote
         std::set<Fp8BlockCopyKey> copies;
         for (DynamicExpressionVariantId variantId : prepared.executionVariantIds()) {
             const std::set<Fp8BlockCopyKey> read =
-                fp8BlockCopiesReadOfInput(prepared.equationForVariant(variantId).physicalOutputs(), parameter->getName(), /*training=*/false);
+                fp8BlockCopiesReadOfInput(prepared.equationForVariant(variantId).physicalOutputs(), parameter->getName(), training);
             copies.insert(read.begin(), read.end());
+        }
+        if (dtype == DataType::FP16) {
+            std::erase_if(copies, isFp16TensorCopy);  // FP16 weights are read as they are
         }
         if (!copies.empty()) {
             found.emplace_back(parameter, std::move(copies));
@@ -4935,10 +4992,7 @@ uint32_t CustomLayer::quantizeFp8WeightsOnceBeforeCompile(const Fp8BlockCopyNote
                 continue;
             }
             ScopedGpuAllocationContext label("fp8_weight_copies: " + getLayerType());
-            const uint64_t scaleBytes = thor::rounding::ue8m0ScaleBytes(key.along_rows ? rows : columns, key.along_rows ? columns : rows);
-            Tensor copy(weights.getPlacement(), TensorDescriptor(key.element_dtype, {rows, columns}));
-            copy.setFp8BlockScales(key.along_rows, Tensor(weights.getPlacement(), TensorDescriptor(DataType::UINT8, {scaleBytes})));
-            weights.setFp8BlockCopy(copy);
+            weights.setFp8BlockCopy(newFp8BlockCopyTensor(weights.getPlacement(), key, rows, columns));
         }
         Fp8BlockCopyState::Edge& read = fp8BlockCopyState().read[parameter->getName()];
         read.tensor = weights;
@@ -4949,7 +5003,7 @@ uint32_t CustomLayer::quantizeFp8WeightsOnceBeforeCompile(const Fp8BlockCopyNote
         Fp8WeightCopies::Parameter& kept = fp8WeightCopies->parameters[parameter->getName()];
         kept.parameter = parameter;
         kept.copies.insert(copies.begin(), copies.end());
-        note(this, parameter->getName() + ": quantized once (" + std::to_string(copies.size()) + " FP8 copies on its tensor)");
+        note(this, parameter->getName() + ": quantized once (" + fp8BlockCopiesText(copies) + " on its tensor)");
     }
     // The expression changed: compile prepares it again.
     preparedBeforeCompile.reset();
@@ -4978,12 +5032,13 @@ void CustomLayer::stampFp8WeightQuantization() {
                 throw runtime_error("CustomLayer: the parameter '" + name + "' lost an FP8 block copy it was compiled with.");
             }
             outputs.emplace_back(fp8BlockCopyName(name, key), values.fp8BlockCopy(key.along_rows, key.element_dtype));
-            outputs.emplace_back(fp8BlockCopyScalesName(name, key), values.fp8BlockScales(key.along_rows));
+            outputs.emplace_back(fp8BlockCopyScalesName(name, key), values.fp8BlockScales(key.along_rows, key.element_dtype));
             written.emplace(fp8BlockCopyName(name, key), copy.value());
             written.emplace(fp8BlockCopyScalesName(name, key), copy->getFp8BlockScales());
         }
         kept.quantizedGeneration.reset();
     }
+    fp8WeightCopies->quantizedAtUpdate.reset();
     const FusedEquation equation = FusedEquation::compile(Expression::outputs(outputs).physicalOutputs(), gpuNum);
     fp8WeightCopies->plan = std::make_shared<StampedExecutionPlan>(equation.stamp(inputs, computeStream(0), {}, written));
 }
@@ -5042,17 +5097,30 @@ void CustomLayer::setDerivedInputs(std::shared_ptr<DerivedInputs> derived) {
 }
 
 void CustomLayer::quantizeFp8WeightsIfChanged() {
-    bool changed = false;
+    // Changed: written from outside (the values generation), or, for a parameter that trains, updated by this layer's
+    // optimizer since the copies were written (fp8WeightUpdates). A frozen parameter is quantized once.
+    bool replaced = false;
+    bool trains = false;
     for (const auto& [name, kept] : fp8WeightCopies->parameters) {
-        changed = changed || kept.quantizedGeneration != kept.parameter->getValuesGeneration();
+        replaced = replaced || kept.quantizedGeneration != kept.parameter->getValuesGeneration();
+        trains = trains || kept.parameter->isTrainingEnabled();
     }
-    if (!changed) {
+    if (!replaced && !(trains && fp8WeightCopies->quantizedAtUpdate != fp8WeightUpdates)) {
         return;
+    }
+    // A tensor-scaled FP16 copy is stored under the exponent its store's last write found (Fp16TensorScale.h): right for
+    // weights an optimizer's step moved, not for weights written from outside (loaded, or initialized again), which the
+    // store then stores under their own exponent, in two passes, as it does its first.
+    if (replaced) {
+        for (const StampedFp16TensorStore* store : fp8WeightCopies->plan->fp16TensorStores()) {
+            store->valuesReplaced();
+        }
     }
     fp8WeightCopies->plan->run();
     for (auto& [name, kept] : fp8WeightCopies->parameters) {
         kept.quantizedGeneration = kept.parameter->getValuesGeneration();
     }
+    fp8WeightCopies->quantizedAtUpdate = fp8WeightUpdates;
     ++fp8WeightQuantizations;
 }
 
@@ -6289,6 +6357,8 @@ void CustomLayer::backward(std::optional<Tensor> errorInput, uint32_t batchSize)
             if (anyWeightsUpdated) {
                 gradientUpdateStream.value().putEvent(weightsAreUpToDateEvent);
                 weightsAreUpToDateEventValid = true;
+                // The weights' FP8 copies, where kept, are written again before the next forward.
+                ++fp8WeightUpdates;
             }
         } else {
             // A parameterless CustomLayer has no gradient-update stream to serve

@@ -25,7 +25,7 @@ namespace ThorImplementation {
 // value axis of canonical rank-1 RaggedTensor packed values (axis >= 1: the packed values are axis 0). The output is
 // dense, of outputDataType.
 //
-// Dense: one input, the batch's valid examples are moved. Ragged (raggedBatchSize > 0): input 0 is the packed values,
+// Dense: one input. A partial batch is moved whole, as by Concatenate. Ragged (raggedBatchSize > 0): input 0 is the packed values,
 // input 1 the managed [1] active-count carrier, whose published host partition gives the active packed prefix (CUDA
 // does not read it); the partition is published on the output.
 //
@@ -295,13 +295,14 @@ class Slice : public MultiConnectionLayer {
         return RowPartitionRuntime::fromHostStateCarrier(featureInputs[kPartitionInput].value(), raggedBatchSize, dimensions[0]);
     }
 
-    // The outer slices of the valid examples (dense) or of the packed values of the first validExamples rows, from
-    // the host partition published on the carrier (ragged).
+    // The outer slices to move: all (dense), or those of the packed values of the first validExamples rows, from the host
+    // partition published on the carrier (ragged).
     uint64_t activeOuterSlices(uint32_t validExamples) const {
-        uint64_t rows = validExamples;
+        uint64_t rows = featureInputs[kValuesInput]->getDescriptor().getDimensions()[0];
         if (inputs > 1) {
-            rows = partitionFor().requireHostOffset(validExamples);
-            THOR_THROW_IF_FALSE(rows <= featureInputs[kValuesInput]->getDescriptor().getDimensions()[0]);
+            const uint64_t packed = partitionFor().requireHostOffset(validExamples);
+            THOR_THROW_IF_FALSE(packed <= rows);
+            rows = packed;
         }
         return checkedMultiply(rows, outerSlicesPerRow, "Slice active outer-slice count overflow.");
     }

@@ -4,6 +4,7 @@
 #include "Utilities/Expression/CudaHelpers.h"
 #include "Utilities/Expression/DirectConvSourceText.h"
 
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 
@@ -215,6 +216,28 @@ void Fp8BlockStoreKernel::launch(const Addresses& addresses, uint64_t rows, Stre
         store(addresses.along_columns_scales);
     }
     launchOn(arguments, count, rows, stream);
+}
+
+FusableKernel Fp8BlockStoreKernel::fusable(const Fp8BlockStore::Spec& spec, uint64_t rows, const std::map<std::string, std::string>& tensors) {
+    if (rows == 0 || rows > (1ULL << 40) / std::max<uint64_t>(spec.columns, 1)) throw std::invalid_argument("FP8 block store: a fusable store has rows, and not too many.");
+    const uint64_t grid = Fp8BlockStore::gridBlocks(spec, rows);
+    if (grid > std::numeric_limits<int32_t>::max()) throw std::invalid_argument("FP8 block store: too many blocks for one launch.");
+    FusableKernel fusable;
+    fusable.source = Fp8BlockStore::fusableSource(spec, rows);
+    for (std::vector<KernelStitcher::KernelPort>* ports : {&fusable.source.inputs, &fusable.source.outputs}) {
+        for (KernelStitcher::KernelPort& port : *ports) {
+            const auto tensor = tensors.find(port.name);
+            if (tensor == tensors.end()) throw std::invalid_argument("FP8 block store: a fusable store has no tensor for " + port.name + ".");
+            port.tensor = tensor->second;
+        }
+    }
+    fusable.launch = [grid, rows](const DirectConv1dKernel&) {
+        FusableLaunch launch;
+        launch.blocks = grid;
+        launch.scalars = {static_cast<unsigned long long>(rows)};
+        return launch;
+    };
+    return fusable;
 }
 
 void Fp8BlockStoreKernel::launchOn(void** arguments, size_t count, uint64_t rows, Stream& stream) const {

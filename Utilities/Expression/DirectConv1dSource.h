@@ -71,8 +71,9 @@ struct Epilogue {
     // Statements result_derivative needs first, over {y}, {eN} and {j} as derivative_statements are over {acc}.
     std::vector<std::string> result_derivative_statements;
     // Value operands: tensors [A, C] of these dtypes, read at the output's own value (one packet a value), {vN} in
-    // statements and result. Only the wide ragged forward takes them (RaggedForwardSpec, past kMaxKernelWidth taps):
-    // its backward's first kernel is that forward with dY as a value operand and dY * derivative as its result.
+    // statements and result. The wide ragged forward (RaggedForwardSpec, past kMaxKernelWidth taps) and the dense
+    // channels-last one ([N, W_out, C] there) take them: a backward's first kernel is that forward with dY as a value
+    // operand and dY * derivative as its result.
     std::vector<DataType> value_operands;
 
     static Epilogue none();
@@ -99,6 +100,12 @@ enum class Taps {
     // or lane computes the values past it too and does not store them. Each result is the same sum in the same
     // order as with V = 1: bitwise equal.
     WINDOW,
+    // The dense channels-last forward's walk (ChannelsLastForwardSpec) on ragged rows: a strand holds its filter and a
+    // pass's window, takes values_per_step outputs a pass, and moves the window down in its registers between passes, so
+    // that a lane loads each value it reads once. Any dilation: the outputs of a row's part in the lane are walked in
+    // `dilation` runs, each `dilation` apart. To kMaxChannelsLastKernelWidth taps. Every run starts with the R - 1 loads a
+    // pass before it would have left, issued together. A lane takes whole warps, as with window taps.
+    WALK,
 };
 
 struct RaggedForwardSpec {
@@ -116,7 +123,7 @@ struct RaggedForwardSpec {
     // Tuning: the most channels a strand takes (1, 2, 4 or 8). Fewer means fewer registers per thread, so more
     // threads resident, and more loads and stores per byte.
     uint32_t max_packet_elements = 8;
-    // Tuning, window taps only: the values a strand takes per pass of its loop (1, 2, 4, 8 or 16). See Taps::WINDOW
+    // Tuning, window and walk taps: the values a strand takes per pass of its loop (1, 2, 4, 8 or 16). See Taps::WINDOW
     // and preferredValuesPerStep.
     uint32_t values_per_step = 1;
     // The fold: x is [A, R * C], a plane of C channels for each tap, and an output is the sum of its R taps, ascending,
@@ -150,16 +157,13 @@ struct RaggedForwardSpec {
     // output dtype. It is what the unfold takes the epilogue's derivative at where the result does not give it
     // (DerivativeFrom::PREACTIVATION): one more packet store per value, (R + 2) * |y| bytes.
     bool keep_preactivation = false;
-    // A wide filter only (isWide): tap k is weighted by the filter's tap R - 1 - k. With pre_padding set to
+    // A wide filter (isWide) and walk taps only: tap k is weighted by the filter's tap R - 1 - k. With pre_padding set to
     // dilation * (R - 1) minus the convolution's, the kernel run on dZ is the convolution's input gradient.
     bool reversed_filter = false;
-    // The wide form (isWide) for a filter of kWideTapChunk to kMaxKernelWidth taps, which would otherwise be held in
-    // registers: the backward of such a filter can be the wide form's kernels (wideBackwardPreferred). Not for a fold.
-    bool filter_by_tap = false;
 };
 
-// A filter wider than the kernels that hold their taps in registers take (kMaxKernelWidth), or one that asks for it
-// (RaggedForwardSpec::filter_by_tap), and not a fold: the wide form. A strand holds no tap. Its filter argument is the filter by tap in FP32, [R, C] (tap k of channel c at
+// A filter past kMaxKernelWidth taps with gather taps, and not a fold: the wide form, for what walk taps do not reach. A
+// strand holds no tap. Its filter argument is the filter by tap in FP32, [R, C] (tap k of channel c at
 // k * C + c: FilterPlanesSpec with one input channel, C output channels and an FP32 output makes it from [C, 1, R]),
 // so that a tap's weights for a packet of channels are one aligned load beside the tap's packet of x, and a warp's
 // loads of either are contiguous. The taps are a loop over chunks of kWideTapChunk: a chunk's loads of x and of the
@@ -185,9 +189,13 @@ struct RaggedForwardSource {
     uint32_t window_slots = 0;      // window taps: packets a strand keeps decoded
 };
 
-// The widest filter of the kernels that hold their taps in registers (every kernel but the fold, the unfold and the
-// wide ragged depthwise kernels).
+// The widest filter of the kernels that hold their taps in registers (every kernel but the fold, the unfold, the wide
+// ragged depthwise kernels, and the dense channels-last ones, which go further: kMaxChannelsLastKernelWidth).
 inline constexpr uint32_t kMaxKernelWidth = 64;
+// The widest filter of the dense channels-last kernels (ChannelsLastForwardSpec, ChannelsLastBackwardSpec), which hold
+// their taps in registers too: a strand of the forward holds a channel's taps and its window, 2 * 96 + 15 floats at 16
+// outputs a pass, beside the 30 or so registers of its addresses, of the 255 a thread has.
+inline constexpr uint32_t kMaxChannelsLastKernelWidth = 96;
 // The widest filter of a fold and of its unfold (RaggedForwardSpec::fold). With the dilation's limit of 2^20 a row's
 // receptive field still fits pre_padding's 32 bits.
 inline constexpr uint32_t kMaxFoldKernelWidth = 4096;
@@ -214,7 +222,10 @@ void validate(const RaggedForwardSpec& spec);
 // Whether Taps::WINDOW covers the spec's geometry (dilation 1, 2 <= R <= kMaxKernelWidth).
 [[nodiscard]] bool windowTapsApply(const RaggedForwardSpec& spec);
 
-// Threads per lane for the spec: C / P, rounded up to a multiple of the warp size for window taps.
+// Whether Taps::WALK covers the spec: no fold, at most kMaxChannelsLastKernelWidth taps.
+[[nodiscard]] bool walkTapsApply(const RaggedForwardSpec& spec);
+
+// Threads per lane for the spec: C / P, rounded up to a multiple of the warp size for window and walk taps.
 [[nodiscard]] uint64_t laneSlots(const RaggedForwardSpec& spec);
 
 // The tap form to use for the spec's geometry, from measurements (RTX 5090, at the packet sizes
@@ -222,6 +233,32 @@ void validate(const RaggedForwardSpec& spec);
 // 12% faster at 4 taps (faster in 17 of 20 rows), 2-17% faster at 8 and 4-53% faster at 31. Gather taps at 2 and 3
 // taps (not measured at these packet sizes); wherever window taps do not apply; and where whole warps per lane would
 // leave more than a quarter of a lane's threads idle (few channels).
+// From kWalkMinTaps taps walk taps to the widest filter they take, then the wide form (gather). Under a dilation from
+// kWalkMinTapsDilated, and past kWalkSmallDilation from kWalkMinTapsFarApart: a lane is a run of values for each step of the
+// dilation, so a large one leaves few lanes (169 blocks of 680 at a dilation of 64). Measured (zips 2576 and 2577; 512 channels, 32 rows of 800 (1024 at 31 taps), full
+// rows / uniform lengths, bias + ReLU, us; the form before -> walk taps):
+//   taps               before    BF16                                FP32
+//   7                  window    35.1 / 14.4 -> 35.3 / 14.4          74.3 / 29.6 -> 75.4 / 29.4      (window stays)
+//   15                 window    34.9 / 14.3 -> 34.5 / 14.5          76.3 / 30.3 -> 78.0 / 30.5      (window stays)
+//   23                 window    35.9 / 16.1 -> 35.2 / 15.0          77.2 / 31.5 -> 78.6 / 30.8
+//   31                 window    47.0 / 28.2 -> 46.2 / 27.9          103.9 / 59.4 -> 103.2 / 59.1
+//   33                 window    37.7 / 18.5 -> 35.8 / 16.9          79.6 / 32.0 -> 78.4 / 31.9
+//   39                 window    38.0 / 19.6 -> 36.2 / 18.4          80.7 / 32.3 -> 80.7 / 32.9
+//   47                 window    50.0 / 27.2 -> 40.0 / 20.7          81.7 / 35.1 -> 83.1 / 33.7
+//   51                 window    48.7 / 27.0 -> 39.4 / 20.5          80.5 / 34.2 -> 80.7 / 32.2
+//   63                 window    55.0 / 30.7 -> 43.0 / 23.2          82.7 / 35.0 -> 82.8 / 32.5
+//   75                 wide      136.0 / 68.8 -> 45.5 / 25.8         209.4 / 103.7 -> 82.5 / 34.9
+//   87, dilation 2     wide      506.6 / 221.1 -> 50.9 / 30.7        849.4 / 359.7 -> 81.1 / 38.3
+//   3, dilation 2      gather    34.6 / 14.3 -> 35.1 / 14.7          74.5 / 28.9 -> 77.3 / 29.5      (gather stays)
+//   3, dilation 64     gather    34.0 / 14.5 -> 59.7 / 27.8          69.0 / 29.5 -> 89.9 / 33.2      (gather stays)
+//   7, dilation 4      gather    36.4 / 16.7 -> 35.9 / 14.6          102.1 / 35.1 -> 80.3 / 29.0
+//   7, dilation 16     gather    34.3 / 17.3 -> 37.4 / 25.2          82.7 / 33.3 -> 72.8 / 31.5       (gather stays)
+//   15, dilation 2     gather    46.9 / 22.7 -> 35.3 / 14.3          117.9 / 55.4 -> 73.7 / 29.9
+// Dilations between 4 and 16 are not measured.
+inline constexpr uint32_t kWalkMinTaps = 23;
+inline constexpr uint32_t kWalkMinTapsDilated = 7;
+inline constexpr uint32_t kWalkSmallDilation = 8;
+inline constexpr uint32_t kWalkMinTapsFarApart = 15;
 [[nodiscard]] Taps preferredTaps(const RaggedForwardSpec& spec);
 
 // The filter taps a strand holds in registers, P * R, at most. Measured on an RTX 5090 (1024 channels,
@@ -352,7 +389,7 @@ struct ChannelsLastForwardSpec {
     uint64_t channels = 0;      // C
     uint64_t input_width = 0;   // W_in
     uint64_t output_width = 0;  // W_out
-    uint32_t kernel_width = 0;  // R, 1 ... kMaxKernelWidth
+    uint32_t kernel_width = 0;  // R, 1 ... kMaxChannelsLastKernelWidth
     uint32_t stride = 1;
     uint32_t dilation = 1;
     uint32_t pre_padding = 0;  // zeros before each row, 0 ... dilation * (R - 1)
@@ -360,8 +397,14 @@ struct ChannelsLastForwardSpec {
     // Tuning: outputs a strand takes per pass (1, 2, 4, 8 or 16); 0: preferredValuesPerStep, which takes at most 8
     // (16 is there to be measured).
     uint32_t values_per_step = 0;
+    // Tuning: the outputs of a pass whose sums are taken side by side, a tap of each in turn (1, 2, 4, 8 or 16, at most the
+    // pass; the same bits); 0: preferredSumsTogether.
+    uint32_t sums_together = 0;
     // Tuning: the most channels a strand takes (1, 2, 4 or 8).
     uint32_t max_packet_elements = 8;
+    // Tap k is weighted by the filter's tap R - 1 - k. At stride 1, with pre_padding set to dilation * (R - 1) minus the
+    // convolution's and the widths exchanged, the kernel run on dZ is the convolution's input gradient.
+    bool reversed_filter = false;
 };
 
 // How a row is walked (see ChannelsLastForwardSpec).
@@ -408,24 +451,24 @@ inline constexpr uint32_t kChannelsLastWindowBudget = 96;
 //              63 taps 1.08 / 0.94; C 768, N 8 1.14 / 0.97
 //              at dilation 2: 7 taps 0.93 / 0.91, 15 taps 0.78 / 0.68, 31 taps 0.46 / 0.31
 //
-// So at dilation 1 this kernel takes the shape up to this many taps and the ragged kernels the wider filters. Under a
-// dilation it takes every filter it has: its time does not change with the dilation (31 taps: 44.7 / 98.2 us at
-// dilation 1, 44.3 / 94.8 at 2) and the ragged kernels' doubles and triples; above 31 taps under a dilation the two
-// are not measured against each other.
-// The wider filters again, in the layer, with this kernel in blocks of 128 threads there (zip 2086: the production
-// benchmark as it is and with this kernel forced; N 16, C 512, W 2048; forward us, cold / on the same tensors every
-// run; the ragged kernels' and then this kernel's):
-//   taps        BF16                             FP32
-//   51          57.5 / 35.0    61.1 / 44.5       101.2 / 79.9    100.4 / 78.7
-//   55          58.9 / 36.3    57.6 / 45.4       100.8 / 80.3     99.8 / 78.2
-//   59          61.6 / 41.0    64.6 / 47.9       102.8 / 81.7    100.5 / 79.0
-//   63          65.0 / 46.2    60.3 / 49.8       103.8 / 84.3     98.7 / 79.3
-//   63, N 8, C 768   51.9 / 36.7    45.6 / 37.9   76.8 / 38.5     77.8 / 42.6
-// In BF16 this kernel is 8 to 27 % slower on the same tensors and between 12 % faster and 6 % slower cold; in FP32 it
-// is 1 to 6 % faster at C 512 and 11 % slower on the same tensors at C 768. The ragged kernels keep those filters.
-inline constexpr uint32_t kChannelsLastSharedShapeMaxTaps = 48;
+// Under a dilation this kernel's time does not change (31 taps: 44.7 / 98.2 us at dilation 1, 44.3 / 94.8 at 2), and that of
+// the ragged kernels that gather their taps doubles and triples. From 51 to 63 taps the ragged window kernel was the faster
+// in BF16 on the same tensors until this one took its sums side by side (preferredSumsTogether). Since then, in the layer
+// (zip 2573; 32 x 512 x 800, cold; the ragged kernel's -> this one's us): 51 taps 47.0 -> 45.2 in BF16 and 78.8 -> 75.2 in
+// FP32, 63 taps 56.0 -> 44.5 and 82.2 -> 72.1, and 51 taps at C 256 29.1 -> 22.5 and 39.8 -> 35.0. So it takes the shape at
+// every width it has (denseForwardTakesTheDenseKernel).
 
-// Outputs per pass: 1 where the stride leaves no tap to keep (slot_shift >= R); else the ragged kernels' measured rule
+
+// The floats a strand of the forward may hold (its taps and the pass's window) past kMaxKernelWidth taps.
+inline constexpr uint32_t kChannelsLastWideHeldBudget = 208;
+
+// Outputs per pass past kMaxKernelWidth taps: 16, halved while the strand would hold more than
+// kChannelsLastWideHeldBudget (at stride 1 it never would). Such a strand has more than 168 registers and at most 255
+// at any pass, so an SM holds as many of them whatever the pass, and the longer one is fewer round trips to memory.
+// Measured (zip 2571; 32 x 512 x 800; 8 -> 16 outputs; us, cold / the same tensors every run): 75 taps 82.6 / 59.9 -> 71.2 /
+// 59.1 in BF16 and 85.2 / 79.6 -> 78.7 / 71.9 in FP32; 87 taps 88.7 / 67.8 -> 78.6 / 66.7 and 98.2 / 91.4 -> 84.0 / 77.7; 95
+// taps 94.1 / 74.1 -> 82.5 / 71.5 and 93.9 / 88.3 -> 88.3 / 82.3.
+// To kMaxKernelWidth taps: 1 where the stride leaves no tap to keep (slot_shift >= R); else the ragged kernels' measured rule
 // (4 up to 8 taps, 8 above), halved while the pass's window would pass kChannelsLastWindowBudget.
 // Against the NCW forward in one run (zip 2080; C 512, W 2048; this forward's time over the NCW one's at 1, 3, 7, 15,
 // 31, 47 and 63 taps, BF16 / FP32):
@@ -460,8 +503,27 @@ inline constexpr uint32_t kChannelsLastSharedShapeMaxTaps = 48;
 // holds (352 for 340 at 31 and 47 taps, 512 for 510 at 63) and took 24 to 36 % longer cold.
 [[nodiscard]] uint32_t preferredValuesPerStep(const ChannelsLastForwardSpec& spec);
 
-// Kernel arguments, in order: x, filter, one pointer per channel operand, y, then unsigned int active_rows (batch
-// items) and unsigned int steps_per_lane (at least 1). A launch covers lanes * lane_slots threads, with
+// The sums taken side by side at the rule's pass. A sum is a chain of R multiply-adds, each waiting for the one before (4
+// cycles), so a thread that takes one chain after another issues one in 4 cycles at best, and an SM that holds 8 warps of
+// it (75 taps) is at most half busy: 17 T multiply-adds a second were measured there with the tensors in L2, of the 52 the
+// device has (zip 2571, 32 x 512 x 800, BF16, 59 us). Four chains side by side leave nothing to wait for. Through zip 2571
+// every output but the first had its chain under a question of its own (is it the lane's?), and the compiler does not mix
+// chains across those; in the backward the same questions cost a checked pass 1.45 to 1.85 times from 15 taps (below). Now
+// the sums ask nothing and the stores do. To 8 taps one at a time, as before: the bytes bound those. Measured (zip 2573; one ->
+// four together; us, cold / the same tensors every run; 32 x 512 x 800, then cold 4 x 512 x 2048):
+//   taps        BF16                                            FP32
+//   15     34.5 / 14.6 -> 34.3 / 13.6     11.0 -> 10.5     74.5 / 35.2 -> 74.6 / 34.1     21.4 -> 21.6
+//   31     35.0 / 21.4 -> 34.9 / 18.8     13.3 -> 11.9     75.2 / 38.9 -> 74.5 / 36.7     21.2 -> 21.0
+//   47     38.7 / 28.2 -> 36.0 / 24.0     16.4 -> 14.4     79.7 / 44.6 -> 76.6 / 39.2     22.8 -> 20.9
+//   63     58.3 / 45.6 -> 45.2 / 35.1     19.1 -> 15.5     78.5 / 59.7 -> 76.7 / 49.4     24.8 -> 22.1
+//   75     71.0 / 58.9 -> 49.0 / 41.4     24.1 -> 18.2     78.7 / 71.4 -> 76.4 / 56.2     28.7 -> 24.1
+//   95     82.3 / 71.6 -> 55.7 / 50.2     28.0 -> 21.4     88.3 / 82.6 -> 76.7 / 64.5     33.3 -> 27.9
+// Eight together are within 2 % of four on every row. (The positions of dX, whose sums are made and stored one after another
+// with no question between them, gained at most 4 % from the same order, from 75 taps in BF16: the compiler mixes those.)
+[[nodiscard]] uint32_t preferredSumsTogether(const ChannelsLastForwardSpec& spec, uint32_t values_per_step);
+
+// Kernel arguments, in order: x, filter, one pointer per channel operand, one per value operand, y, then unsigned int
+// active_rows (batch items) and unsigned int steps_per_lane (at least 1). A launch covers lanes * lane_slots threads, with
 // lanes = active_rows * walk.phases * ceil(walk.phase_steps / steps_per_lane).
 [[nodiscard]] ChannelsLastForwardSource emitChannelsLastForward(const ChannelsLastForwardSpec& spec);
 
@@ -693,7 +755,8 @@ struct ChannelsLastBackwardLanes {
     uint32_t lanes_per_sum = 1;  // lanes whose sums are stored as one set: a block's (256 / lane_slots), or 1
 };
 
-// What a strand may hold for a pass of the backward (filter, windows of x and of dZ, sums), in floats:
+// What a strand may hold for a pass of the backward, in floats: its filter (where it takes dX or sums Z), its window of
+// x (where it takes dW or sums Z) and of dZ, and its sums (where it takes dW).
 // preferredValuesPerPass halves the pass until it is within this. 255 registers is the device's limit, and a strand
 // that holds more keeps the rest on the stack (zip 2066: 155 floats at 16 steps a pass took 232 registers at 31 taps;
 // 253 floats at a step a pass took all 255 at 63 taps, with 68 loads from the stack a step). The longer pass still
@@ -895,6 +958,45 @@ void validate(const ChannelsLastBackwardSpec& spec);
 // Whether the backward has this geometry: gcd(stride, dilation) == 1.
 [[nodiscard]] bool channelsLastBackwardCovers(const ChannelsLastForwardSpec& forward);
 
+// A dense backward as the kernels that run it, in their order: one, or, where it is split, one for each
+// gradient asked for (dX's, then dW's with dBias), which read dZ. Where the epilogue has a derivative a kernel before
+// them makes dZ = dY * derivative(Z), in FP32: the forward with dY as a value operand. Else dZ is dY itself.
+// One kernel holds the filter, two windows and the sums: 4 R floats, past what a thread has from 58 taps on (its sums are
+// then in its memory, and at 63 taps a multiply-add costs it 87 ps for 57 at 47). Each of these holds half of that, like
+// the forward.
+// dX at stride 1 is the forward itself, on dZ with the filter reversed: at 75 taps in BF16 that took 49.0 us where the
+// backward's dX alone took 61.2 (zip 2573; 32 x 512 x 800, cold), and 76.4 for 82.5 in FP32.
+struct ChannelsLastBackwardPlan {
+    std::optional<ChannelsLastForwardSpec> preactivation_gradient;
+    std::optional<ChannelsLastForwardSpec> input_gradient;  // dX as a forward; else it is one of the gradients
+    std::vector<ChannelsLastBackwardSpec> gradients;  // none has a derivative where preactivation_gradient is set
+};
+// Whether the backward is split: past kMaxKernelWidth taps always; and in the 16-bit types without a derivative past
+// kOneBackwardKernelMaxTaps taps at stride 1, where dX is a forward's, and at other strides from where one kernel's sums are
+// in its memory (preferredSumTapsPerGroup). Measured at stride 1 on an RTX 5090 (32 x 512 x 800; one kernel -> split; us, cold /
+// the same tensors every run). With dX by the forward (zip 2576), a bias:
+//   taps      BF16                              FP32
+//   31        61.3 / 40.0 -> 58.7 / 39.8        107.9 / 96.4 -> 134.8 / 109.4
+//   47        72.6 / 55.1 -> 74.9 / 56.5        114.6 / 102.4 -> 138.8 / 117.0
+//   51        85.8 / 63.8 -> 74.0 / 56.7        114.0 / 105.5 -> 140.1 / 119.4
+//   55        101.4 / 74.3 -> 85.1 / 65.0       134.4 / 126.7 -> 138.6 / 122.6
+//   63        109.2 / 109.8 -> 94.0 / 75.5      129.9 / 124.2 -> 141.1 / 126.9
+//   75        1462 / 1451 -> 99.2 / 83.5        1498 / 1504 -> 145.7 / 139.7
+// and before that, with dX by the backward's kernel (zip 2571):
+//             BF16, a bias                      FP32, a bias                      bias and ReLU
+//   51 taps   86.0 / 64.7 -> 88.3 / 65.2        114.7 / 106.8 -> 144.6 / 133.7
+//   55        101.4 / 70.1 -> 92.6 / 68.8       134.8 / 127.8 -> 145.7 / 136.5
+//   59        104.3 / 107.4 -> 102.7 / 78.8     122.5 / 116.4 -> 148.6 / 145.5
+//   63        110.2 / 108.5 -> 110.8 / 82.8     130.0 / 123.1 -> 152.0 / 148.5    BF16 147.8 / 134.1 -> 166.8 / 159.5
+//                                                                                FP32 158.8 / 156.2 -> 237.1 / 232.8
+//   75        1482 / 1453 -> 111.7 / 92.7       1490 / 1483 -> 149.1 / 144.7      BF16 1561 / 1554 -> 180.1 / 178.3
+//   95        2419 / 2411 -> 129.4 / 114.7      2374 / 2372 -> 156.8 / 152.6      BF16 3618 / 3671 -> 200.9 / 199.4
+// Two kernels read dY twice, which FP32 feels and a tensor in L2 does not.
+inline constexpr uint32_t kOneBackwardKernelMaxTaps = 48;
+[[nodiscard]] bool channelsLastBackwardSplits(const ChannelsLastBackwardSpec& spec);
+// split: true or false in place of that rule.
+[[nodiscard]] ChannelsLastBackwardPlan planChannelsLastBackward(const ChannelsLastBackwardSpec& spec, std::optional<bool> split = std::nullopt);
+
 // The backward at stride 1 with the width kept, where the ragged kernels can run it too. Measured on an RTX 5090
 // (N 16, C 512, W 2048, 3 taps unless said; this backward's time over the ragged kernels', BF16 / FP32):
 //
@@ -917,14 +1019,14 @@ void validate(const ChannelsLastBackwardSpec& spec);
 // near the bytes' time above 31 taps (this one 0.11 to 0.43 of it at 47 and 63).
 
 // The widest filter of a dense depthwise convolution the direct kernels take at a stride above 1 or with a padding
-// that changes the width: the dense channels-last kernels' widest (kMaxKernelWidth), since only they run those. A wider
+// that changes the width: the dense channels-last kernels' widest, since only they run those. A wider
 // one is cuDNN's. It was 32 taps while the backward took a step a pass past 43 taps. Measured on an RTX 5090 at stride
 // 2 (zip 2074; N 16, C 512, W 2048, same padding; us, BF16 / FP32):
 //
 //                 forward: dense    cuDNN            backward: dense    cuDNN
 //   47 taps       43.0 / 72.9      421.7 / 464.1    90.5 / 140.2       1,329 / 1,785
 //   63 taps       45.3 / 70.0      534.7 / 570.5    149.7 / 187.4      1,735 / 2,388
-inline constexpr uint32_t kChannelsLastUnkeptMaxTaps = kMaxKernelWidth;
+inline constexpr uint32_t kChannelsLastUnkeptMaxTaps = kMaxChannelsLastKernelWidth;
 
 // Whether the direct kernels take a dense depthwise convolution (channels last) of kernel_width taps:
 //   - at stride 1 with the width kept (causal or same padding): up to kMaxWideKernelWidth taps, on the dense kernels
@@ -1199,7 +1301,42 @@ void validate(const RaggedBackwardSpec& spec);
 [[nodiscard]] uint32_t raggedLanesPerSum(const RaggedBackwardSpec& spec);
 
 // The tap form for the backward: WINDOW wherever it applies (measured on zip 1827: faster than GATHER by more than 2 %
-// in 123 of 192 timings, slower in 21, none of those above 8 % on anything taking 20 us or more).
+// in 123 of 192 timings, slower in 21, none of those above 8 % on anything taking 20 us or more), but WALK, the kernels of
+// planRaggedWideBackward, from kWalkBackwardMinTaps taps, for an FP32 dY with a derivative from kWalkBackwardMinTapsFp32, for a 16-bit
+// one without from kWalkBackwardMinTapsNoDerivative, and under a dilation as the forward's. Measured as the forward's table above, dX +
+// dW + dBias, us:
+//   taps               before    BF16                                  FP32
+//   7                  window    55.1 / 26.7 -> 103.6 / 35.9           109.0 / 46.5 -> 208.0 / 56.3       (window stays)
+//   15                 window    71.7 / 40.4 -> 104.1 / 38.6           112.8 / 51.2 -> 219.1 / 59.2       (window stays)
+//   23                 window    80.0 / 48.1 -> 110.4 / 42.5           118.0 / 55.4 -> 215.6 / 61.9       (window stays)
+//   31                 window    112.2 / 80.6 -> 202.0 / 79.2          153.8 / 101.2 -> 314.9 / 143.2     (window stays)
+//   33                 window    102.4 / 66.0 -> 137.5 / 52.7          124.6 / 67.6 -> 222.3 / 66.5       (window stays in FP32)
+//   39                 window    124.2 / 79.6 -> 112.4 / 48.6          147.8 / 83.7 -> 235.0 / 69.2       (window stays in FP32)
+//   47                 window    154.0 / 103.9 -> 124.7 / 55.4         160.3 / 103.2 -> 229.2 / 72.6
+//   51                 window    211.8 / 131.1 -> 137.6 / 59.1         196.3 / 119.2 -> 232.7 / 74.5
+//   63                 window    1751 / 918 -> 141.9 / 66.2            685.4 / 356.9 -> 232.9 / 83.7
+//   75                 wide      506.6 / 225.6 -> 149.5 / 76.9         606.1 / 262.8 -> 241.0 / 96.0
+//   87, dilation 2     wide      2305 / 925 -> 173.2 / 97.3            2731 / 1055 -> 246.3 / 111.4
+//   3, dilation 2      gather    58.1 / 31.0 -> 96.5 / 36.8            118.6 / 50.2 -> 203.8 / 56.3       (gather stays)
+//   3, dilation 64     gather    70.1 / 32.1 -> 201.8 / 81.2           219.4 / 50.0 -> 291.5 / 99.5       (gather stays)
+//   7, dilation 4      gather    95.9 / 48.1 -> 103.9 / 43.8           184.8 / 89.7 -> 203.8 / 60.7
+//   15, dilation 2     gather    190.0 / 95.7 -> 112.9 / 44.4          353.7 / 162.9 -> 216.7 / 62.0
+// The window kernel reads each tensor once where walk taps' three kernels write and read dZ in FP32, which on the full rows here
+// are 50 MB more beside x, dY and dX: there the window is the faster to 33 taps in BF16 and 51 in FP32, and on batches the L2 holds
+// no faster from 33 on in either. It also takes 0.9 s to compile at 33 taps and 5 at 63, walk taps 0.2.
+// Without a derivative dZ is dY, the kernels are two and nothing is stored between them (zip 2580, no bias, dX + dW):
+//   7                  window    54.6 / 25.7 -> 58.5 / 28.7            112.1 / 47.8 -> 133.2 / 44.8       (window stays)
+//   15                 window    65.0 / 36.6 -> 55.4 / 27.3            113.4 / 50.7 -> 136.2 / 46.3       (window stays in FP32)
+//   23                 window    68.3 / 42.1 -> 57.6 / 30.7            118.7 / 53.6 -> 138.4 / 46.6       (window stays in FP32)
+//   33                 window    82.5 / 53.6 -> 64.5 / 36.6            124.3 / 61.3 -> 143.6 / 49.5
+//   39                 window    97.2 / 62.4 -> 64.5 / 38.6            147.1 / 76.8 -> 148.3 / 52.7
+//   51                 window    211.9 / 125.1 -> 75.7 / 43.6          210.4 / 127.8 -> 152.4 / 55.4
+//   63                 window    948.0 / 470.6 -> 85.1 / 48.0          915.9 / 456.9 -> 152.9 / 59.3
+//   7, dilation 4      gather    77.0 / 39.6 -> 67.7 / 35.8            150.0 / 70.6 -> 141.8 / 60.7
+//   7, dilation 16     gather    86.7 / 42.9 -> 84.6 / 60.7            296.7 / 61.1 -> 162.4 / 75.9       (gather stays)
+inline constexpr uint32_t kWalkBackwardMinTaps = 32;
+inline constexpr uint32_t kWalkBackwardMinTapsNoDerivative = 15;
+inline constexpr uint32_t kWalkBackwardMinTapsFp32 = 40;
 [[nodiscard]] Taps preferredTaps(const RaggedBackwardSpec& spec);
 
 // The packet size for the backward, as a value for forward.max_packet_elements (at most the spec's own). A kernel
@@ -1282,9 +1419,30 @@ void validate(const RaggedWideFilterGradientSpec& spec);
 // strands: ceil(slots * lanes / 256) blocks.
 [[nodiscard]] RaggedWideFilterGradientSource emitRaggedWideFilterGradient(const RaggedWideFilterGradientSpec& spec);
 
-// The kernels of a wide backward. The forward-shaped kernels take gather taps and spec.forward's packet limit; they and
-// the filter gradient take preferredValuesPerStep's values a pass (spec.forward.values_per_step is not read).
+// The same gradient by the walk of Taps::WALK: a strand holds a channel's R sums (and the bias') and its window, and lanes
+// store a set of sums each, which the finish adds in order (channelsLastBackwardLanes' sets, a lane a set). At most
+// kMaxChannelsLastKernelWidth taps; values_per_step at any dilation.
+struct RaggedWalkFilterGradientSource {
+    std::string source;
+    std::string kernel_name;
+    std::string finish_source;
+    std::string finish_kernel_name;
+    uint32_t packet_elements = 0;
+    uint64_t lane_slots = 0;              // threads per lane, whole warps
+    uint32_t values_per_step = 1;         // V
+    uint64_t scratch_values_per_sum = 0;  // C * (R + 1) floats of scratch a lane
+    uint64_t finish_threads = 0;          // in blocks of 256
+};
+// Kernel arguments, in order: x, dz, offsets, float* scratch, dw ([C, 1, R]), dbias (null without a bias gradient), then
+// unsigned long long active_values, unsigned int num_rows, unsigned int values_per_lane. A launch of one lane writes dw and
+// dbias (scratch may be null) and needs no finish. The finish's: const float* scratch, dw, dbias, unsigned int sets.
+[[nodiscard]] RaggedWalkFilterGradientSource emitRaggedWalkFilterGradient(const RaggedWideFilterGradientSpec& spec);
+
+// The kernels of a wide backward, or of one with walk taps. The forward-shaped kernels take gather taps, or walk taps, and
+// spec.forward's packet limit; they and the filter gradient take their rule's values a pass (spec.forward.values_per_step
+// is not read).
 struct RaggedWideBackwardPlan {
+    bool walk = false;  // walk taps: the kernels read the filter as it is, and the filter gradient is emitRaggedWalkFilterGradient's
     bool preactivation_gradient = false;            // the epilogue has a derivative: the dZ kernel runs
     RaggedForwardSpec preactivation_gradient_spec;  // emitRaggedForward's: x, the filter by tap, dY as value operand 0
     bool input_gradient = false;
@@ -1294,28 +1452,8 @@ struct RaggedWideBackwardPlan {
     DataType gradient_dtype = DataType::FP32;       // dZ as dX's and dW's kernels read it
 };
 
-// Throws std::invalid_argument unless isWide(spec.forward).
+// Throws std::invalid_argument unless isWide(spec.forward) or its taps are Taps::WALK.
 [[nodiscard]] RaggedWideBackwardPlan planRaggedWideBackward(const RaggedBackwardSpec& spec);
-
-// The narrowest filter whose backward is better as the wide form's kernels than as the one kernel that holds its taps,
-// two windows and R sums, at dilation 1. Measured on an RTX 5090 (768 channels, 4 x 512 values,
-// bias + ReLU, dX + dW + dBias, microseconds in BF16 / FP32 on full rows):
-//   taps                      16        24        32        40        48        56          63        65 (wide)
-//   the one kernel         28 / 31   30 / 32   42 / 44   57 / 57   77 / 80   203 / 105   347 / 152
-//   dW alone + dX alone    35 / 42   37 / 43   51 / 58   59 / 65   69 / 75    92 / 95    102 / 105
-//   the wide form's        35 / 39   39 / 42   43 / 47   47 / 52   51 / 57    56 / 63     57 / 64     60 / 69
-// and at 41 % of the values active (835 of 2048):
-//   the one kernel         24 / 25   25 / 25   35 / 36   48 / 48   66 / 67   164 / 89    238 / 109
-//   the wide form's        22 / 23   24 / 26   27 / 29   30 / 32   33 / 35    36 / 38     36 / 37     37 / 40
-// (zip 1917 for the wide form below 65 taps). The one kernel runs out of registers from about 48 taps, and its stamps
-// reach 2 to 4 s where the wide form's are 0.3 to 0.5. At 32 taps the two are level on full rows (the one kernel 2 to
-// 6 % ahead) and the wide form is 1.2 to 1.3 times faster on rows of uneven length; at 24 the one kernel is about 1.3 times
-// faster on full rows and level otherwise. 25 to 31 taps are not measured.
-inline constexpr uint32_t kWideBackwardMinTaps = 32;
-
-// Whether spec's backward should be the wide form's (spec.forward.filter_by_tap set, or the filter past
-// kMaxKernelWidth): from min_taps taps at dilation 1, and always past kMaxKernelWidth.
-[[nodiscard]] bool wideBackwardPreferred(const RaggedForwardSpec& forward, uint32_t min_taps = kWideBackwardMinTaps);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // The unfold: a fold's backward, the memory-bound half of a channel-mixing convolution's backward on ragged values.

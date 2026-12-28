@@ -11,6 +11,7 @@
 #include "DeepLearning/Implementation/Layers/CustomLayer.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
+#include "GatedBatchEnd.h"
 #include "Utilities/Common/Event.h"
 #include "Utilities/Common/Stream.h"
 
@@ -159,24 +160,14 @@ class Runner {
                 throw std::runtime_error("the stamp has no inputs");
             Stream gateStream(0);
             Event start(0, /*enableTiming=*/true);
-            Event end(0, /*enableTiming=*/true);
             checkCuda(launchSmallNetworkGateKernel(gateStream, static_cast<uint64_t>(holdUs * 1000.0)), "gate");
             start.record(gateStream);
             for (const std::shared_ptr<Impl::NetworkInput>& input : networkInputs) input->getStream().waitEvent(start);
-            uint32_t lastSlot = 0;
-            for (uint32_t i = 0; i < batches; ++i) {
-                lastSlot = static_cast<uint32_t>(next % kQueueDepth);
-                submit(lastSlot);
-            }
+            for (uint32_t i = 0; i < batches; ++i) submit(static_cast<uint32_t>(next % kQueueDepth));
             const bool gateStillHeld = cudaEventQuery(static_cast<cudaEvent_t>(start)) == cudaErrorNotReady;
-            // The last batch's end: its processing and its outputs.
-            gateStream.waitEvent(processingFinished[lastSlot]);
-            for (auto& [name, event] : outputReady[lastSlot]) {
-                (void)name;
-                gateStream.waitEvent(event);
-            }
-            end.record(gateStream);
-            const float ms = end.synchronizeAndReportElapsedTimeInMilliseconds(start);
+            // The last batch's end: its processing and its outputs, on their own streams (GatedBatchEnd.h).
+            std::vector<Event> ends = GatedBatchEnd::record(stamp);
+            const float ms = GatedBatchEnd::elapsedToLast(start, ends);
             drain();
             if (gateStillHeld) {
                 lastGatedBatches = batches;

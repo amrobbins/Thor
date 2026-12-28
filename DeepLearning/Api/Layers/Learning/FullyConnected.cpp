@@ -45,6 +45,12 @@ bool supportedRaggedFcStorageType(DataType dataType) {
     return dataType == DataType::FP16 || dataType == DataType::BF16 || dataType == DataType::FP32;
 }
 
+// A ragged layer's input values and weights may be FP8 too (its GEMMs then run FP8, over the rows of a bucket); its output
+// is FP16, BF16 or FP32, as every GEMM's.
+bool supportedRaggedFcOperandType(DataType dataType) {
+    return supportedRaggedFcStorageType(dataType) || dataType == DataType::FP8_E4M3 || dataType == DataType::FP8_E5M2;
+}
+
 bool isFullyConnectedFloatingDataType(DataType dataType) {
     switch (dataType) {
         case DataType::FP8_E4M3:
@@ -64,6 +70,40 @@ bool isFullyConnectedFp8DataType(DataType dataType) {
 
 std::string fullyConnectedDataTypeName(DataType dataType) {
     return ThorImplementation::TensorDescriptor::getElementTypeName(dataType);
+}
+
+// Whether the layer's GEMMs run FP8: a recipe with a GEMM in it (fp8BlockScaling), or an FP8 input (FP8 storage).
+bool fullyConnectedRunsFp8Gemms(DataType inputDataType, const std::optional<ThorImplementation::Expression::Fp8MatmulRecipe>& recipe) {
+    return isFullyConnectedFp8DataType(inputDataType) ||
+           (recipe.has_value() && (recipe->forward || recipe->lhs_gradient || recipe->rhs_gradient));
+}
+
+// The dtypes the weights are read beside by GEMMs that do not run FP8: X in the forward (Y = X W) and dY in the input
+// gradient (dX = dY W^T, dY in the output's dtype). An FP8 input makes the forward FP8; a recipe names the GEMMs it runs
+// FP8; without a recipe the input gradient is a plain GEMM (FP8 storage quantizes only beside an FP8 operand).
+std::vector<DataType> fullyConnectedPlainWeightsPartners(DataType inputDataType,
+                                                         DataType outputDataType,
+                                                         const std::optional<ThorImplementation::Expression::Fp8MatmulRecipe>& recipe) {
+    std::vector<DataType> partners;
+    const bool forwardFp8 = isFullyConnectedFp8DataType(inputDataType) || (recipe.has_value() && recipe->forward);
+    if (!forwardFp8)
+        partners.push_back(inputDataType);
+    if (!(recipe.has_value() && recipe->lhs_gradient))
+        partners.push_back(outputDataType);
+    return partners;
+}
+
+// An FP8 GEMM based layer's weights default to BF16 (the owner, 27 Dec 2026); FP32, FP16 and FP8 weights are a choice.
+// Only where a GEMM that does not run FP8 reads the weights beside a tensor of another dtype (an FP8 forward with an FP32
+// backward, say) do they default to that tensor's dtype: Thor converts no GEMM operand implicitly.
+DataType defaultFp8FullyConnectedWeightsDataType(DataType inputDataType,
+                                                 DataType outputDataType,
+                                                 const std::optional<ThorImplementation::Expression::Fp8MatmulRecipe>& recipe) {
+    const std::vector<DataType> partners = fullyConnectedPlainWeightsPartners(inputDataType, outputDataType, recipe);
+    if (!partners.empty() && std::all_of(partners.begin(), partners.end(), [&](DataType d) { return d == partners.front(); }) &&
+        !isFullyConnectedFp8DataType(partners.front()))
+        return partners.front();
+    return DataType::BF16;
 }
 
 cudaDataType_t cublasLtCudaDataTypeForFullyConnected(DataType dataType) {
@@ -137,6 +177,24 @@ ThorImplementation::CublasMatrixMultiply::MatmulDataTypes cublasLtMatmulDataType
     }
 
     const MatmulDataTypes directDataTypes{inputDataType, weightsDataType, outputDataType, outputDataType, computeDataType};
+    // A GEMM writes FP16, BF16 or FP32 (the owner, 27 Dec 2026): what cuBLASLt's FP8 GEMMs write, with no conversion on
+    // Thor's side.
+    if (isFullyConnectedFp8DataType(outputDataType)) {
+        throw std::invalid_argument("FullyConnected outputDataType is FP16, BF16 or FP32, not " + fullyConnectedDataTypeName(outputDataType) +
+                                    ": Thor's GEMMs write no FP8.");
+    }
+    // An FP8 GEMM (the owner's rule, 27 Dec 2026): an operand stored as FP8 is read as it is, the other, where it is wider
+    // (FP16, BF16 or FP32), is block-scaled and quantized, and the GEMM computes in FP32 (Fp8BlockLowering.h). cuBLASLt
+    // runs no E5M2 x E5M2.
+    if (isFullyConnectedFp8DataType(inputDataType) || isFullyConnectedFp8DataType(weightsDataType)) {
+        if (inputDataType == DataType::FP8_E5M2 && weightsDataType == DataType::FP8_E5M2) {
+            throw std::invalid_argument("FullyConnected FP8 storage takes at most one FP8_E5M2 operand: cuBLASLt runs no E5M2 x E5M2 GEMM.");
+        }
+        if (isFullyConnectedFloatingDataType(inputDataType) && isFullyConnectedFloatingDataType(weightsDataType) &&
+            isFullyConnectedFloatingDataType(outputDataType)) {
+            return directDataTypes;
+        }
+    }
     if (isSupportedCublasLtMatmulDataTypesForFullyConnected(directDataTypes)) {
         return directDataTypes;
     }
@@ -199,6 +257,8 @@ ThorImplementation::DynamicExpression buildFullyConnectedExpression(uint64_t api
                                                                     int64_t outputDropoutSeed,
                                                                     bool useResidual,
                                                                     std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8BlockScaling =
+                                                                        std::nullopt,
+                                                                    std::optional<ThorImplementation::Expression::Fp16MatmulRecipe> fp16TensorScaling =
                                                                         std::nullopt) {
     using ThorImplementation::DynamicExpression;
     using ThorImplementation::DynamicExpressionBuild;
@@ -262,7 +322,8 @@ ThorImplementation::DynamicExpression buildFullyConnectedExpression(uint64_t api
          dropoutApplicationIndices,
          dropoutApplicationIndicesMutex,
          useResidual,
-         fp8BlockScaling](
+         fp8BlockScaling,
+         fp16TensorScaling](
             const DynamicExpression::TensorMap& inputs,
             const DynamicExpression::TensorMap& outputs,
             Stream& stream) -> DynamicExpressionBuild {
@@ -384,6 +445,12 @@ ThorImplementation::DynamicExpression buildFullyConnectedExpression(uint64_t api
             if (featureInputTensor.getPlacement() != placement) {
                 throw std::runtime_error("FullyConnected feature input placement does not match the layer placement.");
             }
+            // FP8 GEMMs run on Blackwell only (the owner, 27 Dec 2026): refused here, naming the layer, before a GEMM is chosen.
+            if (fp8BlockScaling.has_value() || isFullyConnectedFp8DataType(featureInputTensor.getDataType()) ||
+                isFullyConnectedFp8DataType(weightsDataType)) {
+                ThorImplementation::CublasMatrixMultiply::requireDeviceRunsFp8Gemms(
+                    placement.getDeviceNum(), "FullyConnected (layer " + std::to_string(apiLayerId) + ")");
+            }
 
             // Standard FullyConnected keeps the historical behavior: flatten every non-batch dimension into one
             // feature vector.  Tokenwise/sequence projections set preserveInputPrefixDimensions, treating only the
@@ -479,11 +546,31 @@ ThorImplementation::DynamicExpression buildFullyConnectedExpression(uint64_t api
             // 16-bit weights' gradient GEMM writes dW in FP32 (CustomLayer's parameterGradientDataTypesOf), FP8 or not.
             auto w = Expression::input("weights", weightsDataType, weightsDataType);
 
+            // An FP8 operand with a wider one (the owner's rule, 27 Dec 2026): the one stored as FP8 is read as it is, and
+            // the wider one is quantized here, so the layer computing it can store its copies (or a pointwise producer
+            // in this plan joins its store). The gradient GEMMs quantize the upstream gradient the same way (AutoDiff).
+            if (!fp8BlockScaling.has_value() && isFullyConnectedFp8DataType(featureInputTensor.getDataType()) != isFullyConnectedFp8DataType(weightsDataType)) {
+                if (isFullyConnectedFp8DataType(weightsDataType)) {
+                    fin = fin.quantizeFp8Blocks();
+                } else {
+                    w = w.quantizeFp8Blocks();
+                }
+            }
+
             // [batch, in_features] @ [in_features, out_features]
             // Block-scaled FP8 (Builder::fp8BlockScaling): the recipe's GEMMs quantize both operands and compute in FP32.
-            Expression fout = fp8BlockScaling.has_value()
-                                  ? Expression::fp8BlockMatmul(fin, w, false, false, fp8BlockScaling.value(), outputDataType)
-                                  : Expression::matmul(fin, w, false, false, computeDataType, outputDataType, applicationPackedRowCapacity);
+            // Ragged: one packed-row GEMM over the rows of a bucket, its operands' FP8 copies stored over those rows.
+            // Tensor-scaled FP16 (Builder::fp16TensorScaling): the recipe's GEMMs read FP16 copies of both operands under one
+            // scale each and compute in FP32, on dense rows.
+            if (fp16TensorScaling.has_value() && applicationPackedRowCapacity.has_value()) {
+                throw std::runtime_error("FullyConnected fp16TensorScaling does not take a ragged input.");
+            }
+            Expression fout = fp16TensorScaling.has_value()
+                                  ? Expression::fp16ScaledMatmul(fin, w, false, false, fp16TensorScaling.value(), outputDataType)
+                                  : fp8BlockScaling.has_value()
+                                        ? Expression::fp8BlockMatmul(fin, w, false, false, fp8BlockScaling.value(), outputDataType,
+                                                                     applicationPackedRowCapacity)
+                                        : Expression::matmul(fin, w, false, false, computeDataType, outputDataType, applicationPackedRowCapacity);
 
             if (hasBias) {
                 const Tensor& bTensor = inputs.at("biases");
@@ -1115,10 +1202,17 @@ FullyConnected FullyConnected::Builder::build() {
         }
     }
     Activation::requireLearningLayerFusion(_activation, "FullyConnected");
-    if (!_weightsDataType.has_value())
-        _weightsDataType = _featureInputs[0].getDataType();
+    // An FP8 GEMM's output is BF16 by default (FP8 policy): a layer reading FP8 writes BF16 unless asked otherwise.
     if (!_outputDataType.has_value())
-        _outputDataType = _featureInputs[0].getDataType();
+        _outputDataType = isFullyConnectedFp8DataType(_featureInputs[0].getDataType()) ? DataType::BF16 : _featureInputs[0].getDataType();
+    // The weights take the input's dtype; an FP8 GEMM based layer's take BF16 (defaultFp8FullyConnectedWeightsDataType).
+    // With fp16TensorScaling the weights are FP32 (the copies are made from FP32).
+    if (!_weightsDataType.has_value() && _fp16TensorScaling.has_value())
+        _weightsDataType = DataType::FP32;
+    if (!_weightsDataType.has_value())
+        _weightsDataType = fullyConnectedRunsFp8Gemms(_featureInputs[0].getDataType(), _fp8BlockScaling)
+                               ? defaultFp8FullyConnectedWeightsDataType(_featureInputs[0].getDataType(), _outputDataType.value(), _fp8BlockScaling)
+                               : _featureInputs[0].getDataType();
     if (!_computeDataType.has_value())
         _computeDataType = FullyConnected::defaultFullyConnectedComputeDataType(
             _featureInputs[0].getDataType(), _weightsDataType.value(), _outputDataType.value());
@@ -1147,6 +1241,7 @@ FullyConnected FullyConnected::Builder::build() {
         fullyConnected.activation = _activation;
     fullyConnected.weightsDataType = _weightsDataType.value();
     fullyConnected.fp8BlockScaling = _fp8BlockScaling;
+    fullyConnected.fp16TensorScaling = _fp16TensorScaling;
     fullyConnected.computeDataType = _computeDataType.value();
     fullyConnected.outputDataType = _outputDataType.value();
 
@@ -1231,25 +1326,47 @@ void FullyConnected::Builder::verifyConfig() const {
         throw std::invalid_argument("FullyConnected::Builder requires network().");
     }
     if (_fp8BlockScaling.has_value()) {
-        if (!_raggedFeatureInputs.empty()) {
-            throw std::invalid_argument("FullyConnected fp8BlockScaling does not yet take ragged inputs.");
-        }
-        const auto quantizable = [](DataType dataType) {
-            return dataType == DataType::FP32 || dataType == DataType::BF16 || dataType == DataType::FP16;
-        };
+        // An FP32, BF16 or FP16 operand is quantized; one stored as FP8 is read as it is.
         for (const Tensor& input : _featureInputs) {
-            if (!quantizable(input.getDataType())) {
-                throw std::invalid_argument("FullyConnected fp8BlockScaling quantizes an FP32, BF16 or FP16 input, not " +
+            if (!isFullyConnectedFloatingDataType(input.getDataType())) {
+                throw std::invalid_argument("FullyConnected fp8BlockScaling reads an FP8, FP16, BF16 or FP32 input, not " +
                                             fullyConnectedDataTypeName(input.getDataType()) + ".");
             }
         }
-        if (_weightsDataType.has_value() && !quantizable(_weightsDataType.value())) {
-            throw std::invalid_argument("FullyConnected fp8BlockScaling quantizes FP32, BF16 or FP16 weights, not " +
+        if (_weightsDataType.has_value() && !isFullyConnectedFloatingDataType(_weightsDataType.value())) {
+            throw std::invalid_argument("FullyConnected fp8BlockScaling reads FP8, FP16, BF16 or FP32 weights, not " +
                                         fullyConnectedDataTypeName(_weightsDataType.value()) + ".");
         }
     }
     if (_featureInputs.empty()) {
         throw std::invalid_argument("FullyConnected::Builder requires at least one featureInput().");
+    }
+    if (_fp16TensorScaling.has_value()) {
+        // FP32 tensors, the copies made from them; a GEMM on FP16 writes FP32. Dense rows.
+        if (_fp8BlockScaling.has_value()) {
+            throw std::invalid_argument("FullyConnected takes fp8BlockScaling or fp16TensorScaling, not both.");
+        }
+        if (!_raggedFeatureInputs.empty()) {
+            throw std::invalid_argument("FullyConnected fp16TensorScaling does not take a ragged input.");
+        }
+        for (const Tensor& input : _featureInputs) {
+            if (input.getDataType() != DataType::FP32) {
+                throw std::invalid_argument("FullyConnected fp16TensorScaling reads an FP32 input (its FP16 copy is made from it), not " +
+                                            fullyConnectedDataTypeName(input.getDataType()) + ".");
+            }
+        }
+        if (_outputDataType.has_value() && _outputDataType.value() != DataType::FP32) {
+            throw std::invalid_argument("FullyConnected fp16TensorScaling writes an FP32 output, not " +
+                                        fullyConnectedDataTypeName(_outputDataType.value()) + ".");
+        }
+        if (_weightsDataType.has_value() && _weightsDataType.value() != DataType::FP32) {
+            const bool onlyScaledGemmsReadTheWeights = _fp16TensorScaling->forward && _fp16TensorScaling->lhs_gradient;
+            if (!onlyScaledGemmsReadTheWeights || (_weightsDataType.value() != DataType::BF16 && _weightsDataType.value() != DataType::FP16)) {
+                throw std::invalid_argument(
+                    "FullyConnected fp16TensorScaling reads FP32 weights; BF16 or FP16 weights where the recipe runs the forward and the "
+                    "input gradient (the GEMMs that read them). Got " + fullyConnectedDataTypeName(_weightsDataType.value()) + ".");
+            }
+        }
     }
     if (!_numOutputFeatures.has_value()) {
         throw std::invalid_argument("FullyConnected::Builder requires numOutputFeatures().");
@@ -1370,10 +1487,11 @@ void FullyConnected::Builder::verifyConfig() const {
                                             "' must preserve its application's exact feature-input row partition.");
             }
         }
-        if (!supportedRaggedFcStorageType(_featureInputs.front().getDataType()) ||
-            !supportedRaggedFcStorageType(_weightsDataType.value()) ||
+        if (!supportedRaggedFcOperandType(_featureInputs.front().getDataType()) ||
+            !supportedRaggedFcOperandType(_weightsDataType.value()) ||
             !supportedRaggedFcStorageType(_outputDataType.value())) {
-            throw std::invalid_argument("FullyConnected(RaggedTensor) currently supports fp16, bf16, and fp32 storage types.");
+            throw std::invalid_argument(
+                "FullyConnected(RaggedTensor) takes fp8, fp16, bf16 or fp32 inputs and weights, and writes fp16, bf16 or fp32.");
         }
     }
 
@@ -1392,8 +1510,29 @@ void FullyConnected::Builder::verifyConfig() const {
     FullyConnected::verifyFullyConnectedComputeDataType(_computeDataType.value());
     FullyConnected::verifyFullyConnectedDataType(_outputDataType.value(), "outputDataType");
 
-    // Validate the matmul data-type plan against the same cuBLASLt support table used by CublasMatrixMultiply.
-    (void)cublasLtMatmulDataTypesForFullyConnected(inputDataType, _weightsDataType.value(), _computeDataType.value(), _outputDataType.value());
+    // Validate the matmul data-type plan against the same cuBLASLt support table used by CublasMatrixMultiply. A forward the
+    // recipe runs FP8 quantizes both operands, so it takes weights of any float dtype beside any input (BF16 weights beside
+    // an FP32 input, say). A gradient GEMM the recipe leaves plain reads the weights beside dY, which the default weights
+    // dtype matches (defaultFp8FullyConnectedWeightsDataType); weights chosen otherwise are refused at stamp if that GEMM
+    // runs (Thor converts no GEMM operand), not here, where it is not known whether the input takes a gradient.
+    if (_fp8BlockScaling.has_value() && _fp8BlockScaling->forward) {
+        if (isFullyConnectedFp8DataType(_outputDataType.value())) {
+            throw std::invalid_argument("FullyConnected outputDataType is FP16, BF16 or FP32, not " +
+                                        fullyConnectedDataTypeName(_outputDataType.value()) + ": Thor's GEMMs write no FP8.");
+        }
+        if (inputDataType == DataType::FP8_E5M2 && _weightsDataType.value() == DataType::FP8_E5M2) {
+            throw std::invalid_argument("FullyConnected FP8 storage takes at most one FP8_E5M2 operand: cuBLASLt runs no E5M2 x E5M2 GEMM.");
+        }
+        const bool usesFp8Storage = isFullyConnectedFp8DataType(inputDataType) || isFullyConnectedFp8DataType(_weightsDataType.value());
+        if (usesFp8Storage && _computeDataType.value() != DataType::FP32) {
+            throw std::invalid_argument("FullyConnected FP8 storage requires computeDataType fp32 for Thor's cuBLASLt GEMM path. Got " +
+                                        fullyConnectedDataTypeName(_computeDataType.value()) + ".");
+        }
+    } else if (_fp16TensorScaling.has_value() && _fp16TensorScaling->forward) {
+        // The forward reads FP16 copies of both operands into FP32 (checked above): no plain GEMM of the layer's dtypes.
+    } else {
+        (void)cublasLtMatmulDataTypesForFullyConnected(inputDataType, _weightsDataType.value(), _computeDataType.value(), _outputDataType.value());
+    }
 
     for (uint32_t i = 0; i < _featureInputs.size(); ++i) {
         const Tensor& featureInput = _featureInputs[i];
@@ -1528,7 +1667,8 @@ std::shared_ptr<ThorImplementation::Layer> FullyConnected::stamp(ThorImplementat
                 epilogueAuxInputNames(),
                 outputDropoutProbability,
                 resolvedOutputDropoutSeed(),
-                residualInput.has_value()),
+                residualInput.has_value(),
+                fp8BlockScaling),
             placement,
             physicalParameters,
             inferenceOnly,
@@ -1562,7 +1702,8 @@ std::shared_ptr<ThorImplementation::Layer> FullyConnected::stamp(ThorImplementat
             outputDropoutProbability,
             resolvedOutputDropoutSeed(),
             residualInput.has_value(),
-            fp8BlockScaling),
+            fp8BlockScaling,
+            fp16TensorScaling),
         [&]() {
             std::vector<std::string> inputNames = {"feature_input"};
             if (residualInput.has_value()) inputNames.push_back(FC_RESIDUAL_INPUT_NAME);
@@ -1611,6 +1752,11 @@ json FullyConnected::architectureJson() const {
         j["fp8_block_scaling"] = {{"forward", fp8BlockScaling->forward},
                                   {"input_gradient", fp8BlockScaling->lhs_gradient},
                                   {"weights_gradient", fp8BlockScaling->rhs_gradient}};
+    // Absent: no GEMMs on tensor-scaled FP16 copies.
+    if (fp16TensorScaling.has_value())
+        j["fp16_tensor_scaling"] = {{"forward", fp16TensorScaling->forward},
+                                    {"input_gradient", fp16TensorScaling->lhs_gradient},
+                                    {"weights_gradient", fp16TensorScaling->rhs_gradient}};
     if (residualInput.has_value()) {
         // One residual per application, in application order.
         json residualValues = json::array();
@@ -1797,6 +1943,13 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
             .lhs_gradient = recipe.at("input_gradient").get<bool>(),
             .rhs_gradient = recipe.at("weights_gradient").get<bool>()};
     }
+    if (j.contains("fp16_tensor_scaling") && !j.at("fp16_tensor_scaling").is_null()) {
+        const json& recipe = j.at("fp16_tensor_scaling");
+        fullyConnected.fp16TensorScaling = ThorImplementation::Expression::Fp16MatmulRecipe{
+            .forward = recipe.at("forward").get<bool>(),
+            .lhs_gradient = recipe.at("input_gradient").get<bool>(),
+            .rhs_gradient = recipe.at("weights_gradient").get<bool>()};
+    }
     if (outputDropoutProbability > 0.0f &&
         fullyConnected.outputDataType != DataType::FP16 && fullyConnected.outputDataType != DataType::BF16 &&
         fullyConnected.outputDataType != DataType::FP32) {
@@ -1836,7 +1989,7 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
                 output.getOriginalId() == raggedInput.getRowPartitionToken().getOriginalId() ||
                 raggedInput.getValues().getOriginalId() == raggedInput.getRowPartitionToken().getOriginalId() ||
                 raggedInput.getTrailingDimensions().size() != 1 ||
-                !supportedRaggedFcStorageType(raggedInput.getValuesDataType()) ||
+                !supportedRaggedFcOperandType(raggedInput.getValuesDataType()) ||
                 !supportedRaggedFcStorageType(output.getDataType()) ||
                 output.getDataType() != fullyConnected.outputDataType ||
                 !fullyConnected.preserveInputPrefixDimensions ||

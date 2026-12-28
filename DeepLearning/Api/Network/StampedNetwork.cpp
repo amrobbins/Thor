@@ -598,9 +598,12 @@ std::vector<NetworkKernelFusion::NetworkLayer> networkOf(const std::vector<Layer
         const LayerView& view = all.views[order[place]];
         NetworkKernelFusion::NetworkLayer& layer = network.emplace_back();
         layer.layer = all.layers[order[place]];
+        layer.name = layerTypeName(layer.layer);
         const auto* input = dynamic_cast<const NetworkInput*>(layer.layer);
         layer.loads = input != nullptr && !input->isPassThrough();
         layer.forward = memoryOf({&view.featureInputs, &view.featureOutputs}, layer.loads);
+        if (const auto* shaper = dynamic_cast<const ThorImplementation::LossShaper*>(layer.layer); shaper != nullptr && shaper->isSummedWithLoss())
+            layer.forward.clear();  // the loss's kernel does its work
         layer.backward = memoryOf({&view.errorInputs, &view.errorOutputs}, false);
         layer.features = std::move(features[place]);
         layer.gradients = std::move(gradients[place]);
@@ -741,6 +744,7 @@ void StampedNetwork::poolBackwardTensors(const std::string& context) {
     std::map<std::string, PrivateStats> privateReasons;
     std::vector<std::pair<size_t, uint64_t>> order;  // (writer's upstream count: larger is earlier in backward, id)
     std::map<uint64_t, size_t> rootWriterOf;
+    std::vector<std::pair<uint64_t, size_t>> writerOfOne;  // the tensors that could be pooled, but for a writer that cannot move them, and the layer that is it
     for (auto& [id, entry] : errorTensors) {
         std::set<std::string> reasons;
         if (entry.readers.empty())
@@ -768,7 +772,8 @@ void StampedNetwork::poolBackwardTensors(const std::string& context) {
         }
         if (!rootWriter.has_value())
             reasons.insert("(no writer)");
-        else if (!layers[unitLayer[rootWriter.value()]]->canReplaceErrorOutput())
+        const bool staysWhereItIs = rootWriter.has_value() && !layers[unitLayer[rootWriter.value()]]->canReplaceErrorOutput();
+        if (staysWhereItIs)
             reasons.insert("written by " + layerTypeName(layers[unitLayer[rootWriter.value()]]));
         // A layer on a cycle is left out, and the swap must happen before any of the layers holding the tensor has
         // compiled against it.
@@ -783,6 +788,8 @@ void StampedNetwork::poolBackwardTensors(const std::string& context) {
             if (layers[holder]->isCompiled())
                 reasons.insert("(compiled before pooling: " + layerTypeName(layers[holder]) + ")");
         }
+        if (reasons.empty() || (staysWhereItIs && reasons.size() == 1))
+            writerOfOne.emplace_back(id, unitLayer[rootWriter.value()]);
         if (!reasons.empty()) {
             for (const std::string& reason : reasons) {
                 privateReasons[reason].edges += 1;
@@ -809,6 +816,9 @@ void StampedNetwork::poolBackwardTensors(const std::string& context) {
     // can be one kernel, which reads the first layer's error input while it writes the pointwise layer's error output: the
     // pointwise unit counts as a reader of the former, so the two never share a buffer. A chain of convolutions with
     // activations between them takes one buffer more for it.
+    // So can the gradient of an upsampling or a pooling, and there the backward of the pointwise layer after it
+    // too, which makes what it reads: that one's error input is read, by other elements, while the kernel writes the
+    // resampling's error output, or that of the pointwise layer before it.
     std::map<uint64_t, std::set<size_t>> fusedReadersOf;
     if (ThorImplementation::ScopedKernelFusion::active()) {
         // The one unit that reads the tensor, a fanout that only hands it on aside.
@@ -823,23 +833,41 @@ void StampedNetwork::poolBackwardTensors(const std::string& context) {
             }
             return readers.size() == 1 ? std::optional<size_t>(readers.front()) : std::nullopt;
         };
+        const auto isPointwise = [&](size_t unit) {
+            auto* expression = dynamic_cast<CustomLayer*>(layers[unitLayer[unit]]);
+            return expression != nullptr && expression->isPointwiseBeforeCompile();
+        };
         for (const auto& [id, entry] : errorTensors) {
             for (size_t writer : entry.writers) {
                 Layer* const layer = layers[unitLayer[writer]];
-                auto* convolution = dynamic_cast<CustomLayer*>(layer);
+                auto* expression = dynamic_cast<CustomLayer*>(layer);
                 const bool isNorm = dynamic_cast<ThorImplementation::FusableNormApply*>(layer) != nullptr;
-                if (!isNorm && (convolution == nullptr || !convolution->isDirectConvolutionBeforeCompile()))
+                const bool resamples = !isNorm && expression != nullptr && expression->isResamplingBeforeCompile();
+                if (!isNorm && !resamples && (expression == nullptr || !expression->isDirectConvolutionBeforeCompile()))
                     continue;
                 std::optional<size_t> reader = onlyReader(id);
                 if (reader.has_value() && dynamic_cast<TensorFanout*>(layers[unitLayer[*reader]]) != nullptr) {
                     const std::vector<Tensor>& sum = views[unitLayer[*reader]].errorOutputs;
                     reader = sum.size() == 1 ? onlyReader(sum.front().getTensorId()) : std::nullopt;
                 }
-                auto* pointwise = reader.has_value() ? dynamic_cast<CustomLayer*>(layers[unitLayer[*reader]]) : nullptr;
-                if (pointwise == nullptr || !pointwise->isPointwiseBeforeCompile())
-                    continue;
-                for (const Tensor& tensor : views[unitLayer[writer]].errorInputs)
-                    fusedReadersOf[tensor.getTensorId()].insert(*reader);
+                if (reader.has_value() && !isPointwise(*reader))
+                    reader.reset();
+                for (const Tensor& tensor : views[unitLayer[writer]].errorInputs) {
+                    if (reader.has_value())
+                        fusedReadersOf[tensor.getTensorId()].insert(*reader);
+                    // What makes a resampling's error input, where it alone reads that.
+                    if (!resamples || onlyReader(tensor.getTensorId()) != writer)
+                        continue;
+                    for (size_t maker : errorTensors.at(tensor.getTensorId()).writers) {
+                        if (!isPointwise(maker))
+                            continue;
+                        for (const Tensor& made : views[unitLayer[maker]].errorInputs) {
+                            fusedReadersOf[made.getTensorId()].insert(writer);
+                            if (reader.has_value())
+                                fusedReadersOf[made.getTensorId()].insert(*reader);
+                        }
+                    }
+                }
             }
         }
     }
@@ -896,6 +924,7 @@ void StampedNetwork::poolBackwardTensors(const std::string& context) {
     uint64_t sharedBuffers = 0;
     uint64_t soloBytes = 0;
     backwardPoolBuffers.clear();
+    std::map<uint64_t, uint64_t> idInPool;  // by the id before
     for (const Buffer& buffer : buffers) {
         if (buffer.occupants.size() < 2) {
             for (uint64_t id : buffer.occupants)
@@ -910,11 +939,33 @@ void StampedNetwork::poolBackwardTensors(const std::string& context) {
             THOR_THROW_IF_FALSE(layers[unitLayer[rootWriterOf.at(id)]]->replaceErrorOutput(entry.tensor, pooled));
             for (size_t reader : entry.readers)
                 layers[unitLayer[reader]]->errorInputIsPooled(pooled);
+            idInPool.emplace(id, pooled.getTensorId());
             pooledEdges += 1;
         }
         backwardPoolBuffers.push_back(allocation);
         pooledBytes += buffer.bytes;
         sharedBuffers += 1;
+    }
+
+    // Where kernels are fused, a layer may write the gradient before its own activation over the one that arrives, which it
+    // alone reads. The kernel that makes that one can then be one with this, launched before the layer's own plan runs: in the
+    // arena of the plan's stream, other plans could write there in between (PlanTemporaryArena). (By the pool's rules nobody
+    // looks at such a tensor once its reader's backward has run.)
+    if (ThorImplementation::ScopedKernelFusion::active()) {
+        for (const auto& [id, writer] : writerOfOne) {
+            auto* const expression = dynamic_cast<CustomLayer*>(layers[writer]);
+            if (expression != nullptr ? expression->makesGradientsInLibraryKernelsBeforeCompile() : dynamic_cast<ThorImplementation::OwnKernels*>(layers[writer]) == nullptr)
+                continue;
+            std::set<size_t> readers;
+            for (const size_t unit : errorTensors.at(id).readers)
+                if (Layer* const reader = layers[unitLayer[unit]]; dynamic_cast<Reshape*>(reader) == nullptr && dynamic_cast<Flatten*>(reader) == nullptr)
+                    readers.insert(unitLayer[unit]);
+            if (readers.size() != 1)
+                continue;
+            const auto pooled = idInPool.find(id);
+            if (auto* const reader = dynamic_cast<CustomLayer*>(layers[*readers.begin()]); reader != nullptr)
+                reader->errorInputMayBeWrittenOver(pooled != idInPool.end() ? pooled->second : id);
+        }
     }
 
     if (!ThorImplementation::gpuMemoryDiagnosticsEnabled())

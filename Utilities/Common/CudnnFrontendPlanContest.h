@@ -27,7 +27,9 @@ namespace ThorImplementation {
  * minimum, times each plan in one block on warm operands, and ignores failed executions while timing.
  *
  * The contest, as in the cuBLASLt contest (CublasMatrixMultiply.cpp, runGemmContestRounds):
- * - A warm-up round: every candidate once, each execution followed by a synchronize; its queueing time is kept.
+ * - A warm-up round: every candidate once, each execution followed by a synchronize; its queueing time is kept. A
+ *   candidate that took more than kCudnnFrontendContestWarmupScreenRatio times the fastest, plus half a second (no plan
+ *   loads its kernels that long), is screened out there: cuDNN's reference engine takes 1 to 9 s a run on a 3x3x3 at 128^3.
  * - A screening round: one warm execution of each candidate, timed as a sample is (below) with the hold sized by its
  *   warm-up queueing, and not retaken. A candidate slower than kCudnnFrontendContestScreenRatio times the fastest
  *   there, plus kCudnnFrontendContestScreenSlackMicroseconds, cannot win the timed rounds: it is screened out, with
@@ -68,6 +70,8 @@ namespace ThorImplementation {
  */
 // The warm-up round and the screening round.
 inline constexpr int kCudnnFrontendContestWarmupRounds = 2;
+inline constexpr double kCudnnFrontendContestWarmupScreenRatio = 10.0;
+inline constexpr double kCudnnFrontendContestWarmupScreenSlackMilliseconds = 500.0;
 inline constexpr double kCudnnFrontendContestScreenRatio = 2.0;
 inline constexpr double kCudnnFrontendContestScreenSlackMicroseconds = 20.0;
 inline constexpr int kCudnnFrontendContestTimedRounds = 10;
@@ -126,6 +130,13 @@ void runCudnnFrontendPlanContest(cudnn_frontend::graph::Graph& graph,
                                  const std::vector<CudnnFrontendContestCandidate*>& candidates,
                                  const CudnnFrontendContestExecute& execute,
                                  const char* op_name);
+// The same between the plans of several graphs: graph_of gives a candidate's, and is asked when it is to run.
+using CudnnFrontendContestGraph = std::function<cudnn_frontend::graph::Graph&(const CudnnFrontendContestCandidate& candidate)>;
+void runCudnnFrontendPlanContest(const CudnnFrontendContestGraph& graph_of,
+                                 const Stream& stream,
+                                 const std::vector<CudnnFrontendContestCandidate*>& candidates,
+                                 const CudnnFrontendContestExecute& execute,
+                                 const char* op_name);
 
 // Takes a candidate out of the contest: failed, no score, the reason kept. Synchronizes the stream (ignoring an error
 // it reports) so a failed plan's work is done before the next is selected.
@@ -136,6 +147,9 @@ void markCudnnFrontendContestCandidateFailed(CudnnFrontendContestCandidate& cand
 
 // True when a screening sample of screen_ms cannot win against the fastest one (fastest_screen_ms).
 [[nodiscard]] bool cudnnFrontendContestScreenedOut(float screen_ms, float fastest_screen_ms);
+
+// True when a warm-up execution of warmup_ms, wall time, need not be followed by a screening one.
+[[nodiscard]] bool cudnnFrontendContestScreenedOutInWarmup(double warmup_ms, double fastest_warmup_ms);
 
 // The median of the host samples, or infinity when there are none.
 [[nodiscard]] double medianCudnnFrontendContestHostMicroseconds(const std::vector<double>& samples_us);

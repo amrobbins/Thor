@@ -4,11 +4,13 @@
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
 #include "DeepLearning/Api/Layers/Utility/Stub.h"
 #include "DeepLearning/Api/Layers/Loss/BinaryFocalLoss.h"
+#include "DeepLearning/Api/Layers/Loss/BinaryCrossEntropyMath.h"
 
 #include "Utilities/Expression/DynamicExpression.h"
 #include "Utilities/Expression/Expression.h"
 
 #include <cmath>
+#include <optional>
 
 using namespace std;
 using json = nlohmann::json;
@@ -19,7 +21,12 @@ namespace {
 constexpr const char* kPredictionsName = "predictions";
 constexpr const char* kLabelsName = "labels";
 constexpr const char* kLossName = "loss";
+constexpr const char* kGradientName = "predictions_grad";
 constexpr double kFocalEpsilon = 1.0e-7;
+// A whole gamma up to this is raised by multiplication (below).
+constexpr float kMostMultipliedGamma = 8.0f;
+
+using ThorImplementation::Expression;
 
 void validateLabelsDType(DataType dtype) {
     switch (dtype) {
@@ -45,39 +52,61 @@ void validatePredictionsDType(DataType dtype) {
     }
 }
 
-ThorImplementation::Expression binaryCrossEntropyWithLogits(const ThorImplementation::Expression& logits,
-                                                            const ThorImplementation::Expression& labels) {
-    ThorImplementation::Expression zero(0.0);
-    // Numerically stable BCE-with-logits:
-    //   max(x, 0) - x * y + log1p(exp(-abs(x)))
-    return logits.max(zero) - (logits * labels) + (-logits.abs()).exp().log1p();
-}
-
-ThorImplementation::Expression binaryAlphaFactor(const ThorImplementation::Expression& labels, float alpha) {
-    ThorImplementation::Expression one(1.0);
-    ThorImplementation::Expression alphaExpr(alpha);
+Expression binaryAlphaFactor(const Expression& labels, float alpha) {
+    const Expression one(1.0);
+    const Expression alphaExpr(alpha);
     return labels * alphaExpr + (one - labels) * (one - alphaExpr);
 }
 
-ThorImplementation::DynamicExpression makeBinaryFocalLossExpression(float gamma, float alpha) {
-    ThorImplementation::Expression logits = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression one(1.0);
-    ThorImplementation::Expression bce = binaryCrossEntropyWithLogits(logits, labels);
-    ThorImplementation::Expression alphaFactor = binaryAlphaFactor(labels, alpha);
+// The loss, alpha_y * bce * w, with bce BCE with logits, pt = exp(-bce) and w = m^gamma, m = max(1 - pt, eps) (the clamp
+// keeps w's derivative finite where pt rounds to 1); and its gradient in the logits, from bce's, g = sigmoid(x) - y:
+//   alpha_y * g * (w + gamma * bce * pt * m^(gamma - 1)) where 1 - pt > eps, alpha_y * g * w where the clamp holds,
+// and alpha_y * g for gamma 0. A whole gamma of at most kMostMultipliedGamma is raised by multiplication, more accurate
+// than powf and much cheaper: BF16's fused loss, gradient and sum at gamma 2 in 880 SASS instructions, against 1776 with
+// pow and 2712 for log1pf with autodiff's gradient (BCE's own: 696; plans/Thor_Reducer_Fusion_Log8_2026-12-25.md).
+struct BinaryFocal {
+    Expression loss;
+    Expression gradient;
+};
 
-    ThorImplementation::Expression loss = alphaFactor * bce;
-    if (gamma != 0.0f) {
-        ThorImplementation::Expression pt = (-bce).exp();
-        // Clamped so the weight's derivative, gamma (1 - pt)^(gamma - 1), stays finite where pt rounds to 1.
-        ThorImplementation::Expression focalWeight =
-            (one - pt).max(ThorImplementation::Expression(kFocalEpsilon)).pow(ThorImplementation::Expression(gamma));
-        loss = loss * focalWeight;
+BinaryFocal binaryFocal(float gamma, float alpha) {
+    const Expression logits = Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
+    const Expression labels = Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
+    const Expression zero(0.0), one(1.0);
+    const Expression bce = BinaryCrossEntropyMath::withLogits(logits, labels);
+    const Expression g = BinaryCrossEntropyMath::gradientWithLogits(logits, labels);
+    const Expression alphaFactor = binaryAlphaFactor(labels, alpha);
+    if (gamma == 0.0f) return {alphaFactor * bce, alphaFactor * g};
+
+    const Expression pt = (-bce).exp();
+    const Expression m = (one - pt).max(Expression(kFocalEpsilon));
+    // m^gamma and m^(gamma - 1).
+    std::optional<Expression> weight, belowWeight;
+    if (gamma == std::floor(gamma) && gamma <= kMostMultipliedGamma) {
+        const int whole = static_cast<int>(gamma);
+        belowWeight = one;
+        if (whole >= 2) {
+            belowWeight = m;
+            for (int k = 2; k < whole; ++k) belowWeight = *belowWeight * m;
+        }
+        weight = whole == 1 ? m : *belowWeight * m;
+    } else {
+        weight = m.pow(Expression(gamma));
+        belowWeight = *weight / m;
     }
+    const Expression focalSlope = Expression::where((one - pt) > Expression(kFocalEpsilon), Expression(gamma) * bce * pt * *belowWeight, zero);
+    return {alphaFactor * bce * *weight, alphaFactor * g * (*weight + focalSlope)};
+}
 
-    loss = loss.withOutputDType(DataType::FP32);
-    ThorImplementation::ExpressionDefinition definition =
-        ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
+ThorImplementation::DynamicExpression makeBinaryFocalLossExpression(float gamma, float alpha) {
+    const Expression loss = binaryFocal(gamma, alpha).loss.withOutputDType(DataType::FP32);
+    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(Expression::outputs({{kLossName, loss}}));
+    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
+}
+
+ThorImplementation::DynamicExpression makeBinaryFocalGradientExpression(float gamma, float alpha, DataType predictionsDataType) {
+    const Expression gradient = binaryFocal(gamma, alpha).gradient.withOutputDType(predictionsDataType);
+    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(Expression::outputs({{kGradientName, gradient}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
@@ -93,6 +122,7 @@ void BinaryFocalLoss::buildSupportLayersAndAddToNetwork() {
         RaggedCustomLoss rawBinaryFocalLoss = RaggedCustomLoss::Builder()
                                                   .network(*network)
                                                   .lossExpression(makeBinaryFocalLossExpression(gamma, alpha))
+                                                  .gradientExpression(makeBinaryFocalGradientExpression(gamma, alpha, predictionsTensor.getDataType()))
                                                   .predictions(raggedPredictionsTensor.value())
                                                   .labels(raggedLabelsTensor.value())
                                                   .predictionsName(kPredictionsName)
@@ -130,6 +160,7 @@ void BinaryFocalLoss::buildSupportLayersAndAddToNetwork() {
     CustomLoss rawBinaryFocalLoss = CustomLoss::Builder()
                                         .network(*network)
                                         .lossExpression(makeBinaryFocalLossExpression(gamma, alpha))
+                                        .gradientExpression(makeBinaryFocalGradientExpression(gamma, alpha, predictionsTensor.getDataType()))
                                         .predictions(predictionsTensor)
                                         .labels(labelsTensor)
                                         .predictionsName(kPredictionsName)

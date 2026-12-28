@@ -306,7 +306,7 @@ TEST(RaggedSequenceConcatenateLogical, SavedThreeInputForwardBackwardAtTwoAndSev
                     baseCol+=static_cast<uint32_t>(offsets[prior][row+1]-offsets[prior][row]);
                 for (uint64_t j=0;j<offsets[i][row+1]-offsets[i][row];++j)
                     for (uint32_t f=0;f<2;++f) {
-                        const float expected=2.f*upstreamDelta(row,baseCol+j,f)*Impl::Loss::getLossScalingFactor();
+                        const float expected=2.f*upstreamDelta(row,baseCol+j,f);
                         EXPECT_NEAR(grad[(offsets[i][row]+j)*2+f],expected,7e-3f)
                             << "gradient source=" << i << " row=" << row << " token=" << j;
                     }

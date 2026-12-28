@@ -119,7 +119,7 @@ The dense update is:
 - ``u <- max(beta2 * u, abs(g))``
 - ``w <- w - (alpha / (1 - beta1**t)) * m / (u + epsilon)``
 
-where ``g`` is Thor's batch/loss-scale normalized gradient.
+where ``g`` is the batch's gradient divided by the batch size.
 
 For sparse-row embedding updates, the same expression is applied to the touched rows.
 

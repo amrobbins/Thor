@@ -1,9 +1,10 @@
 #pragma once
 
 // A layer that launches its kernels itself, with no stamped plan, and gives some of them to be fused with other layers'
-// (NetworkKernelFusion): a fanout's sum of gradients, a normalization's apply. (An expression layer's plan is asked for
+// (NetworkKernelFusion): a fanout's sum of gradients, a normalization's apply, an input's part of a concatenation, a split, a dropout. (An expression layer's plan is asked for
 // its stages.)
 
+#include "DeepLearning/Implementation/Layers/MemoryTimeline.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Expression/PlanFusion.h"
@@ -26,6 +27,8 @@ class OwnKernels {
     struct Launch {
         std::vector<Tensor> reads, writes;
         std::shared_ptr<const StageFusionOffer> offer;  // its kernel in the stitcher's form; null: it is not to be fused
+        // Where it reads or writes part of a tensor, the memory it uses, as much as its part has. Empty: all of those tensors'.
+        std::vector<MemoryTimeline::Use> read_parts, written_parts;
     };
     virtual ~OwnKernels() = default;
 

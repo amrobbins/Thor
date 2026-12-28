@@ -34,9 +34,20 @@
 //                        forward with the direct kernels' backward (Expression::directConv2d's `forward`: the kernels'
 //                        backward reads x, the filter, the bias, dY and at most the layer's output, whichever engine
 //                        wrote it).
+// A layer whose input wants no gradient (a network's first) has none in its backward, and none in the contest's
+// (input_gradient): cuDNN's backward is then its filter gradient alone, and the direct kernels' stores no dZ for a dX.
+// The kernels cover more of those layers than of the others, since a dX of more than 16 outputs a group has no kernel:
+// the 3x3 of 3 to 64 channels a U-Net begins with trains in 279 us on them where cuDNN's gradient takes 564 (BF16,
+// plans/Thor_Convolution_Performance_Log290).
 // Not the kernels' forward with cuDNN's backward: cuDNN's backward reads the convolution before its bias and
 // activation, which the kernels' forward does not write (its one launch writes the activation's value), and no layer
 // measured is the faster that way. A tie is the direct kernels': both ways, then their backward alone.
+//
+// cuDNN's forward is timed as the network will run it: where a network that fuses kernels is being placed, its convolution and
+// the kernel behind it (the bias, the activation) are one graph of cuDNN's if that is the faster
+// (StampedExecutionPlan::fusionWithConvolution). Through patch 2601 the contest timed the two apart, for the network fuses them
+// later: the sums were written and read back in its times and not in the layer's, and Conformer's first layer ran the kernels'
+// forward, 392 us where cuDNN's took 331 (plans/Thor_Convolution_Performance_Log293).
 //
 // Every run finds what a layer in a network finds (the owner's decision, 18 Dec 2026): its upstream operand written
 // just before it, everything else it reads cold. In each sample, and in one taken again, the contest copies the
@@ -83,6 +94,7 @@ struct ConvNdLayerContestTiming {
     uint32_t launches_per_sample = 0;
     uint32_t retaken_samples = 0;     // samples taken again: the host's queueing outlasted the hold
     std::string stages;               // the stage kinds of the engine's plan in the direction, '|' between them
+    bool one_graph = false;           // a forward's convolution and the kernel behind it ran as one graph of cuDNN's
 };
 
 struct ConvNdLayerContestResult {
@@ -119,13 +131,16 @@ struct ConvNdLayerContestResult {
 // form is a whole, its forward with its own backward (the result's forward and backward are one engine), and an input
 // the layer makes itself (internal by its name, "__...") is read and not differentiated.
 // inputs: the layer's tensors by the expressions' input names, all of them differentiated in a
-// training contest; rotating_input names x among them (the others, the parameters, are read as they are and not
-// written). parameters: those others, each once, in the order the layer differentiates them after x (a CustomLayer's:
-// its parameters in their own order, the filter and then the bias). A training contest's backward is the gradient of
+// training contest; rotating_input names x among them. Both engines run on tensors of the contest's own, of random
+// values; of `inputs` only an index that the layer made is read. parameters: the others, each once, in the order the
+// layer differentiates them after x (a CustomLayer's: its parameters in their own order, the filter and then the bias). A training contest's backward is the gradient of
 // x and then theirs in that order, so its plans' stages are in the layer's order. (Through patch 2234 the order was
 // the inputs map's: cuDNN's backward ran its bias reduction before its two convolutions, where the layer's runs it
 // after them, and the contest read it 2 to 7 % under the layer's plan at rank 1 in BF16 and 2 to 7 % over it at
-// rank 2: plans/Thor_Convolution_Performance_Log88.) Runs on stream, and synchronizes it. Throws
+// rank 2: plans/Thor_Convolution_Performance_Log88.) input_gradient: whether the layer's backward has x's; an inference
+// contest does not read it. forms_mix: of two forms, that a training layer may also run the second's forward with the first's
+// backward (which reads nothing that only its own forward writes); the result then has the second's engine forward and the
+// first's backward. Runs on stream, and synchronizes it. Throws
 // std::invalid_argument for operands that are not those, and std::runtime_error where neither engine runs.
 [[nodiscard]] ConvNdLayerContestResult convNdLayerContest(const PhysicalOutputs& direct,
                                                           const PhysicalOutputs& cudnn,
@@ -135,7 +150,9 @@ struct ConvNdLayerContestResult {
                                                           const std::string& output_name,
                                                           const std::string& configuration,
                                                           bool training,
-                                                          Stream& stream);
+                                                          bool input_gradient,
+                                                          Stream& stream,
+                                                          bool forms_mix = false);
 
 // A grouped Convolution3d layer that the direct kernels do not run, at stride 1 with as many zeros behind an
 // axis as before it: its forward as cuDNN's forward, or as the backward-data pass of the convolution the other way round
@@ -153,6 +170,26 @@ enum class ConvForwardAsBackwardData { RULE, ALWAYS, NEVER };
 [[nodiscard]] ConvForwardAsBackwardData parseConvForwardAsBackwardData(const char* text);  // null or empty: RULE
 [[nodiscard]] ConvForwardAsBackwardData convForwardAsBackwardData();
 void setConvForwardAsBackwardDataForTests(std::optional<ConvForwardAsBackwardData> setting);
+
+// A transposed convolution (ConvolutionTransposeNd) of one group whose filter is its stride along every axis, without padding: a
+// decoder's 2x2 at stride 2. No two of its windows overlap, so each input position gives a block of the output: a GEMM of the
+// input [positions, C] and the filter, [C, taps * K] as it is stored, and a permutation that puts the blocks in the output's order,
+// in one kernel with the bias and the activation. cuDNN has few engines for a backward-data pass at a stride, and writes the
+// output before the bias reads it: a 3-d U-Net's 64 to 32 channels at 128^3 took 969 us where the bytes take 219 (BF16,
+// plans/Thor_Convolution_Performance_Log288). The gradients are GEMMs too, behind the permutation the other way; cuDNN's are
+// a forward at the stride and a filter gradient, which need none, so a training layer may run the GEMM forward with those.
+//   RULE     the fastest when the layer is placed, by convNdLayerContest: cuDNN's passes, the GEMMs, or the GEMM forward with
+//            cuDNN's gradients.
+//   LIBRARY  cuDNN's passes.
+//   GEMM     the GEMMs, forward and backward (an FP16 layer trains as MIXED: the filter gradient's operands need the scaling that
+//            cuDNN's pass has, ScaledFp16.h).
+//   MIXED    the GEMM forward with cuDNN's gradients.
+// The last three are for measuring and for tests: THOR_CONV_TRANSPOSE_FORM=rule, =library, =gemm or =mixed in the environment, or
+// what a test set (std::nullopt restores the environment's). Read when a layer is stamped.
+enum class ConvTransposeForm { RULE, LIBRARY, GEMM, MIXED };
+[[nodiscard]] ConvTransposeForm parseConvTransposeForm(const char* text);  // null or empty: RULE
+[[nodiscard]] ConvTransposeForm convTransposeForm();
+void setConvTransposeFormForTests(std::optional<ConvTransposeForm> form);
 
 // Whether a contest screens its engines on their first slot before it stamps the others. A contest of a small layer
 // rotates its plans through up to 8 operand slots, and stamped every plan of both engines before it timed any; a stamp

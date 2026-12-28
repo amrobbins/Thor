@@ -15,6 +15,7 @@
 #include "Utilities/Expression/DropOutPostOp.h"
 #include "Utilities/Expression/ExpressionInternal.h"
 #include "Utilities/Expression/ReshapeSinking.h"
+#include "Utilities/TensorOperations/GpuMatrixMultiply/CublasMatrixMultiply.h"
 
 #include <algorithm>
 #include <cmath>
@@ -68,6 +69,14 @@ std::string dtypeName(DataType dtype) {
 }
 
 bool isStorageDType(DataType dtype) { return dtype == DataType::FP16 || dtype == DataType::BF16; }
+
+// Whether only FP8 GEMMs read the projection weights: the recipe runs the forward (Y = X W) and the input gradient
+// (dX = dY W^T) FP8, each quantizing W. Then the weights' dtype is free (FP32, FP16 or BF16; the owner, 27 Dec 2026), and
+// BF16 by default; otherwise a plain GEMM reads them beside the layer's activations, so they are the layer's dtype.
+bool weightsReadOnlyByFp8Gemms(const std::optional<ThorImplementation::Expression::Fp8MatmulRecipe>& recipe) {
+    return recipe.has_value() && recipe->forward && recipe->lhs_gradient;
+}
+bool isFp8WeightsDType(DataType dtype) { return isStorageDType(dtype) || dtype == DataType::FP32; }
 bool isComputeDType(DataType dtype) { return dtype == DataType::FP32; }
 
 uint64_t checkedMul(uint64_t a, uint64_t b, const char* what) { return Thor::AttentionCore::checkedMul(a, b, "Attention", what); }
@@ -680,6 +689,12 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
             if (keyInput.getPlacement() != queryInput.getPlacement() || valueInput.getPlacement() != queryInput.getPlacement()) {
                 throw std::runtime_error("Attention runtime query/key/value inputs must use the same placement.");
             }
+            // FP8 GEMMs run on Blackwell only (the owner, 27 Dec 2026): the projections are refused here, before a GEMM is chosen.
+            const auto isFp8 = [](DataType d) { return d == DataType::FP8_E4M3 || d == DataType::FP8_E5M2; };
+            if (fp8BlockScaling.has_value() || isFp8(inputDType) || isFp8(weightsDType)) {
+                ThorImplementation::CublasMatrixMultiply::requireDeviceRunsFp8Gemms(
+                    static_cast<int>(queryInput.getPlacement().getDeviceNum()), "Attention projections");
+            }
 
             for (const std::string& auxInputName : epilogueAuxInputNames) {
                 const Tensor& auxTensor = inputs.at(auxInputName);
@@ -738,7 +753,7 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
                     if (b.getDimensions() != std::vector<uint64_t>{width}) {
                         throw std::runtime_error(std::string("Attention ") + name + " shape mismatch.");
                     }
-                    if (b.getDataType() != weightsDType) {
+                    if (b.getDataType() != outputDType) {
                         throw std::runtime_error(std::string("Attention ") + name + " dtype mismatch.");
                     }
                 };
@@ -876,9 +891,10 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
             Expression k = project(kx, kw, keyValueRagged ? std::optional<uint64_t>(keyValueSequenceLength) : std::nullopt);
             Expression v = project(vx, vw, keyValueRagged ? std::optional<uint64_t>(keyValueSequenceLength) : std::nullopt);
             if (hasBias) {
-                q = q + Expression::input("query_bias", weightsDType, weightsDType);
-                k = k + Expression::input("key_bias", weightsDType, weightsDType);
-                v = v + Expression::input("value_bias", weightsDType, weightsDType);
+                // The biases are in the projections' output dtype (the layer's), whatever the weights' is.
+                q = q + Expression::input("query_bias", outputDType, outputDType);
+                k = k + Expression::input("key_bias", outputDType, outputDType);
+                v = v + Expression::input("value_bias", outputDType, outputDType);
             }
 
             if (queryRagged) {
@@ -1106,7 +1122,7 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
                 Expression out =
                     project(merged, outputWeights, queryRagged ? std::optional<uint64_t>(querySequenceLength) : std::nullopt);
                 if (hasBias) {
-                    out = out + Expression::input("output_bias", weightsDType, weightsDType);
+                    out = out + Expression::input("output_bias", outputDType, outputDType);
                 }
 
                 std::optional<Expression> flattenedResidual;
@@ -1585,16 +1601,18 @@ void Attention::Builder::verifyConfig() const {
     }
 
     const DataType inputDType = _queryInput->getDataType();
-    const DataType weightsDType = _weightsDataType.value_or(inputDType);
+    const bool fp8Weights = weightsReadOnlyByFp8Gemms(_fp8BlockScaling);
+    const DataType weightsDType = _weightsDataType.value_or(fp8Weights ? DataType::BF16 : inputDType);
     const DataType outputDType = _outputDataType.value_or(inputDType);
     const DataType computeDType = _computeDataType.value_or(DataType::FP32);
     if (!isStorageDType(inputDType)) {
         throw std::invalid_argument("Attention query input dtype must be fp16 or bf16 for the current training path. Got " +
                                     dtypeName(inputDType) + ".");
     }
-    if (!isStorageDType(weightsDType)) {
-        throw std::invalid_argument("Attention weightsDataType must be fp16 or bf16 for the current training path. Got " +
-                                    dtypeName(weightsDType) + ".");
+    if (fp8Weights ? !isFp8WeightsDType(weightsDType) : !isStorageDType(weightsDType)) {
+        throw std::invalid_argument(std::string("Attention weightsDataType must be ") +
+                                    (fp8Weights ? "fp32, fp16 or bf16 where FP8 GEMMs alone read them" : "fp16 or bf16 for the current training path") +
+                                    ". Got " + dtypeName(weightsDType) + ".");
     }
     if (!isStorageDType(outputDType)) {
         throw std::invalid_argument("Attention outputDataType must be fp16 or bf16 for the current training path. Got " +
@@ -1604,11 +1622,12 @@ void Attention::Builder::verifyConfig() const {
         throw std::invalid_argument("Attention computeDataType must currently be fp32 for cuDNN SDPA training. Got " +
                                     dtypeName(computeDType) + ".");
     }
-    if (inputDType != weightsDType || inputDType != outputDType) {
+    // Projection weights that only FP8 GEMMs read (they quantize them) may be of another dtype than the activations.
+    if ((inputDType != weightsDType && !fp8Weights) || inputDType != outputDType) {
         throw std::invalid_argument(
             "Attention requires query/key/value inputs, projection weights, and attention output storage to use the same "
-            "FP16 or BF16 dtype for the current execution path. Thor will not insert hidden conversions between attention "
-            "operands. input=" +
+            "FP16 or BF16 dtype for the current execution path (the weights may differ where the FP8 recipe runs the "
+            "forward and the input gradient). Thor will not insert hidden conversions between attention operands. input=" +
             dtypeName(inputDType) + ", weights=" + dtypeName(weightsDType) + ", output=" + dtypeName(outputDType) + ".");
     }
 
@@ -1776,7 +1795,9 @@ Attention Attention::Builder::build() {
     if (!_ropeOptions.has_value()) _ropeOptions = ThorImplementation::RotaryPositionEmbeddingOptions{};
     if (!_queryRopePositionOffset.has_value()) _queryRopePositionOffset = _ropeOptions->position_offset;
     if (!_keyRopePositionOffset.has_value()) _keyRopePositionOffset = _ropeOptions->position_offset;
-    if (!_weightsDataType.has_value() && _queryInput.has_value()) _weightsDataType = _queryInput->getDataType();
+    // BF16 where only FP8 GEMMs read the weights (weightsReadOnlyByFp8Gemms), the input's dtype otherwise.
+    if (!_weightsDataType.has_value() && _queryInput.has_value())
+        _weightsDataType = weightsReadOnlyByFp8Gemms(_fp8BlockScaling) ? DataType::BF16 : _queryInput->getDataType();
     if (!_computeDataType.has_value()) _computeDataType = DataType::FP32;
     if (!_outputDataType.has_value() && _queryInput.has_value()) _outputDataType = _queryInput->getDataType();
     if (_weightsInitializer == nullptr) _weightsInitializer = Glorot::Builder().build();
@@ -1834,11 +1855,11 @@ Attention Attention::Builder::build() {
     parameters.push_back(
         makeParameter("output_weights", {mergedWidth, _outputFeatures.value()}, _weightsDataType.value(), _weightsInitializer, _optimizer));
     if (_hasBias.value()) {
-        parameters.push_back(makeParameter("query_bias", {qWidth}, _weightsDataType.value(), _biasInitializer, _optimizer));
-        parameters.push_back(makeParameter("key_bias", {kvKeyWidth}, _weightsDataType.value(), _biasInitializer, _optimizer));
-        parameters.push_back(makeParameter("value_bias", {kvValueWidth}, _weightsDataType.value(), _biasInitializer, _optimizer));
+        parameters.push_back(makeParameter("query_bias", {qWidth}, _outputDataType.value(), _biasInitializer, _optimizer));
+        parameters.push_back(makeParameter("key_bias", {kvKeyWidth}, _outputDataType.value(), _biasInitializer, _optimizer));
+        parameters.push_back(makeParameter("value_bias", {kvValueWidth}, _outputDataType.value(), _biasInitializer, _optimizer));
         parameters.push_back(
-            makeParameter("output_bias", {_outputFeatures.value()}, _weightsDataType.value(), _biasInitializer, _optimizer));
+            makeParameter("output_bias", {_outputFeatures.value()}, _outputDataType.value(), _biasInitializer, _optimizer));
     }
 
     if (_epilogue.has_value()) {
@@ -2242,8 +2263,8 @@ void Attention::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
         outputFeatures == 0) {
         throw std::runtime_error("Attention serialized head/output configuration is invalid.");
     }
-    if (!isStorageDType(queryInput.getDataType()) || queryInput.getDataType() != weightsDataType ||
-        queryInput.getDataType() != outputDataType || !isComputeDType(computeDataType)) {
+    // The weights' dtype is checked with the recipe, below: only FP8 GEMMs may read weights of another dtype.
+    if (!isStorageDType(queryInput.getDataType()) || queryInput.getDataType() != outputDataType || !isComputeDType(computeDataType)) {
         throw std::runtime_error(
             "Attention serialized query/key/value, weights, and output storage dtypes must match FP16/BF16 and compute dtype must be FP32.");
     }
@@ -2279,6 +2300,10 @@ void Attention::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
         } catch (const std::invalid_argument& e) {
             throw std::runtime_error(std::string("Attention serialized fp8_block_scaling is invalid: ") + e.what());
         }
+    }
+    if (weightsReadOnlyByFp8Gemms(fp8BlockScaling) ? !isFp8WeightsDType(weightsDataType) : weightsDataType != queryInput.getDataType()) {
+        throw std::runtime_error(
+            "Attention serialized weights dtype is the inputs' (FP16 or BF16), or FP32, FP16 or BF16 where FP8 GEMMs alone read them.");
     }
     if (featureOutput.getDimensions() != std::vector<uint64_t>{querySequenceLength, outputFeatures} ||
         featureOutput.getDataType() != outputDataType) {

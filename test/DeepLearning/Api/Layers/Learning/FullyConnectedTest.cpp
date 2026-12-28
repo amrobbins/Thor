@@ -229,7 +229,7 @@ vector<float> fullyConnectedBiasGradReference(const vector<float>& errorInput, u
 
 
 vector<float> sgdUpdatedReference(const vector<float>& initial, const vector<float>& rawGradient, uint64_t batchSize, float lr) {
-    const float step = lr / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+    const float step = lr / static_cast<float>(batchSize);
     vector<float> updated(initial.size());
     for (uint64_t i = 0; i < initial.size(); ++i)
         updated[i] = initial[i] - step * rawGradient[i];
@@ -381,7 +381,6 @@ vector<FullyConnectedAdamPassReference> computeFullyConnectedAdamReferenceSequen
                                                                                    uint64_t numInputFeatures,
                                                                                    uint64_t numOutputFeatures,
                                                                                    bool hasBias,
-                                                                                   float lossScalingFactor,
                                                                                    float alpha,
                                                                                    float beta1,
                                                                                    float beta2,
@@ -399,7 +398,7 @@ vector<FullyConnectedAdamPassReference> computeFullyConnectedAdamReferenceSequen
     vector<float> biasesM(hasBias ? biases.size() : 0, 0.0f);
     vector<float> biasesV(hasBias ? biases.size() : 0, 0.0f);
 
-    const float scale = 1.0f / (static_cast<float>(batchSize) * lossScalingFactor);
+    const float scale = 1.0f / static_cast<float>(batchSize);
 
     for (uint64_t pass = 0; pass < inputValuesByPass.size(); ++pass) {
         FullyConnectedAdamPassReference ref;
@@ -1008,7 +1007,7 @@ TEST(FullyConnectedApi, RaggedForwardBackwardSanitizesOnlySelectedConsumerBucket
 
     constexpr float learningRate = 0.001f;
     const float sgdStep =
-        learningRate / (static_cast<float>(logicalBatchSize) * Impl::Loss::getLossScalingFactor());
+        learningRate / static_cast<float>(logicalBatchSize);
 
     for (const uint64_t activeRows : vector<uint64_t>{7, 9, 31, 33, fullRows}) {
         SCOPED_TRACE("activeRows=" + std::to_string(activeRows));
@@ -1405,6 +1404,131 @@ TEST(FullyConnectedApi, Fp8StorageRejectsExplicitNonFp32ComputeEarly) {
             EXPECT_NE(message.find("FullyConnected FP8 storage requires computeDataType fp32"), std::string::npos) << message;
         }
     }
+}
+
+// An FP8 operand with a wider one (the owner's rule, 27 Dec 2026): the layer builds, computes in FP32, and writes BF16
+// by default when its input is FP8 (its input's dtype otherwise); fp8BlockScaling takes an FP8 input or FP8 weights as
+// they are. An FP8 output, two E5M2 operands, and a wider mixture with no FP8 in it are refused.
+// An FP8 GEMM based FullyConnected (fp8BlockScaling, or an FP8 input) stores its weights as BF16 by default (the owner,
+// 27 Dec 2026), and takes FP32 or FP16 weights when asked, beside any input. Only where a GEMM the layer does not run FP8
+// reads the weights beside a tensor of another dtype do they default to that tensor's dtype: an FP8 forward with a plain
+// input gradient in FP32, or an FP8 input with an FP32 output (its plain input gradient reads the FP32 dY). A layer with
+// no FP8 GEMM keeps its input's dtype.
+TEST(FullyConnectedApi, AnFp8GemmLayersWeightsAreBf16ByDefaultAndFp32OrFp16WhenAsked) {
+    using Recipe = Impl::Expression::Fp8MatmulRecipe;
+    const Recipe all{.forward = true, .lhs_gradient = true, .rhs_gradient = true};
+    const Recipe forwardOnly{.forward = true, .lhs_gradient = false, .rhs_gradient = false};
+    struct Case {
+        DataType input;
+        std::optional<Recipe> recipe;
+        std::optional<DataType> output;
+        std::optional<DataType> weights;  // asked for; none for the default
+        DataType expectedWeights;
+    };
+    for (const Case& testCase : {
+             Case{DataType::FP32, all, std::nullopt, std::nullopt, DataType::BF16},
+             Case{DataType::FP16, all, std::nullopt, std::nullopt, DataType::BF16},
+             Case{DataType::BF16, all, std::nullopt, std::nullopt, DataType::BF16},
+             Case{DataType::FP8_E4M3, std::nullopt, std::nullopt, std::nullopt, DataType::BF16},
+             Case{DataType::FP8_E4M3, all, std::nullopt, std::nullopt, DataType::BF16},
+             Case{DataType::FP8_E4M3, std::nullopt, DataType::FP32, std::nullopt, DataType::FP32},
+             Case{DataType::FP32, forwardOnly, std::nullopt, std::nullopt, DataType::FP32},
+             Case{DataType::BF16, forwardOnly, std::nullopt, std::nullopt, DataType::BF16},
+             Case{DataType::FP32, all, std::nullopt, DataType::FP32, DataType::FP32},
+             Case{DataType::FP32, all, std::nullopt, DataType::FP16, DataType::FP16},
+             Case{DataType::BF16, all, std::nullopt, DataType::FP32, DataType::FP32},
+             Case{DataType::BF16, all, std::nullopt, DataType::FP16, DataType::FP16},
+             Case{DataType::FP16, all, std::nullopt, DataType::FP32, DataType::FP32},
+             Case{DataType::FP8_E4M3, std::nullopt, std::nullopt, DataType::FP32, DataType::FP32},
+             Case{DataType::FP8_E4M3, std::nullopt, std::nullopt, DataType::FP16, DataType::FP16},
+             Case{DataType::FP32, std::nullopt, std::nullopt, std::nullopt, DataType::FP32},
+             Case{DataType::BF16, std::nullopt, std::nullopt, std::nullopt, DataType::BF16},
+         }) {
+        SCOPED_TRACE(Impl::TensorDescriptor::getElementTypeName(testCase.input) + (testCase.recipe.has_value() ? (testCase.recipe->lhs_gradient ? ", all FP8" : ", FP8 forward") : ", no recipe") +
+                     (testCase.weights.has_value() ? ", weights " + Impl::TensorDescriptor::getElementTypeName(testCase.weights.value()) : ", default weights"));
+        Api::Network network("fp8_fc_weights_default");
+        Api::Tensor featureInput(testCase.input, {32});
+        Api::FullyConnected::Builder builder;
+        builder.network(network).featureInput(featureInput).numOutputFeatures(16).hasBias(true).noActivation();
+        if (testCase.recipe.has_value())
+            builder.fp8BlockScaling(testCase.recipe.value());
+        if (testCase.output.has_value())
+            builder.outputDataType(testCase.output.value());
+        if (testCase.weights.has_value())
+            builder.weightsDataType(testCase.weights.value());
+        const Api::FullyConnected fc = builder.build();
+        EXPECT_EQ(fc.getWeightsDataType(), testCase.expectedWeights);
+        EXPECT_EQ(fc.architectureJson().at("weights_data_type").get<DataType>(), testCase.expectedWeights);
+    }
+}
+
+TEST(FullyConnectedApi, AnFp8OperandWithAWiderOneBuildsAndAnFp8InputWritesBf16ByDefault) {
+    struct Case {
+        DataType input;
+        DataType weights;
+        DataType expectedOutput;
+    };
+    for (const Case testCase : {
+             Case{DataType::FP8_E4M3, DataType::BF16, DataType::BF16},
+             Case{DataType::FP8_E5M2, DataType::FP32, DataType::BF16},
+             Case{DataType::BF16, DataType::FP8_E4M3, DataType::BF16},
+             Case{DataType::FP32, DataType::FP8_E5M2, DataType::FP32},
+             Case{DataType::FP8_E4M3, DataType::FP8_E4M3, DataType::BF16},
+         }) {
+        for (const bool blockScaled : {false, true}) {
+            SCOPED_TRACE(Impl::TensorDescriptor::getElementTypeName(testCase.input) + " x " + Impl::TensorDescriptor::getElementTypeName(testCase.weights) + (blockScaled ? ", fp8BlockScaling" : ""));
+            Api::Network network("fp8_mixed_fc");
+            Api::Tensor featureInput(testCase.input, {32});
+            Api::FullyConnected::Builder builder;
+            builder.network(network).featureInput(featureInput).numOutputFeatures(16).hasBias(true).weightsDataType(testCase.weights);
+            if (blockScaled)
+                builder.fp8BlockScaling({});
+            const Api::FullyConnected fc = builder.build();
+            EXPECT_EQ(fc.getComputeDataType(), DataType::FP32);
+            EXPECT_EQ(fc.getOutputDataType(), testCase.expectedOutput);
+        }
+    }
+
+    // A GEMM writes FP16, BF16 or FP32: an FP8 output is refused at build, with or without FP8 operands.
+    for (const DataType weights : {DataType::FP8_E4M3, DataType::BF16}) {
+        Api::Network network("fp8_fc_fp8_output_refused");
+        Api::Tensor featureInput(DataType::BF16, {32});
+        try {
+            (void)Api::FullyConnected::Builder()
+                .network(network)
+                .featureInput(featureInput)
+                .numOutputFeatures(16)
+                .weightsDataType(weights)
+                .computeDataType(DataType::FP32)
+                .outputDataType(DataType::FP8_E4M3)
+                .noActivation()
+                .build();
+            ADD_FAILURE() << "an FP8 output was not refused";
+        } catch (const std::invalid_argument& error) {
+            EXPECT_NE(std::string(error.what()).find("write no FP8"), std::string::npos) << error.what();
+        }
+    }
+
+    const auto refused = [](DataType input, DataType weights, const std::string& expected) {
+        Api::Network network("fp8_mixed_fc_refused");
+        Api::Tensor featureInput(input, {32});
+        try {
+            (void)Api::FullyConnected::Builder()
+                .network(network)
+                .featureInput(featureInput)
+                .numOutputFeatures(16)
+                .weightsDataType(weights)
+                .computeDataType(DataType::FP32)
+                .noActivation()
+                .build();
+            ADD_FAILURE() << "not refused: " << expected;
+        } catch (const std::invalid_argument& error) {
+            EXPECT_NE(std::string(error.what()).find(expected), std::string::npos) << error.what();
+        }
+    };
+    refused(DataType::FP8_E5M2, DataType::FP8_E5M2, "E5M2");
+    // FP32 into a 16-bit GEMM is the user's to resolve: which GEMM did they mean?
+    refused(DataType::FP32, DataType::BF16, "will not implicitly convert");
 }
 
 TEST(FullyConnectedApi, ArchitectureSaveLoadRoundTripPreservesGeluActivationEpilogueParametersAndRuns) {
@@ -2468,7 +2592,7 @@ void runBf16InputsAndWeightsFp32OutputAdam(std::optional<DataType> stateOption) 
     const vector<float> rawBiasGradient =
         fullyConnectedBiasGradReference(errorInputValues, batchSize, numOutputFeatures);
 
-    const float scale = 1.0f / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+    const float scale = 1.0f / static_cast<float>(batchSize);
     const float alphaT = alpha * std::sqrt(1.0f - beta2) / (1.0f - beta1);
     vector<float> expectedWeightsM(rawWeightGradient.size());
     vector<float> expectedWeightsV(rawWeightGradient.size());
@@ -2682,7 +2806,6 @@ void runFullyConnectedAdamThreePasses(bool hasBias) {
         setParameterTensor(fixture.physicalFc->getParameter("biases"), initialBiasValues, stream);
     stream.synchronize();
 
-    const float lossScalingFactor = Impl::Loss::getLossScalingFactor();
     const vector<FullyConnectedAdamPassReference> references = computeFullyConnectedAdamReferenceSequence(inputValuesByPass,
                                                                                                           errorInputValuesByPass,
                                                                                                           initialWeightValues,
@@ -2691,7 +2814,6 @@ void runFullyConnectedAdamThreePasses(bool hasBias) {
                                                                                                           numInputFeatures,
                                                                                                           numOutputFeatures,
                                                                                                           hasBias,
-                                                                                                          lossScalingFactor,
                                                                                                           alpha,
                                                                                                           beta1,
                                                                                                           beta2,
@@ -3882,4 +4004,66 @@ TEST(FullyConnectedApi, PrefixPreservingEpilogueOverThePrefixAxisRunsOnThePublic
     expectAllClose(readCpuTensor(primaryErrorOutputHost), expectedPrimaryError, 8e-2f, 8e-2f, "prefix-axis epilogue primary error out");
     expectAllClose(readCpuTensor(residualErrorOutputHost), upstreamErrors, 8e-2f, 8e-2f, "prefix-axis epilogue residual error out");
     expectAllClose(readCpuTensor(weightsAfterHost), expectedWeightsAfter, 8e-2f, 8e-2f, "prefix-axis epilogue weights after");
+}
+
+// fp16TensorScaling (GEMMs on tensor-scaled FP16 copies made from FP32 tensors): the input and output are FP32, the weights
+// FP32 by default and BF16 or FP16 where the recipe runs both GEMMs that read them; it is serialized, and it is refused
+// beside fp8BlockScaling, FP8 or 16-bit tensors, and other weights.
+TEST(FullyConnectedApi, AnFp16TensorScaledLayerIsFp32WithFp32WeightsByDefault) {
+    using Recipe = Impl::Expression::Fp16MatmulRecipe;
+    const Recipe all{.forward = true, .lhs_gradient = true, .rhs_gradient = true};
+    const Recipe forwardOnly{.forward = true, .lhs_gradient = false, .rhs_gradient = false};
+    struct Case {
+        DataType input;
+        Recipe recipe;
+        std::optional<DataType> output;
+        std::optional<DataType> weights;
+        std::optional<DataType> expectedWeights;  // none: refused
+    };
+    for (const Case& testCase : {
+             Case{DataType::FP32, all, std::nullopt, std::nullopt, DataType::FP32},
+             Case{DataType::FP32, forwardOnly, std::nullopt, std::nullopt, DataType::FP32},
+             Case{DataType::FP32, all, DataType::FP32, DataType::FP32, DataType::FP32},
+             Case{DataType::FP32, all, std::nullopt, DataType::BF16, DataType::BF16},
+             Case{DataType::FP32, all, std::nullopt, DataType::FP16, DataType::FP16},
+             Case{DataType::FP32, forwardOnly, std::nullopt, DataType::BF16, std::nullopt},  // dX = dY W^T is a plain GEMM
+             Case{DataType::FP32, all, std::nullopt, DataType::FP8_E4M3, std::nullopt},
+             Case{DataType::BF16, all, std::nullopt, std::nullopt, std::nullopt},
+             Case{DataType::FP16, all, std::nullopt, std::nullopt, std::nullopt},
+             Case{DataType::FP8_E4M3, all, std::nullopt, std::nullopt, std::nullopt},
+             Case{DataType::FP32, all, DataType::BF16, std::nullopt, std::nullopt},
+         }) {
+        SCOPED_TRACE(Impl::TensorDescriptor::getElementTypeName(testCase.input) + (testCase.recipe.lhs_gradient ? ", all three" : ", forward only") +
+                     (testCase.output.has_value() ? ", output " + Impl::TensorDescriptor::getElementTypeName(testCase.output.value()) : "") +
+                     (testCase.weights.has_value() ? ", weights " + Impl::TensorDescriptor::getElementTypeName(testCase.weights.value()) : ", default weights"));
+        Api::Network network("fp16_fc_tensor_scaling");
+        Api::Tensor featureInput(testCase.input, {32});
+        Api::FullyConnected::Builder builder;
+        builder.network(network).featureInput(featureInput).numOutputFeatures(16).hasBias(true).noActivation().fp16TensorScaling(testCase.recipe);
+        if (testCase.output.has_value())
+            builder.outputDataType(testCase.output.value());
+        if (testCase.weights.has_value())
+            builder.weightsDataType(testCase.weights.value());
+        if (!testCase.expectedWeights.has_value()) {
+            EXPECT_THROW((void)builder.build(), std::invalid_argument);
+            continue;
+        }
+        const Api::FullyConnected fc = builder.build();
+        EXPECT_EQ(fc.getWeightsDataType(), testCase.expectedWeights.value());
+        EXPECT_EQ(fc.getOutputDataType(), DataType::FP32);
+        ASSERT_TRUE(fc.getFp16TensorScaling().has_value());
+        EXPECT_EQ(fc.getFp16TensorScaling()->rhs_gradient, testCase.recipe.rhs_gradient);
+        const nlohmann::json architecture = fc.architectureJson();
+        ASSERT_TRUE(architecture.contains("fp16_tensor_scaling"));
+        EXPECT_EQ(architecture.at("fp16_tensor_scaling").at("forward").get<bool>(), testCase.recipe.forward);
+        EXPECT_EQ(architecture.at("fp16_tensor_scaling").at("input_gradient").get<bool>(), testCase.recipe.lhs_gradient);
+        EXPECT_EQ(architecture.at("fp16_tensor_scaling").at("weights_gradient").get<bool>(), testCase.recipe.rhs_gradient);
+        EXPECT_FALSE(architecture.contains("fp8_block_scaling"));
+    }
+    // Not both recipes.
+    Api::Network network("fp16_and_fp8");
+    Api::Tensor featureInput(DataType::FP32, {32});
+    Api::FullyConnected::Builder both;
+    both.network(network).featureInput(featureInput).numOutputFeatures(16).hasBias(true).noActivation().fp16TensorScaling(all).fp8BlockScaling(all);
+    EXPECT_THROW((void)both.build(), std::invalid_argument);
 }

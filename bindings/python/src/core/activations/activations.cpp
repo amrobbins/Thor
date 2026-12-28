@@ -86,6 +86,7 @@ void bind_gelu(nb::module_ &m);
 void bind_hard_sigmoid(nb::module_ &m);
 void bind_hard_swish(nb::module_ &m);
 void bind_hard_tanh(nb::module_ &m);
+void bind_leaky_relu(nb::module_ &m);
 void bind_mish(nb::module_ &m);
 void bind_relu(nb::module_ &m);
 void bind_relu6(nb::module_ &m);
@@ -173,6 +174,7 @@ void bind_activations(nb::module_ &activations) {
     bind_hard_sigmoid(activations);
     bind_hard_swish(activations);
     bind_hard_tanh(activations);
+    bind_leaky_relu(activations);
     bind_mish(activations);
     bind_relu(activations);
     bind_relu6(activations);

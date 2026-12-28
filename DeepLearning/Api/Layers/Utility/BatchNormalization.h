@@ -26,7 +26,7 @@ namespace Thor {
  * must be pointwise (takesActivation: ReLU, ReLU6, GELU, Swish, Tanh and the like; not Softmax or a gated linear unit).
  * Convolution1d/2d/3d's batchNormalization() hands the convolution's activation to the normalization this way.
  *
- * Placed for inference only behind a Convolution2d whose output it alone reads, the layer is folded into the
+ * Placed for inference only behind a Convolution1d, 2d or 3d whose output it alone reads, the layer is folded into the
  * convolution (Convolution2d::foldsNextLayerAtInference): the convolution's kernels give this layer's output, and this
  * layer launches nothing. Its parameters are what they were: saved, loaded and returned as trained.
  */

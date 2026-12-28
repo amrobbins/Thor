@@ -104,7 +104,7 @@ TEST(CustomLossPassGradient, GradientOnlyInTrainingPassesOfAnActiveLoss) {
         labelsCpu.getMemPtr<float>()[i] = l;
         const float diff = p - l;
         expectedLoss[i] = diff * diff;
-        expectedGradient[i] = diff * (2.0f * Loss::getLossScalingFactor());
+        expectedGradient[i] = diff * 2.0f;
     }
 
     MseNetwork net = buildMseNetwork(predictionsCpu.clone(gpuPlacement), labelsCpu.clone(gpuPlacement));
@@ -160,7 +160,8 @@ TEST(CustomLossPassGradient, GradientOnlyInTrainingPassesOfAnActiveLoss) {
     LayerTestHelper::tearDownNetwork(net.layers);
 }
 
-// Nothing reads the raw loss: no pass writes it, and a training pass of an active loss writes the gradient.
+// Nothing reads the raw loss: its memory is given back, no pass writes it, and a training pass of an active loss writes the
+// gradient.
 TEST(CustomLossPassGradient, ALossThatNothingReadsIsNotMade) {
     const TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
     const TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
@@ -173,7 +174,7 @@ TEST(CustomLossPassGradient, ALossThatNothingReadsIsNotMade) {
         const float p = static_cast<float>(i % 29) * 0.125f - 1.5f, l = static_cast<float>(i % 31) * 0.0625f - 1.0f;
         predictionsCpu.getMemPtr<float>()[i] = p;
         labelsCpu.getMemPtr<float>()[i] = l;
-        expected[i] = (p - l) * (2.0f * Loss::getLossScalingFactor());
+        expected[i] = (p - l) * 2.0f;
     }
 
     MseNetwork net = buildMseNetwork(predictionsCpu.clone(gpuPlacement), labelsCpu.clone(gpuPlacement), /*reported=*/false);
@@ -182,18 +183,17 @@ TEST(CustomLossPassGradient, ALossThatNothingReadsIsNotMade) {
     ASSERT_FALSE(net.loss->lossAndGradientInOneLaunch());
     ASSERT_TRUE(net.loss->separateGradientPlan());
     Tensor gradient = net.loss->getErrorOutput().value();
-    Tensor rawLoss = net.loss->getFeatureOutput().value();
+    // A plan that still wrote or read it would have failed at compile: a released tensor has no memory pointer.
+    EXPECT_TRUE(net.loss->getFeatureOutput().value().valuesReleased());
     const vector<float> untouched(n, kSentinel);
     const auto runBatch = [&](bool validationPass, const vector<float>& expectedGradient, const char* what) {
         SCOPED_TRACE(what);
         Stream lossStream = net.loss->getStream();
         gradient.fill(kSentinel, lossStream);
-        rawLoss.fill(kSentinel, lossStream);
         lossStream.synchronize();
         net.predictionsInput->forward(predictionsCpu, validationPass);
         net.labelsInput->forward(labelsCpu, validationPass);
         Stream::deviceSynchronize(0);
-        EXPECT_TRUE(download(rawLoss) == untouched);
         EXPECT_TRUE(download(gradient) == expectedGradient);
     };
     runBatch(/*validationPass=*/true, untouched, "validation");

@@ -451,7 +451,7 @@ TEST(CategoricalCrossEntropyWithLogitsLoss, SmallHandComputedCase) {
     args.loss = static_cast<float*>(loss.getMemPtr());
     args.rows = 3;
     args.classes = 3;
-    args.gradientScale = 3.0f * 0.25f;  // lossScalingFactor 3, lossWeight 0.25
+    args.gradientScale = 3.0f * 0.25f;  // not the loss's own
     args.lossScale = 0.25f;
     launchCategoricalCrossEntropyWithLogits(args, stream);
     stream.synchronize();

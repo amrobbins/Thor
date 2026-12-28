@@ -559,7 +559,7 @@ def test_fully_connected_fp8_block_scaling_takes_a_bool_or_a_recipe_and_serializ
             }
 
 
-def test_fully_connected_fp8_block_scaling_rejects_other_types_and_ragged_inputs():
+def test_fully_connected_fp8_block_scaling_rejects_other_types_and_takes_ragged_inputs():
     n = _net()
     x = _input_tensor(n, 32, thor.DataType.bf16)
     for bad in (1, "yes", {"forward": True}):
@@ -575,5 +575,94 @@ def test_fully_connected_fp8_block_scaling_rejects_other_types_and_ragged_inputs
         max_values_per_row=5,
         offsets_data_type=thor.DataType.uint64,
     )
+    # A ragged layer's GEMMs run FP8 over the rows of their bucket.
+    fc = thor.layers.FullyConnected(ragged_network, tokens, 64, True, activation=None, fp8_block_scaling=True)
+    got = fc.get_fp8_block_scaling()
+    assert (got.forward, got.lhs_gradient, got.rhs_gradient) == (True, True, True)
+    assert fc.get_weights_data_type() == thor.DataType.bf16
+
+
+def test_fully_connected_fp16_tensor_scaling_takes_a_bool_or_a_recipe_and_serializes_it():
+    # One recipe class under two names.
+    assert thor.physical.Fp16MatmulRecipe is thor.physical.Fp8MatmulRecipe
+    recipe = thor.physical.Fp16MatmulRecipe
+    cases = [
+        (None, None),
+        (False, None),
+        (recipe(forward=False, lhs_gradient=False, rhs_gradient=False), None),
+        (True, (True, True, True)),
+        (recipe(), (True, True, True)),
+        (recipe(lhs_gradient=False, rhs_gradient=False), (True, False, False)),
+        (recipe(rhs_gradient=False), (True, True, False)),
+    ]
+    for setting, expected in cases:
+        n = _net()
+        x = _input_tensor(n, 32, thor.DataType.fp32)
+        fc = thor.layers.FullyConnected(n, x, 64, True, activation=None, fp16_tensor_scaling=setting)
+        got = fc.get_fp16_tensor_scaling()
+        arch = _only_layer_architecture(n, "fully_connected")
+        assert fc.get_fp8_block_scaling() is None
+        assert "fp8_block_scaling" not in arch, setting
+        # The layer is FP32, weights included, with the recipe or without.
+        assert fc.get_weights_data_type() == thor.DataType.fp32
+        assert fc.get_output_data_type() == thor.DataType.fp32
+        if expected is None:
+            assert got is None, setting
+            assert "fp16_tensor_scaling" not in arch, setting
+        else:
+            assert isinstance(got, recipe)
+            assert (got.forward, got.lhs_gradient, got.rhs_gradient) == expected, setting
+            assert arch["fp16_tensor_scaling"] == {
+                "forward": expected[0],
+                "input_gradient": expected[1],
+                "weights_gradient": expected[2],
+            }
+
+
+def test_fully_connected_fp16_tensor_scaling_rejects_other_types_and_what_the_layer_refuses():
+    n = _net()
+    x = _input_tensor(n, 32, thor.DataType.fp32)
+    for bad in (1, "yes", {"forward": True}):
+        with pytest.raises(TypeError, match="fp16_tensor_scaling"):
+            thor.layers.FullyConnected(n, x, 64, True, activation=None, fp16_tensor_scaling=bad)
+    # Not beside the FP8 recipe.
+    with pytest.raises(ValueError, match="not both"):
+        thor.layers.FullyConnected(n, x, 64, True, activation=None, fp8_block_scaling=True, fp16_tensor_scaling=True)
+
+    # The copies are made from FP32: a 16-bit input is refused.
+    bf16_network = thor.Network("test_net_fully_connected_fp16_scaling_bf16")
+    bf16_input = _input_tensor(bf16_network, 32, thor.DataType.bf16)
+    with pytest.raises(ValueError, match="FP32 input"):
+        thor.layers.FullyConnected(bf16_network, bf16_input, 64, True, activation=None, fp16_tensor_scaling=True)
+
+    # BF16 weights where the recipe's GEMMs alone read them (the forward and the input gradient); FP32 otherwise.
+    weights_network = thor.Network("test_net_fully_connected_fp16_scaling_weights")
+    weights_input = _input_tensor(weights_network, 32, thor.DataType.fp32)
+    fc = thor.layers.FullyConnected(
+        weights_network, weights_input, 64, True, activation=None, fp16_tensor_scaling=True, weights_data_type=thor.DataType.bf16
+    )
+    assert fc.get_weights_data_type() == thor.DataType.bf16
+    forward_network = thor.Network("test_net_fully_connected_fp16_scaling_forward")
+    forward_input = _input_tensor(forward_network, 32, thor.DataType.fp32)
+    with pytest.raises(ValueError, match="FP32 weights"):
+        thor.layers.FullyConnected(
+            forward_network,
+            forward_input,
+            64,
+            True,
+            activation=None,
+            fp16_tensor_scaling=thor.physical.Fp16MatmulRecipe(lhs_gradient=False, rhs_gradient=False),
+            weights_data_type=thor.DataType.bf16,
+        )
+
+    ragged_network = thor.Network("test_net_fully_connected_fp16_scaling_ragged")
+    tokens = thor.layers.RaggedNetworkInput(
+        ragged_network,
+        "tokens",
+        thor.DataType.fp32,
+        [32],
+        max_values_per_row=5,
+        offsets_data_type=thor.DataType.uint64,
+    )
     with pytest.raises(ValueError, match="ragged"):
-        thor.layers.FullyConnected(ragged_network, tokens, 64, True, activation=None, fp8_block_scaling=True)
+        thor.layers.FullyConnected(ragged_network, tokens, 64, True, activation=None, fp16_tensor_scaling=True)

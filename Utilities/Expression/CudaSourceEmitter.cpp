@@ -1527,8 +1527,9 @@ std::string CudaSourceEmitter::ref(uint32_t idx) { return "t" + to_string(idx); 
 CudaSourceEmitter::ScalarFragment CudaSourceEmitter::emitScalarFragment(const PhysicalExpression& expr,
                                                                         uint32_t output_node,
                                                                         const std::function<std::string(uint32_t)>& input_slot_value,
-                                                                        const std::string& suffix) {
-    requireNoDropOut(expr, "a scalar fragment (an epilogue evaluated inside another kernel)");
+                                                                        const std::string& suffix,
+                                                                        const std::string& index) {
+    if (index.empty()) requireNoDropOut(expr, "a scalar fragment (an epilogue evaluated inside another kernel)");
     if (output_node >= expr.nodes.size()) {
         throw runtime_error("emitScalarFragment output node is out of range.");
     }
@@ -1560,7 +1561,7 @@ CudaSourceEmitter::ScalarFragment CudaSourceEmitter::emitScalarFragment(const Ph
             continue;
         }
         std::ostringstream ss;
-        emitScalarNodeSuffixed(ss, expr, i, "0", suffix, "", "", 0, input_slot_value);
+        emitScalarNodeSuffixed(ss, expr, i, index.empty() ? "0" : index, suffix, "", "", 0, input_slot_value);
         std::istringstream lines(ss.str());
         for (std::string line; std::getline(lines, line);) {
             if (line.find_first_not_of(" \t") != std::string::npos) {

@@ -45,6 +45,37 @@ namespace ThorImplementation {
                                                                          const std::vector<uint64_t>& grad_dims,
                                                                          const std::vector<uint64_t>& indices_dims);
 
+// POOL and POOL_BACKWARD: the node's spatial axes (pool_window's length), 1 to 3. Throws where its windows are not
+// well formed: a window, a stride, a padding before and a padding after for each axis, windows and strides at least 1,
+// and a padding before less than its window (so that no window is of padding only).
+[[nodiscard]] uint64_t poolSpatialRank(const ExprNode& node);
+
+// POOL: [N, spatial..., C] with each spatial extent the windows that fit in the padded input
+// (poolingOutputExtent, PoolingKernels.h), each of them with an input position in it.
+[[nodiscard]] std::vector<uint64_t> inferPoolOutputDims(const ExprNode& node, const std::vector<uint64_t>& input_dims);
+
+// POOL_BACKWARD: the forward input's dims (fill_dims), whose pooling has the gradient's dims.
+[[nodiscard]] std::vector<uint64_t> inferPoolBackwardOutputDims(const ExprNode& node, const std::vector<uint64_t>& grad_dims);
+
+// A maximum whose windows share input positions (a stride less than its window along some axis): its training forward
+// keeps each maximum's place beside its output, and its backward reads them (PoolingKernels.h). By the node alone, so
+// that a backward built before the dims are known asks its forward for the same.
+[[nodiscard]] bool poolKeepsPlaces(const ExprNode& node);
+
+// What the places a POOL keeps are stored as: UINT8 where its window has at most 255 positions, else UINT32
+// (poolingPlacesDType, PoolingKernels.h).
+[[nodiscard]] DataType poolPlacesDType(const ExprNode& node);
+
+// UPSAMPLE and UPSAMPLE_BACKWARD: the node's spatial axes, 1 to 3. Throws where it is not well formed: it has either a
+// whole factor or a size an axis, each at least 1, and aligns corners only where it is linear.
+[[nodiscard]] uint64_t upsampleSpatialRank(const ExprNode& node);
+
+// UPSAMPLE: [N, spatial..., C] with each spatial extent the input's times its factor, or the size.
+[[nodiscard]] std::vector<uint64_t> inferUpsampleOutputDims(const ExprNode& node, const std::vector<uint64_t>& input_dims);
+
+// UPSAMPLE_BACKWARD: the forward input's dims (fill_dims), whose upsampling has the gradient's dims.
+[[nodiscard]] std::vector<uint64_t> inferUpsampleBackwardOutputDims(const ExprNode& node, const std::vector<uint64_t>& grad_dims);
+
 // STRIDED_VIEW_BACKWARD: the source dims the view's gradient is scattered back into (fill_dims).
 [[nodiscard]] std::vector<uint64_t> inferStridedViewBackwardOutputDims(const ExprNode& node);
 

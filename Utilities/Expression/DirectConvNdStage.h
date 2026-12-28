@@ -57,7 +57,9 @@ namespace ThorImplementation {
 // run of the taps of one axis at a time, Z for dZ and then the sums), and dX by the forward kernels of
 // DirectConvNd::inputGradientSpecs, each one kernel or its parts. False where the forward is not covered, for a
 // strided filter with a class of taps no thread holds (21 x 21 at stride 2: its dX is one kernel a class), and for
-// groups whose dX has no kernel (more than DirectConvNd::kMaxGroupChannels outputs a group: a stem). Does not throw.
+// groups whose dX has no kernel (more than DirectConvNd::kMaxGroupChannels outputs a group: a stem). Without
+// input_gradient, whether they cover the parameters' gradients alone, which is what the backward of a layer has whose
+// input wants none (a network's first): dX's limits are then not the layer's. Does not throw.
 [[nodiscard]] bool directConvNdBackwardCovers(const std::vector<uint64_t>& input_dims,
                                               const std::vector<uint64_t>& filter_dims,
                                               const ConvolutionSpatial3d& spatial,
@@ -65,7 +67,8 @@ namespace ThorImplementation {
                                               DataType input_dtype,
                                               DataType filter_dtype,
                                               DataType output_dtype,
-                                              const DirectConvNd::Epilogue& epilogue);
+                                              const DirectConvNd::Epilogue& epilogue,
+                                              bool input_gradient = true);
 
 // Whether the backward of a DIRECT_CONVND takes its epilogue's derivative at the forward's result, for AutoDiff, which
 // then gives every route of the convolution that result (BackwardGraphBuilder::directConvNdBackward): by
@@ -113,7 +116,8 @@ namespace ThorImplementation {
 // (directConvNdForwardCovers, directConvNdBackwardCovers), with x, the filter, the bias (where has_bias) and y all in
 // dtype, and an epilogue that is an expression of the convolution's value alone (kDirectConv1dEpilogueInput; pointwise,
 // as directConv1dEpilogueJson takes it). input_dims: [spatial..., C] of one example (the batch is not a limit of the
-// kernels). False, without a throw, where any of that is not so.
+// kernels). Without input_gradient: of the gradients the parameters' alone. False, without a throw, where any of that is
+// not so.
 [[nodiscard]] bool directConvNdLayerCovers(const std::vector<uint64_t>& input_dims,
                                            const std::vector<uint64_t>& filter_taps,
                                            const ConvolutionSpatial3d& spatial,
@@ -121,7 +125,8 @@ namespace ThorImplementation {
                                            uint64_t output_channels,
                                            DataType dtype,
                                            bool has_bias,
-                                           const Expression& epilogue);
+                                           const Expression& epilogue,
+                                           bool input_gradient = true);
 
 // What a Convolution2d or Convolution3d layer that directConvNdLayerCovers runs on, and a dense Convolution1d layer
 // that is not DirectConv1d's (input_dims [W, C]: every one of those is timed, a depthwise one too):
@@ -154,7 +159,9 @@ class ScopedConvNdLayerKernelsForTests {
 
 // What a layer runs on (directConvNdLayerCovers' arguments), by convNdLayerKernels: the library's convolution, the
 // direct kernels, the faster of the two a direction by a contest when it is placed (covered, not depthwise, by the
-// rule), or cuDNN's forward with the kernels' backward by setting (covered).
+// rule), or cuDNN's forward with the kernels' backward by setting (covered). Without input_gradient: of a layer whose
+// input wants no gradient, which they cover where they have its forward and its parameters' gradients (a stem of three
+// channels to 64 among them, whose dX no kernel computes); by the rule those are the contest's, depthwise ones too.
 enum class ConvNdLayerChoice { CUDNN, DIRECT, CONTEST, MIXED };
 [[nodiscard]] ConvNdLayerChoice directConvNdLayerChoice(const std::vector<uint64_t>& input_dims,
                                                         const std::vector<uint64_t>& filter_taps,
@@ -163,7 +170,8 @@ enum class ConvNdLayerChoice { CUDNN, DIRECT, CONTEST, MIXED };
                                                         uint64_t output_channels,
                                                         DataType dtype,
                                                         bool has_bias,
-                                                        const Expression& epilogue);
+                                                        const Expression& epilogue,
+                                                        bool input_gradient = true);
 
 // A DIRECT_CONVND node, compiled: its dtypes, its geometry and its kernel's epilogue. The kernel itself is compiled
 // when the stage is stamped, for the operands' dims.

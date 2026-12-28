@@ -943,6 +943,23 @@ detail::StampedExecutionSchedule detail::buildStampedExecutionSchedule(const std
     return schedule;
 }
 
+bool detail::readerWaitsForWorkBeside(const std::vector<StampedExecutionStage>& steps, const StampedExecutionSchedule& schedule, size_t stage, size_t reader) {
+    // What a stage waits for, over any number of stages. Dependencies come before what waits for them.
+    const auto waitsFor = [&](size_t last) {
+        std::vector<bool> of(last + 1, false);
+        of[last] = true;
+        for (size_t at = last + 1; at-- > 0;)
+            if (of[at])
+                for (const uint32_t before : steps[at].dependency_stage_indices) of[before] = true;
+        of[last] = false;
+        return of;
+    };
+    const std::vector<bool> by_reader = waitsFor(reader), by_stage = waitsFor(stage);
+    for (size_t other = 0; other < reader; ++other)
+        if (other != stage && by_reader[other] && !(other < stage && by_stage[other]) && schedule.stage_lane_indices[other] != schedule.stage_lane_indices[stage]) return true;
+    return false;
+}
+
 void StampedExecutionPlan::runStagesInOrder() {
     stages_in_order = true;
     execution_schedule = detail::buildStampedExecutionSchedule(steps, static_cast<uint32_t>(stream.getGpuNum()), /*in_order=*/true);

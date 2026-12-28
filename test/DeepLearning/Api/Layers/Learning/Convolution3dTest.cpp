@@ -14,8 +14,10 @@
 #include "DeepLearning/Implementation/Layers/Utility/NetworkOutput.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
 #include "Utilities/Expression/ConvNdLayerContest.h"
+#include "Utilities/Expression/CudnnFusedConvolution.h"
 #include "Utilities/Expression/DirectConvNdStage.h"
 #include "Utilities/Expression/ExecutionDiagnostics.h"
+#include "Utilities/Expression/ForwardAsBackwardDataFilterTensor.h"
 #include "Utilities/Expression/StampedEquation.h"
 
 #include "cuda_bf16.h"
@@ -24,6 +26,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -361,7 +364,7 @@ vector<float> conv3dBiasGradReference(const vector<float>& errorInput, uint64_t 
 }
 
 vector<float> sgdUpdatedReference(const vector<float>& initial, const vector<float>& rawGradient, uint64_t batchSize, float lr) {
-    const float step = lr / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+    const float step = lr / static_cast<float>(batchSize);
     vector<float> updated(initial.size());
     for (uint64_t i = 0; i < initial.size(); ++i)
         updated[i] = initial[i] - step * rawGradient[i];
@@ -997,6 +1000,10 @@ TEST(Convolution3dApi, ThreePassForwardBackwardWithSgdUpdatesWeightsAndBiases) {
             << "Convolution3d shared-backward preparation must materialize the weights gradient.";
         EXPECT_TRUE(fixture.physicalConvolution->getParameter("biases")->getOptimizer()->getWeightsGradient().has_value())
             << "Convolution3d shared-backward preparation must materialize the biases gradient.";
+        for (const char* parameter : {"weights", "biases"}) {
+            EXPECT_EQ(fixture.physicalConvolution->getParameter(parameter)->getOptimizer()->getWeightsGradient()->getDataType(), DataType::FP32)
+                << parameter << ": a sum over the batch and every position, out of FP16's range.";
+        }
         Impl::Tensor weightsAfterHost =
             copyTensorToCpu(fixture.physicalConvolution->getParameter("weights")->getStorage().value(), gradientStream);
         Impl::Tensor biasesAfterHost =
@@ -1675,7 +1682,15 @@ struct GroupedForwardCase {
     }
 
     // A forward and, where upstream is given (a training placement's), a backward with that gradient of the output.
-    void run(uint32_t stride, bool inferenceOnly, After after, const vector<float>* upstream, Pass& pass) const {
+    // afterForward, where given, is called with the placed layer and the input once the forward's results are in `pass`.
+    void run(uint32_t stride,
+             bool inferenceOnly,
+             After after,
+             const vector<float>* upstream,
+             Pass& pass,
+             const std::function<void(PlacedConvolution3dFixture&, Impl::Tensor&)>& afterForward = {}) const {
+        // Its values are held to 1e-4: cuDNN's graph of the convolution with its bias may use TF32 tensor cores.
+        const Impl::ScopedCudnnFusedGraph never(Impl::CudnnFusedGraph::Never);
         Api::Network network("conv3dGroupedForward");
         Api::NetworkInput networkInput =
             Api::NetworkInput::Builder().network(network).name("input").dimensions({D, H, W, C}).dataType(DataType::FP32).build();
@@ -1728,6 +1743,7 @@ struct GroupedForwardCase {
         ASSERT_NE(plan, nullptr);
         pass.stages.clear();
         for (const std::string& kind : plan->stageKindNames()) pass.stages += (pass.stages.empty() ? "" : "|") + kind;
+        if (afterForward) afterForward(fixture, featureInHost);
         if (upstream == nullptr) return;
 
         ASSERT_FALSE(inferenceOnly);
@@ -1779,8 +1795,8 @@ bool hasStage(const string& stages, const string& kind) { return ("|" + stages +
 
 }  // namespace
 
-// The forward as the backward-data pass of the convolution the other way round gives the forward's values: the filter
-// gathered by the layer's index, cuDNN's backward-data engine, then the bias.
+// The forward as the backward-data pass of the convolution the other way round gives the forward's values: the other
+// filter (an inference layer's, kept in a tensor of its own), cuDNN's backward-data engine, then the bias.
 TEST(Convolution3dApi, AGroupedInferenceForwardRunsAsABackwardDataPassWithTheForwardsValues) {
     const Impl::ScopedConvNdLayerKernelsForTests library(Impl::ConvNdLayerKernels::CUDNN);  // the direct kernels would take these groups
     const GroupedForwardCase layer;
@@ -1789,7 +1805,9 @@ TEST(Convolution3dApi, AGroupedInferenceForwardRunsAsABackwardDataPassWithTheFor
     {
         const ScopedForwardAsBackwardData always(Impl::ConvForwardAsBackwardData::ALWAYS);
         ASSERT_NO_FATAL_FAILURE(layer.run(1, /*inferenceOnly=*/true, output, stages));
-        EXPECT_NE(stages.find("ConvolutionBackward"), string::npos) << stages;
+        // The pass and the bias: an inference layer's plan has no kernel that gathers the filter (it is written when
+        // the weights change, ForwardAsBackwardDataFilterTensor.h).
+        EXPECT_EQ(stages, "ConvolutionBackward|FusedKernel");
         expectAllClose(output, layer.reference(1), 1e-4f, 1e-4f, "as a backward-data pass");
     }
     {
@@ -1798,6 +1816,51 @@ TEST(Convolution3dApi, AGroupedInferenceForwardRunsAsABackwardDataPassWithTheFor
         EXPECT_EQ(stages.find("ConvolutionBackward"), string::npos) << stages;
         expectAllClose(output, layer.reference(1), 1e-4f, 1e-4f, "cuDNN's forward");
     }
+}
+
+// An inference layer keeps the other convolution's filter in a tensor of its own (ForwardAsBackwardDataFilterTensor.h):
+// written before the first forward, not by the forwards after it, and again once its weights have changed. A training
+// layer gathers it in its plan, every step.
+TEST(Convolution3dApi, AGroupedInferenceLayerWritesTheOtherFilterWhenItsWeightsChangeAndNotEveryForward) {
+    const Impl::ScopedConvNdLayerKernelsForTests library(Impl::ConvNdLayerKernels::CUDNN);
+    const ScopedForwardAsBackwardData always(Impl::ConvForwardAsBackwardData::ALWAYS);
+    const GroupedForwardCase layer;
+    const auto writes = []() { return Impl::ForwardAsBackwardDataFilterTensor::writesForTests(); };
+    const uint64_t writesBefore = writes();
+    GroupedForwardCase::Pass pass;
+    ASSERT_NO_FATAL_FAILURE(layer.run(
+        1, /*inferenceOnly=*/true, GroupedForwardCase::After::NOTHING, nullptr, pass, [&](PlacedConvolution3dFixture& fixture, Impl::Tensor& featureInHost) {
+            // The first forward wrote it.
+            EXPECT_EQ(writes(), writesBefore + 1);
+            expectAllClose(pass.output, layer.reference(1), 1e-4f, 1e-4f, "the first forward");
+            // A second forward does not write it again.
+            const vector<float> again = runForward(*fixture.physicalInput, *fixture.physicalOutput, featureInHost, layer.batchSize);
+            EXPECT_EQ(writes(), writesBefore + 1);
+            expectAllClose(again, layer.reference(1), 1e-4f, 1e-4f, "the second forward");
+            // Other weights, written to the parameter's storage and noted as PhysicalParameter asks: the next forward
+            // writes the other filter again and gives the new weights' values.
+            const vector<float> otherWeights = makeDeterministicValues(layer.weights.size(), 29);
+            const shared_ptr<Impl::PhysicalParameter> filter = fixture.physicalConvolution->getParameter("weights");
+            Stream stream = fixture.physicalConvolution->getStreams()[0];
+            setParameterTensor(filter, otherWeights, stream);
+            stream.synchronize();
+            filter->noteValuesChanged();
+            const vector<float> changed = runForward(*fixture.physicalInput, *fixture.physicalOutput, featureInHost, layer.batchSize);
+            EXPECT_EQ(writes(), writesBefore + 2);
+            expectAllClose(changed,
+                           conv3dForwardReference(layer.input, otherWeights, layer.biases, layer.batchSize, layer.C, layer.D, layer.H, layer.W, layer.K,
+                                                  layer.Z, layer.R, layer.S, 1, 1, 1, 1, 1, 1, true, layer.groups),
+                           1e-4f, 1e-4f, "other weights");
+        }));
+    EXPECT_EQ(pass.stages, "ConvolutionBackward|FusedKernel");
+
+    // A training layer's plan gathers it: the first of its forward's kernels, and nothing is written outside the plan.
+    const uint64_t writesAfter = writes();
+    vector<float> output;
+    string stages;
+    ASSERT_NO_FATAL_FAILURE(layer.run(1, /*inferenceOnly=*/false, output, stages));
+    EXPECT_EQ(stages, "FusedKernel|ConvolutionBackward|FusedKernel");
+    EXPECT_EQ(writes(), writesAfter);
 }
 
 // It is a layer's at stride 1: a strided one keeps cuDNN's forward whatever the setting.
@@ -1849,7 +1912,9 @@ TEST(Convolution3dApi, AGroupedTrainingLayerTakesItsValueFromTheBackwardDataPass
         for (const GroupedForwardCase::Pass* pass : {&asBackwardData, &asForward}) {
             const string form = pass == &asBackwardData ? "as a backward-data pass: " : "cuDNN's forward: ";
             expectAllClose(pass->output, expected.output, 1e-4f, 1e-4f, form + "output");
-            expectAllClose(pass->errorOutput, expected.errorOutput, 1e-4f, 1e-4f, form + "error out");
+            // The gradient at the sums is exact in TF32 but for tanh's derivative, and cuDNN may run this pass on tensor cores.
+            const float ofError = after == After::TANH ? 2e-3f : 1e-4f;
+            expectAllClose(pass->errorOutput, expected.errorOutput, ofError, ofError, form + "error out");
             expectAllClose(pass->weightsAfter, expected.weightsAfter, 1e-4f, 1e-4f, form + "weights after");
             expectAllClose(pass->biasesAfter, expected.biasesAfter, 1e-4f, 1e-4f, form + "biases after");
         }

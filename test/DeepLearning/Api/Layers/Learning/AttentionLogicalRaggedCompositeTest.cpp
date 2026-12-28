@@ -385,7 +385,7 @@ void checkGradient(const std::vector<float>& got, const std::vector<double>& ref
     bool nonzero = false;
     for (uint64_t i = 0; i < count; ++i) {
         ASSERT_TRUE(std::isfinite(got[i])) << name << " i=" << i;
-        const double expected = reference[i] * Impl::Loss::getLossScalingFactor();
+        const double expected = reference[i];
         EXPECT_NEAR(got[i], expected, tolerance + std::abs(expected) * 0.2)
             << name << " i=" << i;
         nonzero |= std::abs(expected) > 1e-5;

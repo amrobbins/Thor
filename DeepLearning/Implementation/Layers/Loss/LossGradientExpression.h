@@ -14,8 +14,8 @@ namespace ThorImplementation {
 inline std::string lossGradientName(const std::string& inputName) { return inputName + "_grad"; }
 
 // The gradient of a loss expression's output, summed over its elements, with respect to each of `wrtInputNames`, derived
-// by autodiff: outputs `<input>_grad`, each stored in gradientDTypes.at(<input>_grad) and scaled by the loss scaling
-// factor. Every computed value the derivative reads (a reduction, a softmax, ...) is recomputed from the loss's inputs in
+// by autodiff: outputs `<input>_grad`, each stored in gradientDTypes.at(<input>_grad).
+// Every computed value the derivative reads (a reduction, a softmax, ...) is recomputed from the loss's inputs in
 // the same graph, so the gradient runs on its own, without the loss's forward plan. A conditional loss gives a conditional
 // gradient that evaluates the same predicate.
 //
@@ -34,9 +34,9 @@ DynamicExpression autodiffLossAndGradientExpression(DynamicExpression lossExpres
                                                     std::unordered_map<std::string, DataType> gradientDTypes,
                                                     std::string what);
 
-// A supplied gradient expression (d loss / d input, output `<input>_grad`) scaled by the loss scaling factor, each output
+// A supplied gradient expression (d loss / d input, output `<input>_grad`), each output
 // stored in gradientDTypes.at(name), the same contract as a derived gradient.
-DynamicExpression scaledSuppliedLossGradientExpression(DynamicExpression gradientExpression,
+DynamicExpression suppliedLossGradientExpression(DynamicExpression gradientExpression,
                                                        std::unordered_map<std::string, DataType> gradientDTypes,
                                                        std::string what);
 

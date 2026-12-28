@@ -59,6 +59,8 @@ struct ReductionStageSemantics {
     ReductionStageCombine combine = ReductionStageCombine::Sum;
     ReductionStageFinalize finalize = ReductionStageFinalize::Identity;
     uint64_t finalize_divisor = 1;
+
+    bool operator==(const ReductionStageSemantics&) const = default;
 };
 
 [[nodiscard]] ReductionStageSemantics makeValueReductionStageSemantics(ReductionOp op,

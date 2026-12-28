@@ -96,7 +96,7 @@ class DeviceCrossing : public Layer {
         }
 
         if (errorInput.has_value() && featureOutput.has_value()) {
-            THOR_THROW_IF_FALSE(errorInput.value().getDescriptor() == featureOutput.value().getDescriptor());
+            THOR_THROW_IF_FALSE(isGradientDescriptorOf(errorInput.value().getDescriptor(), featureOutput.value().getDescriptor()));
             THOR_THROW_IF_FALSE(errorInput.value().getPlacement() == featureOutput.value().getPlacement());
         }
 

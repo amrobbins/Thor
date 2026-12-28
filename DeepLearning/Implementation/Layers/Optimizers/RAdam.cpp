@@ -1,6 +1,5 @@
 #include "DeepLearning/Implementation/Layers/Optimizers/RAdam.h"
 
-#include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Expression/Expression.h"
 
@@ -56,10 +55,10 @@ CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<
         auto rectifiedAlphaT = context.runtimeScalar("rectifiedAlphaT", DataType::FP32, DataType::FP32);
         auto unrectifiedAlphaT = context.runtimeScalar("unrectifiedAlphaT", DataType::FP32, DataType::FP32);
         auto useRectified = context.runtimeScalar("useRectified", DataType::FP32, DataType::FP32);
-        auto invBatchLossScale = context.runtimeScalar("invBatchLossScale", DataType::FP32, DataType::FP32);
+        auto invBatchSize = context.runtimeScalar("invBatchSize", DataType::FP32, DataType::FP32);
 
         auto w = context.weights(DataType::FP32, DataType::FP32);
-        auto g = context.gradient() * invBatchLossScale;
+        auto g = context.gradient() * invBatchSize;
         auto m = context.state("m", DataType::FP32, DataType::FP32);
         auto v = context.state("v", DataType::FP32, DataType::FP32);
 
@@ -87,8 +86,6 @@ CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<
 CustomOptimizer::RuntimeScalarBuilder makeRuntimeScalarBuilder(shared_ptr<RAdam::RuntimeState> state) {
     return [state](uint32_t batchSize, const string& namePrefix) {
         THOR_THROW_IF_FALSE(batchSize > 0);
-        const float lossScalingFactor = Loss::getLossScalingFactor();
-        THOR_THROW_IF_FALSE(lossScalingFactor > 0.0f);
 
         state->t += 1.0f;
 
@@ -121,12 +118,12 @@ CustomOptimizer::RuntimeScalarBuilder makeRuntimeScalarBuilder(shared_ptr<RAdam:
         const float rectifiedAlphaT = static_cast<float>(rectifiedAlphaT64);
         const float unrectifiedAlphaT = static_cast<float>(unrectifiedAlphaT64);
         const float useRectified = shouldRectify ? 1.0f : 0.0f;
-        const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * lossScalingFactor);
+        const float invBatchSize = 1.0f / static_cast<float>(batchSize);
 
         return unordered_map<string, float>{{namePrefix + "rectifiedAlphaT", rectifiedAlphaT},
                                             {namePrefix + "unrectifiedAlphaT", unrectifiedAlphaT},
                                             {namePrefix + "useRectified", useRectified},
-                                            {namePrefix + "invBatchLossScale", invBatchLossScale}};
+                                            {namePrefix + "invBatchSize", invBatchSize}};
     };
 }
 

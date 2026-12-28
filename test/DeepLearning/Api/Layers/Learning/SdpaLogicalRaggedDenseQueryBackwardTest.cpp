@@ -183,12 +183,11 @@ void compareGradient(const std::vector<float>& actual,
                        const std::vector<double>& expected,
                        uint64_t activeElements,const char* port) {
     ASSERT_GE(actual.size(),activeElements);
-    const float lossScale=Impl::Loss::getLossScalingFactor();
     bool nonzero=false;
     for (uint64_t i=0;i<activeElements;++i) {
         SCOPED_TRACE(::testing::Message()<<port<<" element="<<i);
         ASSERT_TRUE(std::isfinite(actual[i]));
-        const double value=actual[i]/lossScale;
+        const double value=actual[i];
         const double reference=expected[i];
         EXPECT_NEAR(value,reference,.009+std::abs(reference)*.20);
         nonzero|=std::abs(reference)>1.e-5;

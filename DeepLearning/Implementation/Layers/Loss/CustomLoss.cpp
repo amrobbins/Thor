@@ -236,11 +236,11 @@ DynamicExpression CustomLoss::weightedLossExpression() const {
 DynamicExpression CustomLoss::weightedGradientExpression() const {
     THOR_THROW_IF_FALSE(featureInput.has_value());
     const std::unordered_map<std::string, DataType> gradientDTypes{
-        {gradientName, featureInput.value().getDescriptor().getDataType()}};
+        {gradientName, gradientDataTypeOf(featureInput.value().getDescriptor().getDataType())}};
     if (!gradientExpression.has_value())
         return autodiffLossGradientExpression(weightedLossExpression(), {predictionsName}, gradientDTypes, "CustomLoss");
     return applyLossWeightToDynamicExpression(
-        scaledSuppliedLossGradientExpression(gradientExpression.value(), gradientDTypes, "CustomLoss gradient"),
+        suppliedLossGradientExpression(gradientExpression.value(), gradientDTypes, "CustomLoss gradient"),
         gradientDTypes,
         lossWeight,
         "CustomLoss gradient");
@@ -250,7 +250,7 @@ std::optional<DynamicExpressionBuild> CustomLoss::buildWeightedLossAndGradient(c
     THOR_THROW_IF_FALSE(featureInput.has_value());
     if (!gradientExpression.has_value()) {
         const std::unordered_map<std::string, DataType> gradientDTypes{
-            {gradientName, featureInput.value().getDescriptor().getDataType()}};
+            {gradientName, gradientDataTypeOf(featureInput.value().getDescriptor().getDataType())}};
         return autodiffLossAndGradientExpression(weightedLossExpression(), {predictionsName}, gradientDTypes, "CustomLoss")
             .build(inputs, outputs, stream);
     }
@@ -265,7 +265,7 @@ DynamicExpression CustomLoss::maskedWeightedGradientExpression() const {
     return applyBatchValidityMaskToGradient(
         weightedGradientExpression(),
         gradientName,
-        featureInput.value().getDescriptor().getDataType(),
+        gradientDataTypeOf(featureInput.value().getDescriptor().getDataType()),
         batchValidityMaskEnabled);
 }
 
@@ -403,7 +403,7 @@ void CustomLoss::compileImpl() {
         THOR_THROW_IF_FALSE(errorOutput.has_value());
         THOR_THROW_IF_FALSE(errorOutput.value().isInitialized());
         THOR_THROW_IF_FALSE(errorOutput.value().getPlacement() == featureInput.value().getPlacement());
-        THOR_THROW_IF_FALSE(errorOutput.value().getDescriptor() == featureInput.value().getDescriptor());
+        THOR_THROW_IF_FALSE(errorOutput.value().getDescriptor() == gradientDescriptorOf(featureInput.value().getDescriptor()));
 
         TensorMap gradientOutputs = buildGradientOutputs();
         TensorMap trainingOutputs = lossOutputs;
@@ -421,6 +421,7 @@ void CustomLoss::compileImpl() {
             gradientStamped = std::make_shared<StampedExecutionPlan>(gradientPrepared->stamp(gradientOutputs));
         }
     }
+    releaseRawLossIfUnread();
 }
 
 void CustomLoss::cleanup() {

@@ -16,6 +16,7 @@
 // The bench is benchmarks/ConvolutionProductionBenchmark.cpp --forward-as-dgrad.
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
@@ -26,15 +27,34 @@
 
 namespace ThorImplementation {
 
+// What cuDNN is given behind a pass, in its graph. A RegNetX's 3x3 of 432 channels in 9 groups at 14x14 takes 45 us in BF16 as a
+// graph of its own and 28 in an inference layer's, with a bias and a ReLU behind it, which are more work (RTX 5090, cuDNN 9.29,
+// plans/Thor_Convolution_Performance_Log279). The zeros alone do not give it that: 53 us (Log281).
+//
+// cuDNN 9.29 does not refuse all that it cannot run: with zeros behind the filter gradient of a ResNeXt-50's 3x3 (128 channels in 32
+// groups, 56x56, BF16) the process ends without a word (Log281). By its documentation nothing may stand behind a grouped or a strided
+// backward-data pass. The probe asks for neither.
+enum class CudnnBehindPass {
+    NOTHING,
+    IDENTITY,        // the pointwise mode of that name
+    ZERO_BIAS,       // an addition of [1, channels, 1...] zeros of the pass's dtype, as a convolution's bias stands behind it
+    ZERO_BIAS_RELU,  // and a ReLU: an inference layer's graph, for its time. The values are then not the pass's
+};
+
 struct CudnnConvNdPassProbeSpec {
     CudnnConv2dProbePass pass = CudnnConv2dProbePass::FORWARD;
     // One entry a spatial axis, outermost first: two ({H, W}) or three ({D, H, W}).
     std::vector<int64_t> stride, dilation, pre_padding, post_padding;
     DataType dtype = DataType::BF16;  // x, w and y
+    std::optional<DataType> written_dtype = std::nullopt;  // of the one that the pass writes, where it is another
     DataType compute_dtype = DataType::FP32;
+    CudnnBehindPass behind = CudnnBehindPass::NOTHING;
+    // The graph marked as of any size, with a kernel cache: cuDNN then lists other plans for it, engine 71's behind nothing and engine
+    // 7's among those with a step behind them. It takes forwards alone. A stamped pass times them too (ConvolutionStage.cpp).
+    bool any_size = false;
 };
 
-// x [N, spatial..., C], w [K, taps..., C / groups], y [N, spatial'..., K]: channels-last, packed, all spec.dtype on the
+// x [N, spatial..., C], w [K, taps..., C / groups], y [N, spatial'..., K]: channels-last, packed, of the spec's dtypes on the
 // stream's GPU; the groups are C over the filter's channels. The pass writes y (FORWARD), x (BACKWARD_DATA, y being dY)
 // or w (BACKWARD_FILTER). Throws only on invalid arguments; a graph cuDNN cannot run comes back as supported = false
 // with cuDNN's reason.

@@ -341,12 +341,15 @@ TEST(ReducerFp8MultiStep, RandomShapesEveryOperationAndDepth) {
         // The reference consumes exactly what the GPU holds.
         const std::vector<float> x = copyGpuTensorAsFloat(input, stream);
         size_t passes = 0;
+        bool joined = false;  // several of its runs in one pass (Joined/JoinedPass.h)
 
         if (!is_arg) {
             const ReductionOp op = value_ops[op_slot];
             auto stamped = Reducer(op, shape.axes, DataType::FP32, 1.0f, depth).stamp(input, stream);
             passes = stamped->usesDenseExecutablePlan() ? stamped->getDensePhysicalPassDiagnostics().size() : 0;
-            what << " passes=" << passes;
+            if (passes != 0)
+                for (const auto& pass : stamped->getDensePhysicalPassDiagnostics()) joined = joined || pass.family.rfind("joined:", 0) == 0;
+            what << " passes=" << passes << (joined ? " (joined)" : "");
             SCOPED_TRACE(what.str());
             stamped->run();
             stream.synchronize();
@@ -400,7 +403,7 @@ TEST(ReducerFp8MultiStep, RandomShapesEveryOperationAndDepth) {
             }
         }
         // Every case is multi-step by construction; a plan with more passes than reduced runs had a staged pass.
-        EXPECT_GE(passes, 2U) << what.str();
+        if (!joined) EXPECT_GE(passes, 2U) << what.str();
         ++coverage.cases;
         coverage.staged += passes > reducedRuns(shape.dims, shape.axes);
         ++coverage.depths[depthName(depth)];

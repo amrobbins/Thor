@@ -96,11 +96,13 @@ void deserializeReplayToken(fe::graph::Graph& graph,
 CudnnFrontendPlanSelection::CudnnFrontendPlanSelection(int64_t engineId,
                                                        std::vector<std::pair<int64_t, int64_t>> knobValues,
                                                        uint64_t expectedWorkspaceBytes,
-                                                       std::vector<uint8_t> serializedPlan)
+                                                       std::vector<uint8_t> serializedPlan,
+                                                       uint32_t graph)
     : engine_id(engineId),
       knobs(canonicalizeKnobs(std::move(knobValues))),
       expected_workspace_bytes(expectedWorkspaceBytes),
-      serialized_plan(std::move(serializedPlan)) {
+      serialized_plan(std::move(serializedPlan)),
+      graph(graph) {
     if (engine_id < 0 && serialized_plan.empty()) {
         throw std::invalid_argument(
             "cuDNN Frontend structured plan selection requires a non-negative engine id.");
@@ -224,7 +226,8 @@ std::optional<CudnnFrontendPlanConfigIdentity> cudnnFrontendPlanConfigIdentityAt
 CudnnFrontendExecutablePlan replayCudnnFrontendExecutablePlan(const CudnnFrontendGraphFactory& graphFactory,
                                                                const CudnnFrontendPlanSelection& selection,
                                                                cudnnHandle_t handle,
-                                                               std::string_view operationName) {
+                                                               std::string_view operationName,
+                                                               bool with_kernel_cache) {
     if (!graphFactory) {
         throw std::invalid_argument(operationPrefix(operationName) + " replay requires a graph factory.");
     }
@@ -234,12 +237,13 @@ CudnnFrontendExecutablePlan replayCudnnFrontendExecutablePlan(const CudnnFronten
     CudnnFrontendPlanSelection normalized_selection(selection.engine_id,
                                                     selection.knobs,
                                                     selection.expected_workspace_bytes,
-                                                    selection.serialized_plan);
+                                                    selection.serialized_plan,
+                                                    selection.graph);
 
     executable_preparation_count.fetch_add(1, std::memory_order_relaxed);
 
     std::shared_ptr<fe::graph::Graph> graph;
-    constexpr int64_t replay_plan_index = 0;
+    int64_t replay_plan_index = 0;
 
     if (normalized_selection.usesSerializedReplay()) {
         // The serialized token is immutable cache state.  Deserialization happens
@@ -260,6 +264,15 @@ CudnnFrontendExecutablePlan replayCudnnFrontendExecutablePlan(const CudnnFronten
         checkFrontendStatus(graph->build_operation_graph(handle),
                             "Failed to build exact-replay " + operationPrefix(operationName) + " operation graph");
 
+        if (with_kernel_cache) {
+            // Mode A lists nothing for some small convolutions, whose plans are the other modes'. One that lists nothing
+            // leaves the graph as it was.
+            fe::error_t listed = graph->create_execution_plans({fe::HeurMode_t::A});
+            for (const fe::HeurMode_t mode : {fe::HeurMode_t::B, fe::HeurMode_t::FALLBACK})
+                if (!listed.is_good()) listed = graph->create_execution_plans({mode});
+            checkFrontendStatus(listed, "Failed to give the kernel cache to the exact-replay " + operationPrefix(operationName) + " graph");
+            replay_plan_index = graph->get_execution_plan_count();
+        }
         std::unordered_map<fe::KnobType_t, int64_t> knob_map = materializeKnobs(normalized_selection);
         checkFrontendStatus(graph->create_execution_plan(normalized_selection.engine_id, knob_map),
                             "Failed to recreate exact " + operationPrefix(operationName) +
@@ -289,6 +302,28 @@ CudnnFrontendExecutablePlan replayCudnnFrontendExecutablePlan(const CudnnFronten
 
     return CudnnFrontendExecutablePlan(
         std::move(graph), std::move(normalized_selection), workspace_bytes, replay_plan_index);
+}
+
+CudnnFrontendExecutablePlan buildCudnnFrontendExecutablePlan(const CudnnFrontendGraphFactory& graphFactory,
+                                                              const CudnnFrontendPlanConfigIdentity& config,
+                                                              const std::function<void(fe::graph::Graph&)>& barPlans,
+                                                              cudnnHandle_t handle,
+                                                              std::string_view operationName) {
+    const std::string operation = operationPrefix(operationName);
+    executable_preparation_count.fetch_add(1, std::memory_order_relaxed);
+    std::shared_ptr<fe::graph::Graph> graph = graphFactory();
+    checkFrontendStatus(graph->validate(), "Failed to validate " + operation + " graph");
+    checkFrontendStatus(graph->build_operation_graph(handle), "Failed to build " + operation + " operation graph");
+    checkFrontendStatus(graph->create_execution_plan(config.engine_id, materializeKnobs(CudnnFrontendPlanSelection(config.engine_id, config.knobs, 0))),
+                        "Failed to create " + operation + " execution plan from engine and knobs");
+    if (barPlans) barPlans(*graph);
+    checkFrontendStatus(graph->build_plan_at_index(handle, 0), "Failed to build " + operation + " execution plan");
+    const int64_t workspace_bytes = graph->get_workspace_size_plan_at_index(0);
+    if (workspace_bytes < 0) {
+        throw std::runtime_error(operation + " returned a negative workspace size.");
+    }
+    const uint64_t bytes = static_cast<uint64_t>(workspace_bytes);
+    return CudnnFrontendExecutablePlan(std::move(graph), CudnnFrontendPlanSelection(config.engine_id, config.knobs, bytes), bytes, 0);
 }
 
 uint64_t cudnnFrontendExecutablePreparationCountForTests() noexcept {

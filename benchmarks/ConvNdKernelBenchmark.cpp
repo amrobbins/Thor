@@ -209,6 +209,15 @@ std::vector<Shape> shapes() {
     for (uint64_t c : {32, 64, 128}) suite("sw", 32, c, {28, 28}, {3, 3}, 1, 1, c, c / 8);
     suite("sw", 32, 3, {112, 112}, {3, 3}, 2, 1, 32, 1);
     out.push_back(Shape{"r50_stem_7x7_s2", 32, 3, {224, 224}, {7, 7}, 2, 1, 64, 1});
+    // The first convolutions of benchmarks/PublicModels.h's models, which need no dX (--pass=gradient): their filter gradient on cuDNN is
+    // up to 5% of a training step (plans/Thor_Convolution_Performance_Log289). R(2+1)D's 1x7x7 as rank 2. ResNet-50's is r50_stem_7x7_s2.
+    // The zeros are "same", which leaves a few positions of y more or fewer than the models have.
+    out.push_back(Shape{"first_hrnet_3x3_s2", 4, 3, {512, 1024}, {3, 3}, 2, 1, 64, 1});
+    out.push_back(Shape{"first_unet_3x3", 8, 3, {512, 512}, {3, 3}, 1, 1, 64, 1});
+    out.push_back(Shape{"first_r2plus1d_7x7_s2", 128, 3, {112, 112}, {7, 7}, 2, 1, 45, 1});
+    out.push_back(Shape{"first_nnunet_3x3x3", 2, 4, {128, 128, 128}, {3, 3, 3}, 1, 1, 32, 1});
+    out.push_back(Shape{"first_wav2vec2_10_s5", 8, 1, {250000, 1}, {10, 1}, 5, 1, 512, 1});
+    out.push_back(Shape{"first_conformer_3x3_s2", 16, 1, {1600, 80}, {3, 3}, 2, 1, 512, 1});
     // At a stride of 2, as a ResNeXt stage's first block: 2, 4, 8 and 16 a group on 256 channels from 56 x 56, and 4 a
     // group at rank 3. Their gradient of x is a lattice's kernels (one, and four at 16 a group, which no thread holds
     // together).

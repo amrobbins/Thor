@@ -44,10 +44,13 @@
 // own kernels cost more or less in the batch than alone, the batch's idle time, and the streams' overlap. Needs NVTX
 // (nvtx3/nvToolsExt.h); nsys must trace it (--trace=cuda,nvtx).
 //
+// --census[=<csv>]: nothing is timed. Each placement's launches that are still apart, and why (FusionCensus.h).
+//
 // Usage: thor_transformer_block_benchmark [--blocks=llama,gpt] [--layouts=bf16,bf16-adds,fp8] [--batch=8] [--sequence=1024]
 //            [--hidden=llama:2048,gpt:1024] [--ffn=llama:5632,gpt:4096] [--heads=llama:16,gpt:16] [--layers=2]
-//            [--batches=16] [--runs=10] [--samples=5] [--gradient-streams=on|off|on,off] [--profile=train|infer [--attribute]]
+//            [--batches=16] [--runs=10] [--samples=5] [--gradient-streams=on|off|on,off] [--profile=train|infer [--attribute]] [--census[=<csv>]]
 
+#include "benchmarks/FusionCensus.h"
 #include "benchmarks/PlacedNetworkTiming.h"
 
 #include "DeepLearning/Api/Layers/Activations/Gelu.h"
@@ -92,6 +95,8 @@ struct Options {
     int runs = 10;
     int samples = 5;
     std::string profile;  // "train" or "infer": that placement alone, its gated batches inside cudaProfilerStart/Stop
+    bool census = false;      // --census: what fusing leaves apart in each placement (FusionCensus.h); nothing is timed
+    std::string censusCsv;
     bool attribute = false;  // with profile: each layer's plans alone after the gated batches, in NVTX ranges
     std::vector<bool> gradientStreamsList = {true};  // --gradient-streams
     bool gradientStreams = true;                     // the run's: Network::setGradientStreamsEnabled
@@ -456,6 +461,22 @@ void runLayout(const Options& o, const std::string& kind, const std::string& lay
     std::fflush(stdout);
 }
 
+// --census: every block and layout, placed for training and for inference.
+void runCensus(const Options& o) {
+    FusionCensus census(o.censusCsv);
+    for (const std::string& kind : o.blocks) {
+        for (const std::string& layout : o.layouts) {
+            for (const bool inference : {false, true}) {
+                const BuiltNetwork built = buildNetwork(o, kind, layout, inference);
+                census.add(kind + " " + layout + (inference ? ", inference" : ", training"),
+                           built.network->place(static_cast<uint32_t>(o.batch), inference, std::vector<int32_t>{0}, 1, /*networkOutputsOnGpu=*/inference),
+                           inference);
+            }
+        }
+    }
+    census.printReasons();
+}
+
 std::vector<std::string> splitList(const std::string& text) {
     std::vector<std::string> out;
     std::stringstream all(text);
@@ -507,6 +528,10 @@ Options parse(int argc, char** argv) {
             o.profile = value;
         else if (key == "--attribute" && equals == std::string::npos)
             o.attribute = true;
+        else if (key == "--census" && (equals == std::string::npos || !value.empty())) {
+            o.census = true;
+            o.censusCsv = value;
+        }
         else if (key == "--gradient-streams") {
             o.gradientStreamsList.clear();
             for (const std::string& setting : splitList(value)) {
@@ -546,6 +571,10 @@ int main(int argc, char** argv) {
         cudaDeviceProp prop{};
         checkCuda(cudaGetDeviceProperties(&prop, 0), "device properties");
         std::printf("%s; runs %d, samples %d\n", prop.name, o.runs, o.samples);
+        if (o.census) {
+            runCensus(o);
+            return 0;
+        }
         if (!o.profile.empty()) {
             const Placement p = placeAndTime(o, o.blocks[0], o.layouts[0], o.profile == "infer", /*profiled=*/true);
             std::printf("profiled %s, %s, %s, gradient streams %s: %u batches, %s us a batch (a retry's batches are in the capture too)%s\n",

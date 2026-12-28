@@ -5,7 +5,9 @@
 #include "DeepLearning/Implementation/Tensor/StridedSpan.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Stream.h"
+#include "Utilities/TensorOperations/Reduction/Joined/JoinedPass.h"
 #include "Utilities/TensorOperations/Reduction/KR/KRSegments.h"
+#include "Utilities/TensorOperations/Reduction/Kernels/StageSemantics.h"
 #include "Utilities/TensorOperations/Reduction/Kernels/StridedRLaunch.h"
 #include "Utilities/TensorOperations/Reduction/Layout/ReductionGeometry.h"
 #include "Utilities/TensorOperations/Reduction/Layout/ViewSplit.h"
@@ -234,7 +236,37 @@ class StampedReducer {
         float output_scale = 1.0f;
     };
     [[nodiscard]] std::optional<FusableSum> fusableSum() const;
-    /** New memory for a Split's partials, as a fused kernel writes them. Allocates: at placement only. */
+    /** The one joined pass (Joined/JoinedPass.h) this reduction is: what the kernel stitcher takes to fuse it with what makes its
+     *  input and what reads its output (Joined::fusableJoinedReduction). Any operation and dtype. Nothing for any other. */
+    struct FusableJoined {
+        ReductionInternal::Joined::JoinedShape shape;
+        ReductionInternal::ReductionStageSemantics semantics;
+        uint32_t input_alignment = 0, output_alignment = 0;  // bytes, of the tensors
+        float output_scale = 1.0f;
+    };
+    [[nodiscard]] std::optional<FusableJoined> fusableJoined() const;
+    /** A sum over one middle run of its input ([outer, rows, inner]: a bias's gradient, over every axis but the channels), which
+     *  no single kernel above is: what a kernel that makes the input as it is added up takes, a joined pass that leaves FP32
+     *  partials (Joined::RowsInShards), and those are then reduced over the shards. Nothing for any other. */
+    struct FusableRows {
+        ReductionInternal::Joined::RowsInShards rows;
+        uint32_t input_alignment = 0;  // bytes
+        float output_scale = 1.0f;
+    };
+    [[nodiscard]] std::optional<FusableRows> fusableRows() const;
+    /** The shapes a fused kernel's sum may be timed at (StampedExecutionPlan's fused sums of losses and metrics): the
+     *  selected one first, then shapes of more blocks, three at most (KR::fusedKRSumShapes): for a Split its chunks halved;
+     *  for a Group its lanes a row doubled up to 32; but a Group where the reducer times a Block first, the Block alone. The
+     *  family's target stays (a Split's partials, the others' output). The selected shape was timed as the sum alone; a
+     *  kernel that makes the values as it adds them up has more to do an element, and may want more blocks. One shape: the
+     *  fused kernel runs at it, untimed. Empty where there is no fusable sum. */
+    [[nodiscard]] std::vector<ReductionInternal::KR::KRSegmentShape> fusedSumShapes() const;
+    /** From now on fusableSum's shape, which the fused kernels, its partials and finishFusedSumOn are at: one of
+     *  fusedSumShapes. Once: every fused kernel of this reduction is at one shape. */
+    void useFusedSumShape(const ReductionInternal::KR::KRSegmentShape& shape) const;
+    [[nodiscard]] bool fusedSumShapeChosen() const { return fused_sum_shape.has_value(); }
+    /** New memory for a Split's partials, as a fused kernel writes them, at whichever of fusedSumShapes it is. Allocates:
+     *  at placement only. */
     [[nodiscard]] Tensor fusedSumPartials() const;
     /** The rest of such a reduction once a fused kernel has written its values: a Split's finishing kernel on `partials`
      *  (FP32, KR::krScratchBytes(shape, false) bytes) at runtime_output_scale; nothing for the other shapes, whose fused
@@ -315,6 +347,8 @@ class StampedReducer {
     std::optional<PitchedCompleteLaunch> pitched_complete_launch;
 
     const float output_scale;
+    // fusableSum's shape once chosen (useFusedSumShape); the selected one until then.
+    mutable std::optional<ReductionInternal::KR::KRSegmentShape> fused_sum_shape;
     Stream stream;
 };
 

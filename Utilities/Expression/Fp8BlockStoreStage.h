@@ -32,6 +32,17 @@ namespace ThorImplementation {
 // A producer in column windows (fp8BlockStoreWindowsOf: a GLU's gradient, the sum of its halves' scatters): every input
 // is of the windows' width ([..., width], or rows of a wider tensor at a pitch), and the value's columns are the
 // scatters' (window_value_columns).
+//
+// A packed-row GEMM's copies (packed(): the routes carry the GEMM's row partition, Fp8BlockLowering.h): the matrix as it
+// is (0), [capacity rows, columns], then the partition's offsets (1, a host-extent carrier). Each run stores the copies
+// over the rows of the bucket the GEMM selects for the active rows (makeRaggedMatmulCapacityBuckets), after the rows
+// between the active ones and the bucket's are zeroed (SanitizePackedTail): a copy down the columns is the GEMM's K, and
+// its scales are laid out by the bucket's rows, as the GEMM reads them; nothing past the bucket is read.
+//
+// A tensor-scaled FP16 copy (tensorScaledFp16(): the routes' element type is FP16, Fp16TensorRoutes.h): the matrix as it
+// is (0), and two outputs, the copy (FP16, the matrix's dims) and its scale (UINT32, Fp16TensorScale::kScaleElements),
+// written by the FP16 tensor store (StampedFp16TensorStore), which computes nothing in front of the matrix, reads no
+// packed rows and joins no other kernel.
 struct CompiledFp8BlockStore : public CompiledStagePayload {
     std::vector<DataType> input_dtypes;
     std::optional<DataType> along_rows;     // the copy along rows: FP8_E4M3 or FP8_E5M2, where the stage stores it
@@ -48,8 +59,20 @@ struct CompiledFp8BlockStore : public CompiledStagePayload {
     // A producer in windows: each window's epilogue over {ink} (producer_statements and producer_result unused).
     std::vector<Fp8BlockStore::Window> windows;
     uint64_t window_value_columns = 0;
+    // A packed-row GEMM's copies: the partition's batch and row capacity (both 0 otherwise). Its offsets are the stage's
+    // last input, after the value inputs (input_dtypes).
+    uint64_t packed_batch_size = 0;
+    uint64_t packed_row_capacity = 0;
 
     bool operator==(const CompiledFp8BlockStore& other) const = default;
+
+    [[nodiscard]] bool packed() const { return packed_row_capacity != 0; }
+    [[nodiscard]] bool tensorScaledFp16() const { return along_rows == DataType::FP16; }
+    // The dims of the value inputs alone (input_dtypes'): without a packed store's offsets.
+    [[nodiscard]] std::vector<std::vector<uint64_t>> valueInputDims(const std::vector<std::vector<uint64_t>>& stage_input_dims) const;
+    [[nodiscard]] RaggedPartitionRequirement raggedPartitionRequirement() const noexcept override {
+        return packed() ? RaggedPartitionRequirement::HOST_EXTENT : RaggedPartitionRequirement::NONE;
+    }
 
     [[nodiscard]] bool computesItsMatrix() const {
         return !windows.empty() || producer_result != "{in0}" || !producer_statements.empty() || input_dtypes.size() != 1;
@@ -68,6 +91,11 @@ struct CompiledFp8BlockStore : public CompiledStagePayload {
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     void stampStage(StageStampRequest& request) const override;
+    // Opts in (StageFusion.h): the store is a loop of its own that a pointwise JIT kernel making its matrix (z) joins, across
+    // layers, at z's load (Fp8BlockStore::fusableSource). No windows: its inputs are whole tensors.
+    [[nodiscard]] StageFusion stageFusion(const CompiledExecutionStage& stage,
+                                          const std::vector<StageFusionTensor>& inputs,
+                                          const std::vector<StageFusionTensor>& outputs) const override;
 };
 
 // A column window of a value: the scatter node `scatter` (STRIDED_VIEW_BACKWARD) puts its operand's [..., width] into
@@ -92,15 +120,20 @@ class StampedFp8BlockStore final : public StampedStage {
 
     void run() { runOn(stream); }
     void runOn(Stream& run_stream) const override;
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override;
 
     uint32_t gpuNum() const override { return input.getPlacement().getDeviceNum(); }
 
-    // inputs[k] is the stage's input k (a whole tensor, or rows at a pitch); outputs[i] its output i
-    // (compiled->route_ops[i]).
+    // inputs[k] is the stage's value input k (a whole tensor, or rows at a pitch); outputs[i] its output i
+    // (compiled->route_ops[i]). A packed store's row partition offsets (a host-extent carrier) come apart.
     StampedFp8BlockStore(std::shared_ptr<CompiledFp8BlockStore> compiled,
                          std::vector<StridedSpan> inputs,
                          std::vector<Tensor> outputs,
-                         const Stream& stream);
+                         const Stream& stream,
+                         std::optional<Tensor> row_partition_offsets = std::nullopt);
+
+    // The rows a run stores: a packed store's bucket for the active rows, the matrix's rows otherwise.
+    [[nodiscard]] uint64_t rowsOfRun() const;
 
    private:
     const std::shared_ptr<CompiledFp8BlockStore> compiled_fp8_block_store;
@@ -113,6 +146,8 @@ class StampedFp8BlockStore final : public StampedStage {
     Fp8BlockStoreKernel::Outputs kernel_outputs;
     uint64_t rows = 0;
     Stream stream;
+    std::optional<Tensor> row_partition_offsets;
+    std::vector<uint64_t> capacity_buckets;
 };
 
 }  // namespace ThorImplementation

@@ -382,6 +382,10 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
             case ExprOp::EMBEDDING_LOOKUP:
             case ExprOp::TAKE_ALONG_AXIS:
             case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+            case ExprOp::POOL:
+            case ExprOp::POOL_BACKWARD:
+            case ExprOp::UPSAMPLE:
+            case ExprOp::UPSAMPLE_BACKWARD:
                 shapeVjp(ctx, node_idx, node, grad, node_dims);
                 break;
 

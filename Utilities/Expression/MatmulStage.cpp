@@ -6,10 +6,12 @@
 
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
 #include "Utilities/Common/DiagnosticsLevel.h"
+#include "Utilities/Common/Rounding.h"
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/EquationCompilerInternal.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
+#include "Utilities/Expression/Fp16TensorScale.h"
 #include "Utilities/Expression/MatmulScalarKernel.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
 #include "Utilities/Expression/StageIoDiagnostic.h"
@@ -88,12 +90,27 @@ StampedMatmul::StampedMatmul(std::shared_ptr<CompiledMatmul> compiled,
       beta_runtime_name(std::move(beta_runtime_name)),
       alpha_device_scratch(alpha_device_scratch),
       beta_device_scratch(beta_device_scratch),
-      block_scales(std::move(block_scales)) {
+      block_scales(std::move(block_scales)),
+      fp8_scales(this->block_scales.has_value() && compiled_matmul && compiled_matmul->fp8BlockScaled()
+                     ? CublasFp8MatmulScales::blocks(this->block_scales->first.getMemPtr<uint8_t>(),
+                                                     this->block_scales->second.getMemPtr<uint8_t>())
+                     : CublasFp8MatmulScales::none()) {
     if (!compiled_matmul) {
         throw std::runtime_error("StampedMatmul requires non-null compiled payload.");
     }
-    if (compiled_matmul->fp8BlockScaled() != this->block_scales.has_value()) {
-        throw std::runtime_error("A block-scaled FP8 MATMUL is stamped with its operands' scales, and only it.");
+    if (compiled_matmul->hasOperandScales() != this->block_scales.has_value()) {
+        throw std::runtime_error("A block-scaled FP8 or tensor-scaled FP16 MATMUL is stamped with its operands' scales, and only it.");
+    }
+    if (compiled_matmul->fp16TensorScaled()) {
+        for (const auto& [slot, scale] : {std::pair{compiled_matmul->lhs_block_scales_input_slot, &this->block_scales->first},
+                                          std::pair{compiled_matmul->rhs_block_scales_input_slot, &this->block_scales->second}}) {
+            const bool has = slot != UINT32_MAX;
+            if (has != scale->isInitialized() ||
+                (has && (scale->getDataType() != DataType::UINT32 || scale->getTotalNumElements() != Fp16TensorScale::kScaleElements))) {
+                throw std::runtime_error("A tensor-scaled FP16 MATMUL is stamped with the scale (UINT32) of each operand that has one.");
+            }
+        }
+        fp16_gemm_factors = Tensor(lhs.getPlacement(), TensorDescriptor(DataType::FP32, {Fp16TensorScale::kGemmFactorElements}));
     }
     if (!built_matmul) {
         throw std::runtime_error("StampedMatmul requires non-null built matmul payload.");
@@ -143,9 +160,14 @@ StampedMatmul::StampedMatmul(std::shared_ptr<CompiledMatmul> compiled,
     // algorithm needs. C is the matrix addend, or the output when there is none (or it is a bias).
     if (built_matmul->cublas_kernel.has_value()) {
         built_matmul->cublas_kernel->requireOperandAlignment(lhs_operand, rhs_operand, c_operand, output_operand);
+        // The stage's kernel is its own: its scales are set once here, and its FP8 launches set nothing.
+        built_matmul->cublas_kernel->bindFp8Scales(fp8_scales);
     }
     if (built_matmul->bucketed_cublas_gemm.has_value()) {
         built_matmul->bucketed_cublas_gemm->requireOperandAlignment(this->lhs, this->rhs, output, output);
+        // So are its buckets' kernels. Each bucket reads the same scales: a packed operand's are stored for the bucket
+        // that runs (Fp8BlockStoreStage.h).
+        built_matmul->bucketed_cublas_gemm->bindFp8Scales(fp8_scales);
     }
     if (built_matmul->epilogue_plan) {
         built_matmul->epilogue_plan->requireOperandAlignment(this->lhs, this->rhs, c_operand.tensor, output);
@@ -367,6 +389,15 @@ StampedMatmulKernelDiagnostic StampedMatmul::kernelDiagnostic() const {
     } else if (built_matmul->epilogue_plan) {
         diagnostic.execution_state_id = built_matmul->epilogue_plan->executionStateId();
     }
+    return diagnostic;
+}
+
+StageIoDiagnostic StampedBatchedDot::ioDiagnostic() const {
+    StageIoDiagnostic diagnostic;
+    diagnostic.detail = "batched dot";
+    diagnostic.reads.push_back(detail::stageTensorDiagnostic("lhs", lhs));
+    diagnostic.reads.push_back(detail::stageTensorDiagnostic("rhs", rhs));
+    diagnostic.writes.push_back(detail::stageTensorDiagnostic("output", output));
     return diagnostic;
 }
 
@@ -611,7 +642,8 @@ void StampedMatmul::launch(Stream& run_stream,
                                                                                           &alphaOne,
                                                                                           &betaZero,
                                                                                           run_stream,
-                                                                                          CublasScalarPointerMode::Host));
+                                                                                          CublasScalarPointerMode::Host,
+                                                                                          fp8_scales));
             // The selected bucket's output slack and all rows beyond it are outside
             // the logical ragged tensor. Do not canonicalize either region after the
             // consumer finishes; a later over-reading consumer must depend on tail
@@ -621,12 +653,27 @@ void StampedMatmul::launch(Stream& run_stream,
         if (!built_matmul->cublas_kernel.has_value()) {
             throw std::runtime_error("Stamped MATMUL runtime missing compile-time cuBLAS kernel artifact.");
         }
+        if (fp16_gemm_factors.has_value()) {
+            // Tensor-scaled FP16 copies: alpha undoes both operands' powers of two, read from the device with beta (0).
+            // The operands' scales were written with them, before this on the stream or on one it waited for.
+            const auto scaleOf = [](const Tensor& scale) { return scale.isInitialized() ? scale.getMemPtr<uint32_t>() : nullptr; };
+            Tensor factors_tensor = fp16_gemm_factors.value();
+            float* const factors = factors_tensor.getMemPtr<float>();
+            launchFp16ScaledGemmFactors(scaleOf(block_scales->first), scaleOf(block_scales->second), factors, run_stream);
+            CHECK_CUBLAS(built_matmul->cublas_kernel->launchUncheckedPrevalidated(lhs_operand,
+                                                                                  rhs_operand,
+                                                                                  output_operand,
+                                                                                  output_operand,
+                                                                                  workspace,
+                                                                                  factors,
+                                                                                  factors + 1,
+                                                                                  run_stream,
+                                                                                  CublasScalarPointerMode::Device,
+                                                                                  fp8_scales));
+            return;
+        }
         const float alphaOne = 1.0f;
         const float betaZero = 0.0f;
-        const CublasMatrixMultiply::Fp8MatmulScales fp8Scales =
-            block_scales.has_value() ? CublasMatrixMultiply::Fp8MatmulScales::blocks(block_scales->first.getMemPtr<uint8_t>(),
-                                                                                     block_scales->second.getMemPtr<uint8_t>())
-                                     : CublasMatrixMultiply::Fp8MatmulScales::none();
         CHECK_CUBLAS(built_matmul->cublas_kernel->launchUncheckedPrevalidated(lhs_operand,
                                                                     rhs_operand,
                                                                     output_operand,
@@ -636,7 +683,7 @@ void StampedMatmul::launch(Stream& run_stream,
                                                                     &betaZero,
                                                                     run_stream,
                                                                     CublasScalarPointerMode::Host,
-                                                                    fp8Scales));
+                                                                    fp8_scales));
         return;
     }
 
@@ -701,7 +748,7 @@ void StampedMatmul::launch(Stream& run_stream,
         throw std::runtime_error("Stamped GEMM runtime missing compile-time cuBLAS kernel artifact.");
     }
     CHECK_CUBLAS(built_matmul->cublas_kernel->launchUncheckedPrevalidated(
-        lhs_operand, rhs_operand, c_operand, output_operand, workspace, alpha_ptr, beta_ptr, run_stream, pointer_mode));
+        lhs_operand, rhs_operand, c_operand, output_operand, workspace, alpha_ptr, beta_ptr, run_stream, pointer_mode, fp8_scales));
 }
 
 static int32_t leadingDimensionForStoredMatrix(const Tensor& matrix) {
@@ -914,10 +961,14 @@ std::unique_ptr<BuiltMatmul> StampedEquation::buildMatmul(const std::shared_ptr<
         output.getDescriptor().getDataType(),
         compiled_matmul->compute_dtype};
     if (compiled_matmul->fp8BlockScaled()) {
-        if (!plain_matmul || bucketed_packed_rows || group.has_value() || batch_config.isBatched()) {
-            throw std::runtime_error("A block-scaled FP8 MATMUL is one plain GEMM: not packed, grouped or batched.");
+        if (!plain_matmul || column_groups || group.has_value() || batch_config.isBatched()) {
+            throw std::runtime_error("A block-scaled FP8 MATMUL is one plain GEMM, or one over packed rows: not grouped or batched.");
         }
         dataTypes.fp8Scaling = CublasFp8Scaling::Blocks32Ue8m0;
+    }
+    if (compiled_matmul->fp16TensorScaled() &&
+        (!plain_matmul || column_groups || group.has_value() || batch_config.isBatched() || bucketed_packed_rows)) {
+        throw std::runtime_error("A tensor-scaled FP16 MATMUL is one plain dense GEMM: not grouped, batched or over packed rows.");
     }
 
     if (use_bias_epilogue && addend.value().getDescriptor().getDataType() != output.getDescriptor().getDataType()) {
@@ -1694,18 +1745,44 @@ void FusedEquation::StampContext::stampMatmulStage(const CompiledExecutionStage&
             preparePackedMatmulTails(runtimeInputTensor(stageInputs[0]), runtimeInputTensor(stageInputs[1]));
         }
 
-        // A block-scaled FP8 MATMUL: one GEMM of rank-2 operands as stored, with their scales.
-        if (stage.matmul->fp8BlockScaled()) {
-            if (stage.matmul->lhs_block_scales_input_slot >= stageInputs.size() ||
-                stage.matmul->rhs_block_scales_input_slot >= stageInputs.size()) {
-                throw std::runtime_error("Block-scaled FP8 MATMUL scale input slot is out of range.");
-            }
+        // A block-scaled FP8 MATMUL, or one of tensor-scaled FP16 copies: one GEMM of rank-2 operands as stored, with
+        // their scales.
+        if (stage.matmul->hasOperandScales()) {
             if (lhsOperand.getDimensions().size() != 2 || rhsOperand.getDimensions().size() != 2 || !lhsOperand.isWholeTensor() ||
                 !rhsOperand.isWholeTensor()) {
-                throw std::runtime_error("A block-scaled FP8 MATMUL reads two whole matrices ([rows, columns]) as stored.");
+                throw std::runtime_error("A block-scaled FP8 or tensor-scaled FP16 MATMUL reads two whole matrices ([rows, columns]) as stored.");
             }
-            const std::pair<Tensor, Tensor> blockScales{runtimeInputTensor(stageInputs[stage.matmul->lhs_block_scales_input_slot]),
-                                                        runtimeInputTensor(stageInputs[stage.matmul->rhs_block_scales_input_slot])};
+            // A tensor-scaled FP16 copy's scale is its stage input; an operand stored as FP16 has none.
+            const auto fp16ScaleOf = [&](uint32_t slot) {
+                if (slot == UINT32_MAX) return Tensor();
+                if (slot >= stageInputs.size()) {
+                    throw std::runtime_error("Tensor-scaled FP16 MATMUL scale input slot is out of range.");
+                }
+                return runtimeInputTensor(stageInputs[slot]);
+            };
+            // An operand's scales: its stage input, or, for a tensor stored as FP8 and taken for what it is, scales of
+            // the stage's own with every block 2^0 (UE8M0 byte 127), written once here. A's are by (row of op(A), block
+            // of K), B's by (column of op(B), block of K), each over cuBLASLt's whole tiles.
+            const auto scalesOf = [&](uint32_t slot, const StridedSpan& operand, bool transposed, bool isLhs) {
+                if (slot != UINT32_MAX) {
+                    if (slot >= stageInputs.size()) {
+                        throw std::runtime_error("Block-scaled FP8 MATMUL scale input slot is out of range.");
+                    }
+                    return runtimeInputTensor(stageInputs[slot]);
+                }
+                const std::vector<uint64_t>& dims = operand.getDimensions();
+                const uint64_t outers = isLhs ? (transposed ? dims[1] : dims[0]) : (transposed ? dims[0] : dims[1]);
+                const uint64_t k = isLhs ? (transposed ? dims[0] : dims[1]) : (transposed ? dims[1] : dims[0]);
+                Tensor unit(operand.getPlacement(), TensorDescriptor(DataType::UINT8, {thor::rounding::ue8m0ScaleBytes(outers, k)}));
+                unit.memsetAsync(stream, 127);
+                return unit;
+            };
+            const std::pair<Tensor, Tensor> blockScales =
+                stage.matmul->fp16TensorScaled()
+                    ? std::pair<Tensor, Tensor>{fp16ScaleOf(stage.matmul->lhs_block_scales_input_slot),
+                                                fp16ScaleOf(stage.matmul->rhs_block_scales_input_slot)}
+                    : std::pair<Tensor, Tensor>{scalesOf(stage.matmul->lhs_block_scales_input_slot, lhsOperand, stage.matmul->transpose_lhs, true),
+                                                scalesOf(stage.matmul->rhs_block_scales_input_slot, rhsOperand, stage.matmul->transpose_rhs, false)};
             stampedMatmul = equation.stampMatmul(
                 stage.matmul, lhsOperand, rhsOperand, preallocated, stream, rowPartitionOffsets, std::nullopt, blockScales);
             Tensor outputTensor = stampedMatmul->getOutputTensor();
@@ -2014,12 +2091,7 @@ shared_ptr<CompiledMatmul> EquationCompiler::compileMatmul(const PhysicalExpress
             return output_dtype == DataType::FP32;
         }
         if (aux_dtype == DataType::BF16 || aux_dtype == DataType::FP16) {
-            if (output_dtype == aux_dtype || output_dtype == DataType::FP8_E4M3) {
-                return true;
-            }
-            if (output_dtype == DataType::FP8_E5M2) {
-                return lhs_dtype != DataType::FP8_E4M3 || rhs_dtype != DataType::FP8_E4M3;
-            }
+            return output_dtype == aux_dtype;
         }
         return false;
     };
@@ -2120,26 +2192,39 @@ shared_ptr<CompiledMatmul> EquationCompiler::compileMatmul(const PhysicalExpress
         throw std::runtime_error("Dense MATMUL stage unexpectedly carries a row-partition runtime binding.");
     }
 
-    // A block-scaled FP8 MATMUL's operand scales: local UINT8 inputs (buildMatmulStage binds them last).
+    // A block-scaled FP8 MATMUL's operand scales: local UINT8 inputs (buildMatmulStage binds them last). An operand
+    // with none is a tensor stored as FP8, taken for what it is (Fp8BlockLowering.h): stamping gives it unit scales.
     uint32_t lhs_block_scales_input_slot = UINT32_MAX;
     uint32_t rhs_block_scales_input_slot = UINT32_MAX;
     if (node.matmul_block_scales_lhs_node != UINT32_MAX || node.matmul_block_scales_rhs_node != UINT32_MAX) {
-        if (node.op != ExprOp::MATMUL || node.matmul_block_scales_lhs_node == UINT32_MAX || node.matmul_block_scales_rhs_node == UINT32_MAX) {
-            throw std::runtime_error("A block-scaled FP8 MATMUL reads both operands' scales.");
+        if (node.op != ExprOp::MATMUL) {
+            throw std::runtime_error("A block-scaled FP8 matmul is a MATMUL.");
         }
-        const ExprNode& lhs_scales = validate_local_input(node.matmul_block_scales_lhs_node, "lhs block scales");
-        const ExprNode& rhs_scales = validate_local_input(node.matmul_block_scales_rhs_node, "rhs block scales");
-        if (lhs_scales.input_tensor_dtype.value() != DataType::UINT8 || rhs_scales.input_tensor_dtype.value() != DataType::UINT8) {
-            throw std::runtime_error("FP8 block scales are UINT8.");
-        }
-        if (!is_fp8_dtype(compiled_lhs_dtype) || !is_fp8_dtype(compiled_rhs_dtype)) {
+        // Tensor-scaled FP16 copies (Fp16TensorScale.h): FP16 operands, each scale a UINT32 Fp16TensorScale::Scale.
+        const bool fp16_tensor_scaled = compiled_lhs_dtype == DataType::FP16;
+        const auto scales_slot = [&](uint32_t scales_node, const char* label) {
+            if (scales_node == UINT32_MAX) {
+                return UINT32_MAX;
+            }
+            const ExprNode& scales = validate_local_input(scales_node, label);
+            if (scales.input_tensor_dtype.value() != (fp16_tensor_scaled ? DataType::UINT32 : DataType::UINT8)) {
+                throw std::runtime_error("FP8 block scales are UINT8, and a tensor-scaled FP16 copy's scale UINT32.");
+            }
+            return scales.input_slot;
+        };
+        lhs_block_scales_input_slot = scales_slot(node.matmul_block_scales_lhs_node, "lhs block scales");
+        rhs_block_scales_input_slot = scales_slot(node.matmul_block_scales_rhs_node, "rhs block scales");
+        if (fp16_tensor_scaled) {
+            if (compiled_rhs_dtype != DataType::FP16 || node.matmul_packed_row_binding != MatmulPackedRowBinding::None) {
+                throw std::runtime_error("A tensor-scaled FP16 MATMUL is one dense GEMM of two FP16 operands.");
+            }
+        } else if (!is_fp8_dtype(compiled_lhs_dtype) || !is_fp8_dtype(compiled_rhs_dtype)) {
             throw std::runtime_error("A block-scaled MATMUL reads FP8 operands.");
         }
-        if (node.matmul_packed_row_binding != MatmulPackedRowBinding::None || node.matmul_column_groups != 1) {
-            throw std::runtime_error("A block-scaled FP8 MATMUL is not packed by rows or by column groups.");
+        // Packed rows are one bucketed GEMM, its operands' copies stored over its bucket's rows (Fp8BlockLowering.h).
+        if (node.matmul_column_groups != 1) {
+            throw std::runtime_error("A block-scaled FP8 MATMUL is not packed by column groups.");
         }
-        lhs_block_scales_input_slot = lhs_scales.input_slot;
-        rhs_block_scales_input_slot = rhs_scales.input_slot;
     }
 
     return make_shared<CompiledMatmul>(node.op,

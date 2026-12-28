@@ -9,6 +9,8 @@
 // plans/Thor_Convolution_Performance_Log237, Log238). Convolution3d times the two for an inference layer
 // (ConvNdLayerContest.h); benchmarks/ConvolutionProductionBenchmark.cpp --forward-as-dgrad measures them by themselves.
 
+#include "Utilities/Expression/TurnedConvolutionFilter.h"
+
 #include <cstdint>
 #include <stdexcept>
 #include <vector>
@@ -31,14 +33,8 @@ template <typename T>
     if (groups == 0 || outputs % groups != 0 || filter.size() != outputs * taps * group_inputs) {
         throw std::invalid_argument("forwardAsBackwardDataFilter: the filter is not [outputs, taps, group_inputs] in these groups.");
     }
-    const uint64_t group_outputs = outputs / groups;
     std::vector<T> transposed(filter.size());
-    for (uint64_t g = 0; g < groups; ++g)
-        for (uint64_t k = 0; k < group_outputs; ++k)
-            for (uint64_t t = 0; t < taps; ++t)
-                for (uint64_t c = 0; c < group_inputs; ++c)
-                    transposed[((g * group_inputs + c) * taps + (taps - 1 - t)) * group_outputs + k] =
-                        filter[((g * group_outputs + k) * taps + t) * group_inputs + c];
+    for (uint64_t e = 0; e < transposed.size(); ++e) transposed[e] = filter[turnedFilterSource<uint64_t>(e, outputs / groups, taps, group_inputs)];
     return transposed;
 }
 

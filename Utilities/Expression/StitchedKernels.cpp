@@ -4,6 +4,7 @@
 #include "Utilities/Common/CudnnFrontendPlanContest.h"
 #include "Utilities/Common/ScopedGpu.h"
 #include "Utilities/Expression/CudaHelpers.h"
+#include "Utilities/Expression/PlanAudit.h"
 
 #include <cuda_runtime.h>
 
@@ -55,11 +56,11 @@ std::vector<KernelSource> sourcesOf(const std::vector<FusableKernel>& sequence) 
     return sources;
 }
 
-// The standard loop's launch: a thread a slot.
+// The standard loop's launch.
 FusableLaunch standardLaunch(const StitchedKernel& text) {
     FusableLaunch launch;
     const unsigned long long packets = text.elements / text.elements_per_slot;
-    launch.blocks = ceilDiv(packets, KernelStitcher::kStandardLoopThreads);
+    launch.blocks = ceilDiv(packets, uint64_t{KernelStitcher::kStandardLoopThreads} * text.slots_per_thread);
     launch.scalars = {packets};
     return launch;
 }
@@ -93,14 +94,9 @@ uint32_t registerLimit(const KernelSource& sensitive, int device_num) {
     return limit;
 }
 
-// The sequence in one grouping, compiled, with its launches. at_limit: its fused kernels held to their sensitive ones'
-// limits (StitchedKernels.h); a limit a kernel states is kept either way.
-std::vector<Kernel> build(const std::vector<FusableKernel>& sequence,
-                          const std::vector<KernelSource>& sources,
-                          const std::set<std::string>& stored,
-                          const Groups& groups,
-                          bool at_limit,
-                          int device_num) {
+// The sequence in one grouping, its kernels' texts and register limits, uncompiled. at_limit: its fused kernels held to
+// their sensitive ones' limits (StitchedKernels.h), which compiles those alone; a limit a kernel states is kept either way.
+std::vector<Kernel> plan(const std::vector<KernelSource>& sources, const std::set<std::string>& stored, const Groups& groups, bool at_limit, int device_num) {
     std::vector<Kernel> kernels;
     for (const std::vector<size_t>& group : groups) {
         std::vector<KernelSource> members;
@@ -120,6 +116,30 @@ std::vector<Kernel> build(const std::vector<FusableKernel>& sequence,
             if (limit == 0 && at_limit && member.sensitive && members.size() > 1) limit = registerLimit(member, device_num);
             if (limit != 0) kernel.register_limit = kernel.register_limit == 0 ? limit : std::min(kernel.register_limit, limit);
         }
+        kernels.push_back(std::move(kernel));
+    }
+    return kernels;
+}
+
+DirectKernelsCompiledAhead::Request requestOf(const StitchedKernel& text, int device_num, uint32_t register_limit) {
+    return {text.source, text.name, inputTensors(text), device_num, text.block_threads, register_limit};
+}
+
+void addRequests(std::vector<DirectKernelsCompiledAhead::Request>& requests, const std::vector<Kernel>& planned, int device_num) {
+    for (const Kernel& kernel : planned) requests.push_back(requestOf(kernel.text, device_num, kernel.register_limit));
+}
+
+// The sequence in one grouping, compiled, with its launches (plan's kernels).
+std::vector<Kernel> build(const std::vector<FusableKernel>& sequence,
+                          const std::vector<KernelSource>& sources,
+                          const std::set<std::string>& stored,
+                          const Groups& groups,
+                          bool at_limit,
+                          int device_num) {
+    std::vector<Kernel> kernels = plan(sources, stored, groups, at_limit, device_num);
+    for (size_t g = 0; g < kernels.size(); ++g) {
+        Kernel& kernel = kernels[g];
+        const std::vector<size_t>& group = groups[g];
         kernel.compiled = compile(kernel.text, device_num, kernel.register_limit);
         kernel.launch = kernel.text.owner < 0 ? standardLaunch(kernel.text)
                                               : sequence[group[static_cast<size_t>(kernel.text.owner)]].launch(kernel.compiled);
@@ -128,7 +148,6 @@ std::vector<Kernel> build(const std::vector<FusableKernel>& sequence,
         if (kernel.launch.blocks == 0 || kernel.launch.blocks > kMaxBlocks) throw std::invalid_argument("Stitched kernels: " + kernel.text.name + " has no launch of 1 to 2^31 blocks.");
         for (const uint64_t extent : {kernel.launch.lines, kernel.launch.layers})
             if (extent == 0 || extent > kMaxLayers) throw std::invalid_argument("Stitched kernels: " + kernel.text.name + " has no launch of 1 to 65535 lines and layers.");
-        kernels.push_back(std::move(kernel));
     }
     return kernels;
 }
@@ -152,7 +171,6 @@ struct Way {
     Grouping grouping = Grouping::Fused;
     bool at_limit = false;
     std::vector<Kernel> kernels;
-    std::vector<StitchedKernels::Bound> slots;  // the kernels on each of the contest's operand slots
     CudnnFrontendContestCandidate candidate;
 };
 
@@ -202,11 +220,16 @@ void writeTogether(const std::vector<Tensor*>& tensors, uint64_t parts, Stream& 
     }
 }
 
-// Times the ways of a unit: every run finds the operands of `last_uses` that far back in the cache, and nothing else in it.
-void timeWays(std::vector<Way>& ways, const LastUses& last_uses, Stream& stream) {
+// A way in a contest: what it needs to run on one of the contest's operand slots, and how it did.
+struct Contestant {
+    std::function<std::function<void(Stream&)>(const Tensors& slot)> on;
+    CudnnFrontendContestCandidate* candidate = nullptr;
+    std::vector<std::function<void(Stream&)>> slots;
+};
+
+// Times the ways: every run finds the operands of `last_uses` that far back in the cache, and nothing else in it.
+void timeContestants(std::vector<Contestant>& ways, const std::unordered_map<std::string, TensorNeed>& needs, const LastUses& last_uses, Stream& stream) {
     const TensorPlacement placement(TensorPlacement::MemDevices::GPU, stream.getGpuNum());
-    std::unordered_map<std::string, TensorNeed> needs;
-    for (const Way& way : ways) addNeeds(way.kernels, needs);
     uint64_t slot_bytes = 1;
     for (const auto& [name, need] : needs) slot_bytes += TensorDescriptor(need.dtype, {need.elements}).getArraySizeInBytes();
     const int wanted = static_cast<int>(std::clamp<uint64_t>(ceilDiv(kSlotBytesTarget, slot_bytes), 1, kMaxSlots));
@@ -222,18 +245,18 @@ void timeWays(std::vector<Way>& ways, const LastUses& last_uses, Stream& stream)
     }
     std::vector<CudnnFrontendContestCandidate*> candidates;
     for (size_t w = 0; w < ways.size(); ++w) {
-        ways[w].candidate.plan_index = static_cast<int64_t>(w);  // a tie is the earlier way's
-        for (const Tensors& slot : slots) ways[w].slots.emplace_back(ways[w].kernels, slot, stream.getGpuNum());
-        candidates.push_back(&ways[w].candidate);
+        ways[w].candidate->plan_index = static_cast<int64_t>(w);  // a tie is the earlier way's
+        for (const Tensors& slot : slots) ways[w].slots.push_back(ways[w].on(slot));
+        candidates.push_back(ways[w].candidate);
     }
     const std::vector<Placed> placed = placements(last_uses, [&](const std::string& name) -> uint64_t {
         const auto found = slots.front().find(name);
         return found == slots.front().end() ? 0 : slots.size() * found->second.getArraySizeInBytes();
     });
-    const Way* selected = nullptr;
+    const Contestant* selected = nullptr;
     runTimedContest(
         stream, candidates, [&](const CudnnFrontendContestCandidate& candidate) { selected = &ways.at(static_cast<size_t>(candidate.plan_index)); },
-        [&](int iteration) { selected->slots[static_cast<size_t>(iteration) % slots.size()].run(stream); }, "Stitched kernels",
+        [&](int iteration) { selected->slots[static_cast<size_t>(iteration) % slots.size()](stream); }, "Stitched kernels",
         static_cast<uint32_t>(slots.size()), [&]() {
             cold.emptyCache(stream);
             for (const Placed& operands : placed) {
@@ -247,12 +270,29 @@ void timeWays(std::vector<Way>& ways, const LastUses& last_uses, Stream& stream)
             }
         });
     stream.synchronize();
-    for (Way& way : ways) way.slots.clear();  // and with them the contest's tensors
+    for (Contestant& way : ways) way.slots.clear();  // and with them the contest's tensors
+}
+
+// The same of the ways to run a unit's kernels.
+void timeWays(std::vector<Way>& ways, const LastUses& last_uses, Stream& stream) {
+    std::unordered_map<std::string, TensorNeed> needs;
+    std::vector<Contestant> contestants;
+    for (Way& way : ways) {
+        addNeeds(way.kernels, needs);
+        contestants.push_back({[&way, device_num = stream.getGpuNum()](const Tensors& slot) -> std::function<void(Stream&)> {
+                                   return [bound = std::make_shared<const StitchedKernels::Bound>(way.kernels, slot, device_num)](Stream& on) { bound->run(on); };
+                               },
+                               &way.candidate,
+                               {}});
+    }
+    timeContestants(contestants, needs, last_uses, stream);
 }
 
 struct KeptContests {
     std::mutex mutex;  // held through a contest: two are not timed at once
     std::map<std::string, std::vector<StitchedKernels::Timed>> results;
+    std::map<std::string, size_t> fastest_of;  // StitchedKernels::fastestOf's, by its candidates
+    std::map<std::string, std::vector<WayTimed>> of_ways;  // timeWaysToRun's
     uint64_t timed = 0;
 };
 KeptContests& keptContests() {
@@ -268,13 +308,17 @@ std::string contestKey(const std::vector<KernelSource>& sources, const std::set<
     key << "gpu=" << device_num;
     for (const auto& [name, bytes] : last_uses) key << "|used=" << name << ':' << bytes;
     for (const KernelSource& kernel : sources) {
-        key << "\n|kernel=" << kernel.label << '|' << kernel.channels << '|' << kernel.block_threads << '|' << kernel.elements_per_slot << '|' << kernel.sensitive << '|'
+        key << "\n|kernel=" << kernel.label << '|' << kernel.channels << '|' << kernel.block_threads << '|' << kernel.elements_per_slot << '|' << kernel.output_slot << '|' << kernel.sensitive << '|'
             << kernel.register_limit;
         for (const std::vector<KernelPort>* ports : {&kernel.inputs, &kernel.outputs}) {
             key << (ports == &kernel.outputs ? "|out" : "|in");
-            for (const KernelPort& port : *ports)
+            for (const KernelPort& port : *ports) {
                 key << '|' << port.name << ':' << port.tensor << ':' << static_cast<int>(port.dtype) << ':' << static_cast<int>(port.access) << ':' << port.elements << ':'
                     << (stored.contains(port.tensor) ? "stored" : "");
+                if (port.access == KernelStitcher::PortAccess::Mapped) key << ":at" << port.map.offset;
+                if (port.access == KernelStitcher::PortAccess::Part) key << ":of" << port.part.slice << ',' << port.part.offset << ',' << port.part.span;
+                for (const KernelStitcher::IndexMap::Step& step : port.map.steps) key << ':' << step.inner << ',' << step.extent << ',' << step.stride;
+            }
         }
         key << '\n' << kernel.prelude << '\n' << kernel.attributes << '\n' << kernel.body << '\n' << kernel.value;
     }
@@ -295,6 +339,40 @@ size_t chosenWay(const std::vector<Way>& ways, size_t fastest) {
     return chosen;
 }
 
+// The ways a contest of a unit runs: each grouping once, then the fused one held to its sensitive kernels' limits.
+const std::vector<std::pair<Grouping, bool>>& contestWays() {
+    static const std::vector<std::pair<Grouping, bool>> ways = {{Grouping::Separate, false}, {Grouping::SensitiveAlone, false}, {Grouping::Fused, false}, {Grouping::Fused, true}};
+    return ways;
+}
+
+using Request = DirectKernelsCompiledAhead::Request;
+
+// What a contest of a unit compiles, in two batches: every way's kernels but those held to a limit, with each sensitive
+// kernel alone, which the limits come from (registerLimit); then the ways held to them. A way that does not plan is left
+// to the contest, which says why.
+void addContestRequests(const std::vector<KernelSource>& sources, const std::set<std::string>& stored, int device_num, std::vector<Request>& first) {
+    std::vector<Groups> tried;
+    for (const auto& [grouping, at_limit] : contestWays()) {
+        if (at_limit) continue;
+        const Groups groups = KernelStitcher::groupSequence(sources, grouping);
+        if (std::find(tried.begin(), tried.end(), groups) != tried.end()) continue;
+        tried.push_back(groups);
+        try {
+            addRequests(first, plan(sources, stored, groups, false, device_num), device_num);
+        } catch (const std::exception&) {
+        }
+    }
+    for (const KernelSource& source : sources)
+        if (source.sensitive && source.register_limit == 0) first.push_back(requestOf(KernelStitcher::stitch({source}, {}), device_num, 0));
+}
+
+void addLimitedRequests(const std::vector<KernelSource>& sources, const std::set<std::string>& stored, int device_num, std::vector<Request>& second) {
+    try {
+        addRequests(second, plan(sources, stored, KernelStitcher::groupSequence(sources, Grouping::Fused), true, device_num), device_num);
+    } catch (const std::exception&) {
+    }
+}
+
 // The fastest way to run a unit's kernels, by the contest; fewer kernels in a near tie (chosenWay).
 std::vector<Kernel> decide(const std::vector<FusableKernel>& sequence,
                            const std::vector<KernelSource>& sources,
@@ -313,11 +391,17 @@ std::vector<Kernel> decide(const std::vector<FusableKernel>& sequence,
         return build(sequence, sources, stored, KernelStitcher::groupSequence(sources, chosen->grouping), chosen->at_limit, stream.getGpuNum());
     }
 
+    // Every way's kernels compiled at once, on threads; each build below then finds its kernels compiled.
+    std::vector<Request> first, second;
+    addContestRequests(sources, stored, stream.getGpuNum(), first);
+    const DirectKernelsCompiledAhead ahead(first);
+    addLimitedRequests(sources, stored, stream.getGpuNum(), second);
+    const DirectKernelsCompiledAhead limited(second);
+
     std::vector<Way> ways;
     std::vector<StitchedKernels::Timed> timed;
     std::vector<Groups> tried;
-    std::vector<std::pair<Grouping, bool>> wanted = {{Grouping::Separate, false}, {Grouping::SensitiveAlone, false}, {Grouping::Fused, false}, {Grouping::Fused, true}};
-    for (const auto& [grouping, at_limit] : wanted) {
+    for (const auto& [grouping, at_limit] : contestWays()) {
         const Groups groups = KernelStitcher::groupSequence(sources, grouping);
         if (!at_limit) {
             if (std::find(tried.begin(), tried.end(), groups) != tried.end()) continue;
@@ -368,32 +452,33 @@ std::vector<Kernel> decide(const std::vector<FusableKernel>& sequence,
     return std::move(chosen.kernels);
 }
 
-}  // namespace
+// A part of a sequence decided by itself (StitchedKernels::Unit), with what deciding it takes.
+struct UnitOf {
+    std::vector<FusableKernel> kernels;
+    std::vector<KernelSource> own;
+    std::set<std::string> read_after;  // what something outside the unit reads of what it makes
+    LastUses uses;                     // where the unit finds its inputs
+    bool timed = false;                // whether a fused kernel would hold a sensitive one
+};
 
-StitchedKernels::StitchedKernels(const std::vector<FusableKernel>& sequence, const std::set<std::string>& stored, const LastUses& last_uses, Stream& stream) {
+std::vector<UnitOf> unitsOf(const std::vector<FusableKernel>& sequence, const std::set<std::string>& stored, const LastUses& last_uses) {
     const std::vector<KernelSource> sources = sourcesOf(sequence);
+    std::vector<UnitOf> units;
     LastUses uses = last_uses;  // as each part of the sequence finds them
     for (const std::vector<size_t>& members : KernelStitcher::groupSequence(sources, Grouping::Fused)) {
-        Unit unit;
-        std::vector<FusableKernel> kernels;
-        std::vector<KernelSource> own;
+        UnitOf& unit = units.emplace_back();
         for (const size_t k : members) {
-            kernels.push_back(sequence[k]);
-            own.push_back(sources[k]);
-            unit.kernels.push_back(sources[k].label);
+            unit.kernels.push_back(sequence[k]);
+            unit.own.push_back(sources[k]);
         }
-        std::set<std::string> read_after = stored;
+        unit.read_after = stored;
         for (size_t k = 0; k < sources.size(); ++k)
             if (std::find(members.begin(), members.end(), k) == members.end())
-                for (const KernelPort& port : sources[k].inputs) read_after.insert(port.tensor);
-        // Whether a fused kernel would hold a sensitive one.
-        const bool timed = own.size() > 1 && std::any_of(own.begin(), own.end(), [](const KernelSource& kernel) { return kernel.sensitive; });
-        std::vector<Kernel> made = timed ? decide(kernels, own, read_after, uses, unit, stream)
-                                         : build(kernels, own, read_after, KernelStitcher::groupSequence(own, Grouping::Fused), false, stream.getGpuNum());
-        for (Kernel& kernel : made) kernels_.push_back(std::move(kernel));
-        units_.push_back(std::move(unit));
+                for (const KernelPort& port : sources[k].inputs) unit.read_after.insert(port.tensor);
+        unit.timed = unit.own.size() > 1 && std::any_of(unit.own.begin(), unit.own.end(), [](const KernelSource& kernel) { return kernel.sensitive; });
+        unit.uses = uses;
         std::map<std::string, uint64_t> used;
-        for (const KernelSource& kernel : own)
+        for (const KernelSource& kernel : unit.own)
             for (const std::vector<KernelPort>* ports : {&kernel.inputs, &kernel.outputs})
                 for (const KernelPort& port : *ports) used[port.tensor] = TensorDescriptor(port.dtype, {port.elements}).getArraySizeInBytes();
         uint64_t bytes = 0;
@@ -401,7 +486,163 @@ StitchedKernels::StitchedKernels(const std::vector<FusableKernel>& sequence, con
         for (auto& [name, since] : uses) since += bytes;
         for (const auto& [name, size] : used) uses[name] = 0;
     }
+    return units;
+}
+
+}  // namespace
+
+StitchedKernels::StitchedKernels(const std::vector<FusableKernel>& sequence, const std::set<std::string>& stored, const LastUses& last_uses, Stream& stream) {
+    for (const UnitOf& of : unitsOf(sequence, stored, last_uses)) {
+        Unit unit;
+        for (const KernelSource& kernel : of.own) unit.kernels.push_back(kernel.label);
+        std::vector<Kernel> made = of.timed ? decide(of.kernels, of.own, of.read_after, of.uses, unit, stream)
+                                            : build(of.kernels, of.own, of.read_after, KernelStitcher::groupSequence(of.own, Grouping::Fused), false, stream.getGpuNum());
+        for (Kernel& kernel : made) kernels_.push_back(std::move(kernel));
+        units_.push_back(std::move(unit));
+    }
     addNeeds(kernels_, tensors_);
+}
+
+size_t StitchedKernels::fastestOf(const std::vector<std::vector<FusableKernel>>& candidates,
+                                  const std::set<std::string>& stored,
+                                  const LastUses& last_uses,
+                                  Stream& stream,
+                                  DirectKernelsCompiledAhead* keeps) {
+    if (candidates.empty()) throw std::invalid_argument("Stitched kernels: fastestOf takes a candidate at the least.");
+    if (candidates.size() == 1) return 0;
+    const int device_num = stream.getGpuNum();
+    KeptContests& kept = keptContests();
+    const std::lock_guard<std::mutex> lock(kept.mutex);
+    const LastUses uses = toAnEighthOfTheCache(last_uses, ContestColdStart::bytes(device_num));
+    std::vector<std::vector<KernelSource>> sources;
+    std::string key = "fastest of";
+    for (const std::vector<FusableKernel>& candidate : candidates) {
+        sources.push_back(sourcesOf(candidate));
+        key += "\n|candidate\n" + contestKey(sources.back(), stored, uses, device_num);
+    }
+    if (const auto found = kept.fastest_of.find(key); found != kept.fastest_of.end()) {
+        if (detail::planAuditEnabled()) detail::emitPlanAuditNote("fastest-of", "candidate " + std::to_string(found->second) + " of " + std::to_string(candidates.size()) + ", as timed before");
+        return found->second;
+    }
+
+    // Every candidate compiled at once, then each as one grouping, timed on the contest's own tensors.
+    std::vector<Request> requests;
+    for (const std::vector<KernelSource>& of : sources) {
+        try {
+            addRequests(requests, plan(of, stored, KernelStitcher::groupSequence(of, Grouping::Fused), false, device_num), device_num);
+        } catch (const std::exception&) {
+        }
+    }
+    DirectKernelsCompiledAhead ahead(requests);
+    std::vector<Way> ways;
+    std::vector<size_t> candidate_of;
+    std::string failure;
+    for (size_t c = 0; c < candidates.size(); ++c) {
+        try {
+            Way way;
+            way.kernels = build(candidates[c], sources[c], stored, KernelStitcher::groupSequence(sources[c], Grouping::Fused), false, device_num);
+            ways.push_back(std::move(way));
+            candidate_of.push_back(c);
+        } catch (const std::exception& error) {
+            failure = error.what();
+        }
+    }
+    if (ways.empty()) throw std::runtime_error("Stitched kernels: no candidate compiled: " + failure);
+    timeWays(ways, uses, stream);
+    std::vector<CudnnFrontendContestCandidate*> timed;
+    for (Way& way : ways) timed.push_back(&way.candidate);
+    const std::optional<size_t> fastest = fastestCudnnFrontendContestCandidate(timed);  // a tie is the earlier candidate's
+    if (!fastest.has_value()) throw std::runtime_error("Stitched kernels: no candidate ran.");
+    const size_t chosen = candidate_of[*fastest];
+    if (keeps != nullptr) *keeps = std::move(ahead);
+    if (detail::planAuditEnabled()) {
+        // Each candidate's time in its order, "-" where it was not built or did not run.
+        std::vector<std::string> times(candidates.size(), "-");
+        for (size_t w = 0; w < ways.size(); ++w) {
+            if (ways[w].candidate.failed || !std::isfinite(ways[w].candidate.score_ms)) continue;
+            std::ostringstream us;
+            us.precision(2);
+            us << std::fixed << 1000.0 * static_cast<double>(ways[w].candidate.score_ms);
+            times[candidate_of[w]] = us.str();
+        }
+        std::string what = "candidate " + std::to_string(chosen) + " of " + std::to_string(candidates.size()) + ", us:";
+        for (const std::string& time : times) what += " " + time;
+        detail::emitPlanAuditNote("fastest-of", what);
+    }
+    if (kept.fastest_of.size() >= kKeptResults) kept.fastest_of.erase(kept.fastest_of.begin());
+    kept.fastest_of.emplace(key, chosen);
+    ++kept.timed;
+    return chosen;
+}
+
+std::vector<WayTimed> timeWaysToRun(const std::string& key, const std::vector<WayToRun>& ways, const std::unordered_map<std::string, StitchedKernels::TensorNeed>& needs, const StitchedKernels::LastUses& last_uses, Stream& stream) {
+    KeptContests& kept = keptContests();
+    const std::lock_guard<std::mutex> lock(kept.mutex);  // two contests are not timed at once
+    const LastUses uses = toAnEighthOfTheCache(last_uses, ContestColdStart::bytes(stream.getGpuNum()));
+    std::string of = "gpu=" + std::to_string(stream.getGpuNum()) + key;
+    for (const auto& [name, bytes] : uses) of += "|used=" + name + ':' + std::to_string(bytes);
+    if (const auto found = kept.of_ways.find(of); found != kept.of_ways.end()) return found->second;
+    std::vector<CudnnFrontendContestCandidate> candidates(ways.size());
+    std::vector<Contestant> contestants;
+    for (size_t w = 0; w < ways.size(); ++w) contestants.push_back({ways[w].on, &candidates[w], {}});
+    timeContestants(contestants, needs, uses, stream);
+    std::vector<WayTimed> timed;
+    for (const CudnnFrontendContestCandidate& candidate : candidates)
+        timed.push_back({candidate.failed ? std::numeric_limits<double>::infinity() : 1000.0 * static_cast<double>(candidate.score_ms), candidate.rejection_reason});
+    if (kept.of_ways.size() >= kKeptResults) kept.of_ways.erase(kept.of_ways.begin());
+    kept.of_ways.emplace(std::move(of), timed);
+    return timed;
+}
+
+StitchedKernels::CompiledAhead::CompiledAhead(const std::vector<Of>& sequences, int device_num) {
+    std::vector<Request> first, second;
+    std::vector<std::pair<std::vector<KernelSource>, std::set<std::string>>> limited;  // planned once the first are compiled
+    const uint64_t cache = ContestColdStart::bytes(device_num);
+    for (const Of& of : sequences) {
+        std::vector<UnitOf> units;
+        try {
+            units = unitsOf(*of.sequence, *of.stored, *of.last_uses);
+        } catch (const std::exception&) {
+            continue;  // the constructor says why
+        }
+        for (const UnitOf& unit : units) {
+            if (!unit.timed) {
+                try {
+                    addRequests(first, plan(unit.own, unit.read_after, KernelStitcher::groupSequence(unit.own, Grouping::Fused), false, device_num), device_num);
+                } catch (const std::exception&) {
+                }
+                continue;
+            }
+            // A contest of these kernels this process has decided compiles its chosen way alone.
+            std::optional<StitchedKernels::Timed> decided;
+            {
+                KeptContests& kept = keptContests();
+                const std::lock_guard<std::mutex> lock(kept.mutex);
+                const auto found = kept.results.find(contestKey(unit.own, unit.read_after, toAnEighthOfTheCache(unit.uses, cache), device_num));
+                if (found != kept.results.end())
+                    for (const StitchedKernels::Timed& result : found->second)
+                        if (result.chosen) decided = result;
+            }
+            if (decided.has_value()) {
+                try {
+                    addRequests(first, plan(unit.own, unit.read_after, KernelStitcher::groupSequence(unit.own, decided->grouping), decided->at_limit, device_num), device_num);
+                } catch (const std::exception&) {
+                }
+                continue;
+            }
+            addContestRequests(unit.own, unit.read_after, device_num, first);
+            limited.emplace_back(unit.own, unit.read_after);
+        }
+    }
+    batches_.emplace_back(first);
+    for (const auto& [own, read_after] : limited) addLimitedRequests(own, read_after, device_num, second);
+    batches_.emplace_back(second);
+}
+
+size_t StitchedKernels::CompiledAhead::compiled() const {
+    size_t compiled = 0;
+    for (const DirectKernelsCompiledAhead& batch : batches_) compiled += batch.compiled();
+    return compiled;
 }
 
 StitchedKernels::StitchedKernels(const std::vector<FusableKernel>& sequence, const std::set<std::string>& stored, Grouping grouping, bool at_limit, Stream& stream) {
@@ -486,6 +727,8 @@ void clearStitchedKernelContestsForTests() {
     KeptContests& kept = keptContests();
     const std::lock_guard<std::mutex> lock(kept.mutex);
     kept.results.clear();
+    kept.fastest_of.clear();
+    kept.of_ways.clear();
 }
 
 }  // namespace ThorImplementation

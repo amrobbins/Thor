@@ -107,6 +107,19 @@ inline std::vector<PackedRowsLayout> packedRowsLayoutsOfPorts(const std::vector<
  * then initiailze() again to reset the state of the network and run it again.
  * cleanup() is the inverse of compile().
  */
+// A tensor's gradient between layers is of its dims, in gradientDataTypeOf its dtype (DataType.h): an FP8 activation's in
+// BF16. A gradient tensor for a feature tensor, made where the layer that reads the feature makes its error output.
+[[nodiscard]] inline Tensor gradientTensorLike(const Tensor &feature) { return feature.clone(gradientDataTypeOf(feature.getDataType())); }
+[[nodiscard]] inline TensorDescriptor gradientDescriptorOf(const TensorDescriptor &feature) {
+    return TensorDescriptor(gradientDataTypeOf(feature.getDataType()), feature.getDimensions());
+}
+// Whether `gradient` is one for `feature`: its dims, in the gradient's dtype or, from a layer whose kernels write only that
+// (the native cross-entropy losses), in the feature's own.
+[[nodiscard]] inline bool isGradientDescriptorOf(const TensorDescriptor &gradient, const TensorDescriptor &feature) {
+    return gradient.getDimensions() == feature.getDimensions() &&
+           (gradient.getDataType() == gradientDataTypeOf(feature.getDataType()) || gradient.getDataType() == feature.getDataType());
+}
+
 class Layer {
    public:
     Layer() : id(nextId.fetch_add(1)) {
@@ -255,7 +268,7 @@ class Layer {
         }
 
         if (errorInput.has_value() && featureOutput.has_value()) {
-            THOR_THROW_IF_FALSE(errorInput.value().getDescriptor() == featureOutput.value().getDescriptor());
+            THOR_THROW_IF_FALSE(isGradientDescriptorOf(errorInput.value().getDescriptor(), featureOutput.value().getDescriptor()));
             THOR_THROW_IF_FALSE(errorInput.value().getPlacement() == featureOutput.value().getPlacement());
         }
 
@@ -268,7 +281,7 @@ class Layer {
         // backPropagateError allows the previous layer to specify that it does not support back propagation,
         // inferenceOnly means that even though back propagation may be supported, we are not using it since we are not training.
         if (backPropagateError && !isInferenceOnly())
-            return featureInput.value().clone();
+            return gradientTensorLike(featureInput.value());
         else
             return std::nullopt;
     }

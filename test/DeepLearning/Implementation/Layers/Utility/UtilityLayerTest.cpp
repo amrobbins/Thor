@@ -132,14 +132,36 @@ float readUtilityLayerValue(const Tensor &tensor, uint64_t index) {
     return static_cast<float>(reinterpret_cast<const T *>(tensor.getMemPtr())[index]);
 }
 
-template <typename T>
+// A sink whose error tensor has a chosen dtype (gradientTensorLike: its feature input's dims, in the gradient dtype).
+class BackpropDtypeSinkLayer : public BackpropDescriptorSinkLayer {
+   public:
+    explicit BackpropDtypeSinkLayer(DataType errorDataType) : errorDataType(errorDataType) {}
+
+    std::optional<ThorImplementation::Tensor> connectToPreviousLayer(ThorImplementation::Layer *previousLayer,
+                                                                     std::optional<ThorImplementation::Tensor> featureInput,
+                                                                     Stream stream,
+                                                                     bool backPropagateError,
+                                                                     int loaderConnectionType = 0) override {
+        std::optional<ThorImplementation::Tensor> errorOutput = BackpropDescriptorSinkLayer::connectToPreviousLayer(
+            previousLayer, featureInput, stream, backPropagateError, loaderConnectionType);
+        if (errorOutput.has_value()) this->errorOutput = featureInput.value().clone(errorDataType);
+        return this->errorOutput;
+    }
+
+   private:
+    DataType errorDataType;
+};
+
+// The fanout of a tensor of T sums its readers' gradients, of G: an FP8 tensor's are BF16 (gradientDataTypeOf), as every
+// real layer makes them.
+template <typename T, typename G = T>
 void expectTensorFanoutSumsBackwardErrorsForDType() {
     TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
     TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
 
     const std::vector<unsigned long> dimensions{2, 4};
     const uint32_t elementCount = 8;
-    TensorDescriptor descriptor(TensorFanoutSumDTypeTraits<T>::dtype, dimensions);
+    TensorDescriptor descriptor(TensorFanoutSumDTypeTraits<G>::dtype, dimensions);
 
     Tensor firstGradientCpu(cpuPlacement, descriptor);
     Tensor secondGradientCpu(cpuPlacement, descriptor);
@@ -147,14 +169,14 @@ void expectTensorFanoutSumsBackwardErrorsForDType() {
 
     const std::vector<float> firstGradient{1.0f, -2.0f, 3.0f, -4.0f, 5.0f, -6.0f, 7.0f, -8.0f};
     const std::vector<float> secondGradient{-3.0f, 5.0f, -1.0f, 8.0f, -2.0f, 10.0f, -4.0f, 12.0f};
-    writeTensorFanoutSumValues<T>(firstGradientCpu, firstGradient);
-    writeTensorFanoutSumValues<T>(secondGradientCpu, secondGradient);
+    writeTensorFanoutSumValues<G>(firstGradientCpu, firstGradient);
+    writeTensorFanoutSumValues<G>(secondGradientCpu, secondGradient);
 
     auto input = make_shared<NetworkInput>(gpuPlacement, TensorFanoutSumDTypeTraits<T>::dtype, dimensions);
     auto upstream = make_shared<NoOpLayer>();
     auto fanout = make_shared<TensorFanout>();
-    auto firstSink = make_shared<BackpropDescriptorSinkLayer>();
-    auto secondSink = make_shared<BackpropDescriptorSinkLayer>();
+    auto firstSink = make_shared<BackpropDtypeSinkLayer>(TensorFanoutSumDTypeTraits<G>::dtype);
+    auto secondSink = make_shared<BackpropDtypeSinkLayer>(TensorFanoutSumDTypeTraits<G>::dtype);
 
     input->connectToNextLayer(upstream.get());
     upstream->connectToNextLayer(fanout.get());
@@ -171,6 +193,7 @@ void expectTensorFanoutSumsBackwardErrorsForDType() {
     ASSERT_TRUE(errorInputs[0].has_value());
     ASSERT_TRUE(errorInputs[1].has_value());
     ASSERT_TRUE(errorOutputs[0].has_value());
+    ASSERT_EQ(errorOutputs[0]->getDataType(), TensorFanoutSumDTypeTraits<G>::dtype);
 
     std::vector<Stream> streams = fanout->getStreams();
     ASSERT_EQ(streams.size(), 2U);
@@ -186,7 +209,7 @@ void expectTensorFanoutSumsBackwardErrorsForDType() {
 
     for (uint32_t i = 0; i < elementCount; ++i) {
         const float expected = firstGradient[i] + secondGradient[i];
-        const float actual = readTensorFanoutSumValue<T>(summedGradientCpu, i);
+        const float actual = readTensorFanoutSumValue<G>(summedGradientCpu, i);
         ASSERT_NEAR(actual, expected, 1.0e-3f) << "element " << i;
     }
 
@@ -623,33 +646,15 @@ TEST(TensorFanout, CreatesFanout) {
 
 TEST(TensorFanout, BackwardSumsBF16Errors) { expectTensorFanoutSumsBackwardErrorsForDType<__nv_bfloat16>(); }
 
-TEST(TensorFanout, BackwardSumsFp8E4M3Errors) { expectTensorFanoutSumsBackwardErrorsForDType<__nv_fp8_e4m3>(); }
+// An FP8 tensor's gradients are BF16.
+TEST(TensorFanout, BackwardSumsFp8E4M3Errors) { expectTensorFanoutSumsBackwardErrorsForDType<__nv_fp8_e4m3, __nv_bfloat16>(); }
 
-TEST(TensorFanout, BackwardSumsFp8E5M2Errors) { expectTensorFanoutSumsBackwardErrorsForDType<__nv_fp8_e5m2>(); }
+TEST(TensorFanout, BackwardSumsFp8E5M2Errors) { expectTensorFanoutSumsBackwardErrorsForDType<__nv_fp8_e5m2, __nv_bfloat16>(); }
 
 TEST(TensorFanout, BackwardSumsFp16Errors) { expectTensorFanoutSumsBackwardErrorsForDType<__half>(); }
 
 TEST(TensorFanout, BackwardSumsFp32Errors) { expectTensorFanoutSumsBackwardErrorsForDType<float>(); }
 
-// A sink whose error tensor has a chosen dtype (every real layer clones its feature input's).
-class BackpropDtypeSinkLayer : public BackpropDescriptorSinkLayer {
-   public:
-    explicit BackpropDtypeSinkLayer(DataType errorDataType) : errorDataType(errorDataType) {}
-
-    std::optional<ThorImplementation::Tensor> connectToPreviousLayer(ThorImplementation::Layer *previousLayer,
-                                                                     std::optional<ThorImplementation::Tensor> featureInput,
-                                                                     Stream stream,
-                                                                     bool backPropagateError,
-                                                                     int loaderConnectionType = 0) override {
-        std::optional<ThorImplementation::Tensor> errorOutput = BackpropDescriptorSinkLayer::connectToPreviousLayer(
-            previousLayer, featureInput, stream, backPropagateError, loaderConnectionType);
-        if (errorOutput.has_value()) this->errorOutput = featureInput.value().clone(errorDataType);
-        return this->errorOutput;
-    }
-
-   private:
-    DataType errorDataType;
-};
 
 // NetworkInput -> NoOp -> fanout -> sinks (one per error dtype), compiled up to the fanout. Returns whether the
 // fanout's compile threw.
@@ -1489,8 +1494,9 @@ TEST(Split, SameTypeGivesZerosWhereAnOutputTakesNoGradient) {
     Tensor inputGradientGpu = errorOutputs[0].value();
     inputGradientGpu.copyFromAsync(staleCpu, stream);
     stream.synchronize();
-    split->backward(errorInputs[2], rows);
-    split->backward(errorInputs[0], rows);
+    // Of a partial batch every row is written, as by Concatenate.
+    split->backward(errorInputs[2], rows - 1);
+    split->backward(errorInputs[0], rows - 1);
     Tensor inputGradientCpu(cpuPlacement, errorOutputs[0].value().getDescriptor());
     inputGradientCpu.copyFromAsync(inputGradientGpu, stream);
     stream.synchronize();
@@ -1537,8 +1543,8 @@ float readSliceTestValue(const Tensor &tensor, uint64_t index) {
 }  // namespace
 
 // Input [4, 3, 5, 2], the physical axis 2, entries [1, 4): the window of every outer slice is 6 elements at element 2
-// of its 10. Forward runs at 3 of 4 examples, so the last example's output keeps its stale bytes.
-TEST(Slice, CopiesTheWindowOfTheValidExamplesInItsOutputType) {
+// of its 10. Forward runs at 3 of 4 examples: the last example's window is copied too, as every dense layer computes all rows.
+TEST(Slice, CopiesTheWindowInItsOutputType) {
     TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
     TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
     constexpr uint32_t rows = 4;
@@ -1576,16 +1582,16 @@ TEST(Slice, CopiesTheWindowOfTheValidExamplesInItsOutputType) {
         stream.synchronize();
         for (uint64_t outer = 0; outer < outerSlices; ++outer) {
             for (uint64_t j = 0; j < 6; ++j) {
-                const float expected = outer < validRows * 3 ? sliceTestValue(outer * 10 + 2 + j, whole) : -64.0f;
-                EXPECT_EQ(readSliceTestValue(outputCpu, outer * 6 + j), expected) << "outer " << outer << " element " << j;
+                EXPECT_EQ(readSliceTestValue(outputCpu, outer * 6 + j), sliceTestValue(outer * 10 + 2 + j, whole)) << "outer " << outer << " element " << j;
             }
         }
         LayerTestHelper::tearDownNetwork(layers);
     }
 }
 
-// Backward writes the window's gradient, converted to the input's type, and zeros on both sides of it, for the valid
-// examples only; an integral output takes no gradient, so the input's is pruned.
+// Backward writes the window's gradient, converted to the input's type, and zeros on both sides of it, for all
+// rows of a partial batch: those past its valid examples would keep an earlier batch's gradient, which the layers upstream
+// read. An integral output takes no gradient, so the input's is pruned.
 TEST(Slice, BackwardWritesTheWindowsGradientAndZerosAroundIt) {
     TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
     TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
@@ -1636,11 +1642,8 @@ TEST(Slice, BackwardWritesTheWindowsGradientAndZerosAroundIt) {
         stream.synchronize();
         for (uint64_t outer = 0; outer < outerSlices; ++outer) {
             for (uint64_t j = 0; j < 10; ++j) {
-                float expected = -99.0f;
-                if (outer < validRows * 3) {
-                    const bool inWindow = j >= c.start * 2 && j < c.start * 2 + window;
-                    expected = inWindow ? sliceTestValue(outer * window + j - c.start * 2 + 3) : 0.0f;
-                }
+                const bool inWindow = j >= c.start * 2 && j < c.start * 2 + window;
+                const float expected = inWindow ? sliceTestValue(outer * window + j - c.start * 2 + 3) : 0.0f;
                 EXPECT_EQ(readUtilityLayerValue<float>(errorOutputCpu, outer * 10 + j), expected)
                     << "outer " << outer << " element " << j;
             }
@@ -2019,7 +2022,9 @@ TEST(Concatenate, ConvertsEachInputToTheOutputTypeAndTheGradientBack) {
         Stream stream = concatenate->getStreams()[0];
         Tensor errorInputGpu = errorInputs[0].value();
         errorInputGpu.copyFromAsync(errorInputCpu, stream);
-        concatenate->backward(errorInputs[0], rows);
+        // Of a partial batch every row is written: one left out would keep an earlier batch's gradient, which the layers
+        // upstream read.
+        concatenate->backward(errorInputs[0], rows - 1);
         Tensor wideGradientCpu(cpuPlacement, errorOutputs[0].value().getDescriptor());
         Tensor halfGradientCpu(cpuPlacement, errorOutputs[1].value().getDescriptor());
         wideGradientCpu.copyFromAsync(errorOutputs[0].value(), stream);

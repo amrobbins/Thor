@@ -15,9 +15,11 @@
 #include "Utilities/Expression/BatchedMatmulPlan.h"
 #include "Utilities/Expression/CudaKernelExpression.h"
 #include "Utilities/Expression/DirectConv1dStage.h"
+#include "Utilities/Expression/Fp16TensorScale.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Expression/SqueezeAxes.h"
 #include "Utilities/Expression/StampedEquation.h"
+#include "Utilities/TensorOperations/DeepLearning/PoolingKernels.h"
 #include "Utilities/TensorOperations/Einsum/EinsumShape.h"
 
 namespace ThorImplementation {
@@ -68,6 +70,127 @@ std::vector<uint64_t> inferTakeAlongAxisOutputDims(const ExprNode& node,
         }
     }
     return indices_dims;
+}
+
+uint64_t poolSpatialRank(const ExprNode& node) {
+    const uint64_t rank = node.pool_window.size();
+    if (rank < 1 || rank > 3) {
+        throw std::runtime_error("Pooling takes windows over 1 to 3 spatial axes.");
+    }
+    if (node.pool_stride.size() != rank || node.pool_padding_before.size() != rank || node.pool_padding_after.size() != rank) {
+        throw std::runtime_error("Pooling takes a stride, a padding before and a padding after for each spatial axis of its window.");
+    }
+    for (uint64_t a = 0; a < rank; ++a) {
+        if (node.pool_window[a] == 0 || node.pool_stride[a] == 0) {
+            throw std::runtime_error("Pooling windows and strides must be at least 1.");
+        }
+        if (node.pool_padding_before[a] >= node.pool_window[a]) {
+            throw std::runtime_error("Pooling padding before an axis must be less than its window.");
+        }
+    }
+    return rank;
+}
+
+std::vector<uint64_t> inferPoolOutputDims(const ExprNode& node, const std::vector<uint64_t>& input_dims) {
+    const uint64_t rank = poolSpatialRank(node);
+    if (input_dims.size() != rank + 2) {
+        throw std::runtime_error("Pooling over " + std::to_string(rank) + " spatial axes takes an input [N, spatial..., C] of rank " +
+                                 std::to_string(rank + 2) + ".");
+    }
+    std::vector<uint64_t> out = input_dims;
+    for (uint64_t a = 0; a < rank; ++a) {
+        const uint64_t in = input_dims[a + 1];
+        const uint64_t extent =
+            poolingOutputExtent(in, node.pool_window[a], node.pool_stride[a], node.pool_padding_before[a], node.pool_padding_after[a]);
+        if (extent == 0) {
+            throw std::runtime_error("A pooling window is larger than its padded input.");
+        }
+        // The last window's first position is an input position: no window is of padding after only.
+        if ((extent - 1) * node.pool_stride[a] >= in + node.pool_padding_before[a]) {
+            throw std::runtime_error("Pooling padding after an axis leaves a window with no input position in it.");
+        }
+        out[a + 1] = extent;
+    }
+    return out;
+}
+
+std::vector<uint64_t> inferPoolBackwardOutputDims(const ExprNode& node, const std::vector<uint64_t>& grad_dims) {
+    if (node.fill_dims.empty()) {
+        throw std::runtime_error("pool_backward requires the forward input's dims.");
+    }
+    if (inferPoolOutputDims(node, node.fill_dims) != grad_dims) {
+        throw std::runtime_error("pool_backward gradient dimensions must be the pooling's output dimensions.");
+    }
+    return node.fill_dims;
+}
+
+uint64_t upsampleSpatialRank(const ExprNode& node) {
+    if (node.upsample_scale.empty() == node.upsample_size.empty()) {
+        throw std::runtime_error("Upsampling takes either a whole factor or a size for each spatial axis.");
+    }
+    const std::vector<uint64_t>& extents = node.upsample_scale.empty() ? node.upsample_size : node.upsample_scale;
+    if (extents.size() > 3) {
+        throw std::runtime_error("Upsampling takes 1 to 3 spatial axes.");
+    }
+    for (const uint64_t extent : extents) {
+        if (extent == 0) {
+            throw std::runtime_error("Upsampling factors and sizes must be at least 1.");
+        }
+    }
+    if (node.upsample_align_corners && !node.upsample_linear) {
+        throw std::runtime_error("Upsampling aligns corners only where it is linear.");
+    }
+    return extents.size();
+}
+
+std::vector<uint64_t> inferUpsampleOutputDims(const ExprNode& node, const std::vector<uint64_t>& input_dims) {
+    const uint64_t rank = upsampleSpatialRank(node);
+    if (input_dims.size() != rank + 2) {
+        throw std::runtime_error("Upsampling over " + std::to_string(rank) + " spatial axes takes an input [N, spatial..., C] of rank " +
+                                 std::to_string(rank + 2) + ".");
+    }
+    std::vector<uint64_t> out = input_dims;
+    for (uint64_t a = 0; a < rank; ++a) {
+        const uint64_t in = input_dims[a + 1];
+        if (in == 0) {
+            throw std::runtime_error("Upsampling takes an input with at least one position along each spatial axis.");
+        }
+        if (node.upsample_scale.empty()) {
+            out[a + 1] = node.upsample_size[a];
+            continue;
+        }
+        if (node.upsample_scale[a] > std::numeric_limits<uint64_t>::max() / in) {
+            throw std::runtime_error("An upsampling's output size overflows uint64_t.");
+        }
+        out[a + 1] = in * node.upsample_scale[a];
+    }
+    return out;
+}
+
+std::vector<uint64_t> inferUpsampleBackwardOutputDims(const ExprNode& node, const std::vector<uint64_t>& grad_dims) {
+    if (node.fill_dims.empty()) {
+        throw std::runtime_error("upsample_backward requires the forward input's dims.");
+    }
+    if (inferUpsampleOutputDims(node, node.fill_dims) != grad_dims) {
+        throw std::runtime_error("upsample_backward gradient dimensions must be the upsampling's output dimensions.");
+    }
+    return node.fill_dims;
+}
+
+bool poolKeepsPlaces(const ExprNode& node) {
+    if (node.pool_average) return false;
+    for (size_t a = 0; a < node.pool_window.size() && a < node.pool_stride.size(); ++a) {
+        if (node.pool_stride[a] < node.pool_window[a]) return true;
+    }
+    return false;
+}
+
+DataType poolPlacesDType(const ExprNode& node) {
+    uint64_t positions = 1;
+    for (const uint64_t extent : node.pool_window) {
+        positions = extent != 0 && positions > UINT32_MAX / extent ? UINT32_MAX : positions * extent;
+    }
+    return poolingPlacesDType(positions);
 }
 
 std::vector<uint64_t> inferTakeAlongAxisBackwardOutputDims(const ExprNode& node,
@@ -665,14 +788,18 @@ std::vector<uint64_t> inferNodeOutputDims(const PhysicalExpression& expr,
             const std::vector<uint64_t> matrix = fp8BlockMatrixDimensions(value);
             // A quantization's stored copies (StoredFp8Blocks) are of this matrix: its dimensions, and the scales one byte
             // a block in cuBLASLt's tiles.
+            // A tensor-scaled FP16 quantization's stored copy comes with its scale (Fp16TensorScale::Scale).
+            const bool fp16_tensor = node.output_dtype == DataType::FP16;
             const auto require_stored = [&](uint32_t values, uint32_t scales, bool along_rows) {
                 if (values == UINT32_MAX) return;
                 const std::vector<uint64_t> expected_scales{
-                    static_cast<uint64_t>(thor::rounding::ue8m0ScaleBytes(along_rows ? matrix[0] : matrix[1], along_rows ? matrix[1] : matrix[0]))};
+                    fp16_tensor ? Fp16TensorScale::kScaleElements
+                                : static_cast<uint64_t>(
+                                      thor::rounding::ue8m0ScaleBytes(along_rows ? matrix[0] : matrix[1], along_rows ? matrix[1] : matrix[0]))};
                 if (node_dims[values] != matrix || numelFromDims(node_dims[scales]) != expected_scales[0]) {
                     throw std::runtime_error(std::string("A stored FP8 copy ") + (along_rows ? "along rows" : "down columns") +
                                              " is not of its quantization's matrix: the copy has the matrix's dimensions and " +
-                                             std::to_string(expected_scales[0]) + " scale bytes.");
+                                             std::to_string(expected_scales[0]) + " scale elements.");
                 }
             };
             if (node.op == ExprOp::FP8_QUANTIZE_BLOCKS) {
@@ -688,6 +815,8 @@ std::vector<uint64_t> inferNodeOutputDims(const PhysicalExpression& expr,
             if (node_dims[node.lhs].size() < 2) {
                 throw std::runtime_error("FP8 block scales are of a [..., columns] value.");
             }
+            // A tensor-scaled FP16 copy's scale (UINT32): one for the tensor, whatever its dimensions.
+            if (node.output_dtype == DataType::UINT32) return {Fp16TensorScale::kScaleElements};
             const std::vector<uint64_t> matrix = fp8BlockMatrixDimensions(node_dims[node.lhs]);
             const bool along_rows = node.op == ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS;
             return {static_cast<uint64_t>(thor::rounding::ue8m0ScaleBytes(along_rows ? matrix[0] : matrix[1], along_rows ? matrix[1] : matrix[0]))};
@@ -820,6 +949,14 @@ std::vector<uint64_t> inferNodeOutputDims(const PhysicalExpression& expr,
             return inferTakeAlongAxisOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
             return inferTakeAlongAxisBackwardOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
+        case ExprOp::POOL:
+            return inferPoolOutputDims(node, node_dims[node.lhs]);
+        case ExprOp::POOL_BACKWARD:
+            return inferPoolBackwardOutputDims(node, node_dims[node.lhs]);
+        case ExprOp::UPSAMPLE:
+            return inferUpsampleOutputDims(node, node_dims[node.lhs]);
+        case ExprOp::UPSAMPLE_BACKWARD:
+            return inferUpsampleBackwardOutputDims(node, node_dims[node.lhs]);
         case ExprOp::TRANSPOSE:
             return inferTransposeOutputDims(node_dims[node.lhs], node.transpose_vector_as_row);
         case ExprOp::RESHAPE:

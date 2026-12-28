@@ -146,7 +146,6 @@ UniformRows uniformRows(const std::vector<uint64_t>& input_dims, const TensorPla
 }
 
 // The width the wide backward starts at as tests set it; 0: the measured one.
-std::atomic<uint32_t> wide_backward_min_taps_for_tests{0};
 
 // A dense stage's kernels as tests set them: 0 the environment's, else 1 + the DenseKernels value.
 std::atomic<uint32_t> dense_forward_kernels_for_tests{0};
@@ -183,8 +182,8 @@ DenseKernels denseBackwardKernels() {
     return from_environment;
 }
 
-bool denseForwardTakesTheDenseKernel(uint64_t kernel_width, uint64_t dilation, bool ragged_kernels_can) {
-    if (kernel_width > DirectConv1d::kMaxKernelWidth) return false;
+bool denseForwardTakesTheDenseKernel(uint64_t kernel_width, bool ragged_kernels_can) {
+    if (kernel_width > DirectConv1d::kMaxChannelsLastKernelWidth) return false;
     if (!ragged_kernels_can) return true;
     switch (denseForwardKernels()) {
         case DenseKernels::DENSE:
@@ -194,12 +193,12 @@ bool denseForwardTakesTheDenseKernel(uint64_t kernel_width, uint64_t dilation, b
         case DenseKernels::MEASURED:
             break;
     }
-    // Under a dilation the ragged kernels gather their taps (DirectConv1d::kChannelsLastSharedShapeMaxTaps).
-    return dilation > 1 || kernel_width <= DirectConv1d::kChannelsLastSharedShapeMaxTaps;
+    // Every width the dense kernel has: the numbers are beside DirectConv1d::ChannelsLastForwardSpec.
+    return true;
 }
 
 bool denseBackwardTakesTheDenseKernel(uint64_t kernel_width, uint64_t stride, uint64_t dilation, bool ragged_kernels_can) {
-    if (kernel_width > DirectConv1d::kMaxKernelWidth || std::gcd(stride, dilation) != 1) return false;
+    if (kernel_width > DirectConv1d::kMaxChannelsLastKernelWidth || std::gcd(stride, dilation) != 1) return false;
     if (!ragged_kernels_can) return true;
     switch (denseBackwardKernels()) {
         case DenseKernels::DENSE:
@@ -274,14 +273,33 @@ std::string denseLaunchShape(const DirectConv1d::ChannelsLastForwardSpec& spec, 
            " dilation=" + std::to_string(spec.dilation);
 }
 
-}  // namespace
-
-void setRaggedWideBackwardMinTapsForTests(std::optional<uint32_t> taps) { wide_backward_min_taps_for_tests.store(taps.value_or(0)); }
-
-uint32_t raggedWideBackwardMinTaps() {
-    const uint32_t set = wide_backward_min_taps_for_tests.load();
-    return set != 0 ? set : DirectConv1d::kWideBackwardMinTaps;
+void logDenseForwardLaunch(const ChannelsLastDirectConv1dForward& kernel, uint64_t rows) {
+    const ChannelsLastDirectConv1dForward::Launch launch = kernel.launchFor(rows);
+    logDenseLaunch("# conv1d_dense_forward" + denseLaunchShape(kernel.spec(), rows) + " packet=" + std::to_string(kernel.packetElements()) +
+                   " pass=" + std::to_string(kernel.valuesPerStep()) + " lane_slots=" + std::to_string(kernel.laneSlots()) +
+                   " registers=" + std::to_string(kernel.registersPerThread()) + " block=" + std::to_string(kernel.threadsPerBlock()) +
+                   " blocks_an_sm=" + std::to_string(kernel.blocksPerSm()) + " sms=" + std::to_string(kernel.smCount()) +
+                   " lane=" + std::to_string(launch.values_per_lane) + " lanes=" + std::to_string(launch.lanes) +
+                   " blocks=" + std::to_string(launch.grid_blocks));
 }
+
+void logDenseBackwardLaunch(const ChannelsLastDirectConv1dBackward& kernel, uint64_t rows) {
+    const DirectConv1d::ChannelsLastBackwardSpec& spec = kernel.spec();
+    const ChannelsLastDirectConv1dBackward::Launch launch = kernel.launchFor(rows);
+    const uint32_t sum_taps = spec.filter_gradient ? DirectConv1d::preferredSumTapsPerGroup(spec) : 0;
+    logDenseLaunch("# conv1d_dense_backward" + denseLaunchShape(spec.forward, rows) + " dx=" + std::to_string(spec.input_gradient ? 1 : 0) +
+                   " dw=" + std::to_string(spec.filter_gradient ? 1 : 0) + " packet=" + std::to_string(kernel.packetElements()) +
+                   " pass=" + std::to_string(kernel.valuesPerPass()) +
+                   " sums=" + (sum_taps != 0 ? "memory_by_" + std::to_string(sum_taps) : std::string("held")) +
+                   " warm_up=" + std::to_string(kernel.warmUpSteps()) + " lead=" + std::to_string(kernel.leadSteps()) +
+                   " lane_slots=" + std::to_string(kernel.laneSlots()) + " lanes_a_sum=" + std::to_string(kernel.lanesPerSum()) +
+                   " registers=" + std::to_string(kernel.registersPerThread()) + " blocks_an_sm=" + std::to_string(kernel.blocksPerSm()) +
+                   " sms=" + std::to_string(kernel.smCount()) + " meant_an_sm=" + std::to_string(kernel.launchBlocksPerSm()) +
+                   " lane=" + std::to_string(launch.values_per_lane) + " lanes=" + std::to_string(launch.lanes) +
+                   " blocks=" + std::to_string(launch.grid_blocks) + " sets=" + std::to_string(kernel.sumSets(rows)));
+}
+
+}  // namespace
 
 std::vector<uint64_t> inferDirectConv1dOutputDims(const ExprNode& node,
                                                   const std::vector<uint64_t>& input_dims,
@@ -593,24 +611,13 @@ StampedDirectConv1d::StampedDirectConv1d(std::shared_ptr<const CompiledDirectCon
         }
         ragged_forward = std::make_shared<RaggedDirectConv1dForward>(raggedForwardSpec(c), device);
     } else if (!c.ragged() &&
-               denseForwardTakesTheDenseKernel(c.kernel_width, static_cast<uint64_t>(c.spatial.dilation),
-                                               c.spatial.stride == 1 && output_dims[1] == this->input.getDimensions()[1])) {
+               denseForwardTakesTheDenseKernel(c.kernel_width, c.spatial.stride == 1 && output_dims[1] == this->input.getDimensions()[1])) {
         // Dense: the channels-last kernel.
         const DirectConv1d::ChannelsLastForwardSpec spec =
             channelsLastForwardSpec(c, this->input.getDimensions(), filter_dims, output_dims);
         dense_forward = std::make_shared<ChannelsLastDirectConv1dForward>(spec, device);
         if (const std::optional<double> multiple = denseForwardGridMultiple()) dense_forward->setResidentGridMultiple(multiple.value());
-        if (denseLaunchLog()) {
-            const uint64_t rows = this->input.getDimensions()[0];
-            const ChannelsLastDirectConv1dForward::Launch launch = dense_forward->launchFor(rows);
-            logDenseLaunch("# conv1d_dense_forward" + denseLaunchShape(spec, rows) + " packet=" + std::to_string(dense_forward->packetElements()) +
-                           " pass=" + std::to_string(dense_forward->valuesPerStep()) + " lane_slots=" + std::to_string(dense_forward->laneSlots()) +
-                           " registers=" + std::to_string(dense_forward->registersPerThread()) +
-                           " block=" + std::to_string(dense_forward->threadsPerBlock()) +
-                           " blocks_an_sm=" + std::to_string(dense_forward->blocksPerSm()) + " sms=" + std::to_string(dense_forward->smCount()) +
-                           " lane=" + std::to_string(launch.values_per_lane) + " lanes=" + std::to_string(launch.lanes) +
-                           " blocks=" + std::to_string(launch.grid_blocks));
-        }
+        if (denseLaunchLog()) logDenseForwardLaunch(*dense_forward, this->input.getDimensions()[0]);
     } else {
         DirectConv1d::RaggedForwardSpec spec = raggedForwardSpec(c);
         if (!c.ragged()) {
@@ -1106,30 +1113,20 @@ StampedDirectConv1dBackward::StampedDirectConv1dBackward(std::shared_ptr<const C
         spec.bias_gradient_dtype = c.bias_gradient_dtype;
         spec.forward.max_packet_elements = DirectConv1d::preferredMaxPacketElements(spec);
         if (const std::optional<uint32_t> pass = denseBackwardPassSteps()) spec.values_per_pass = pass.value();
-        dense_backward = std::make_shared<ChannelsLastDirectConv1dBackward>(spec, device);
-        if (const std::optional<double> multiple = denseBackwardGridMultiple()) {
-            // The share alone: not the blocks an SM the kernel's own rule means to fill.
-            dense_backward->setResidentGridMultiple(multiple.value());
-            dense_backward->setLaunchBlocksPerSm(0);
-        }
+        dense_backward = std::make_shared<ChannelsLastDirectConv1dBackwardKernels>(spec, device);
         uniform_rows = input_dims[0];
         uniform_values = checkedProduct(input_dims[0], input_dims[1], "dense values");
-        scratch_elements = dense_backward->scratchElements(uniform_rows);
-        if (denseLaunchLog()) {
-            const ChannelsLastDirectConv1dBackward::Launch launch = dense_backward->launchFor(uniform_rows);
-            const uint32_t sum_taps = spec.filter_gradient ? DirectConv1d::preferredSumTapsPerGroup(spec) : 0;
-            const std::string sums = sum_taps != 0 ? "memory_by_" + std::to_string(sum_taps) : std::string("held");
-            logDenseLaunch("# conv1d_dense_backward" + denseLaunchShape(spec.forward, uniform_rows) +
-                           " packet=" + std::to_string(dense_backward->packetElements()) + " pass=" + std::to_string(dense_backward->valuesPerPass()) +
-                           " sums=" + sums +
-                           " warm_up=" + std::to_string(dense_backward->warmUpSteps()) + " lead=" + std::to_string(dense_backward->leadSteps()) + " lane_slots=" + std::to_string(dense_backward->laneSlots()) +
-                           " lanes_a_sum=" + std::to_string(dense_backward->lanesPerSum()) +
-                           " registers=" + std::to_string(dense_backward->registersPerThread()) +
-                           " blocks_an_sm=" + std::to_string(dense_backward->blocksPerSm()) + " sms=" + std::to_string(dense_backward->smCount()) +
-                           " meant_an_sm=" + std::to_string(dense_backward->launchBlocksPerSm()) +
-                           " lane=" + std::to_string(launch.values_per_lane) + " lanes=" + std::to_string(launch.lanes) +
-                           " blocks=" + std::to_string(launch.grid_blocks) + " sets=" + std::to_string(dense_backward->sumSets(uniform_rows)));
+        for (const auto& gradient : dense_backward->gradients()) {
+            if (const std::optional<double> multiple = denseBackwardGridMultiple()) {
+                // The share alone: not the blocks an SM the kernel's own rule means to fill.
+                gradient->setResidentGridMultiple(multiple.value());
+                gradient->setLaunchBlocksPerSm(0);
+            }
+            if (denseLaunchLog()) logDenseBackwardLaunch(*gradient, uniform_rows);
         }
+        if (denseLaunchLog() && dense_backward->preactivationGradient() != nullptr)
+            logDenseForwardLaunch(*dense_backward->preactivationGradient(), uniform_rows);
+        scratch_elements = dense_backward->scratchElements(uniform_rows);
     } else {
         DirectConv1d::RaggedBackwardSpec spec;
         spec.forward = raggedForwardSpec(f);
@@ -1146,9 +1143,6 @@ StampedDirectConv1dBackward::StampedDirectConv1dBackward(std::shared_ptr<const C
         spec.filter_gradient = c.filter_gradient || c.bias_gradient;
         spec.filter_gradient_dtype = c.filter_gradient_dtype;
         spec.bias_gradient_dtype = c.bias_gradient_dtype;
-        // From the measured width a backward is the wide form's kernels, though the forward still holds its taps.
-        spec.forward.filter_by_tap = spec.forward.kernel_width <= DirectConv1d::kMaxKernelWidth &&
-                                     DirectConv1d::wideBackwardPreferred(spec.forward, raggedWideBackwardMinTaps());
         spec.forward.taps = DirectConv1d::preferredTaps(spec);
         spec.forward.max_packet_elements = DirectConv1d::preferredMaxPacketElements(spec);
         spec.forward.values_per_step =

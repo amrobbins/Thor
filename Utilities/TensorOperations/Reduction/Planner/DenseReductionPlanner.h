@@ -48,6 +48,8 @@ using DenseReductionPlannerContext = DensePhysicalSelectionContext;
  *
  * A current problem consisting only of [R] is fast-pathed through the official physical selector and must finish
  * in one pass.
+ * Otherwise, where one joined pass over every reduced run is the faster way (Joined/JoinedPass.h), it is the step: it
+ * leaves nothing to reduce, and no site is selected.
  * Otherwise the candidate with the smallest next_bytes wins; equal-byte candidates prefer KR to RK and then the outer
  * site (lower run index). Sites are selected lazily, best bound first. Every site's bound is the next problem's bytes
  * if one pass reduced it fully, which no candidate for it can beat. Sites are visited in (bound, KR before RK, outer

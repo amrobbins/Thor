@@ -142,7 +142,7 @@ void applyNAdamReferenceStep(NAdamReferenceState& state,
     ASSERT_GT(batchSize, 0u);
 
     state.t += 1.0f;
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     const double sqrtOneMinusBeta2PowT = std::sqrt(1.0 - std::pow(static_cast<double>(beta2), state.t));
     const double mScale64 = static_cast<double>(alpha) * static_cast<double>(beta1) * sqrtOneMinusBeta2PowT /
                             (1.0 - std::pow(static_cast<double>(beta1), state.t + 1.0f));
@@ -152,7 +152,7 @@ void applyNAdamReferenceStep(NAdamReferenceState& state,
     const float gradientScale = static_cast<float>(gradientScale64);
 
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
-        const float g = rawGradient[i] * invBatchLossScale;
+        const float g = rawGradient[i] * invBatchSize;
         state.m[i] = beta1 * state.m[i] + (1.0f - beta1) * g;
         state.v[i] = beta2 * state.v[i] + (1.0f - beta2) * g * g;
         const float nesterovMomentum = mScale * state.m[i] + gradientScale * g;

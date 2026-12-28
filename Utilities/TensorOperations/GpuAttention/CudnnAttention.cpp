@@ -886,7 +886,12 @@ class AttentionPlanRepository {
     struct AutotuneBuffers {
         vector<Tensor> tensors;
         unordered_map<int64_t, void*> shared;
-        vector<pair<int64_t, uint64_t>> rotatingBytes;
+        struct Operand {
+            int64_t uid = 0;
+            DataType dtype = DataType::UINT8;
+            uint64_t elements = 0;
+        };
+        vector<Operand> rotating;
         vector<unordered_map<int64_t, void*>> packs;
     };
 
@@ -930,13 +935,19 @@ class AttentionPlanRepository {
     }
 
     // An operand: allocated per rotation slot by allocateAutotuneRotationSlots.
-    static void addRotatingBuffer(AutotuneBuffers& buffers, int64_t uid, uint64_t bytes) {
-        buffers.rotatingBytes.emplace_back(uid, max<uint64_t>(bytes, 1));
+    // Random values, as a network's are dense: cuDNN's convolution contests read some plans up to 27% faster on zeros and others hardly
+    // (plans/Thor_Convolution_Performance_Log287). A dropout mask is of zeros and ones.
+    static void fillAutotuneOperand(Tensor& tensor, Stream stream) {
+        if (tensor.getDataType() == DataType::UINT8) tensor.fillRandom(0.0, 1.0, stream);
+        else tensor.fillRandom(-1.0, 1.0, stream);
+    }
+
+    static void addRotatingBuffer(AutotuneBuffers& buffers, int64_t uid, DataType dtype, uint64_t elements) {
+        buffers.rotating.push_back({uid, dtype, max<uint64_t>(elements, 1)});
     }
 
     static void addRotatingSpecBuffer(AutotuneBuffers& buffers, int64_t uid, const AttentionTensorSpec& spec, string_view label) {
-        const uint64_t elements = storageElementsForSpec(spec, label);
-        addRotatingBuffer(buffers, uid, TensorDescriptor::getArraySizeInBytes(elements, spec.dataType));
+        addRotatingBuffer(buffers, uid, spec.dataType, storageElementsForSpec(spec, label));
     }
 
     static Tensor& addScalar(AutotuneBuffers& buffers,
@@ -1026,26 +1037,26 @@ class AttentionPlanRepository {
     }
 
     // Allocates the operands once per rotation slot (cudnnFrontendContestRotationSlots, with the contest's workspace
-    // taken from the same memory budget), zeroes them, and fills one tensor pack per slot.
+    // taken from the same memory budget), gives them values, and fills one tensor pack per slot.
     static void allocateAutotuneRotationSlots(AutotuneBuffers& buffers,
                                               const TensorPlacement& placement,
                                               uint64_t workspaceBytes,
                                               size_t candidateCount,
                                               Stream stream) {
         uint64_t slotBytes = 0;
-        for (const auto& [uid, bytes] : buffers.rotatingBytes) {
-            (void)uid;
+        for (const AutotuneBuffers::Operand& operand : buffers.rotating) {
+            const uint64_t bytes = TensorDescriptor::getArraySizeInBytes(operand.elements, operand.dtype);
             slotBytes = bytes > numeric_limits<uint64_t>::max() - slotBytes ? numeric_limits<uint64_t>::max() : slotBytes + bytes;
         }
         const int slots = cudnnFrontendContestRotationSlots(slotBytes, placement, workspaceBytes, candidateCount);
         buffers.packs.assign(static_cast<size_t>(slots), buffers.shared);
-        buffers.tensors.reserve(buffers.tensors.size() + static_cast<size_t>(slots) * buffers.rotatingBytes.size());
+        buffers.tensors.reserve(buffers.tensors.size() + static_cast<size_t>(slots) * buffers.rotating.size());
         for (int slot = 0; slot < slots; ++slot) {
-            for (const auto& [uid, bytes] : buffers.rotatingBytes) {
-                buffers.tensors.emplace_back(placement, TensorDescriptor(DataType::UINT8, {bytes}), 256);
+            for (const AutotuneBuffers::Operand& operand : buffers.rotating) {
+                buffers.tensors.emplace_back(placement, TensorDescriptor(operand.dtype, {operand.elements}), 256);
                 Tensor& tensor = buffers.tensors.back();
-                tensor.memsetAsync(stream, 0);
-                buffers.packs[static_cast<size_t>(slot)][uid] = tensor.getMemPtr<void>();
+                fillAutotuneOperand(tensor, stream);
+                buffers.packs[static_cast<size_t>(slot)][operand.uid] = tensor.getMemPtr<void>();
             }
         }
         stream.synchronize();
@@ -1071,7 +1082,7 @@ class AttentionPlanRepository {
             static_cast<uint64_t>(descriptor.queryLength()),
             "stats");
         if (descriptor.generateStats || backward) {
-            addRotatingBuffer(buffers, UID_STATS, checkedMul(statsElements, sizeof(float), "stats"));
+            addRotatingBuffer(buffers, UID_STATS, DataType::FP32, statsElements);
         }
 
         if (descriptor.useBias) {
@@ -1157,7 +1168,7 @@ class AttentionPlanRepository {
                                "dropout mask"),
                     static_cast<uint64_t>(descriptor.keyValueLength()),
                     "dropout mask");
-                addRotatingBuffer(buffers, UID_DROPOUT_MASK, maskElements);
+                addRotatingBuffer(buffers, UID_DROPOUT_MASK, DataType::UINT8, maskElements);
                 addScalar(buffers, placement, UID_DROPOUT_SCALE, DataType::FP32, 1.0, stream);
             }
         }

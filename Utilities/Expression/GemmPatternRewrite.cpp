@@ -5,6 +5,7 @@
 #include "Utilities/Expression/FusedEquationParts.h"
 #include "Utilities/Expression/DirectConv1dEpilogue.h"
 #include "Utilities/Expression/ExprTraversal.h"
+#include "Utilities/Expression/Fp16TensorRoutes.h"
 #define THOR_EXPRESSION_TEST_HOOKS_IMPLEMENTATION
 #include "Utilities/Expression/ExpressionTestHooks.h"
 #include "Utilities/Expression/ExprShapeRules.h"
@@ -314,8 +315,13 @@ static bool gemmLoweringHasCompatibleRegularAddendDType(const PhysicalExpression
         return false;
     }
 
-    const bool fp8_operands = lhs_dtype.value() == DataType::FP8_E4M3 || lhs_dtype.value() == DataType::FP8_E5M2 ||
-                              rhs_dtype.value() == DataType::FP8_E4M3 || rhs_dtype.value() == DataType::FP8_E5M2;
+    const auto fp8 = [](DataType dtype) { return dtype == DataType::FP8_E4M3 || dtype == DataType::FP8_E5M2; };
+    const bool fp8_operands = fp8(lhs_dtype.value()) || fp8(rhs_dtype.value());
+    if (fp8_operands && fp8(lhs_dtype.value()) != fp8(rhs_dtype.value())) {
+        // An FP8 operand with a wider one stays a MATMUL: the planner quantizes the wider one and runs a block-scaled FP8
+        // GEMM, which takes no addend (Fp8BlockLowering.h).
+        return false;
+    }
     if (fp8_operands) {
         // FP8 cuBLASLt plans intentionally support a broader C/D dtype surface.  The
         // existing compiler support-table validation remains authoritative for them.
@@ -478,6 +484,10 @@ static void markFusableFp8BlockProducersInPlace(PhysicalExpression& expr,
             continue;
         }
         quantize.fp8_block_fuse_producer = false;
+        // The FP16 tensor store computes nothing in front of its matrix (Fp16TensorStore.h).
+        if (isFp16TensorQuantization(quantize) || isFp16TensorRoute(quantize)) {
+            continue;
+        }
         if (isFp8BlockRouteOp(quantize.op)) {
             // A copy is of its value's matrix, which a reshape that keeps the matrix does not change: it is the copy of
             // the value under the reshape (a FullyConnected's [rows, features] result, reshaped back to [batch, tokens,

@@ -68,6 +68,9 @@ class EquationCompiler {
     static std::shared_ptr<CompiledSoftmax> compileSoftmax(const PhysicalExpression& expr);
     static std::shared_ptr<CompiledRmsNorm> compileRmsNorm(const PhysicalExpression& expr);
     static std::shared_ptr<CompiledLayerNorm> compileLayerNorm(const PhysicalExpression& expr);
+    // A stage's: its outputs say whether it writes its rows as an FP8 copy along rows (NormFp8Rows).
+    static std::shared_ptr<CompiledRmsNorm> compileRmsNorm(const PhysicalExpression& expr, const std::vector<CompiledStageOutput>& outputs);
+    static std::shared_ptr<CompiledLayerNorm> compileLayerNorm(const PhysicalExpression& expr, const std::vector<CompiledStageOutput>& outputs);
     static std::shared_ptr<CompiledRmsNormBackward> compileRmsNormBackward(const PhysicalExpression& expr);
     static std::shared_ptr<CompiledLayerNormBackward> compileLayerNormBackward(const PhysicalExpression& expr);
     static std::shared_ptr<CompiledEmbeddingLookup> compileEmbeddingLookup(const PhysicalExpression& expr);
@@ -80,6 +83,8 @@ class EquationCompiler {
     static std::shared_ptr<CompiledReduceMinMaxBackward> compileReduceMinMaxBackward(const PhysicalExpression& expr);
     static std::shared_ptr<CompiledScanMinMaxBackward> compileScanMinMaxBackward(const PhysicalExpression& expr);
     static std::shared_ptr<CompiledTakeAlongAxisBackward> compileTakeAlongAxisBackward(const PhysicalExpression& expr);
+    static std::shared_ptr<CompiledPooling> compilePooling(const PhysicalExpression& expr);
+    static std::shared_ptr<CompiledUpsampling> compileUpsampling(const PhysicalExpression& expr);
     static std::shared_ptr<CompiledFp8BlockStore> compileFp8BlockStore(const PhysicalExpression& expr,
                                                                        const std::vector<CompiledStageOutput>& outputs);
     static std::shared_ptr<CompiledEquation> compileSpecializedBroadcastStage(const CompiledExecutionStage& stage,

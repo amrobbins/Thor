@@ -5,6 +5,7 @@
 
 #include "Utilities/Expression/CudaKernelExpression.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
 
 namespace ThorImplementation {
@@ -82,6 +83,17 @@ Tensor StampedCudaKernel::getOutputTensor() const {
         throw std::runtime_error("StampedCudaKernel::getOutputTensor called for a multi-output kernel.");
     }
     return outputs.front();
+}
+
+StageIoDiagnostic StampedCudaKernel::ioDiagnostic() const {
+    StageIoDiagnostic diagnostic;
+    // Two launches of one kernel may differ in scalars that are not said here: each stage is a thing of its own.
+    diagnostic.detail = compiled->kernel_name;
+    diagnostic.executable = reinterpret_cast<uintptr_t>(this);
+    for (const Tensor& input : inputs) detail::addStageTensor(diagnostic.reads, "input", input);
+    for (const TensorScalarBinding& scalar : tensor_runtime_scalars) detail::addStageTensor(diagnostic.reads, "scalar", scalar.buffer);
+    for (const Tensor& output : outputs) detail::addStageTensor(diagnostic.writes, "output", output);
+    return diagnostic;
 }
 
 void StampedCudaKernel::run() { runOn(stream); }

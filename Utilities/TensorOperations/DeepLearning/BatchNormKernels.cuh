@@ -3,8 +3,8 @@
 //
 // CUDA text for NVRTC, not compiled with the library: CMake embeds this file (BatchNormKernelsText.h), and a kernel of it is
 // taken by its name and template arguments (Utilities/Expression/AnnotatedKernels.h). The lines that start with //@stitch say
-// where the applies load and store their rows, and so where the kernels fused with them run (KernelStitcher.h,
-// "Annotations"). They are comments: alone, a kernel is this text without them. Until 2457 it was compiled with the
+// where the applies load and store their rows, and the passes that sum them load theirs, and so where the kernels fused with
+// them run (KernelStitcher.h, "Annotations"). They are comments: alone, a kernel is this text without them. Until 2457 it was compiled with the
 // library (BatchNormKernels.cu, BatchNormDevice.h).
 //
 // The includer brings thor/Rounding.h first, with the formats the kernel uses. NVRTC has no standard library.
@@ -308,21 +308,29 @@ __global__ void __launch_bounds__(256) batchNormStatsKernel(const RawPacket<T, V
         s2[e] = 0.0f;
     }
     if (t.active) {
+        //@stitch peek ;; x ;; (sampleRowsOffset(part) + t.first * part.packets + t.packet) * VEC ;; shift[*]
         unpack<T, VEC>(x[t.first * part.packets + t.packet], shift);
+        //@stitch end
         const uint64_t stride = static_cast<uint64_t>(kRowsInFlight) * t.step;
         for (uint64_t row = t.row; row < t.end; row += stride) {
+            //@stitch hold ;; x ;; kRowsInFlight
             Raw v[kRowsInFlight];
+            //@stitch end
 #pragma unroll
             for (int u = 0; u < kRowsInFlight; ++u) {
+                //@stitch fetch ;; x ;; u ;; row + static_cast<uint64_t>(u) * t.step < t.end ;; (sampleRowsOffset(part) + (row + static_cast<uint64_t>(u) * t.step) * part.packets + t.packet) * VEC
                 if (row + static_cast<uint64_t>(u) * t.step < t.end)
                     v[u] = x[(row + static_cast<uint64_t>(u) * t.step) * part.packets + t.packet];
+                //@stitch end
             }
 #pragma unroll
             for (int u = 0; u < kRowsInFlight; ++u) {
                 if (row + static_cast<uint64_t>(u) * t.step >= t.end)
                     break;
                 float values[VEC];
+                //@stitch use ;; x ;; u ;; (sampleRowsOffset(part) + (row + static_cast<uint64_t>(u) * t.step) * part.packets + t.packet) * VEC ;; values[*]
                 unpack<T, VEC>(v[u], values);
+                //@stitch end
 #pragma unroll
                 for (int e = 0; e < VEC; ++e) {
                     const float d = values[e] - shift[e];
@@ -1056,13 +1064,18 @@ __global__ void __launch_bounds__(256) batchNormBackwardSumsKernel(const RawPack
         }
         const unsigned long long stride = static_cast<unsigned long long>(kRowsInFlight) * t.step;
         for (unsigned long long row = t.row; row < t.end; row += stride) {
-            Raw xv[kRowsInFlight], dv[kRowsInFlight];
+            Raw xv[kRowsInFlight];
+            //@stitch hold ;; dy ;; kRowsInFlight
+            Raw dv[kRowsInFlight];
+            //@stitch end
 #pragma unroll
             for (int u = 0; u < kRowsInFlight; ++u) {
                 if (row + static_cast<unsigned long long>(u) * t.step < t.end) {
                     const unsigned long long q = (row + static_cast<unsigned long long>(u) * t.step) * part.packets + t.packet;
                     xv[u] = x[q];
+                    //@stitch fetch ;; dy ;; u ;; true ;; (sampleRowsOffset(part) + (row + static_cast<uint64_t>(u) * t.step) * part.packets + t.packet) * VEC
                     dv[u] = dy[q];
+                    //@stitch end
                 }
             }
 #pragma unroll
@@ -1071,7 +1084,9 @@ __global__ void __launch_bounds__(256) batchNormBackwardSumsKernel(const RawPack
                     break;
                 float xs[VEC], ds[VEC];
                 unpack<T, VEC>(xv[u], xs);
+                //@stitch use ;; dy ;; u ;; (sampleRowsOffset(part) + (row + static_cast<uint64_t>(u) * t.step) * part.packets + t.packet) * VEC ;; ds[*]
                 unpack<T, VEC>(dv[u], ds);
+                //@stitch end
 #pragma unroll
                 for (int e = 0; e < VEC; ++e) {
                     const float g = ds[e] * EPILOGUE::derivative(__fmaf_rn(xs[e] - mean[e], a[e], b[e]));

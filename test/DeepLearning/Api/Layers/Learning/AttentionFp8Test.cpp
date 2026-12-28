@@ -182,6 +182,7 @@ struct TrainingRun {
     std::map<std::string, std::vector<float>> parameters;         // after two steps
     long forwardStores = -1;
     long backwardStores = -1;
+    uint64_t weightQuantizations = 0;  // the weights' copies written before a forward
     std::string forwardStages, backwardStages;
 };
 
@@ -224,6 +225,7 @@ TrainingRun train(const std::string& name, const std::optional<Recipe>& recipe) 
     const Impl::CustomLayer::StampedPlansForDiagnostics plans = attention->stampedPlansForDiagnostics();
     run.forwardStores = stores(plans.forward);
     run.backwardStores = stores(plans.backward);
+    run.weightQuantizations = attention->fp8WeightQuantizationsForDiagnostics();
     run.forwardStages = stagesOf(plans.forward);
     run.backwardStages = stagesOf(plans.backward);
     run.ran = true;
@@ -312,9 +314,11 @@ TEST(AttentionFp8, AnFp8AttentionTrainsAsThePlainOneDoes) {
         const TrainingRun fp8 = train(std::string("attention_fp8_") + (recipe.lhs_gradient ? "all" : "forward"), recipe);
         ASSERT_TRUE(fp8.ran);
         std::printf("  %s: forward [%s]\n         backward [%s]\n", name, fp8.forwardStages.c_str(), fp8.backwardStages.c_str());
-        // The forward quantizes the tokens once for the query, key and value projections (one tensor on three inputs),
-        // the four weight matrices, and the attention's output for the output projection.
-        EXPECT_EQ(fp8.forwardStores, 6) << fp8.forwardStages;
+        // The forward quantizes the tokens once for the query, key and value projections (one tensor on three inputs), and
+        // the attention's output for the output projection. The four weight matrices are quantized before the forward,
+        // once a step (after the update before it), each in the copies the forward and the recipe's backward read.
+        EXPECT_EQ(fp8.forwardStores, 2) << fp8.forwardStages;
+        EXPECT_EQ(fp8.weightQuantizations, 2u);
         if (recipe.lhs_gradient)
             EXPECT_GE(fp8.backwardStores, 1) << fp8.backwardStages;
         else
@@ -375,4 +379,51 @@ TEST(AttentionFp8, AnInferenceOnlyAttentionQuantizesItsWeightsOnce) {
     (void)infer(once, 2);
     EXPECT_EQ(onceAttention->fp8WeightQuantizationsForDiagnostics(), 1u);
     EXPECT_EQ(everyBatchAttention->fp8WeightQuantizationsForDiagnostics(), 0u);
+}
+
+// Where the recipe runs the forward and the input gradient FP8, only FP8 GEMMs read the projection weights: they are
+// BF16 by default (FP16 activations included), and FP32, FP16 or BF16 when asked; the biases are in the layer's dtype.
+// A plain GEMM reading them (an FP8 forward only, or no recipe) keeps them in the layer's dtype, and refuses another.
+TEST(AttentionFp8, TheWeightsOfFp8ProjectionsAreBf16ByDefaultAndFp32OrFp16WhenAsked) {
+    const Recipe all{.forward = true, .lhs_gradient = true, .rhs_gradient = true};
+    const Recipe forwardOnly{.forward = true, .lhs_gradient = false, .rhs_gradient = false};
+    struct Case {
+        Impl::DataType input;
+        std::optional<Recipe> recipe;
+        std::optional<Impl::DataType> weights;
+        std::optional<Impl::DataType> expected;  // none: refused
+    };
+    const Impl::DataType fp16 = Impl::DataType::FP16, bf16 = Impl::DataType::BF16, fp32 = Impl::DataType::FP32;
+    for (const Case& c : {
+             Case{fp16, all, std::nullopt, bf16},
+             Case{bf16, all, std::nullopt, bf16},
+             Case{fp16, all, fp32, fp32},
+             Case{bf16, all, fp16, fp16},
+             Case{fp16, forwardOnly, std::nullopt, fp16},
+             Case{fp16, forwardOnly, bf16, std::nullopt},
+             Case{fp16, std::nullopt, std::nullopt, fp16},
+             Case{bf16, std::nullopt, fp32, std::nullopt},
+         }) {
+        SCOPED_TRACE(Impl::TensorDescriptor::getElementTypeName(c.input) + (c.recipe.has_value() ? (c.recipe->lhs_gradient ? ", all FP8" : ", FP8 forward") : ", no recipe") +
+                     (c.weights.has_value() ? ", weights " + Impl::TensorDescriptor::getElementTypeName(c.weights.value()) : ""));
+        Thor::Network network("attention_fp8_weights_dtype");
+        Thor::NetworkInput tokens =
+            Thor::NetworkInput::Builder().network(network).name("tokens").dimensions({kSequence, kFeatures}).dataType(c.input).build();
+        Thor::Attention::Builder builder;
+        builder.network(network)
+            .queryInput(tokens.getFeatureOutput().value())
+            .keyInput(tokens.getFeatureOutput().value())
+            .valueInput(tokens.getFeatureOutput().value())
+            .numHeads(kHeads)
+            .hasBias(true);
+        if (c.recipe.has_value()) builder.fp8BlockScaling(c.recipe.value());
+        if (c.weights.has_value()) builder.weightsDataType(c.weights.value());
+        if (!c.expected.has_value()) {
+            EXPECT_THROW((void)builder.build(), std::invalid_argument);
+            continue;
+        }
+        const Thor::Attention attention = builder.build();
+        EXPECT_EQ(attention.getWeightsDataType(), c.expected.value());
+        EXPECT_EQ(attention.architectureJson().at("weights_data_type").get<Impl::DataType>(), c.expected.value());
+    }
 }

@@ -24,6 +24,7 @@
 #include "Utilities/Expression/ConvolutionSpatial.h"
 #include "Utilities/Expression/ExprOp.h"
 #include "Utilities/Expression/LogicalExpressionFwd.h"
+#include "Utilities/TensorOperations/DeepLearning/UpsamplingKind.h"
 #include "Utilities/TensorOperations/GpuAttention/CudnnAttention.h"
 #include "Utilities/Expression/CudaKernelSecurity.h"
 
@@ -298,6 +299,9 @@ struct RotaryPositionEmbeddingOptions {
     /* that GEMM's two operands (the upstream gradient and the other forward operand). */ \
     X(bool, matmul_fp8_lhs_gradient, false, Value, BlockScaledMatmul) \
     X(bool, matmul_fp8_rhs_gradient, false, Value, BlockScaledMatmul) \
+    /* The gradient GEMMs the two flags above name run on tensor-scaled FP16 copies (Expression::fp16ScaledMatmul) */ \
+    /* instead of block-scaled FP8 ones: the VJP quantizes their operands with quantizeFp16TensorScaled. */ \
+    X(bool, matmul_gradients_fp16_scaled, false, Value, BlockScaledMatmul) \
     /* An FP8_QUANTIZE_BLOCKS whose copies were already stored (by the layer that computed its matrix, which a reading */ \
     /* layer asked for them at stamping): the FP8 copy along rows and its UINT8 scales, and the copy down the columns */ \
     /* and its scales, each pair or neither. A matmul that reads the quantization along a stored axis reads the stored */ \
@@ -383,6 +387,31 @@ struct RotaryPositionEmbeddingOptions {
     /* operation preserves input values while changing their logical index domain. */ \
     X(std::vector<uint64_t>, broadcast_dims, {}, Value, BroadcastTo) \
     \
+    /* POOL and POOL_BACKWARD (Expression::pool): a maximum's or an average's windows over the spatial axes of */ \
+    /* [N, spatial..., C], one entry a spatial axis, outermost first. A window's first position along an axis is */ \
+    /* output * stride - padding before; padding after only adds outputs. A POOL_BACKWARD has its forward's, and */ \
+    /* the forward input's dims as its fill_dims. */ \
+    X(bool, pool_average, false, Value, Pooling) \
+    X(std::vector<uint64_t>, pool_window, {}, Value, Pooling) \
+    X(std::vector<uint64_t>, pool_stride, {}, Value, Pooling) \
+    X(std::vector<uint64_t>, pool_padding_before, {}, Value, Pooling) \
+    X(std::vector<uint64_t>, pool_padding_after, {}, Value, Pooling) \
+    /* A POOL whose forward was asked to keep each maximum's place beside its output for its backward (a retained */ \
+    /* pre-activation of the node, ForwardValueRequirementKind::Preactivation), and the node of the forward */ \
+    /* expression they are kept for. Set when the forward is compiled to retain them, as a direct convolution's */ \
+    /* direct_conv1d_fold_preactivation is; never by a caller. */ \
+    X(bool, pool_keeps_places, false, Value, Pooling) \
+    X(uint32_t, pool_places_node, UINT32_MAX, Value, Pooling) \
+    \
+    /* UPSAMPLE and UPSAMPLE_BACKWARD (Expression::upsample, upsampleTo): linear, else nearest, over the spatial */ \
+    /* axes of [N, spatial..., C]. One of the two vectors is given, one entry a spatial axis, outermost first: a */ \
+    /* whole factor an axis, or the size it is upsampled to. An UPSAMPLE_BACKWARD has its forward's, and the */ \
+    /* forward input's dims as its fill_dims. */ \
+    X(bool, upsample_linear, false, Value, Upsampling) \
+    X(bool, upsample_align_corners, false, Value, Upsampling) \
+    X(std::vector<uint64_t>, upsample_scale, {}, Value, Upsampling) \
+    X(std::vector<uint64_t>, upsample_size, {}, Value, Upsampling) \
+    \
     /* For CUDA_KERNEL_OUTPUT nodes only. All output nodes for one custom CUDA */ \
     /* kernel application share cuda_kernel_spec_index and differ by */ \
     /* cuda_kernel_output_index. */ \
@@ -409,7 +438,8 @@ struct ExprNode {
 
 // Every field of ExprNode that names another node of the same expression, in this order. An operand list
 // (operand_list_nodes: a custom kernel's inputs, an einsum's operands) names nodes too and follows these. LogicalDependencyKind's order is this array's. Not
-// direct_conv1d_fold_preactivation_node: it names a node of the forward expression a retained value belongs to.
+// direct_conv1d_fold_preactivation_node or pool_places_node: each names a node of the forward expression a retained
+// value belongs to.
 inline constexpr std::array<uint32_t ExprNode::*, 21> kExprNodeReferenceFields = {{
     &ExprNode::lhs,
     &ExprNode::rhs,
@@ -577,9 +607,12 @@ void forEachNodeOperand(const ExprNode& node, Fn&& fn) {
 // The node a convolution's value is computed by where it is computed another way (its ExprOperandRole::ForwardValue
 // operand, its beta), else UINT32_MAX: of a convolution that runs its own forward, and of every other node (a gradient
 // route's beta is the forward's result it reads). A direct N-d convolution's (cuDNN's forward with the kernels'
-// backward), and the library's rank 3 convolution's (Expression::conv3d's `forward`).
+// backward), the library's rank 3 convolution's (Expression::conv3d's `forward`) and its transposed ones'
+// (Expression::conv2dBackwardData's).
 inline uint32_t convolutionForwardValueNode(const ExprNode& node) {
-    return isDirectConvNdForwardOp(node.op) || node.op == ExprOp::CONV3D ? node.beta_node : UINT32_MAX;
+    const bool has_one = isDirectConvNdForwardOp(node.op) || node.op == ExprOp::CONV3D || node.op == ExprOp::CONV2D_BACKWARD_DATA ||
+                         node.op == ExprOp::CONV3D_BACKWARD_DATA;
+    return has_one ? node.beta_node : UINT32_MAX;
 }
 
 struct NamedInput {
@@ -942,12 +975,22 @@ class Expression {
     // layer's request): a matmul that reads it along a stored axis reads the stored copy and its scales, and no store is
     // made for that axis. An axis not stored is quantized here from this matrix, as above.
     [[nodiscard]] Expression quantizeFp8Blocks(DataType element_dtype, const StoredFp8Blocks& stored) const;
+    // This matrix ([rows, columns]) as FP16 under one power-of-2 scale for the whole tensor (Fp16TensorScale.h), for an
+    // FP16 GEMM to read: FP16's range moved to where the tensor's values are, so a GEMM on FP16 tensor cores keeps what
+    // TF32 would. Only Expression::matmul takes it, as either operand; the other operand is quantized alike (a tensor
+    // stored as FP16 is read as it is). The scale is delayed: each write stores under the exponent its previous write's
+    // largest magnitude gave, and the first under its own (the store runs twice, once). It travels with the copy, unseen;
+    // the GEMM folds both operands' scales into its alpha. One copy serves every GEMM that reads the matrix, whichever
+    // way its K runs. Its gradient is the incoming gradient itself (straight through). Any GPU.
+    [[nodiscard]] Expression quantizeFp16TensorScaled() const;
     // One of this matrix's block-scaled FP8 copies, or its scales: its blocks of 32 along its rows (32 columns of a row
     // share a scale) or down its columns (32 rows of a column). What a layer outputs where a reading layer asked for
     // its input quantized (StoredFp8Blocks on the reader's side). The copies and scales of one matrix are written by
     // one kernel, which also computes the matrix where its producer is pointwise. Not differentiable.
     [[nodiscard]] Expression fp8BlockCopy(bool along_rows, DataType element_dtype = DataType::FP8_E4M3) const;
-    [[nodiscard]] Expression fp8BlockScales(bool along_rows) const;
+    // With the element dtype FP16: the tensor-scaled FP16 copy of this matrix (quantizeFp16TensorScaled) and its scale
+    // (UINT32), along_rows true.
+    [[nodiscard]] Expression fp8BlockScales(bool along_rows, DataType element_dtype = DataType::FP8_E4M3) const;
 
     // Which of a matmul's three GEMMs run block-scaled FP8 (E4M3, quantizeFp8Blocks): the forward lhs x rhs, the lhs
     // gradient (upstream gradient x rhs) and the rhs gradient (lhs x upstream gradient). The others run in the operands'
@@ -957,6 +1000,8 @@ class Expression {
         bool lhs_gradient = true;
         bool rhs_gradient = true;
     };
+    // The same three GEMMs, for fp16ScaledMatmul: which run on tensor-scaled FP16 copies (quantizeFp16TensorScaled).
+    using Fp16MatmulRecipe = Fp8MatmulRecipe;
 
     [[nodiscard]] Expression abs() const;
     [[nodiscard]] Expression ceil() const;
@@ -1039,6 +1084,38 @@ class Expression {
     [[nodiscard]] Expression transpose() const;
     // Gathers along `axis` with UINT32/UINT64 indices; an index >= dims[axis] yields 0.
     [[nodiscard]] Expression takeAlongAxis(const Expression& indices, int64_t axis = -1) const;
+    // Max or average pooling of a channels-last tensor [N, spatial..., C] over its 1 to 3 spatial axes, on Thor's
+    // kernels (Utilities/TensorOperations/DeepLearning/PoolingKernels.h). `window` and `stride` have one entry a
+    // spatial axis, outermost first; so have the paddings, where they are given (none: 0). A window's first position
+    // along an axis is output * stride - padding_before, and an axis has the outputs whose windows fit in its padded
+    // input. Positions outside the input are not part of a window: a maximum is of the positions inside, and an
+    // average divides by how many are inside. Of equal maxima the first in row order takes the gradient. The result
+    // has the input's dtype unless one is set. FP32, FP16 and BF16. An average whose windows tile the input, or is of the
+    // whole of each axis, is a mean on the reducer, and its gradient a broadcast (GeneralFormLowering.h).
+    [[nodiscard]] Expression maxPool(const std::vector<uint64_t>& window,
+                                     const std::vector<uint64_t>& stride,
+                                     const std::vector<uint64_t>& padding_before = {},
+                                     const std::vector<uint64_t>& padding_after = {}) const;
+    [[nodiscard]] Expression averagePool(const std::vector<uint64_t>& window,
+                                         const std::vector<uint64_t>& stride,
+                                         const std::vector<uint64_t>& padding_before = {},
+                                         const std::vector<uint64_t>& padding_after = {}) const;
+    // Upsampling of a channels-last tensor [N, spatial..., C] over its 1 to 3 spatial axes: by a whole factor an axis
+    // (`scale`), or to a size (`size`, any, an axis shorter than the input's too). One entry a spatial axis, outermost
+    // first. Along an axis of `in` positions and `out` outputs, output o is
+    //   Nearest  the input at floor(o * in / out)
+    //   Linear   between the two inputs around coordinate max(0, (o + 0.5) * in / out - 0.5), by how near each is; with
+    //            align_corners the coordinate is o * (in - 1) / (out - 1), so that the first and last positions of
+    //            input and output are one. Bilinear over two axes, trilinear over three.
+    // The result has the input's dtype unless one is set. FP32, FP16 and BF16 on Thor's kernels
+    // (Utilities/TensorOperations/DeepLearning/UpsamplingKernels.h). A nearest one whose output is a whole multiple of
+    // its input is a broadcast: it fuses with what reads it, and its gradient is a sum (GeneralFormLowering.h).
+    [[nodiscard]] Expression upsample(const std::vector<uint64_t>& scale,
+                                      UpsamplingKind kind = UpsamplingKind::Nearest,
+                                      bool align_corners = false) const;
+    [[nodiscard]] Expression upsampleTo(const std::vector<uint64_t>& size,
+                                        UpsamplingKind kind = UpsamplingKind::Nearest,
+                                        bool align_corners = false) const;
     [[nodiscard]] static Expression takeAlongAxis(const Expression& input, const Expression& indices, int64_t axis = -1);
     // A reverse scan runs each row from its last element to its first (SegmentedScan.h): "so far" counts from the
     // row's end, and of equal elements an arg scan takes the first it meets, the last in the row.
@@ -1107,6 +1184,9 @@ class Expression {
     [[nodiscard]] Expression hardTanh(double min_value = -1.0, double max_value = 1.0) const;
     [[nodiscard]] Expression hardSwish() const;
     [[nodiscard]] Expression threshold(double threshold = 0.0, double value = 0.0) const;
+    // x where x > 0, else negative_slope * x. Its gradient is 1 above 0 and negative_slope at and below it: with a slope of
+    // 0 it is relu()'s, at 0 as well.
+    [[nodiscard]] Expression leakyRelu(double negative_slope = 0.01) const;
     [[nodiscard]] Expression swish() const;
     [[nodiscard]] Expression softmax(cudnnSoftmaxAlgorithm_t algorithm = CUDNN_SOFTMAX_ACCURATE,
                                      cudnnSoftmaxMode_t mode = CUDNN_SOFTMAX_MODE_CHANNEL) const;
@@ -1126,12 +1206,25 @@ class Expression {
     // lhs x rhs with the GEMMs the recipe names in block-scaled FP8: the forward reads lhs and rhs quantized
     // (quantizeFp8Blocks), and the VJP quantizes the operands of the gradient GEMMs it names. Each matrix's columns are a
     // multiple of 16 (Fp8BlockStore and cuBLASLt's rule), checked when the GEMMs are planned and stamped.
+    // packed_row_capacity: lhs is packed ragged rows (withRaggedRuntimeExtent), as matmul's: a packed-row GEMM over the
+    // rows of a bucket. Its operands' copies are stored over that bucket's rows (Fp8BlockLowering.h).
     [[nodiscard]] static Expression fp8BlockMatmul(const Expression& lhs,
                                                    const Expression& rhs,
                                                    bool transpose_lhs,
                                                    bool transpose_rhs,
                                                    Fp8MatmulRecipe recipe,
-                                                   std::optional<DataType> output_dtype = std::nullopt);
+                                                   std::optional<DataType> output_dtype = std::nullopt,
+                                                   std::optional<uint64_t> packed_row_capacity = std::nullopt);
+    // lhs x rhs with the GEMMs the recipe names on tensor-scaled FP16 copies of their operands (quantizeFp16TensorScaled):
+    // the forward reads lhs and rhs quantized, and the VJP quantizes the operands of the gradient GEMMs it names. The
+    // operands are meant to be FP32 (a copy made from BF16 has BF16's bits, one from FP16 nothing new). Where the forward
+    // is quantized and output_dtype is not given, the output is FP32.
+    [[nodiscard]] static Expression fp16ScaledMatmul(const Expression& lhs,
+                                                     const Expression& rhs,
+                                                     bool transpose_lhs,
+                                                     bool transpose_rhs,
+                                                     Fp16MatmulRecipe recipe,
+                                                     std::optional<DataType> output_dtype = std::nullopt);
     [[nodiscard]] static Expression gemm(const Expression& lhs,
                                          const Expression& rhs,
                                          const Expression& addend,
@@ -1389,13 +1482,42 @@ class Expression {
     // with `filter` [K, T, R, S, C / groups], grad_output [N, D', H', W', K] gives [N, D, H, W, C] (the input's extents
     // from the output's, the filter's and `spatial`, as autodiff's node has them where no input is at hand). It is the
     // node autodiff builds for a convolution's input gradient, here as an expression's own: a convolution's forward at
-    // stride 1 is one of these on another filter (ForwardAsBackwardDataFilter.h). It has no gradient of its own.
+    // stride 1 is one of these on another filter (ForwardAsBackwardDataFilter.h), and it is the transposed convolution
+    // of `grad_output`: K channels in, C out, each axis (extent - 1) * stride - pre - post + dilation * (taps - 1) + 1
+    // long. Its own gradients: its operand's is the convolution of the output's gradient with `filter`, and the
+    // filter's is that convolution's filter gradient with the output's gradient as its input.
+    // `output_dims` ([N, D, H, W, C]; the other ranks' likewise) gives the result's shape where it is not that one: a
+    // strided convolution maps `stride` input extents to the same output extent, and a transposed convolution with
+    // output padding is the longer of them (rows the convolution's windows never reach are zero).
+    // `forward`: the value computed another way, as conv3d's; what reads the value reads that expression, fused with it where it is
+    // pointwise. ConvolutionTransposeNd passes a GEMM and a permutation where that is the faster.
     [[nodiscard]] static Expression conv3dBackwardData(const Expression& filter,
                                                        const Expression& grad_output,
                                                        ConvolutionSpatial3d spatial,
                                                        std::optional<DataType> compute_dtype = std::nullopt,
                                                        std::optional<DataType> output_dtype = std::nullopt,
-                                                       uint64_t groups = 1);
+                                                       uint64_t groups = 1,
+                                                       const std::vector<uint64_t>& output_dims = {},
+                                                       const std::optional<Expression>& forward = std::nullopt);
+    // The same at rank 2: `filter` [K, R, S, C / groups], grad_output [N, H', W', K], giving [N, H, W, C].
+    [[nodiscard]] static Expression conv2dBackwardData(const Expression& filter,
+                                                       const Expression& grad_output,
+                                                       ConvolutionSpatial2d spatial,
+                                                       std::optional<DataType> compute_dtype = std::nullopt,
+                                                       std::optional<DataType> output_dtype = std::nullopt,
+                                                       uint64_t groups = 1,
+                                                       const std::vector<uint64_t>& output_dims = {},
+                                                       const std::optional<Expression>& forward = std::nullopt);
+    // And along a sequence: `filter` [K, R, C / groups], grad_output [N, W', K], giving [N, W, C]. It is the rank 2 one
+    // of [N, W', 1, K], as conv1d is conv2d's.
+    [[nodiscard]] static Expression conv1dBackwardData(const Expression& filter,
+                                                       const Expression& grad_output,
+                                                       ConvolutionSpatial1d spatial = {},
+                                                       std::optional<DataType> compute_dtype = std::nullopt,
+                                                       std::optional<DataType> output_dtype = std::nullopt,
+                                                       uint64_t groups = 1,
+                                                       const std::vector<uint64_t>& output_dims = {},
+                                                       const std::optional<Expression>& forward = std::nullopt);
     [[nodiscard]] static Expression conv3d(const Expression& input,
                                            const Expression& filter,
                                            int32_t stride_d = 1,
@@ -1498,6 +1620,8 @@ class Expression {
     // attribute before construction; these helpers bind only the operand edges.
     [[nodiscard]] static Expression binaryOp(const Expression& lhsExpr, const Expression& rhsExpr, ExprOp op);
     [[nodiscard]] static Expression binaryOp(const Expression& lhsExpr, const Expression& rhsExpr, ExprNode semantics);
+    // binaryOp, of a node whose value may be computed another way (convolutionForwardValueNode).
+    [[nodiscard]] static Expression convolutionOp(const Expression& lhs, const Expression& rhs, const std::optional<Expression>& forward, ExprNode semantics);
     [[nodiscard]] Expression boundedWithoutGradientAt(ExprOp op, double bound) const;
     [[nodiscard]] static Expression segmentedScanWithRaggedMetadata(const Expression& input,
                                                                     const Expression& offsets,

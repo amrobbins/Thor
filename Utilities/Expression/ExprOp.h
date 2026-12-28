@@ -187,6 +187,11 @@ enum class ExprOp : uint16_t {
     // FP8 GEMM reads. The node's output_dtype is the element type (FP8_E4M3 or FP8_E5M2); its scales travel with it,
     // unseen. Only a MATMUL reads it: the planner lowers it (Fp8BlockLowering.h) to the routes below, the copies and
     // scales each reading GEMM needs, and gives the GEMM the scales.
+    // With the element type FP16 it is the tensor-wide quantization for FP16 GEMMs (Expression::quantizeFp16TensorScaled,
+    // Fp16TensorScale.h; the tests for it are in Fp16TensorRoutes.h): one power-of-2 scale for the whole tensor. It
+    // travels the same way: the same lowering, to one copy (FP8_BLOCKS_ALONG_ROWS of element type FP16, whichever way a
+    // GEMM's K runs) and that copy's scale (FP8_BLOCK_SCALES_ALONG_ROWS of UINT32, a Fp16TensorScale::Scale), written by
+    // the FP16 tensor store. The names are the FP8 path's, which it shares.
     FP8_QUANTIZE_BLOCKS,
     // The routes of one quantized tensor (lhs: the tensor quantized), one Fp8BlockStore stage writing them all: the
     // FP8 copy whose blocks run along its rows (32 columns of a row share a scale), that copy's UINT8 scales in
@@ -201,6 +206,18 @@ enum class ExprOp : uint16_t {
     // An EINSUM operand's gradient (einsum_operand_index): operand_list_nodes holds dOutput, then the forward's operands.
     // Its stage runs the Einsum layer's backward for that operand (StampedEinsumOperandBackward).
     EINSUM_BACKWARD,
+    // Max or average pooling over one to three spatial axes of a channels-last tensor [N, spatial..., C]
+    // (Expression::pool; Thor's kernels, Utilities/TensorOperations/DeepLearning/PoolingKernels.h). Its own stage.
+    POOL,
+    // A POOL's gradient for its input: lhs the output's gradient, alpha what tells a maximum's place (kPoolBackwardRoles).
+    POOL_BACKWARD,
+    // Nearest or linear upsampling over one to three spatial axes of a channels-last tensor [N, spatial..., C]
+    // (Expression::upsample; Thor's kernels, Utilities/TensorOperations/DeepLearning/UpsamplingKernels.h). Its own stage,
+    // but for one that only repeats its input, which a compile that knows the dims makes a broadcast
+    // (GeneralFormLowering.h).
+    UPSAMPLE,
+    // An UPSAMPLE's gradient for its input: lhs the output's gradient.
+    UPSAMPLE_BACKWARD,
 };
 
 // ---- What each op is: one row per op, in enum order.
@@ -307,8 +324,8 @@ inline constexpr ExprOpOperandRoles kDirectConvBackwardRoles{.lhs = ExprOperandR
                                                              .rhs = ExprOperandRole::Value,
                                                              .aux = ExprOperandRole::Value,
                                                              .alpha = ExprOperandRole::Value};
-// The library's rank 3 convolution: x and the filter, and beta its value computed another way where it has one
-// (Expression::conv3d's `forward`: the same values from another of the library's passes, the gradients this node's).
+// The library's rank 3 convolution, and its transposed ones: two values (x and the filter), and beta the node's value computed
+// another way where it has one (Expression::conv3d's and conv2dBackwardData's `forward`: the same values, the gradients this node's).
 inline constexpr ExprOpOperandRoles kConvolutionWithForwardValueRoles{.lhs = ExprOperandRole::Value,
                                                                       .rhs = ExprOperandRole::Value,
                                                                       .beta = ExprOperandRole::ForwardValue};
@@ -332,6 +349,11 @@ inline constexpr ExprOpOperandRoles kAttentionBackwardRoles{.lhs = ExprOperandRo
                                                             .alpha = ExprOperandRole::Value,
                                                             .beta = ExprOperandRole::Value};
 
+// A POOL's backward: lhs the output's gradient, and alpha what tells where each maximum is: the forward's input where
+// no two windows share a position, the places the forward kept beside its output where they do
+// (poolKeepsPlaces, ExprShapeRules.h); none for an average. Nothing is differentiated through alpha.
+inline constexpr ExprOpOperandRoles kPoolBackwardRoles{.lhs = ExprOperandRole::Value, .alpha = ExprOperandRole::Index};
+
 struct ExprOpInfo {
     ExprOp op;
     // opName: the canonical form's name.
@@ -353,7 +375,7 @@ struct ExprOpInfo {
 };
 
 // {op, opName, external name, fused tag, operands, stage boundary, operand roles}
-inline constexpr std::array<ExprOpInfo, 145> kExprOpInfo = {{
+inline constexpr std::array<ExprOpInfo, 149> kExprOpInfo = {{
     {ExprOp::INPUT, "IN", "input", "IN", ExprOpOperands::Leaf, false, kNoOperandRoles},
     {ExprOp::RUNTIME_SCALAR, "RIN", "runtime_scalar", "RSC", ExprOpOperands::Leaf, false, kNoOperandRoles},
     {ExprOp::TENSOR_RUNTIME_SCALAR, "TRIN", "tensor_runtime_scalar", "TRSC", ExprOpOperands::Leaf, false, kNoOperandRoles},
@@ -431,12 +453,12 @@ inline constexpr std::array<ExprOpInfo, 145> kExprOpInfo = {{
     {ExprOp::GEMM, "GEMM", "gemm", "GEMM", ExprOpOperands::Ternary, true, kGemmRoles},
     {ExprOp::CONV2D, "CONV2D", "conv2d", "CONV2D", ExprOpOperands::Binary, true, kBinaryValueRoles},
     {ExprOp::CONV2D_BACKWARD_DATA, "CONV2D_BWD_DATA", "conv2d_backward_data", "CONV2D_BWD_DATA",
-     ExprOpOperands::Binary, true, kBinaryValueRoles},
+     ExprOpOperands::Binary, true, kConvolutionWithForwardValueRoles},
     {ExprOp::CONV2D_BACKWARD_FILTER, "CONV2D_BWD_FILTER", "conv2d_backward_filter", "CONV2D_BWD_FILTER",
      ExprOpOperands::Binary, true, kBinaryValueRoles},
     {ExprOp::CONV3D, "CONV3D", "conv3d", "CONV3D", ExprOpOperands::Binary, true, kConvolutionWithForwardValueRoles},
     {ExprOp::CONV3D_BACKWARD_DATA, "CONV3D_BWD_DATA", "conv3d_backward_data", "CONV3D_BWD_DATA",
-     ExprOpOperands::Binary, true, kBinaryValueRoles},
+     ExprOpOperands::Binary, true, kConvolutionWithForwardValueRoles},
     {ExprOp::CONV3D_BACKWARD_FILTER, "CONV3D_BWD_FILTER", "conv3d_backward_filter", "CONV3D_BWD_FILTER",
      ExprOpOperands::Binary, true, kBinaryValueRoles},
     {ExprOp::REDUCE_SUM, "RSUM", "reduce_sum", "RSUM", ExprOpOperands::Unary, true, kUnaryValueRoles},
@@ -532,6 +554,10 @@ inline constexpr std::array<ExprOpInfo, 145> kExprOpInfo = {{
      ExprOpOperands::Unary, true, kUnaryValueRoles},
     {ExprOp::EINSUM, "EINSUM", "einsum", nullptr, ExprOpOperands::Other, true, kNoOperandRoles},
     {ExprOp::EINSUM_BACKWARD, "EINSUM_BWD", "einsum_backward", nullptr, ExprOpOperands::Other, true, kNoOperandRoles},
+    {ExprOp::POOL, "POOL", "pool", "POOL", ExprOpOperands::Unary, true, kUnaryValueRoles},
+    {ExprOp::POOL_BACKWARD, "POOL_BW", "pool_backward", "POOL_BW", ExprOpOperands::Unary, true, kPoolBackwardRoles},
+    {ExprOp::UPSAMPLE, "UPSAMPLE", "upsample", "UPSAMPLE", ExprOpOperands::Unary, true, kUnaryValueRoles},
+    {ExprOp::UPSAMPLE_BACKWARD, "UPSAMPLE_BW", "upsample_backward", "UPSAMPLE_BW", ExprOpOperands::Unary, true, kUnaryValueRoles},
 }};
 
 // Whether op is one of the enum's ops. Lists every op and has no default, so that an op added to the enum and not
@@ -675,6 +701,10 @@ inline constexpr std::array<ExprOpInfo, 145> kExprOpInfo = {{
         case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
         case ExprOp::DROPOUT:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::POOL:
+        case ExprOp::POOL_BACKWARD:
+        case ExprOp::UPSAMPLE:
+        case ExprOp::UPSAMPLE_BACKWARD:
         case ExprOp::SCALE_GRADIENT:
         case ExprOp::FP8_QUANTIZE_BLOCKS:
         case ExprOp::FP8_BLOCKS_ALONG_ROWS:
@@ -811,6 +841,12 @@ inline bool isEinsumOp(ExprOp op) { return op == ExprOp::EINSUM; }
 inline bool isEinsumBackwardOp(ExprOp op) { return op == ExprOp::EINSUM_BACKWARD; }
 inline bool isAnyEinsumOp(ExprOp op) { return isEinsumOp(op) || isEinsumBackwardOp(op); }
 inline bool isTakeAlongAxisBackwardOp(ExprOp op) { return op == ExprOp::TAKE_ALONG_AXIS_BACKWARD; }
+inline bool isPoolOp(ExprOp op) { return op == ExprOp::POOL; }
+inline bool isPoolBackwardOp(ExprOp op) { return op == ExprOp::POOL_BACKWARD; }
+inline bool isAnyPoolOp(ExprOp op) { return isPoolOp(op) || isPoolBackwardOp(op); }
+inline bool isUpsampleOp(ExprOp op) { return op == ExprOp::UPSAMPLE; }
+inline bool isUpsampleBackwardOp(ExprOp op) { return op == ExprOp::UPSAMPLE_BACKWARD; }
+inline bool isAnyUpsampleOp(ExprOp op) { return isUpsampleOp(op) || isUpsampleBackwardOp(op); }
 inline bool isFp8QuantizeBlocksOp(ExprOp op) { return op == ExprOp::FP8_QUANTIZE_BLOCKS; }
 // A route of an Fp8BlockStore stage.
 inline bool isFp8BlockRouteOp(ExprOp op) {
@@ -1011,6 +1047,10 @@ inline bool isPointwiseOp(ExprOp op) {
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::POOL:
+        case ExprOp::POOL_BACKWARD:
+        case ExprOp::UPSAMPLE:
+        case ExprOp::UPSAMPLE_BACKWARD:
         case ExprOp::FP8_QUANTIZE_BLOCKS:
         case ExprOp::FP8_BLOCKS_ALONG_ROWS:
         case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:

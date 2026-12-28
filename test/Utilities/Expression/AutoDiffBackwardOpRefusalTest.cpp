@@ -74,8 +74,9 @@ TEST(AutoDiffBackwardOpRefusal, SecondOrderThroughAMinGradientMaskIsRefusedByNam
     EXPECT_NE(error.find("does not support backward for op MIN_GL"), std::string::npos) << error;
 }
 
-// A convolution's backward-data op, reached by a second order with respect to the upstream gradient.
-TEST(AutoDiffBackwardOpRefusal, SecondOrderThroughConvolutionBackwardIsRefusedByName) {
+// A convolution's backward-data op, reached by a second order with respect to the upstream gradient: differentiated
+// (AutoDiffVjp's transposed-convolution rule), to the convolution of the second upstream gradient by the same filter.
+TEST(AutoDiffBackwardOpRefusal, SecondOrderThroughConvolutionBackwardDataIsTheConvolution) {
     const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
     const Expression w = Expression::input("w", DataType::FP32, DataType::FP32);
     const PhysicalOutputs forward =
@@ -84,6 +85,22 @@ TEST(AutoDiffBackwardOpRefusal, SecondOrderThroughConvolutionBackwardIsRefusedBy
     const PhysicalOutputs backward = buildSelfContainedBackwardOutputs(forward, {"x"}, std::optional<std::string>{"dy"}, dims);
     ASSERT_TRUE(holdsOp(backward, ExprOp::CONV2D_BACKWARD_DATA));
 
+    EXPECT_EQ(backwardError(backward, {"dy"}), "");
+    const PhysicalOutputs second = buildSelfContainedBackwardOutputs(resolved(backward), {"dy"}, std::optional<std::string>{"upstream"}, std::nullopt);
+    EXPECT_TRUE(holdsOp(second, ExprOp::CONV2D));
+    EXPECT_FALSE(holdsOp(second, ExprOp::CONV2D_BACKWARD_DATA));
+}
+
+// A convolution's filter gradient, reached by a second order with respect to the upstream gradient: refused by name.
+TEST(AutoDiffBackwardOpRefusal, SecondOrderThroughAConvolutionsFilterGradientIsRefusedByName) {
+    const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
+    const Expression w = Expression::input("w", DataType::FP32, DataType::FP32);
+    const PhysicalOutputs forward =
+        resolved(Expression::outputs({{"y", Expression::conv2d(x, w, ConvolutionSpatial2d{})}}).physicalOutputs());
+    const Dims dims = {{"x", {1, 3, 3, 1}}, {"w", {1, 2, 2, 1}}};
+    const PhysicalOutputs backward = buildSelfContainedBackwardOutputs(forward, {"w"}, std::optional<std::string>{"dy"}, dims);
+    ASSERT_TRUE(holdsOp(backward, ExprOp::CONV2D_BACKWARD_FILTER));
+
     const std::string error = backwardError(backward, {"dy"});
-    EXPECT_NE(error.find("second derivatives through convolution backward"), std::string::npos) << error;
+    EXPECT_NE(error.find("second derivatives through a convolution's filter gradient"), std::string::npos) << error;
 }

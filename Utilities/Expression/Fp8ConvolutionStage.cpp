@@ -19,8 +19,8 @@ namespace ThorImplementation {
 
 namespace {
 
-// As the layers' contest (ConvNdLayerContest.cpp): the time of either engine does not depend on the values.
-constexpr double kOperandValue = 0.25;
+// The operands are random numbers up to this, as the layers' contest's (ConvNdLayerContest.cpp).
+constexpr double kLargestOperand = 1.0;
 constexpr size_t kKeptResults = 1024;
 constexpr uint64_t kSlotBytesTarget = 16ULL * 1024ULL * 1024ULL;
 constexpr int kMaxSlots = 8;
@@ -85,7 +85,7 @@ void timeEngines(Fp8ConvolutionContestResult& result,
         for (const auto tensor : kTensors) {
             if (!(tensors.*tensor).isInitialized()) continue;
             slot.tensors.*tensor = Tensor(placement, (tensors.*tensor).getDescriptor());
-            (slot.tensors.*tensor).fill(kOperandValue, stream);
+            (slot.tensors.*tensor).fillRandom(-kLargestOperand, kLargestOperand, stream);
         }
         slots.push_back(std::move(slot));
     }
@@ -132,7 +132,7 @@ void timeEngines(Fp8ConvolutionContestResult& result,
         [&]() {
             cold.emptyCache(stream);
             // What the layer before (or, of a gradient, after) has just written.
-            for (Slot& slot : slots) (fp8->spec().forward() ? slot.tensors.x : slot.tensors.y).fill(kOperandValue, stream);
+            for (Slot& slot : slots) (fp8->spec().forward() ? slot.tensors.x : slot.tensors.y).fillRandom(-kLargestOperand, kLargestOperand, stream);
         });
     stream.synchronize();
     if (candidates[0].failed && result.fp8_failure.empty()) result.fp8_failure = candidates[0].rejection_reason;

@@ -1,15 +1,17 @@
 #pragma once
 
-// How a normalization layer on BatchNormKernels takes part in fusing (OwnKernels.h). Forward and backward end in an apply: the
-// launches before it leave it a few coefficients a channel, then it makes y from x, or dx from x and dy, and those. The
-// applies are given to be fused. What comes before is not: the forward's statistics and the backward's sums read all of x
-// and dy before the first element of a result is known. So a kernel that makes dy stays apart, and one that makes x too,
-// but for a forward on running statistics, which has no statistics to make.
+// How a normalization layer on BatchNormKernels takes part in fusing (OwnKernels.h). A pass is three launches: the sums over the
+// rows (the forward's statistics of x; the backward's sums of dy, which read x too), what finishes them into a few
+// coefficients a channel, and an apply, which makes y from x, or dx from x and dy, and those. The sums and the apply are given to
+// be fused. They are two kernels whatever is fused, for the sums read all of x or dy before the first element of a result is known:
+// a kernel that makes x or dy is fused with the sums, and stores it for the apply; one that reads y or dx with the apply. A
+// forward on running statistics sums nothing: what makes x is then fused with the apply.
 
 #include "DeepLearning/Implementation/Layers/OwnKernels.h"
 #include "Utilities/Common/StageScratch.h"
 #include "Utilities/TensorOperations/DeepLearning/BatchNormKernels.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -37,7 +39,9 @@ class FusableNormApply : public OwnKernels {
         const BatchNormEpilogueKernels* epilogue = nullptr;  // null: no activation
         std::vector<Tensor> rows;                            // the apply reads: x, or x and dy
         Tensor result;                                       // and writes: y, or dx
-        std::vector<Tensor> read_before, written_before;     // by the launches before it, beside the coefficients
+        bool sums = true;                                    // the rows are summed first
+        std::vector<Tensor> read_by_sums;                    // a backward's, beside the rows: gamma, beta, the saved mean and 1 / std
+        std::vector<Tensor> read_before, written_before;     // by what finishes them, beside the partials and the coefficients
         StageScratch workspace;
         Stream stream;
         std::optional<Layer*> next;  // where the result goes: the next layer, or the previous one
@@ -49,12 +53,16 @@ class FusableNormApply : public OwnKernels {
     void normCompiled();
     // Its gradients have been given other tensors.
     void normGradientsChanged() { ++changes_; }
-    // Whether the pass's apply is in a fused kernel. The layer then launches that at the apply's turn: it is, where the kernel
-    // is to run here.
+    // Whether the pass's sums, or its apply, are in a fused kernel. The layer then launches that at their turn: it is, where
+    // the kernel is to run here. (A batch that the layer does not sum launches the fused sums too: the kernel makes x.)
+    [[nodiscard]] bool sumsAreFused(LayerPass pass) const;
+    void launchFusedSums(LayerPass pass, Stream& stream) const;
     [[nodiscard]] bool applyIsFused(LayerPass pass) const;
     void launchFusedApply(LayerPass pass, Stream& stream) const;
 
    private:
+    [[nodiscard]] bool isFused(LayerPass pass, size_t launch) const;
+    void launchFused(LayerPass pass, size_t launch, Stream& stream) const;
     std::map<LayerPass, std::shared_ptr<const PlanFusion>> fusions_;
     uint64_t changes_ = 0;
 };

@@ -12,7 +12,6 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Common/Stream.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
-#include "test/DeepLearning/Api/Layers/Loss/LossNumericalTestTolerance.h"
 
 #include "gtest/gtest.h"
 
@@ -345,7 +344,7 @@ GradientPenaltyRunResult runRawGradientPenaltyLossNetwork(const vector<float>& r
             copyGpuTensorToVector(physicalRawLoss->getErrorOutput(2), physicalRawLoss->getStream())};
 }
 
-vector<float> constantGradient(size_t size, float value) { return vector<float>(size, value * Impl::Loss::getLossScalingFactor()); }
+vector<float> constantGradient(size_t size, float value) { return vector<float>(size, value); }
 
 }  // namespace
 
@@ -359,8 +358,8 @@ TEST(WassersteinGANLossApi, CriticNumericalRawLossAndBackwardGradientsMatchRefer
         expectedLoss[i] = fakeScores[i] - realScores[i];
 
     expectClose(actual.loss, expectedLoss, 1.0e-6f);
-    expectClose(actual.realGradient, constantGradient(realScores.size(), -1.0f), ThorTest::lossScaleAwareGradientTolerance(1.0e-6f));
-    expectClose(actual.fakeGradient, constantGradient(fakeScores.size(), 1.0f), ThorTest::lossScaleAwareGradientTolerance(1.0e-6f));
+    expectClose(actual.realGradient, constantGradient(realScores.size(), -1.0f), 1.0e-6f);
+    expectClose(actual.fakeGradient, constantGradient(fakeScores.size(), 1.0f), 1.0e-6f);
 }
 
 TEST(WassersteinGANLossApi, GeneratorNumericalRawLossAndBackwardGradientMatchReference) {
@@ -372,7 +371,7 @@ TEST(WassersteinGANLossApi, GeneratorNumericalRawLossAndBackwardGradientMatchRef
         expectedLoss[i] = -fakeScores[i];
 
     expectClose(actual.loss, expectedLoss, 1.0e-6f);
-    expectClose(actual.fakeGradient, constantGradient(fakeScores.size(), -1.0f), ThorTest::lossScaleAwareGradientTolerance(1.0e-6f));
+    expectClose(actual.fakeGradient, constantGradient(fakeScores.size(), -1.0f), 1.0e-6f);
 }
 
 TEST(WassersteinGANLossApi, GradientPenaltyNumericalRawLossAndBackwardGradientsMatchReference) {
@@ -401,12 +400,12 @@ TEST(WassersteinGANLossApi, GradientPenaltyNumericalRawLossAndBackwardGradientsM
         const double penaltyScale = squaredNorm > eps ? (2.0 * gradientPenaltyWeight * normDiff / norm) : 0.0;
         for (uint32_t i = 0; i < 4; ++i) {
             const size_t index = static_cast<size_t>(batch) * 4 + i;
-            expectedSampleGradient[index] = static_cast<float>(penaltyScale * sampleGradients[index] * Impl::Loss::getLossScalingFactor());
+            expectedSampleGradient[index] = static_cast<float>(penaltyScale * sampleGradients[index]);
         }
     }
 
     expectClose(actual.loss, expectedLoss, 1.0e-5f);
-    expectClose(actual.realGradient, constantGradient(kBatchSize, -1.0f), ThorTest::lossScaleAwareGradientTolerance(1.0e-6f));
-    expectClose(actual.fakeGradient, constantGradient(kBatchSize, 1.0f), ThorTest::lossScaleAwareGradientTolerance(1.0e-6f));
-    expectClose(actual.sampleGradient, expectedSampleGradient, ThorTest::lossScaleAwareGradientTolerance(2.0e-5f));
+    expectClose(actual.realGradient, constantGradient(kBatchSize, -1.0f), 1.0e-6f);
+    expectClose(actual.fakeGradient, constantGradient(kBatchSize, 1.0f), 1.0e-6f);
+    expectClose(actual.sampleGradient, expectedSampleGradient, 2.0e-5f);
 }

@@ -47,9 +47,10 @@ inline bool stageReadsRaggedOperandThroughExtent(ExprOp op, LogicalDependencyKin
         case LogicalDependencyKind::Lhs:
             // x of a packed RMSNorm / LayerNorm backward (buildRmsNormBackwardStage, buildLayerNormBackwardStage bind
             // the marker's values and offsets; emitting the marker itself made a kernel nothing reads).
+            // The matrix of a packed-row GEMM's FP8 copy (buildFp8BlockStoreStage binds its values and offsets).
             return isMatmulOp(op) || isRmsNormOp(op) || isLayerNormOp(op) || isRmsNormBackwardOp(op) ||
                    isLayerNormBackwardOp(op) || isDirectConv1dForwardOp(op) || isDirectConv1dBackwardOp(op) ||
-                   op == ExprOp::SOFTMAX;
+                   op == ExprOp::SOFTMAX || isFp8BlockRouteOp(op);
         case LogicalDependencyKind::Rhs:
             return isMatmulOp(op);
         case LogicalDependencyKind::Aux:
@@ -68,6 +69,11 @@ uint32_t attentionOperandSourceNode(const PhysicalExpression& expr, uint32_t nod
 uint32_t peelExplicitTransposeChain(const PhysicalExpression& expr, uint32_t node_idx, bool& transpose_toggled);
 
 bool inputRequiresMaterialization(const ExprNode& node);
+
+// The strided view a reshape reads (through squeezes and unsqueezes) where the view is not dense: a permutation of its source, say.
+// UINT32_MAX for any other reshape. No strides describe such a reshape, so it is no storage alias: the kernel that computes it
+// reads the view's source through the view's index, and the view is part of that kernel.
+uint32_t viewReadByReshape(const PhysicalExpression& expr, uint32_t reshape_idx);
 
 void collectFusableRegionStoppingAt(const PhysicalExpression& expr,
                                     uint32_t root_idx,
@@ -206,6 +212,20 @@ PhysicalExecutionStage buildTakeAlongAxisBackwardStage(const PhysicalExpression&
                                                        uint32_t output_value_id,
                                                        const std::string& output_name,
                                                        const std::unordered_map<uint32_t, uint32_t>& node_output_value_id);
+
+// A POOL's stage, or a POOL_BACKWARD's: its input, and for a maximum's backward what locates its maxima (its alpha).
+PhysicalExecutionStage buildPoolingStage(const PhysicalExpression& expr,
+                                         uint32_t node_idx,
+                                         uint32_t output_value_id,
+                                         const std::string& output_name,
+                                         const std::unordered_map<uint32_t, uint32_t>& node_output_value_id);
+
+// An UPSAMPLE's stage, or an UPSAMPLE_BACKWARD's: its input.
+PhysicalExecutionStage buildUpsamplingStage(const PhysicalExpression& expr,
+                                            uint32_t node_idx,
+                                            uint32_t output_value_id,
+                                            const std::string& output_name,
+                                            const std::unordered_map<uint32_t, uint32_t>& node_output_value_id);
 
 PhysicalExecutionStage buildFp8BlockStoreStage(const PhysicalExpression& expr,
                                                uint32_t node_idx,

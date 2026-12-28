@@ -3,7 +3,6 @@
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
-#include "test/DeepLearning/Api/Layers/Loss/LossNumericalTestTolerance.h"
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
 #include "DeepLearning/Implementation/Layers/Loss/MultiInputCustomLoss.h"
 #include "DeepLearning/Implementation/Layers/Loss.h"
@@ -259,17 +258,11 @@ TEST(TripletLossApi, NumericalRawLossAndAllBackwardGradientsMatchReference) {
     vector<float> referenceAnchorGradient = numericalTripletGradient(anchor, positive, negative, batchSize, embeddingSize, margin, eps, 'a');
     vector<float> referencePositiveGradient = numericalTripletGradient(anchor, positive, negative, batchSize, embeddingSize, margin, eps, 'p');
     vector<float> referenceNegativeGradient = numericalTripletGradient(anchor, positive, negative, batchSize, embeddingSize, margin, eps, 'n');
-    for (float& value : referenceAnchorGradient)
-        value *= Impl::Loss::getLossScalingFactor();
-    for (float& value : referencePositiveGradient)
-        value *= Impl::Loss::getLossScalingFactor();
-    for (float& value : referenceNegativeGradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     TripletRunResult actual = runRawTripletLossNetwork(anchor, positive, negative, margin, eps);
 
     expectClose(actual.loss, referenceLoss, 2.0e-5f);
-    expectClose(actual.anchorGradient, referenceAnchorGradient, ThorTest::lossScaleAwareGradientTolerance(3.0e-3f));
-    expectClose(actual.positiveGradient, referencePositiveGradient, ThorTest::lossScaleAwareGradientTolerance(3.0e-3f));
-    expectClose(actual.negativeGradient, referenceNegativeGradient, ThorTest::lossScaleAwareGradientTolerance(3.0e-3f));
+    expectClose(actual.anchorGradient, referenceAnchorGradient, 3.0e-3f);
+    expectClose(actual.positiveGradient, referencePositiveGradient, 3.0e-3f);
+    expectClose(actual.negativeGradient, referenceNegativeGradient, 3.0e-3f);
 }

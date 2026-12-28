@@ -123,7 +123,7 @@ void applyASGDReferenceStep(ASGDReferenceState& state,
     ASSERT_GT(batchSize, 0u);
 
     state.t += 1.0f;
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     const double eta64 = static_cast<double>(alpha) /
                          std::pow(1.0 + static_cast<double>(lambd) * static_cast<double>(alpha) * state.t,
                                   static_cast<double>(power));
@@ -132,7 +132,7 @@ void applyASGDReferenceStep(ASGDReferenceState& state,
     const float averagingScale = state.t >= t0 ? 1.0f / (state.t - t0 + 1.0f) : 0.0f;
 
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
-        const float g = rawGradient[i] * invBatchLossScale;
+        const float g = rawGradient[i] * invBatchSize;
         const float update = g + weightDecay * state.weights[i];
         const float wNext = (1.0f - lambdEta) * state.weights[i] - eta * update;
         state.weights[i] = wNext;

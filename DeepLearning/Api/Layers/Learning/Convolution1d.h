@@ -84,7 +84,12 @@ class Convolution1d : public TrainableLayer {
     // direction on the faster (ConvNdLayerContest.h), which may be cuDNN's forward with the kernels' backward: a dense
     // layer that is not usesDirectKernel()'s and that those kernels cover (directConvNdLayerCovers), by the rule. By
     // the layers' setting (THOR_DIRECT_CONVND_LAYERS) such a layer runs one engine untimed instead, and this is false.
+    // A training layer whose input wants no gradient (a network's first), which only the network knows when it places the
+    // layer, times them at any number of output channels, though this is false past 16 a group.
     bool contestsDirectKernel() const;
+    // Whether a placement for inference only folds `next`, a batch normalization, into this convolution: as
+    // Convolution2d::foldsNextLayerAtInference. A ragged layer does not.
+    [[nodiscard]] bool foldsNextLayerAtInference(const Layer &next) const override;
     // Whether the layer is a ragged channel-mixing convolution that runs as one GEMM on the packed values and a fold
     // (RaggedExpression::mixConv1d): every group count but depthwise on a ragged input in FP16, BF16 or FP32, within
     // the fold's limits, where the direct kernels do not take it (they take one channel in and out). With groups the
@@ -210,9 +215,17 @@ class Convolution1d : public TrainableLayer {
     // value "z" (kDirectConv1dEpilogueInput); z alone when there is neither. std::nullopt when the layer stays on the
     // library.
     std::optional<ThorImplementation::Expression> directKernelEpilogue() const;
+    // The same with `ofActivation` in the activation's place: an inference stamp with a batch normalization folded in
+    // (ConvolutionEnd.h).
+    std::optional<ThorImplementation::Expression> directKernelEpilogue(const std::shared_ptr<Activation>& ofActivation) const;
     // The N-d direct kernels' epilogue for a dense layer that is not directKernelEpilogue()'s, as that one's, and what
     // the layer runs on (directConvNdLayerChoice). std::nullopt, and CUDNN, where the kernels do not cover the layer.
+    // inputGradient: whether the layer's input wants a gradient (ConvolutionDirectKernels).
     std::optional<ThorImplementation::Expression> directConvNdEpilogue(ThorImplementation::ConvNdLayerChoice* choice = nullptr) const;
+    std::optional<ThorImplementation::Expression> directConvNdEpilogue(ThorImplementation::ConvNdLayerChoice* choice,
+                                                                       const std::shared_ptr<Activation>& ofActivation,
+                                                                       bool withBias,
+                                                                       bool inputGradient) const;
     // The activation as an expression of the convolution's value "z", where it is pointwise in z alone (it then runs in
     // the direct kernel or the fold); z itself without an activation. std::nullopt otherwise.
     std::optional<ThorImplementation::Expression> pointwiseActivationEpilogue() const;

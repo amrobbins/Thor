@@ -4,6 +4,7 @@
 #include "DeepLearning/Api/Layers/Activations/HardSigmoid.h"
 #include "DeepLearning/Api/Layers/Activations/HardSwish.h"
 #include "DeepLearning/Api/Layers/Activations/HardTanh.h"
+#include "DeepLearning/Api/Layers/Activations/LeakyRelu.h"
 #include "DeepLearning/Api/Layers/Activations/Mish.h"
 #include "DeepLearning/Api/Layers/Activations/Relu.h"
 #include "DeepLearning/Api/Layers/Activations/Relu6.h"
@@ -49,13 +50,14 @@ struct ActivationCase {
     string layerType;
 };
 
-const array<ActivationCase, 9> cases = {{{"relu6", "Relu6"},
+const array<ActivationCase, 10> cases = {{{"relu6", "Relu6"},
                                          {"elu", "Elu"},
                                          {"selu", "Selu"},
                                          {"exponential", "Exponential"},
                                          {"hard_sigmoid", "HardSigmoid"},
                                          {"hard_swish", "HardSwish"},
                                          {"hard_tanh", "HardTanh"},
+                                         {"leaky_relu", "LeakyRelu"},
                                          {"mish", "Mish"},
                                          {"threshold", "Threshold"}}};
 
@@ -76,6 +78,11 @@ shared_ptr<Activation> buildActivation(const string& label, Network& network, Ra
     if (label == "hard_tanh") {
         HardTanh::Builder builder;
         builder.network(network).featureInput(input).minValue(-0.75).maxValue(0.625);
+        return dynamic_pointer_cast<Activation>(builder.build());
+    }
+    if (label == "leaky_relu") {
+        LeakyRelu::Builder builder;
+        builder.network(network).featureInput(input).negativeSlope(0.125);
         return dynamic_pointer_cast<Activation>(builder.build());
     }
     if (label == "mish") return dynamic_pointer_cast<Activation>(Mish::Builder().network(network).featureInput(input).build());
@@ -104,6 +111,11 @@ shared_ptr<Activation> buildActivation(const string& label, Network& network, Te
     if (label == "hard_tanh") {
         HardTanh::Builder builder;
         builder.network(network).featureInput(input).minValue(-0.75).maxValue(0.625);
+        return dynamic_pointer_cast<Activation>(builder.build());
+    }
+    if (label == "leaky_relu") {
+        LeakyRelu::Builder builder;
+        builder.network(network).featureInput(input).negativeSlope(0.125);
         return dynamic_pointer_cast<Activation>(builder.build());
     }
     if (label == "mish") return dynamic_pointer_cast<Activation>(Mish::Builder().network(network).featureInput(input).build());
@@ -143,6 +155,7 @@ float expectedValue(const string& label, float x) {
     if (label == "hard_sigmoid") return min(max(0.2F * x + 0.5F, 0.0F), 1.0F);
     if (label == "hard_swish") return x * min(max(x + 3.0F, 0.0F), 6.0F) / 6.0F;
     if (label == "hard_tanh") return min(max(x, -0.75F), 0.625F);
+    if (label == "leaky_relu") return x > 0.0F ? x : 0.125F * x;
     if (label == "mish") {
         const float softplus = max(x, 0.0F) + log1p(exp(-fabs(x)));
         return x * tanh(softplus);
@@ -157,6 +170,8 @@ void expectParameters(const string& label, const json& architecture) {
     } else if (label == "hard_tanh") {
         EXPECT_DOUBLE_EQ(architecture.at("min_value").get<double>(), -0.75);
         EXPECT_DOUBLE_EQ(architecture.at("max_value").get<double>(), 0.625);
+    } else if (label == "leaky_relu") {
+        EXPECT_DOUBLE_EQ(architecture.at("negative_slope").get<double>(), 0.125);
     } else if (label == "threshold") {
         EXPECT_DOUBLE_EQ(architecture.at("threshold").get<double>(), 0.25);
         EXPECT_DOUBLE_EQ(architecture.at("value").get<double>(), -2.0);

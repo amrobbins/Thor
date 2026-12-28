@@ -1,6 +1,5 @@
 #include "DeepLearning/Implementation/Layers/Optimizers/Lars.h"
 
-#include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Expression/Expression.h"
 
@@ -72,10 +71,10 @@ CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<
         // layer-wise adaptive scaling while still applying the base SGD update.
         auto alpha = context.runtimeScalar("alpha", DataType::FP32, DataType::FP32);
         auto weightDecay = context.runtimeScalar("weightDecay", DataType::FP32, DataType::FP32);
-        auto invBatchLossScale = context.runtimeScalar("invBatchLossScale", DataType::FP32, DataType::FP32);
+        auto invBatchSize = context.runtimeScalar("invBatchSize", DataType::FP32, DataType::FP32);
 
         auto w = context.weights(DataType::FP32, DataType::FP32);
-        auto g = context.gradient() * invBatchLossScale;
+        auto g = context.gradient() * invBatchSize;
         auto velocity = context.state("velocity", DataType::FP32, DataType::FP32);
 
         Expression momentumExpr = Expression::constantScalar(state->momentum);
@@ -108,14 +107,12 @@ CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<
 CustomOptimizer::RuntimeScalarBuilder makeRuntimeScalarBuilder(shared_ptr<Lars::RuntimeState> state) {
     return [state](uint32_t batchSize, const string& namePrefix) {
         THOR_THROW_IF_FALSE(batchSize > 0);
-        const float lossScalingFactor = Loss::getLossScalingFactor();
-        THOR_THROW_IF_FALSE(lossScalingFactor > 0.0f);
 
-        const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * lossScalingFactor);
+        const float invBatchSize = 1.0f / static_cast<float>(batchSize);
 
         return unordered_map<string, float>{{namePrefix + "alpha", state->alpha},
                                             {namePrefix + "weightDecay", state->weightDecay},
-                                            {namePrefix + "invBatchLossScale", invBatchLossScale}};
+                                            {namePrefix + "invBatchSize", invBatchSize}};
     };
 }
 

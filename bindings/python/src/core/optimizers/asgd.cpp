@@ -138,7 +138,7 @@ Thor's dense ASGD update is:
 - before ``t0``: ``averaged_weights`` is unchanged
 - from ``t0`` onward: ``averaged_weights`` tracks the running average of ``w``
 
-where ``g`` is Thor's batch/loss-scale normalized gradient and ``t`` is the
+where ``g`` is the batch's gradient divided by the batch size and ``t`` is the
 optimizer update count. Sparse-row updates are intentionally not supported
 because the averaged parameter tensor is full-weight state and untouched rows
 would otherwise become stale.

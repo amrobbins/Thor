@@ -198,11 +198,7 @@ std::optional<Fp8ConvolutionSpec> fp8GradientsSpec(const Fp8ConvolutionSpec& inp
     return spec;
 }
 
-bool deviceRunsFp8BlockScales(int device_num) {
-    int major = 0;
-    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_num));
-    return major >= 10;
-}
+bool deviceRunsFp8BlockScales(int device_num) { return CublasMatrixMultiply::deviceRunsFp8Gemms(device_num); }
 
 Fp8Convolution::Store Fp8Convolution::images(
     const char* what, Tensor Fp8ConvolutionTensors::* from, bool along_rows, bool along_columns, bool columns_planes) const {
@@ -472,9 +468,11 @@ void Fp8Convolution::launch(
     const TensorSpan d(tensors.*gemm.to);
     gemm.kernel.requireOperandAlignment(a, b, d, d);
     const float alpha = 1.0f, beta = 0.0f;
+    // run() has checked the tensors and the scratch (the GEMMs' workspace included): the launch only submits, setting the
+    // scale pointers only where they moved (CublasKernel::holdFp8Scales).
     const cublasStatus_t status =
-        gemm.kernel.runWithoutChecks(a, b, d, d, scratch, &alpha, &beta, stream, CublasScalarPointerMode::Host,
-                                     CublasMatrixMultiply::Fp8MatmulScales::blocks(at + gemm.a->scales_offset, b_scales));
+        gemm.kernel.launchUncheckedPrevalidated(a, b, d, d, scratch, &alpha, &beta, stream, CublasScalarPointerMode::Host,
+                                                CublasMatrixMultiply::Fp8MatmulScales::blocks(at + gemm.a->scales_offset, b_scales));
     if (status != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("FP8 convolution: cuBLASLt refused the GEMM, status " + std::to_string(static_cast<int>(status)) + ".");
 }

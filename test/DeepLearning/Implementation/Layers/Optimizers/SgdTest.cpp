@@ -147,7 +147,7 @@ struct SgdReferenceState {
 
 float computeStep(float currentLearningRate, uint32_t batchSize) {
     EXPECT_GT(batchSize, 0u);
-    return currentLearningRate / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    return currentLearningRate / static_cast<float>(batchSize);
 }
 
 void applyPlainSgdReferenceStep(SgdReferenceState& state,

@@ -23,6 +23,8 @@
 
 namespace ThorImplementation {
 
+class ScopedPlanTemporaries;
+
 // The embedding backward for one trainable table (Layers/NeuralNetwork/EmbeddingTableBackward.h).
 class EmbeddingTableBackward;
 class Loss;
@@ -167,6 +169,13 @@ class CustomLayer : public TrainableLayer {
     //      that reads it, both FP8 on stored copies: fp8BlockInputReadOnlyThroughCopies). With none, the computing
     //      layer's forward does not write the tensor (PhysicalOutputs::forward_unwritten_outputs): its gradient still
     //      flows back through it, and a backward that needs its value retains it as any retained value.
+    // Tensor-scaled FP16 copies (Expression::fp16ScaledMatmul, Fp16TensorScale.h) are shared by the same four steps, and
+    // the same of gradients and of weights below. Such a copy is one, under the key {along rows, FP16}, with its scale: a
+    // layer's forward and its gradient GEMM read the same copy, so a middle layer's step stores three tensors (its input,
+    // by the layer computing it; its weights, once; the gradient arriving), where five are stored without. The copy
+    // carries the exponent it was stored with, so a reader needs nothing of the store's state. Two differences: a tensor
+    // stored as FP16 has no copy (a GEMM reads it as it is), and nothing is pruned (the FP16 store reads the tensor's
+    // values, so the tensor is written).
     // Returns how many inputs now read stored copies. THOR_EXPRESSION_PLAN_AUDIT reports each request and its outcome.
     static uint32_t shareFp8BlockCopiesBeforeCompile(const std::vector<CustomLayer*>& layers);
     // FP8 block copies of gradients (2481). In a training placement, after the backward tensor pool (its tensors are the
@@ -186,12 +195,15 @@ class CustomLayer : public TrainableLayer {
     // Returns how many incoming gradients now read stored copies. THOR_FP8_INPUT_COPIES=0 turns it off with the forward's;
     // THOR_EXPRESSION_PLAN_AUDIT reports each request and its outcome.
     static uint32_t shareFp8BlockGradientCopiesBeforeCompile(const std::vector<CustomLayer*>& layers);
-    // In inference-only layers, before they compile: a parameter that the layer's block-scaled FP8 GEMMs read only
-    // quantized (FullyConnected's weights) is quantized once, not every batch. Its copies go on the parameter's own tensor
-    // and the forward reads them, as it reads copies a producing layer stores. A plan of its own writes them before the
-    // first forward, and again only when the parameter's values have changed since (PhysicalParameter::
-    // getValuesGeneration: initialization, and PlacedNetwork's copies and loads of training state). Returns how many
-    // parameters are quantized once. THOR_EXPRESSION_PLAN_AUDIT reports each.
+    // Before the layers compile, inference and training alike: a parameter that the layer's block-scaled FP8 GEMMs read
+    // only quantized (FullyConnected's weights) is quantized once, not every batch. Its copies go on the parameter's own
+    // tensor and the forward reads them, as it reads copies a producing layer stores; in training the backward's FP8
+    // gradient GEMMs read the copies along the other axis, written by the same store. A plan of its own writes them before
+    // the first forward, and again only when the parameter's values have changed since: from outside
+    // (PhysicalParameter::getValuesGeneration: initialization, and PlacedNetwork's copies and loads of training state),
+    // or, for a parameter that trains, by this layer's optimizer (once a step). A frozen parameter is quantized once.
+    // Returns how many parameters are quantized once. THOR_FP8_WEIGHT_COPIES=0 turns it off; THOR_EXPRESSION_PLAN_AUDIT
+    // reports each.
     static uint32_t quantizeFp8WeightsOnceBeforeCompile(const std::vector<CustomLayer*>& layers);
     // How many times this layer has quantized its weights (quantizeFp8WeightsOnceBeforeCompile), for tests and diagnostics.
     [[nodiscard]] uint64_t fp8WeightQuantizationsForDiagnostics() const { return fp8WeightQuantizations; }
@@ -220,6 +232,8 @@ class CustomLayer : public TrainableLayer {
     [[nodiscard]] uint64_t derivedInputRefreshesForDiagnostics() const { return derivedInputRefreshes; }
     bool passesErrorTensorThrough(const Tensor& errorTensor) const override;
     void errorInputIsReadByOtherLayers(const Tensor& errorInput) override;
+    // Before compile: the backward may write over the error input of this id once it has read it, for no other layer reads it.
+    void errorInputMayBeWrittenOver(uint64_t tensor_id) { errorInputIdsToWriteOver.insert(tensor_id); }
 
     void initialize() override;
     void cleanup() override;
@@ -290,12 +304,22 @@ class CustomLayer : public TrainableLayer {
     // plans where none is (before the layer compiles). Running a plan directly skips the layer's per-pass work (events,
     // the pre-forward hook, row-partition host state, the optimizer's scalars for this step), so run the layer once on
     // the same inputs first, and run each plan on its stamping stream.
+    // The fusions: what the network fused of each plan, with which the layer runs it (StampedExecutionPlan::runFused);
+    // null where it runs as stamped.
     struct StampedPlansForDiagnostics {
         std::shared_ptr<StampedExecutionPlan> forward;
         std::shared_ptr<StampedExecutionPlan> backward;
         std::unordered_map<std::string, float> backward_runtime_scalars;
+        std::shared_ptr<const PlanFusion> forward_fusion, backward_fusion;
+        // The plan that writes the weights' FP8 copies before a forward, where the layer quantizes them once (once a step
+        // in training): part of a step's work, run only when the weights changed.
+        std::shared_ptr<StampedExecutionPlan> fp8_weights;
     };
     [[nodiscard]] StampedPlansForDiagnostics stampedPlansForDiagnostics(bool evaluation = false) const;
+
+    // Whether the layer's backward gives the gradient of this input port, of any of its applications: it has an error
+    // output there. Known once the port is connected; an inference stamp's has none.
+    [[nodiscard]] bool givesInputGradient(uint32_t inputPort) const;
 
     // Fusing kernels across layers (NetworkKernelFusion, which calls all of these).
     using Pass = LayerPass;
@@ -323,10 +347,15 @@ class CustomLayer : public TrainableLayer {
     // Counts what may change planIn(): compiles, and changes of the training variant.
     [[nodiscard]] uint64_t plansGeneration() const { return plansChanged; }
     // Before compile, for the backward tensor pool: whether the forward is one of Thor's direct convolutions, whose
-    // gradient of x can be one kernel with the backward of the layer before it, and whether it is pointwise, as that
-    // layer's must be. Keeps the forward's prepare for compile.
+    // gradient of x can be one kernel with the backward of the layer before it; whether it changes how many elements there
+    // are (an upsampling, a pooling), whose gradient can be one kernel with the backwards of the layers on both of
+    // its sides; whether it is pointwise, as those layers' must be; and whether its gradients come from kernels of
+    // cuBLASLt's or cuDNN's, or stages of their own, which are one kernel with nothing after them. Keeps the forward's
+    // prepare for compile.
     [[nodiscard]] bool isDirectConvolutionBeforeCompile();
+    [[nodiscard]] bool isResamplingBeforeCompile();
     [[nodiscard]] bool isPointwiseBeforeCompile();
+    [[nodiscard]] bool makesGradientsInLibraryKernelsBeforeCompile();
     [[nodiscard]] std::string diagnosticLabel();
 
    protected:
@@ -702,6 +731,8 @@ class CustomLayer : public TrainableLayer {
     // The expression of each variant of the forward, prepared as compile will. Empty where one is conditional, or the
     // layer cannot be looked at before compile.
     std::vector<std::shared_ptr<const PhysicalExpression>> forwardExpressionsBeforeCompile();
+    // Whether a node of those passes `test`.
+    bool hasForwardNodeBeforeCompile(const std::function<bool(const ExprNode&)>& test);
 
     bool clearGradientFirstThisBackwardPass = false;
 
@@ -741,6 +772,9 @@ class CustomLayer : public TrainableLayer {
     void stopSharingIdentityGradientOfInput(uint32_t inputFlat);
     // Error inputs (output flat indices) another layer reads too (errorInputIsReadByOtherLayers): never poisoned.
     std::set<uint32_t> errorInputFlatsReadByOtherLayers;
+    std::set<uint64_t> errorInputIdsToWriteOver;  // errorInputMayBeWrittenOver
+    // Tells the plan that is stamped next which of its inputs these are.
+    void letBackwardWriteOverErrorInputs(uint32_t applicationIndex, const PhysicalOutputs& backwardOutputs, ScopedPlanTemporaries& planTemporaries) const;
 
     // FP8 block copies (shareFp8BlockCopiesBeforeCompile): which copies this layer stores of its outputs, by output
     // name, and reads of its inputs as stored, by input name; the copies themselves are on the edge's tensor. The
@@ -767,8 +801,9 @@ class CustomLayer : public TrainableLayer {
     std::shared_ptr<Fp8BlockCopyState> fp8BlockCopies;
     Fp8BlockCopyState& fp8BlockCopyState();
     using Fp8BlockCopyNote = std::function<void(CustomLayer*, const std::string&)>;
-    // The parameters this inference-only layer quantizes once (quantizeFp8WeightsOnceBeforeCompile): each one's copies,
-    // the plan that writes them all, and the values generation each was last quantized at.
+    // The parameters this layer quantizes once (quantizeFp8WeightsOnceBeforeCompile), in inference and in training: each
+    // one's copies (in training, the backward's too), the plan that writes them all, the values generation each was last
+    // quantized at, and the count of this layer's weight updates (fp8WeightUpdates) they were last quantized at.
     struct Fp8WeightCopies {
         struct Parameter {
             std::shared_ptr<PhysicalParameter> parameter;
@@ -777,9 +812,12 @@ class CustomLayer : public TrainableLayer {
         };
         std::map<std::string, Parameter> parameters;
         std::shared_ptr<StampedExecutionPlan> plan;
+        std::optional<uint64_t> quantizedAtUpdate;
     };
     std::shared_ptr<Fp8WeightCopies> fp8WeightCopies;
     uint64_t fp8WeightQuantizations = 0;
+    // The passes in which this layer's optimizer updated its weights (fused into the backward or applied after it).
+    uint64_t fp8WeightUpdates = 0;
     // This layer's part of quantizeFp8WeightsOnceBeforeCompile: how many of its parameters it quantizes once.
     uint32_t quantizeFp8WeightsOnceBeforeCompile(const Fp8BlockCopyNote& note);
     // Stamps the plan that writes the weights' copies (end of compileImpl).

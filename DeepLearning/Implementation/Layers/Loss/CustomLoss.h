@@ -17,8 +17,8 @@ namespace ThorImplementation {
 class CustomLoss : public Loss {
    public:
     // The gradient is derived by autodiff from the loss expression unless gradientExpression supplies it: d loss /
-    // d predictions, output `<predictionsName>_grad` (lossGradientName). Either way it is scaled by the loss weight and the
-    // loss scaling factor here.
+    // d predictions, output `<predictionsName>_grad` (lossGradientName). Either way it is scaled by the loss weight
+    // here.
     CustomLoss(DynamicExpression lossExpression,
                std::optional<DynamicExpression> gradientExpression,
                std::string predictionsName = "predictions",

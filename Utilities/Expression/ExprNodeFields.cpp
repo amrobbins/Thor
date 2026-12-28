@@ -490,8 +490,11 @@ bool exprNodeFieldOwnerTakesOp(ExprNodeFieldOwner owner, ExprOp op) {
         case ExprNodeFieldOwner::Unsqueeze:
             return op == ExprOp::UNSQUEEZE;
         case ExprNodeFieldOwner::TargetDims:
-            // FILL's dims, and the dims a strided view's or a cuDNN convolution's gradient writes.
+            // FILL's dims, and the dims a strided view's, a cuDNN convolution's, a pooling's or an upsampling's
+            // gradient writes.
             return among({ExprOp::FILL,
+                          ExprOp::POOL_BACKWARD,
+                          ExprOp::UPSAMPLE_BACKWARD,
                           ExprOp::STRIDED_VIEW_BACKWARD,
                           ExprOp::CONV2D_BACKWARD_DATA,
                           ExprOp::CONV2D_BACKWARD_FILTER,
@@ -501,6 +504,10 @@ bool exprNodeFieldOwnerTakesOp(ExprNodeFieldOwner owner, ExprOp op) {
             return op == ExprOp::BROADCAST_TO;
         case ExprNodeFieldOwner::TakeAlongAxisBackward:
             return op == ExprOp::TAKE_ALONG_AXIS_BACKWARD;
+        case ExprNodeFieldOwner::Pooling:
+            return isAnyPoolOp(op);
+        case ExprNodeFieldOwner::Upsampling:
+            return isAnyUpsampleOp(op);
         case ExprNodeFieldOwner::CudaKernel:
             return op == ExprOp::CUDA_KERNEL_OUTPUT;
         case ExprNodeFieldOwner::Einsum:
@@ -544,6 +551,8 @@ const char* exprNodeFieldOwnerName(ExprNodeFieldOwner owner) {
         case ExprNodeFieldOwner::TargetDims: return "fill / target-dims";
         case ExprNodeFieldOwner::BroadcastTo: return "broadcast_to";
         case ExprNodeFieldOwner::TakeAlongAxisBackward: return "take_along_axis backward";
+        case ExprNodeFieldOwner::Pooling: return "pooling";
+        case ExprNodeFieldOwner::Upsampling: return "upsampling";
         case ExprNodeFieldOwner::CudaKernel: return "custom CUDA kernel";
         case ExprNodeFieldOwner::Einsum: return "einsum";
         case ExprNodeFieldOwner::OperandList: return "operand list";

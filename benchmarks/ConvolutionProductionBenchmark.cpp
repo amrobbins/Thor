@@ -6,9 +6,11 @@
 // were), runs one pass through the layer's own forward and backward (which stamps its plans), and times the very plans
 // the layer stamped (CustomLayer::stampedPlansForDiagnostics). Nothing is rebuilt by hand: the engine, the epilogue,
 // the compute dtype and the backward are the layer's. The backward is the plan training executes: dX, dW and dBias, and
-// the optimizer update where the layer fuses it into the plan (the stages column shows it).
+// the optimizer update where the layer fuses it into the plan (the stages column shows it). Where the network fused some
+// of a plan (NetworkKernelFusion: of a layer by itself, the kernel behind cuDNN's convolution, as one graph of cuDNN's) it is
+// timed as the network runs it. The stage columns are the stages as stamped.
 //
-// How it is timed (the method of benchmarks/ColdTiming.h, which the reduction audits share, applied to stamped plans).
+// How it is timed (PlanRotationTiming.h; the method of benchmarks/ColdTiming.h, which the reduction audits share, applied to stamped plans).
 // A stamped plan is bound to its tensors, so cold operands come from several placed instances of the same layer, each
 // with its own tensors, run round robin: between two runs of one instance the others move at least 3 x L2 bytes
 // (instances = 1 + ceil(3 x L2 / footprint), at most --max-instances; rotation_mib says what a row got, and rows under
@@ -144,22 +146,14 @@
 #include "DeepLearning/Api/Layers/Learning/Convolution1d.h"
 #include "DeepLearning/Api/Layers/Learning/Convolution2d.h"
 #include "DeepLearning/Api/Layers/Learning/Convolution3d.h"
-#include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
-#include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
 #include "DeepLearning/Api/Layers/Utility/RaggedNetworkInput.h"
 #include "DeepLearning/Api/Network/Network.h"
-#include "DeepLearning/Api/Network/PlacedNetwork.h"
 #include "DeepLearning/Api/Network/StampedNetwork.h"
-#include "DeepLearning/Api/Optimizers/Sgd.h"
 #include "DeepLearning/Implementation/Layers/CustomLayer.h"
-#include "DeepLearning/Implementation/Layers/Utility/NetworkInput.h"
-#include "DeepLearning/Implementation/Layers/Utility/NetworkOutput.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionDescriptor.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
-#include "Utilities/Common/CudnnFrontendPlanContest.h"
 #include "Utilities/Common/Event.h"
 #include "Utilities/Common/Stream.h"
-#include "Utilities/Common/TimingContestHold.h"
 #include "Utilities/Expression/ConvNdLayerContest.h"
 #include "Utilities/Expression/CudnnConvNdPassProbe.h"
 #include "Utilities/Expression/DirectConv1dStage.h"
@@ -167,17 +161,14 @@
 #include "Utilities/Expression/RaggedMixConv1dDirect.h"
 #include "Utilities/Expression/StampedEquation.h"
 #include "benchmarks/ColdTiming.h"
+#include "benchmarks/PlanRotationTiming.h"
 #include "benchmarks/RaggedRowLengths.h"
-#include "test/DeepLearning/Api/Helpers/GradientRivet.h"
 
-#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cmath>
-#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -196,6 +187,17 @@ namespace Api = Thor;
 namespace Impl = ThorImplementation;
 namespace Cold = ThorImplementation::ReductionBenchmarking::ColdTiming;
 using DataType = ThorImplementation::DataType;
+using PlanRotation::dtypeName;
+using PlanRotation::elementBytes;
+using PlanRotation::format;
+using PlanRotation::gemmTflops;
+using PlanRotation::InstancePlan;
+using PlanRotation::joinStages;
+using PlanRotation::PlacedLayer;
+using PlanRotation::randomGpuTensor;
+using PlanRotation::RotationTimer;
+using PlanRotation::splitList;
+using PlanRotation::Timing;
 using ThorImplementation::Tensor;
 using ThorImplementation::TensorDescriptor;
 using ThorImplementation::TensorPlacement;
@@ -287,21 +289,6 @@ const std::vector<Shape> kShapes = {
     {"rnx3d_3x3x3_c1024_g32_1x7", 3, 8, 1024, {1, 7, 7}, 1024, {3, 3, 3}, 1, 1, 32, Padding::SAME},
 };
 
-const char* dtypeName(DataType dtype) {
-    switch (dtype) {
-        case DataType::FP32:
-            return "fp32";
-        case DataType::BF16:
-            return "bf16";
-        case DataType::FP16:
-            return "fp16";
-        default:
-            return "?";
-    }
-}
-
-uint64_t elementBytes(DataType dtype) { return dtype == DataType::FP32 ? 4 : 2; }
-
 const char* paddingName(Padding padding) {
     switch (padding) {
         case Padding::CAUSAL:
@@ -360,27 +347,8 @@ uint64_t product(const std::vector<uint32_t>& v) {
     return p;
 }
 
-std::vector<std::string> splitList(const std::string& text) {
-    std::vector<std::string> out;
-    size_t start = 0;
-    while (start <= text.size()) {
-        const size_t comma = text.find(',', start);
-        const std::string item = text.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
-        if (!item.empty()) out.push_back(item);
-        if (comma == std::string::npos) break;
-        start = comma + 1;
-    }
-    return out;
-}
-
 bool contains(const std::vector<std::string>& list, const std::string& item) {
     return std::find(list.begin(), list.end(), item) != list.end();
-}
-
-Tensor randomGpuTensor(DataType dtype, const std::vector<uint64_t>& dims, Stream& stream) {
-    Tensor tensor(TensorPlacement(TensorPlacement::MemDevices::GPU, stream.getGpuNum()), TensorDescriptor(dtype, dims));
-    tensor.fillRandom(-1.0, 1.0, stream);
-    return tensor;
 }
 
 // What a conv2d or conv3d layer ran on, by its forward plan's stages.
@@ -394,32 +362,10 @@ std::string mixEngineOf(const Impl::StampedExecutionPlan& plan) {
     return "gemm_fold";
 }
 
-std::string joinStages(const Impl::StampedExecutionPlan& plan) {
-    std::string out;
-    for (const std::string& name : plan.stageKindNames()) {
-        if (!out.empty()) out += '|';
-        out += name;
-    }
-    // An output the plan copies into its destination after its stages (no stage could write it there).
-    for (size_t copy = 0; copy < plan.outputCopyCountForDiagnostics(); ++copy) out += "|OutputCopy";
-    return out;
-}
-
 // Row lengths for a ragged mix (seeded, so every case and dtype sees the same rows; thor_convnd_kernel_benchmark's
 // --ragged rows are these).
 using ThorImplementation::BenchmarkRows::rowLengths;
 
-std::string format(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
-std::string format(const char* fmt, ...) {
-    char buffer[8192];
-    va_list args;
-    va_start(args, fmt);
-    std::vsnprintf(buffer, sizeof(buffer), fmt, args);
-    va_end(args);
-    return buffer;
-}
-
-// A name that says the shape: rank, batch, channels, size, filter, stride, dilation, groups, padding.
 std::string shapeName(const char* prefix, const Shape& shape) {
     return format("%s%ud_n%u_c%llu-%llu_%s_k%s_s%u_d%u_g%u_%s", prefix, shape.rank, shape.n,
                   static_cast<unsigned long long>(shape.c_in), static_cast<unsigned long long>(shape.c_out),
@@ -655,288 +601,6 @@ std::vector<Shape> randomShapes(uint32_t count, uint64_t seed) {
     return out;
 }
 
-// The roof for a dtype: one large cuBLAS GEMM (8192^3), FP32 accumulation, TF32 compute for FP32 storage, the best of
-// five samples of four runs. Measured rather than taken from a spec sheet, as the copy curve is.
-double gemmTflops(DataType dtype, Stream& stream) {
-    constexpr int64_t n = 8192;
-    const Tensor a = randomGpuTensor(dtype, {static_cast<uint64_t>(n), static_cast<uint64_t>(n)}, stream);
-    const Tensor b = randomGpuTensor(dtype, {static_cast<uint64_t>(n), static_cast<uint64_t>(n)}, stream);
-    Tensor c(TensorPlacement(TensorPlacement::MemDevices::GPU, stream.getGpuNum()),
-             TensorDescriptor(dtype, {static_cast<uint64_t>(n), static_cast<uint64_t>(n)}));
-    stream.synchronize();
-    const cudaDataType_t type = dtype == DataType::FP32 ? CUDA_R_32F : dtype == DataType::BF16 ? CUDA_R_16BF : CUDA_R_16F;
-    const cublasComputeType_t compute = dtype == DataType::FP32 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
-    cublasHandle_t handle = nullptr;
-    if (cublasCreate(&handle) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cublasCreate failed");
-    cublasSetStream(handle, stream.getStream());
-    const float alpha = 1.0f, beta = 0.0f;
-    const auto gemm = [&]() {
-        const cublasStatus_t status = cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &alpha, a.getMemPtr(), type, n,
-                                                   b.getMemPtr(), type, n, &beta, c.getMemPtr(), type, n, compute,
-                                                   CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-        if (status != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("cublasGemmEx failed");
-    };
-    for (int i = 0; i < 3; ++i) gemm();
-    double best_us = 1e30;
-    for (int sample = 0; sample < 5; ++sample) {
-        Event start = stream.putEvent(true);
-        for (int i = 0; i < 4; ++i) gemm();
-        Event stop = stream.putEvent(true, true);
-        best_us = std::min(best_us, 1000.0 * stop.synchronizeAndReportElapsedTimeInMilliseconds(start) / 4.0);
-    }
-    cublasDestroy(handle);
-    return 2.0 * n * n * n / (best_us * 1e6);
-}
-
-// One instance's plan: what to run, with which runtime scalars, and the stream it was stamped on. stage >= 0 runs that
-// stage alone (StampedExecutionPlan::runStageForDiagnostics).
-struct InstancePlan {
-    std::shared_ptr<Impl::StampedExecutionPlan> plan;
-    std::unordered_map<std::string, float> runtime_scalars;
-    int stage = -1;
-};
-
-struct Timing {
-    double cold_us = 0.0;
-    double warm_us = 0.0;
-    double hop_us = 0.0;   // per run, subtracted from cold_us (chained only)
-    uint64_t launches = 0; // runs per sample
-    bool chained = false;
-    double host_us = 0.0;        // the host's queueing of one run: the median over the cold samples
-    uint64_t hold_overruns = 0;  // cold samples whose queueing outlasted the hold in front of them
-};
-
-// Rotating runs of one plan per instance (see the file comment).
-class RotationTimer {
-   public:
-    RotationTimer(int samples, double interval_us, Stream& bench) : samples_(samples), interval_us_(interval_us), bench_(bench) {}
-
-    Timing time(const std::vector<InstancePlan>& instances) {
-        Timing timing;
-        if (instances.empty()) throw std::runtime_error("no instances to time");
-        std::vector<Stream> streams;
-        for (const InstancePlan& instance : instances) {
-            if (instance.plan == nullptr) throw std::runtime_error("an instance has no stamped plan");
-            const bool bound = instance.plan->runsOnlyOnStampingStream();
-            timing.chained = timing.chained || bound;
-            streams.push_back(instance.plan->stampingStream());
-        }
-        const size_t count = instances.size();
-
-        // One run of instance i. Chained: on its stamping stream, after the run before it (prev).
-        std::optional<Event> prev;
-        const auto run = [&](size_t i) {
-            const InstancePlan& instance = instances[i];
-            if (!timing.chained) {
-                runPlan(instance, bench_);
-                return;
-            }
-            Stream& stream = streams[i];
-            if (prev.has_value()) stream.waitEvent(prev.value());
-            runPlan(instance, stream);
-            prev = stream.putEvent();
-        };
-        const auto hop = [&](size_t i) {
-            Stream& stream = streams[i];
-            if (prev.has_value()) stream.waitEvent(prev.value());
-            prev = stream.putEvent();
-        };
-        const auto finish = [&]() {
-            if (timing.chained && prev.has_value()) bench_.waitEvent(prev.value());
-        };
-        const auto syncAll = [&]() {
-            bench_.synchronize();
-            for (Stream& stream : streams) stream.synchronize();
-        };
-
-        // Load every instance once; then a probe of one round, behind a hold, for the per-run time and the host's
-        // queueing time.
-        for (size_t i = 0; i < count; ++i) run(i);
-        finish();
-        syncAll();
-        prev.reset();
-        Impl::holdStreamForTimingContest(bench_, 2000);
-        Event probe_start = bench_.putEvent(true);
-        if (timing.chained) prev = probe_start;
-        const auto queue_start = std::chrono::steady_clock::now();
-        for (size_t i = 0; i < count; ++i) run(i);
-        finish();
-        const double host_per_run_us =
-            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - queue_start).count() / count;
-        Event probe_stop = bench_.putEvent(true, true);
-        const double probe_us = 1000.0 * probe_stop.synchronizeAndReportElapsedTimeInMilliseconds(probe_start) / count;
-        syncAll();
-        prev.reset();
-
-        // Runs per sample: about interval_us of GPU time, at least one round, and few enough that the host queues them
-        // within the hold's reach.
-        uint64_t launches = Cold::launchesPerSample(probe_us, interval_us_, 16384);
-        launches = std::max<uint64_t>(launches, count);
-        const double host_cap = 15000.0 / std::max(host_per_run_us, 0.1);
-        launches = std::max<uint64_t>(1, std::min<uint64_t>(launches, static_cast<uint64_t>(host_cap)));
-        timing.launches = launches;
-        const uint32_t hold_us = static_cast<uint32_t>(std::clamp(1.3 * host_per_run_us * launches + 100.0, 100.0, 20000.0));
-
-        // Samples: hold, start, `launches` runs round robin, stop. queued_us: the host's time from the hold's launch to
-        // the last run's, which the hold has to outlast for the GPU not to wait on the host inside the timed span.
-        const auto sample = [&](const std::function<void(size_t)>& step, double* queued_us) {
-            prev.reset();
-            const auto queue_start = std::chrono::steady_clock::now();
-            Impl::holdStreamForTimingContest(bench_, hold_us);
-            Event start = bench_.putEvent(true);
-            if (timing.chained) prev = start;
-            size_t next = 0;
-            for (uint64_t l = 0; l < launches; ++l) {
-                step(next);
-                next = next + 1 == count ? 0 : next + 1;
-            }
-            finish();
-            if (queued_us != nullptr) {
-                *queued_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - queue_start).count();
-            }
-            Event stop = bench_.putEvent(true, true);
-            const double us = 1000.0 * stop.synchronizeAndReportElapsedTimeInMilliseconds(start) / static_cast<double>(launches);
-            syncAll();
-            return us;
-        };
-        std::vector<double> cold, hops, host;
-        for (int s = 0; s < samples_; ++s) {
-            double queued_us = 0.0;
-            cold.push_back(sample(run, &queued_us));
-            host.push_back(queued_us / static_cast<double>(launches));
-            if (queued_us > static_cast<double>(hold_us)) ++timing.hold_overruns;
-            if (timing.chained) hops.push_back(sample(hop, nullptr));
-        }
-        timing.cold_us = Cold::median(cold);
-        timing.host_us = Cold::median(host);
-        if (timing.chained) {
-            timing.hop_us = Cold::median(hops);
-            timing.cold_us = std::max(timing.cold_us - timing.hop_us, 0.0);
-        }
-
-        // Warm: the first instance back to back on its own stream (or the benchmark's).
-        Stream warm_stream = timing.chained ? streams[0] : bench_;
-        const InstancePlan& first = instances[0];
-        for (int i = 0; i < 3; ++i) runPlan(first, warm_stream);
-        warm_stream.synchronize();
-        std::vector<double> warm;
-        for (int s = 0; s < samples_; ++s) {
-            Impl::holdStreamForTimingContest(warm_stream, hold_us);
-            Event start = warm_stream.putEvent(true);
-            for (uint64_t l = 0; l < launches; ++l) runPlan(first, warm_stream);
-            Event stop = warm_stream.putEvent(true, true);
-            warm.push_back(1000.0 * stop.synchronizeAndReportElapsedTimeInMilliseconds(start) / static_cast<double>(launches));
-        }
-        timing.warm_us = Cold::median(warm);
-        return timing;
-    }
-
-    // What the stream runs in front of the one timed run of timeAlone (--clear-timing).
-    enum class Lead {
-        CLEAR_HOLD,        // the cache emptied, then the hold: the layers' contest's sample through patch 2230
-        HOLD_CLEAR,        // the hold, then the cache emptied: the contest's sample now
-        HOLD_CLEAR_PRIME,  // the hold, the cache emptied, then another instance's run: the same kernels just ran
-        HOLD_CLEAR_FEED,   // the hold, the cache emptied, then the run's upstream operand written
-    };
-
-    // One instance's plan timed by itself: one run between the events; the median of the samples, us. `clear` queues
-    // what empties the cache on the stream; `primer` (HOLD_CLEAR_PRIME) is another instance of the same layer; `feed`
-    // (HOLD_CLEAR_FEED) queues the write of the operand the layer before would have written. On the plan's own stream
-    // where it has to run there; a primer that has to run on its own stream is handed to and from before the start
-    // event, so the hand-over is not timed.
-    double timeAlone(const InstancePlan& instance,
-                     Lead lead,
-                     const std::function<void(Stream&)>& clear,
-                     const InstancePlan* primer = nullptr,
-                     const std::function<void(Stream&)>& feed = {}) {
-        if (instance.plan == nullptr) throw std::runtime_error("an instance has no stamped plan");
-        const bool prime = lead == Lead::HOLD_CLEAR_PRIME;
-        if (prime && (primer == nullptr || primer->plan == nullptr)) throw std::runtime_error("no other instance to run first");
-        if (lead == Lead::HOLD_CLEAR_FEED && !feed) throw std::runtime_error("nothing writes the upstream operand");
-        Stream stream = instance.plan->runsOnlyOnStampingStream() ? instance.plan->stampingStream() : bench_;
-        const bool primer_bound = prime && primer->plan->runsOnlyOnStampingStream();
-        Stream primer_stream = primer_bound ? primer->plan->stampingStream() : stream;
-        runPlan(instance, stream);
-        stream.synchronize();
-        const auto queue_start = std::chrono::steady_clock::now();
-        runPlan(instance, stream);
-        const double host_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - queue_start).count();
-        stream.synchronize();
-        // The hold outlasts the queueing of all that follows it: what empties the cache, the primer's run, the run.
-        const uint32_t hold_us = static_cast<uint32_t>(std::clamp((prime ? 4.0 : 2.0) * host_us + 100.0, 100.0, 20000.0));
-        std::vector<double> samples;
-        for (int s = 0; s < std::max(samples_, 15); ++s) {
-            if (lead == Lead::CLEAR_HOLD) clear(stream);
-            Impl::holdStreamForTimingContest(stream, hold_us);
-            if (lead != Lead::CLEAR_HOLD) clear(stream);
-            if (lead == Lead::HOLD_CLEAR_FEED) feed(stream);
-            if (prime && primer_bound) {
-                Event cleared = stream.putEvent();
-                primer_stream.waitEvent(cleared);
-                runPlan(*primer, primer_stream);
-                Event primed = primer_stream.putEvent();
-                stream.waitEvent(primed);
-            } else if (prime) {
-                runPlan(*primer, stream);
-            }
-            Event start = stream.putEvent(true);
-            runPlan(instance, stream);
-            Event stop = stream.putEvent(true, true);
-            samples.push_back(1000.0 * stop.synchronizeAndReportElapsedTimeInMilliseconds(start));
-            stream.synchronize();
-            if (primer_bound) primer_stream.synchronize();
-        }
-        return Cold::median(samples);
-    }
-
-    // The plan timed by the timed contest the layers' contest runs (Impl::runTimedContest): two candidates that are
-    // both this plan, one execution a sample; its prepare is `clear` and then `feed`, which writes the plan's upstream
-    // operand as the contest writes its slots'. The first candidate's score, us: what the layers' contest would read
-    // of the layer's own plan on the layer's own tensors.
-    double timeAsContest(const InstancePlan& instance,
-                         const std::function<void(Stream&)>& clear,
-                         const std::function<void(Stream&)>& feed) {
-        if (instance.plan == nullptr) throw std::runtime_error("an instance has no stamped plan");
-        Stream stream = instance.plan->runsOnlyOnStampingStream() ? instance.plan->stampingStream() : bench_;
-        std::array<Impl::CudnnFrontendContestCandidate, 2> candidates;
-        candidates[0].plan_index = 0;
-        candidates[1].plan_index = 1;
-        Impl::runTimedContest(
-            stream,
-            {&candidates[0], &candidates[1]},
-            [](const Impl::CudnnFrontendContestCandidate&) {},
-            [&](int) { runPlan(instance, stream); },
-            "The layer benchmark's",
-            /*max_launches_per_sample=*/1,
-            [&]() {
-                clear(stream);
-                feed(stream);
-            });
-        stream.synchronize();
-        if (candidates[0].failed || !std::isfinite(candidates[0].score_ms)) {
-            throw std::runtime_error("the timed contest did not time the plan: " + candidates[0].rejection_reason);
-        }
-        return 1000.0 * static_cast<double>(candidates[0].score_ms);
-    }
-
-   private:
-    static void runPlan(const InstancePlan& instance, Stream& stream) {
-        if (instance.stage >= 0) {
-            instance.plan->runStageForDiagnostics(static_cast<size_t>(instance.stage), stream, instance.runtime_scalars);
-            return;
-        }
-        if (instance.runtime_scalars.empty()) {
-            instance.plan->runOn(stream);
-        } else {
-            instance.plan->runOn(stream, instance.runtime_scalars);
-        }
-    }
-
-    int samples_;
-    double interval_us_;
-    Stream& bench_;
-};
-
 // Each stage of the instances' plan timed by itself ("a|b|c" in microseconds); a one-stage plan is its whole time.
 std::string stageTimes(RotationTimer& timer, const std::vector<InstancePlan>& instances, double whole_us) {
     const size_t stages = instances.front().plan->stageCountForDiagnostics();
@@ -950,12 +614,8 @@ std::string stageTimes(RotationTimer& timer, const std::vector<InstancePlan>& in
     return out;
 }
 
-// A placed network around one convolution layer, after one pass through the layer's own forward (and backward when
-// training), so its plans are stamped and hold this pass's state.
-struct PlacedLayer {
-    std::unique_ptr<Api::Network> network;
-    std::shared_ptr<Api::PlacedNetwork> placed;
-    std::shared_ptr<Impl::CustomLayer> layer;
+// A placed convolution layer (PlanRotation::PlacedLayer), and which engine is its.
+struct PlacedConvolution : PlacedLayer {
     std::string engine;      // a conv1d row's that the layers' setting does not reach; else read off its plans
     bool contested = false;  // the layer times both engines when it is placed
     // Whether the layers' setting (--convnd-kernels) reaches the layer: a conv2d or conv3d one, and a dense conv1d one
@@ -971,153 +631,126 @@ std::shared_ptr<Api::Activation> activationFor(const std::string& activation) {
     throw std::invalid_argument("unknown activation " + activation);
 }
 
-PlacedLayer placeLayer(const Shape& shape,
-                       bool ragged,
-                       DataType dtype,
-                       const std::string& activation,
-                       const std::vector<uint64_t>& host_offsets,
-                       bool inference,
-                       Stream& stream) {
-    PlacedLayer out;
-    out.network = std::make_unique<Api::Network>(shape.name + (ragged ? "_ragged" : "_dense") + (inference ? "_infer" : "_train"));
-    Api::Network& network = *out.network;
-
-    std::optional<Api::RaggedTensor> ragged_input;
-    std::optional<Api::Tensor> feature_input;
-    if (ragged) {
-        ragged_input = Api::RaggedNetworkInput::Builder()
-                           .network(network)
-                           .name("tokens")
-                           .valuesDataType(dtype)
-                           .offsetsDataType(DataType::UINT32)
-                           .trailingDimensions({shape.c_in})
-                           .maxValuesPerRow(shape.size[0])
-                           .build();
-    } else {
-        const std::vector<uint64_t> dims = exampleDims(shape);
-        Api::NetworkInput input = Api::NetworkInput::Builder().network(network).name("input").dimensions(dims).dataType(dtype).build();
-        feature_input = input.getFeatureOutput().value();
-    }
-    // The rivet makes the layer compute dX, as a layer inside a model does; without it the layer reads the network
-    // input, as a stem does, and computes no dX.
-    const Api::Tensor input_values = ragged ? ragged_input->getValues() : feature_input.value();
-    std::optional<Api::GradientRivet> input_rivet;
-    if (shape.input_gradient) input_rivet = Api::GradientRivet::Builder().network(network).tensor(input_values).build();
-    const Api::Tensor riveted = shape.input_gradient ? input_rivet->getFeatureOutput().value() : input_values;
+PlacedConvolution placeLayer(const Shape& shape,
+                             bool ragged,
+                             DataType dtype,
+                             const std::string& activation,
+                             const std::vector<uint64_t>& host_offsets,
+                             bool inference,
+                             Stream& stream) {
+    PlacedConvolution out;
+    const std::string name = shape.name + (ragged ? "_ragged" : "_dense") + (inference ? "_infer" : "_train");
     const std::shared_ptr<Api::Activation> act = activationFor(activation);
 
-    uint64_t layer_id = 0;
-    Api::Tensor conv_output;
-    if (shape.rank == 1) {
-        Api::Convolution1d::Builder builder;
-        builder.network(network).numOutputChannels(static_cast<uint32_t>(shape.c_out)).filterWidth(shape.filter[0]).groups(shape.groups).hasBias(true);
-        if (ragged) {
-            builder.featureInput(Api::RaggedTensor(riveted, ragged_input->getRowPartitionToken(), shape.size[0]));
+    std::optional<Api::Tensor> row_partition;  // a ragged layer's
+    const auto convolution = [&](Api::Network& network, const Api::Tensor& riveted) -> std::pair<uint64_t, Api::Tensor> {
+        if (shape.rank == 1) {
+            Api::Convolution1d::Builder builder;
+            builder.network(network).numOutputChannels(static_cast<uint32_t>(shape.c_out)).filterWidth(shape.filter[0]).groups(shape.groups).hasBias(true);
+            if (ragged) {
+                builder.featureInput(Api::RaggedTensor(riveted, *row_partition, shape.size[0]));
+            } else {
+                builder.featureInput(riveted);
+                builder.stride(shape.stride);
+            }
+            builder.dilation(shape.dilation);
+            if (shape.padding == Padding::CAUSAL) {
+                builder.causalPadding();
+            } else if (shape.padding == Padding::SAME) {
+                builder.samePadding();
+            } else {
+                builder.validPadding();
+            }
+            if (act != nullptr) {
+                builder.activation(act);
+            } else {
+                builder.noActivation();
+            }
+            Api::Convolution1d conv = builder.build();
+            out.engine = conv.usesDirectKernel() ? "direct" : conv.usesMixingGemm() ? "gemm_fold" : "cudnn";
+            out.settable = !ragged && !conv.usesDirectKernel();
+            out.contested = conv.contestsDirectKernel();
+            return {conv.getId(), ragged ? conv.getRaggedFeatureOutput()->getValues() : conv.getFeatureOutput().value()};
+        } else if (shape.rank == 2) {
+            if (shape.padding == Padding::CAUSAL) throw std::invalid_argument("conv2d has no causal padding");
+            Api::Convolution2d::Builder builder;
+            builder.network(network)
+                .featureInput(riveted)
+                .numOutputChannels(static_cast<uint32_t>(shape.c_out))
+                .filterHeight(shape.filter[0])
+                .filterWidth(shape.filter[1])
+                .groups(shape.groups)
+                .verticalStride(shape.stride)
+                .horizontalStride(shape.stride)
+                .dilation(shape.dilation)
+                .hasBias(true);
+            if (shape.padding == Padding::SAME) {
+                builder.samePadding();
+            } else {
+                builder.validPadding();
+            }
+            if (act != nullptr) {
+                builder.activation(std::shared_ptr<Api::Activation>(act));
+            } else {
+                builder.noActivation();
+            }
+            Api::Convolution2d conv = builder.build();
+            out.contested = conv.contestsDirectKernel();
+            return {conv.getId(), conv.getFeatureOutput().value()};
         } else {
-            builder.featureInput(riveted);
-            builder.stride(shape.stride);
+            if (shape.padding == Padding::CAUSAL) throw std::invalid_argument("conv3d has no causal padding");
+            Api::Convolution3d::Builder builder;
+            builder.network(network)
+                .featureInput(riveted)
+                .numOutputChannels(static_cast<uint32_t>(shape.c_out))
+                .filterDepth(shape.filter[0])
+                .filterHeight(shape.filter[1])
+                .filterWidth(shape.filter[2])
+                .groups(shape.groups)
+                .depthStride(shape.stride)
+                .verticalStride(shape.stride)
+                .horizontalStride(shape.stride)
+                .dilation(shape.dilation)
+                .hasBias(true);
+            if (shape.padding == Padding::SAME) {
+                builder.samePadding();
+            } else {
+                builder.validPadding();
+            }
+            if (act != nullptr) {
+                builder.activation(act);
+            } else {
+                builder.noActivation();
+            }
+            Api::Convolution3d conv = builder.build();
+            out.contested = conv.contestsDirectKernel();
+            return {conv.getId(), conv.getFeatureOutput().value()};
         }
-        builder.dilation(shape.dilation);
-        if (shape.padding == Padding::CAUSAL) {
-            builder.causalPadding();
-        } else if (shape.padding == Padding::SAME) {
-            builder.samePadding();
-        } else {
-            builder.validPadding();
-        }
-        if (act != nullptr) {
-            builder.activation(act);
-        } else {
-            builder.noActivation();
-        }
-        Api::Convolution1d conv = builder.build();
-        out.engine = conv.usesDirectKernel() ? "direct" : conv.usesMixingGemm() ? "gemm_fold" : "cudnn";
-        out.settable = !ragged && !conv.usesDirectKernel();
-        out.contested = conv.contestsDirectKernel();
-        conv_output = ragged ? conv.getRaggedFeatureOutput()->getValues() : conv.getFeatureOutput().value();
-        layer_id = conv.getId();
-    } else if (shape.rank == 2) {
-        if (shape.padding == Padding::CAUSAL) throw std::invalid_argument("conv2d has no causal padding");
-        Api::Convolution2d::Builder builder;
-        builder.network(network)
-            .featureInput(riveted)
-            .numOutputChannels(static_cast<uint32_t>(shape.c_out))
-            .filterHeight(shape.filter[0])
-            .filterWidth(shape.filter[1])
-            .groups(shape.groups)
-            .verticalStride(shape.stride)
-            .horizontalStride(shape.stride)
-            .dilation(shape.dilation)
-            .hasBias(true);
-        if (shape.padding == Padding::SAME) {
-            builder.samePadding();
-        } else {
-            builder.validPadding();
-        }
-        if (act != nullptr) {
-            builder.activation(std::shared_ptr<Api::Activation>(act));
-        } else {
-            builder.noActivation();
-        }
-        Api::Convolution2d conv = builder.build();
-        out.contested = conv.contestsDirectKernel();
-        conv_output = conv.getFeatureOutput().value();
-        layer_id = conv.getId();
-    } else {
-        if (shape.padding == Padding::CAUSAL) throw std::invalid_argument("conv3d has no causal padding");
-        Api::Convolution3d::Builder builder;
-        builder.network(network)
-            .featureInput(riveted)
-            .numOutputChannels(static_cast<uint32_t>(shape.c_out))
-            .filterDepth(shape.filter[0])
-            .filterHeight(shape.filter[1])
-            .filterWidth(shape.filter[2])
-            .groups(shape.groups)
-            .depthStride(shape.stride)
-            .verticalStride(shape.stride)
-            .horizontalStride(shape.stride)
-            .dilation(shape.dilation)
-            .hasBias(true);
-        if (shape.padding == Padding::SAME) {
-            builder.samePadding();
-        } else {
-            builder.validPadding();
-        }
-        if (act != nullptr) {
-            builder.activation(act);
-        } else {
-            builder.noActivation();
-        }
-        Api::Convolution3d conv = builder.build();
-        out.contested = conv.contestsDirectKernel();
-        conv_output = conv.getFeatureOutput().value();
-        layer_id = conv.getId();
+    };
+
+    if (!ragged) {
+        static_cast<PlacedLayer&>(out) =
+            PlanRotation::placeOnDenseInput(name, exampleDims(shape), dtype, shape.n, inference, shape.input_gradient, convolution, stream);
+        return out;
     }
-
-    Api::GradientRivet output_rivet = Api::GradientRivet::Builder().network(network).tensor(conv_output).build();
-    Api::NetworkOutput output = Api::NetworkOutput::Builder()
-                                    .network(network)
-                                    .name("output")
-                                    .inputTensor(output_rivet.getFeatureOutput().value())
-                                    .dataType(dtype)
-                                    .build();
-    (void)Api::Sgd::Builder().network(network).initialLearningRate(1e-20f).decay(0.0f).momentum(0.0f).build();
-
-    out.placed = network.place(shape.n, inference);
-    if (out.placed == nullptr) throw std::runtime_error("placement failed");
-    Impl::StampedNetwork& stamped = out.placed->getStampedNetwork(0);
-    out.layer = std::dynamic_pointer_cast<Impl::CustomLayer>(stamped.getPhysicalLayerFromApiLayer(layer_id));
-    auto physical_output = std::dynamic_pointer_cast<Impl::NetworkOutput>(stamped.getPhysicalLayerFromApiLayer(output.getId()));
-    if (out.layer == nullptr || physical_output == nullptr) throw std::runtime_error("the physical layer is not a CustomLayer");
-
-    // One pass through the layer's own code.
-    if (ragged) {
+    out.network = std::make_unique<Api::Network>(name);
+    Api::RaggedTensor ragged_input = Api::RaggedNetworkInput::Builder()
+                                         .network(*out.network)
+                                         .name("tokens")
+                                         .valuesDataType(dtype)
+                                         .offsetsDataType(DataType::UINT32)
+                                         .trailingDimensions({shape.c_in})
+                                         .maxValuesPerRow(shape.size[0])
+                                         .build();
+    row_partition = ragged_input.getRowPartitionToken();
+    PlanRotation::placeAround(out, ragged_input.getValues(), dtype, shape.n, inference, shape.input_gradient, convolution);
+    PlanRotation::passThrough(out, shape.n, inference, [&](Impl::StampedNetwork& stamped) {
         const uint64_t capacity = static_cast<uint64_t>(shape.n) * shape.size[0];
         Tensor offsets_host(TensorPlacement(TensorPlacement::MemDevices::CPU),
                             TensorDescriptor(DataType::UINT32, {static_cast<uint64_t>(shape.n) + 1}));
         for (uint32_t i = 0; i <= shape.n; ++i) offsets_host.getMemPtr<uint32_t>()[i] = static_cast<uint32_t>(host_offsets[i]);
         // The network's managed offsets input (StampedNetwork.h exposes it under THOR_GTEST, as thor_tests builds it).
-        stamped.getManagedPartitionOffsetsInputForTest(ragged_input->getRowPartitionId())
+        stamped.getManagedPartitionOffsetsInputForTest(ragged_input.getRowPartitionId())
             ->forwardRowPartitionOffsets(offsets_host,
                                          false,
                                          Impl::RowPartitionDescriptor(shape.n, capacity, DataType::UINT32, shape.size[0]),
@@ -1126,26 +759,7 @@ PlacedLayer placeLayer(const Shape& shape,
         const Tensor values = randomGpuTensor(dtype, {capacity, shape.c_in}, stream);
         stream.synchronize();
         stamped.getNamedInput("tokens.values")->forward(values, false, shape.n);
-    } else {
-        std::vector<uint64_t> dims = {shape.n};
-        const std::vector<uint64_t> example = exampleDims(shape);
-        dims.insert(dims.end(), example.begin(), example.end());
-        const Tensor x = randomGpuTensor(dtype, dims, stream);
-        stream.synchronize();
-        stamped.getNamedInput("input")->forward(x, false, shape.n);
-    }
-    physical_output->getOutputReadyEvent().synchronize();
-    if (!inference) {
-        Tensor error_input = out.layer->getErrorInputs()[0].value();
-        Stream layer_stream = out.layer->getStreams()[0];
-        error_input.fillRandom(-1.0, 1.0, layer_stream);
-        out.layer->backward(error_input, shape.n);
-        if (out.layer->getGradientUpdateStream().has_value()) {
-            Stream gradient_stream = out.layer->getGradientUpdateStream().value();
-            gradient_stream.synchronize();
-        }
-        layer_stream.synchronize();
-    }
+    });
     return out;
 }
 
@@ -1675,7 +1289,7 @@ int main(int argc, char** argv) {
                                 const auto placeTimed = [&](bool inference, double& first_ms, std::string& fwd_contest_us, std::string* bwd_contest_us) {
                                     const uint64_t contests_before = Impl::convNdLayerContestsTimed();
                                     const auto start = std::chrono::steady_clock::now();
-                                    PlacedLayer placed_layer = placeLayer(shape, ragged, dtype, activation, host_offsets, inference, bench);
+                                    PlacedConvolution placed_layer = placeLayer(shape, ragged, dtype, activation, host_offsets, inference, bench);
                                     if (first_ms == 0.0) {
                                         first_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
                                     }
@@ -1708,14 +1322,14 @@ int main(int argc, char** argv) {
                                 };
                                 Timing fwd, train_fwd, bwd;
                                 if (infer) try {
-                                    std::vector<PlacedLayer> placed;
+                                    std::vector<PlacedConvolution> placed;
                                     std::vector<InstancePlan> plans;
                                     for (uint64_t i = 0; i < instances; ++i) {
                                         placed.push_back(placeTimed(/*inference=*/true, infer_place_ms, infer_contest_us, nullptr));
                                         const Impl::CustomLayer::StampedPlansForDiagnostics stamped =
                                             placed.back().layer->stampedPlansForDiagnostics(true);
                                         if (stamped.forward == nullptr) throw std::runtime_error("the inference forward plan is not stamped");
-                                        plans.push_back({stamped.forward, {}});
+                                        plans.push_back({.plan = stamped.forward, .fusion = stamped.forward_fusion});
                                     }
                                     fwd_stages = joinStages(*plans.front().plan);
                                     settable = placed.front().settable;
@@ -1730,7 +1344,7 @@ int main(int argc, char** argv) {
                                     throw std::runtime_error(std::string("inference: ") + e.what());
                                 }
                                 if (train) try {
-                                    std::vector<PlacedLayer> placed;
+                                    std::vector<PlacedConvolution> placed;
                                     std::vector<InstancePlan> forwards, backwards;
                                     for (uint64_t i = 0; i < instances; ++i) {
                                         placed.push_back(placeTimed(/*inference=*/false, train_place_ms, train_fwd_contest_us, &train_bwd_contest_us));
@@ -1739,8 +1353,8 @@ int main(int argc, char** argv) {
                                         if (stamped.forward == nullptr || stamped.backward == nullptr) {
                                             throw std::runtime_error("the training plans are not stamped");
                                         }
-                                        forwards.push_back({stamped.forward, {}});
-                                        backwards.push_back({stamped.backward, stamped.backward_runtime_scalars});
+                                        forwards.push_back({.plan = stamped.forward, .fusion = stamped.forward_fusion});
+                                        backwards.push_back({.plan = stamped.backward, .runtime_scalars = stamped.backward_runtime_scalars, .fusion = stamped.backward_fusion});
                                     }
                                     settable = placed.front().settable;
                                     train_engine = settable ? engineOfStages(joinStages(*forwards.front().plan))

@@ -283,12 +283,21 @@ void Tensor::setFp8BlockScales(bool alongRows, const Tensor &scales) {
     THOR_THROW_IF_FALSE(!uninitialized());
     THOR_THROW_IF_FALSE(!scales.uninitialized());
     const DataType dataType = descriptor.getDataType();
-    if ((dataType != DataType::FP8_E4M3 && dataType != DataType::FP8_E5M2) || descriptor.getNumDimensions() != 2) {
-        throw std::invalid_argument("Tensor::setFp8BlockScales: block scales are of an FP8 [rows, columns] tensor, not " +
-                                    descriptor.toString() + ".");
-    }
-    if (scales.getDataType() != DataType::UINT8 || scales.getNumDimensions() != 1 || scales.getPlacement() != placement) {
-        throw std::invalid_argument("Tensor::setFp8BlockScales: block scales are a UINT8 vector on the tensor's device.");
+    if (dataType == DataType::FP16) {
+        // A tensor-scaled FP16 copy (Fp16TensorScale.h): one scale for the tensor, 4 UINT32, kept as the copy along rows.
+        if (descriptor.getNumDimensions() != 2 || !alongRows || scales.getDataType() != DataType::UINT32 || scales.getNumDimensions() != 1 ||
+            scales.getTotalNumElements() != 4 || scales.getPlacement() != placement) {
+            throw std::invalid_argument("Tensor::setFp8BlockScales: a tensor-scaled FP16 copy is an FP16 [rows, columns] tensor with its scale, 4 "
+                                        "UINT32 on its device, as the copy along rows; not " + descriptor.toString() + ".");
+        }
+    } else {
+        if ((dataType != DataType::FP8_E4M3 && dataType != DataType::FP8_E5M2) || descriptor.getNumDimensions() != 2) {
+            throw std::invalid_argument("Tensor::setFp8BlockScales: block scales are of an FP8 [rows, columns] tensor, not " +
+                                        descriptor.toString() + ".");
+        }
+        if (scales.getDataType() != DataType::UINT8 || scales.getNumDimensions() != 1 || scales.getPlacement() != placement) {
+            throw std::invalid_argument("Tensor::setFp8BlockScales: block scales are a UINT8 vector on the tensor's device.");
+        }
     }
     if (backingMemory->fp8BlockState == nullptr) backingMemory->fp8BlockState = std::make_shared<Fp8BlockState>();
     backingMemory->fp8BlockState->blocksAlongRows = alongRows;

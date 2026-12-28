@@ -193,6 +193,10 @@ inline bool isRecomputableElementwiseOp(ExprOp op) {
         case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::POOL:
+        case ExprOp::POOL_BACKWARD:
+        case ExprOp::UPSAMPLE:
+        case ExprOp::UPSAMPLE_BACKWARD:
         case ExprOp::DIRECT_CONVND:
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
@@ -666,6 +670,10 @@ class BackwardGraphBuilder {
             case ExprOp::DROPOUT:
             case ExprOp::SCALE_GRADIENT:
             case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+            case ExprOp::POOL:
+            case ExprOp::POOL_BACKWARD:
+            case ExprOp::UPSAMPLE:
+            case ExprOp::UPSAMPLE_BACKWARD:
             case ExprOp::DIRECT_CONVND:
             case ExprOp::DIRECT_CONVND_BACKWARD_X:
             case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
@@ -1078,6 +1086,10 @@ class BackwardGraphBuilder {
             case ExprOp::DROPOUT:
             case ExprOp::SCALE_GRADIENT:
             case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+            case ExprOp::POOL:
+            case ExprOp::POOL_BACKWARD:
+            case ExprOp::UPSAMPLE:
+            case ExprOp::UPSAMPLE_BACKWARD:
             case ExprOp::DIRECT_CONVND:
             case ExprOp::DIRECT_CONVND_BACKWARD_X:
             case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
@@ -1146,7 +1158,8 @@ class BackwardGraphBuilder {
         return push(std::move(node));
     }
 
-    // lhs as block-scaled FP8 (Expression::quantizeFp8Blocks), for a gradient GEMM a recipe runs FP8.
+    // lhs as block-scaled FP8 (Expression::quantizeFp8Blocks), for a gradient GEMM a recipe runs FP8; with the element
+    // type FP16, as a tensor-scaled FP16 copy (Expression::quantizeFp16TensorScaled), for one it runs on those.
     uint32_t quantizeFp8Blocks(uint32_t lhs, DataType element_dtype = DataType::FP8_E4M3) {
         ExprNode node{};
         node.op = ExprOp::FP8_QUANTIZE_BLOCKS;
@@ -1337,6 +1350,50 @@ class BackwardGraphBuilder {
     }
 
 
+
+    // The convolutions themselves, in a backward graph: the gradient of a backward-data value by its operand (AutoDiffVjp's
+    // rule for CONV2D/3D_BACKWARD_DATA). Their extents follow from the operands' and `spatial`.
+    uint32_t conv2d(uint32_t input,
+                    uint32_t filter,
+                    ConvolutionSpatial2d spatial,
+                    uint64_t groups,
+                    std::optional<DataType> output_dtype = std::nullopt,
+                    std::optional<DataType> compute_dtype = std::nullopt) {
+        ExprNode node{};
+        node.op = ExprOp::CONV2D;
+        node.lhs = input;
+        node.rhs = filter;
+        node.conv_spatial_2d = spatial;
+        node.conv_groups = groups;
+        if (output_dtype.has_value()) {
+            node.output_dtype = output_dtype.value();
+        }
+        if (compute_dtype.has_value()) {
+            node.compute_dtype = compute_dtype.value();
+        }
+        return push(std::move(node));
+    }
+
+    uint32_t conv3d(uint32_t input,
+                    uint32_t filter,
+                    ConvolutionSpatial3d spatial,
+                    uint64_t groups,
+                    std::optional<DataType> output_dtype = std::nullopt,
+                    std::optional<DataType> compute_dtype = std::nullopt) {
+        ExprNode node{};
+        node.op = ExprOp::CONV3D;
+        node.lhs = input;
+        node.rhs = filter;
+        node.conv_spatial_3d = spatial;
+        node.conv_groups = groups;
+        if (output_dtype.has_value()) {
+            node.output_dtype = output_dtype.value();
+        }
+        if (compute_dtype.has_value()) {
+            node.compute_dtype = compute_dtype.value();
+        }
+        return push(std::move(node));
+    }
 
     uint32_t conv2dBackwardData(uint32_t filter,
                                 uint32_t grad_output,
@@ -1719,6 +1776,47 @@ class BackwardGraphBuilder {
         node.rhs = indices;
         node.reduction_axes = gather_axes;
         node.take_along_axis_source_length = source_length;
+        node.output_dtype = output_dtype;
+        return push(std::move(node));
+    }
+
+    // POOL's gradient for its input: grad (in the pooling's output dims) given back to the window positions, into
+    // input_dims. locator: what tells where each maximum is (the forward's input where no two windows share a position,
+    // the places its forward kept where they do); UINT32_MAX for an average. Empty input_dims only in a shape-deferred
+    // template, which is rebuilt with the real dims before it is planned.
+    uint32_t poolBackward(uint32_t grad,
+                          uint32_t locator,
+                          const ExprNode& forward_pool,
+                          const std::vector<uint64_t>& input_dims,
+                          std::optional<DataType> output_dtype = std::nullopt) {
+        ExprNode node{};
+        node.op = ExprOp::POOL_BACKWARD;
+        node.lhs = grad;
+        node.alpha_node = locator;
+        node.pool_average = forward_pool.pool_average;
+        node.pool_window = forward_pool.pool_window;
+        node.pool_stride = forward_pool.pool_stride;
+        node.pool_padding_before = forward_pool.pool_padding_before;
+        node.pool_padding_after = forward_pool.pool_padding_after;
+        node.fill_dims = input_dims;
+        node.output_dtype = output_dtype;
+        return push(std::move(node));
+    }
+
+    // UPSAMPLE's gradient for its input: grad (in the upsampling's output dims) summed back into the input positions
+    // each output was made from, by their weights, into input_dims. Empty input_dims as poolBackward's.
+    uint32_t upsampleBackward(uint32_t grad,
+                              const ExprNode& forward_upsample,
+                              const std::vector<uint64_t>& input_dims,
+                              std::optional<DataType> output_dtype = std::nullopt) {
+        ExprNode node{};
+        node.op = ExprOp::UPSAMPLE_BACKWARD;
+        node.lhs = grad;
+        node.upsample_linear = forward_upsample.upsample_linear;
+        node.upsample_align_corners = forward_upsample.upsample_align_corners;
+        node.upsample_scale = forward_upsample.upsample_scale;
+        node.upsample_size = forward_upsample.upsample_size;
+        node.fill_dims = input_dims;
         node.output_dtype = output_dtype;
         return push(std::move(node));
     }
@@ -2227,7 +2325,8 @@ class BackwardGraphBuilder {
     // The pre-activation z of a direct Conv1D fold or of a DIRECT_CONVND whose stage runs, the sums before its bias and
     // epilogue, as the real forward stored it: a backward input the forward's stage provides when it is stamped to
     // retain it (a Preactivation requirement on the node). A second value of the node's own operation, in its output
-    // dtype and dimensions.
+    // dtype and dimensions. For a POOL of overlapping max windows (poolKeepsPlaces) the second value is each maximum's
+    // place: poolPlacesDType, in the output's dimensions.
     uint32_t forwardPreactivation(uint32_t forward_node_index) {
         if (forward_node_index >= forward_expr.nodes.size()) {
             throw std::runtime_error("Autodiff forwardPreactivation node index out of range.");
@@ -2235,9 +2334,10 @@ class BackwardGraphBuilder {
         const ExprNode& forward_node = forward_expr.nodes[forward_node_index];
         const bool fold = forward_node.op == ExprOp::DIRECT_CONV1D && forward_node.direct_conv1d_fold;
         const bool conv_nd = isDirectConvNdForwardOp(forward_node.op) && forward_node.beta_node == UINT32_MAX;
-        if (!fold && !conv_nd) {
-            throw std::runtime_error(
-                "Autodiff requested a pre-activation from a node that is neither a direct Conv1D fold nor a direct convNd whose stage runs.");
+        const bool places = isPoolOp(forward_node.op) && poolKeepsPlaces(forward_node);
+        if (!fold && !conv_nd && !places) {
+            throw std::runtime_error("Autodiff requested a pre-activation from a node that is neither a direct Conv1D fold, a direct convNd "
+                                     "whose stage runs, nor a pooling of overlapping max windows.");
         }
         auto existing = forward_preactivation_to_grad_node_map.find(forward_node_index);
         if (existing != forward_preactivation_to_grad_node_map.end()) {
@@ -2248,8 +2348,9 @@ class BackwardGraphBuilder {
         ExprNode saved_input{};
         saved_input.op = ExprOp::INPUT;
         saved_input.input_slot = grad_expr.getOrCreateInputSlot(backward_input_name);
-        const std::optional<DataType> saved_dtype =
-            forward_node.output_dtype.has_value() ? forward_node.output_dtype : forward_node.input_tensor_dtype;
+        const std::optional<DataType> saved_dtype = places                                 ? std::optional<DataType>(poolPlacesDType(forward_node))
+                                                    : forward_node.output_dtype.has_value() ? forward_node.output_dtype
+                                                                                            : forward_node.input_tensor_dtype;
         saved_input.input_tensor_dtype = saved_dtype;
         saved_input.output_dtype = saved_dtype;
 #ifdef THOR_DEBUG

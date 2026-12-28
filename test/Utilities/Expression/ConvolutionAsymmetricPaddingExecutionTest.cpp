@@ -65,8 +65,8 @@ std::vector<float> copyToCpu(const Tensor& gpu, Stream& stream) {
     return values;
 }
 
-// FP32-compute convolutions may run on TF32 tensor cores (owner\'s decision, 2026-11-29), so FP32 results are checked
-// to TF32 accuracy.
+// FP32-compute convolutions may run on TF32 tensor cores (owner's decision, 2026-11-29), which keep ten bits of an operand's
+// mantissa. The operands here are multiples of a power of two, exact in them.
 void expectAllClose(const std::vector<float>& actual, const std::vector<float>& expected, float tolerance = 1.0e-3F) {
     ASSERT_EQ(actual.size(), expected.size());
     for (size_t i = 0; i < actual.size(); ++i) {
@@ -285,7 +285,7 @@ TEST(ExpressionConv2dAsymmetricPadding, ForwardMatchesIndependentCpuReference) {
         input[i] = static_cast<float>(static_cast<int>(i % 11) - 5) * 0.25F;
     }
     for (size_t i = 0; i < filter.size(); ++i) {
-        filter[i] = static_cast<float>(static_cast<int>(i % 7) - 3) * 0.2F;
+        filter[i] = static_cast<float>(static_cast<int>(i % 7) - 3) * 0.25F;
     }
 
     Tensor input_gpu = makeGpuTensor({n_count, input_h, input_w, c_count}, input, stream);
@@ -341,13 +341,13 @@ TEST(ExpressionConv2dAsymmetricPadding, DataAndFilterGradientsMatchIndependentCp
     std::vector<float> filter(k_count * c_count * filter_h * filter_w);
     std::vector<float> grad_output(n_count * k_count * output_h * output_w);
     for (size_t i = 0; i < input.size(); ++i) {
-        input[i] = static_cast<float>(static_cast<int>(i % 9) - 4) * 0.3F;
+        input[i] = static_cast<float>(static_cast<int>(i % 9) - 4) * 0.25F;
     }
     for (size_t i = 0; i < filter.size(); ++i) {
-        filter[i] = static_cast<float>(static_cast<int>(i % 5) - 2) * 0.4F;
+        filter[i] = static_cast<float>(static_cast<int>(i % 5) - 2) * 0.5F;
     }
     for (size_t i = 0; i < grad_output.size(); ++i) {
-        grad_output[i] = static_cast<float>(static_cast<int>(i % 13) - 6) * 0.1F;
+        grad_output[i] = static_cast<float>(static_cast<int>(i % 13) - 6) * 0.125F;
     }
 
     Tensor input_gpu = makeGpuTensor({n_count, input_h, input_w, c_count}, input, stream);
@@ -427,11 +427,11 @@ TEST(ExpressionConv2dGrouped, ForwardDataGradAndFilterGradMatchIndependentCpuRef
     std::vector<float> filter(k_count * c_per_group * filter_h * filter_w);
     std::vector<float> grad_output(n_count * k_count * output_h * output_w);
     for (size_t i = 0; i < input.size(); ++i)
-        input[i] = static_cast<float>(static_cast<int>((i * 3) % 17) - 8) * 0.075F;
+        input[i] = static_cast<float>(static_cast<int>((i * 3) % 17) - 8) * 0.0625F;
     for (size_t i = 0; i < filter.size(); ++i)
-        filter[i] = static_cast<float>(static_cast<int>((i * 5) % 13) - 6) * 0.09F;
+        filter[i] = static_cast<float>(static_cast<int>((i * 5) % 13) - 6) * 0.125F;
     for (size_t i = 0; i < grad_output.size(); ++i)
-        grad_output[i] = static_cast<float>(static_cast<int>((i * 7) % 19) - 9) * 0.06F;
+        grad_output[i] = static_cast<float>(static_cast<int>((i * 7) % 19) - 9) * 0.0625F;
 
     Tensor input_gpu = makeGpuTensor({n_count, input_h, input_w, c_count}, input, stream);
     Tensor filter_gpu = makeGpuTensor({k_count, filter_h, filter_w, c_per_group}, filter, stream);

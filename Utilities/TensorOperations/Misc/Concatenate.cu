@@ -353,7 +353,7 @@ struct Plan {
     const std::vector<ByteSpan> *geometry = nullptr;
     const std::vector<void *> *splits = nullptr;
     cudaStream_t stream = nullptr;
-    // Concatenating: a null source is zeros, and moves.
+    // Concatenating: a null source is zeros, and moves. Not where it is written elsewhere.
     bool nullSplitsAreZeros = false;
 
     // Array i as a launch takes it; false for an array with no bytes to move (a span of zero bytes or, splitting, a
@@ -587,7 +587,7 @@ void launchGroup(const Plan &plan, uint32_t route, const Group &group) {
  * materialization) when every span is at least a packet and the stores start on 16-byte boundaries, and
  * stays in narrow packets otherwise. Splitting, each array decides for itself. Concatenating, the head of a row is
  * written by the packet that ends the row before it, which belongs to another array, so either every array moves in
- * shifted packets or none does. Each route launches its arrays kMaxArraysPerLaunch at a time, the widest packets
+ * shifted packets or none does: none where an array is written elsewhere. Each route launches its arrays kMaxArraysPerLaunch at a time, the widest packets
  * first, the shifted ones last.
  */
 template <bool PackedIsDestination>
@@ -595,14 +595,16 @@ void launchPlan(const Plan &plan) {
     const size_t arrays = plan.geometry->size();
     const bool packedOnWords = reinterpret_cast<uintptr_t>(plan.packed) % sizeof(uint4) == 0;
     bool storesOnWords = packedOnWords;
+    bool everySpanIsWritten = true;  // here
     bool everySpanHoldsPacket = true;
     for (const ByteSpan &span : *plan.geometry) everySpanHoldsPacket &= span.spanBytes >= sizeof(uint4);
     ArrayPlan array;
     for (size_t i = 0; i < arrays; ++i) {
+        everySpanIsWritten &= (*plan.geometry)[i].spanBytes == 0 || (*plan.splits)[i] != nullptr || plan.nullSplitsAreZeros;
         if (plan.arrayPlanOf(i, array)) storesOnWords &= reinterpret_cast<uintptr_t>(array.split) % sizeof(uint4) == 0;
     }
     const auto shiftable = [&](const ArrayPlan &candidate) {
-        const bool canShift = PackedIsDestination ? storesOnWords && everySpanHoldsPacket
+        const bool canShift = PackedIsDestination ? storesOnWords && everySpanHoldsPacket && everySpanIsWritten
                                                   : packedOnWords && reinterpret_cast<uintptr_t>(candidate.split) % sizeof(uint4) == 0 &&
                                                         candidate.spanBytes >= sizeof(uint4);
         return canShift && (candidate.packetBytes < sizeof(uint32_t) || PackedIsDestination);
@@ -637,7 +639,7 @@ void launchPlan(const Plan &plan) {
 // spans of spanElements[i] elements of elementBytes; launchTyped has checked the arrays, the counts and their products.
 template <bool PackedIsDestination>
 void launchSameType(void *packed, const std::vector<void *> &splits, uint64_t outerSlices, uint64_t elementBytes,
-                    const std::vector<uint64_t> &spanElements, Stream stream) {
+                    const std::vector<uint64_t> &spanElements, bool nullsAreZeros, Stream stream) {
     std::vector<ByteSpan> geometry(spanElements.size());
     uint64_t packedSliceBytes = 0;
     for (size_t i = 0; i < spanElements.size(); ++i) {
@@ -653,7 +655,7 @@ void launchSameType(void *packed, const std::vector<void *> &splits, uint64_t ou
     plan.geometry = &geometry;
     plan.splits = &splits;
     plan.stream = stream.getStream();
-    plan.nullSplitsAreZeros = PackedIsDestination;
+    plan.nullSplitsAreZeros = nullsAreZeros;
     launchPlan<PackedIsDestination>(plan);
 }
 
@@ -1084,6 +1086,7 @@ void launchTyped(void *packed,
                  const std::vector<DataType> &splitDataTypes,
                  uint64_t outerSlices,
                  const std::vector<uint64_t> &spanElements,
+                 bool nullsAreZeros,  // of a concatenate's sources; else, and of a split's destinations, they are skipped
                  Stream stream) {
     if (spanElements.empty()) throw std::invalid_argument("Dense concatenate requires at least one array.");
     if (splits.size() != spanElements.size() || splitDataTypes.size() != spanElements.size())
@@ -1098,8 +1101,8 @@ void launchTyped(void *packed,
         if (spanElements[i] > std::numeric_limits<uint64_t>::max() - packedSliceElements)
             throw std::invalid_argument("Dense concatenate packed slice element count overflow.");
         packedSliceElements += spanElements[i];
-        // A null source is zeros of the packed type; a null destination skips its array.
-        const bool moves = spanElements[i] != 0 && (PackedIsDestination || splits[i] != nullptr);
+        // A null source that is zeros is of the packed type; any other null skips its array.
+        const bool moves = spanElements[i] != 0 && (nullsAreZeros || splits[i] != nullptr);
         anyElements |= moves;
         converts |= moves && splits[i] != nullptr && splitDataTypes[i] != packedDataType;
     }
@@ -1109,7 +1112,7 @@ void launchTyped(void *packed,
     (void)checkedMultiply(checkedMultiply(outerSlices, packedSliceElements, "Dense concatenate element count overflow."), kMostElementBytes,
                           "Dense concatenate byte count overflow.");
     if (!converts) {
-        launchSameType<PackedIsDestination>(packed, splits, outerSlices, packedBytes, spanElements, stream);
+        launchSameType<PackedIsDestination>(packed, splits, outerSlices, packedBytes, spanElements, nullsAreZeros, stream);
         return;
     }
 
@@ -1121,7 +1124,7 @@ void launchTyped(void *packed,
     for (size_t i = 0; i < spanElements.size(); ++i) {
         const uint64_t offset = packedOffsetElements;
         packedOffsetElements += spanElements[i];
-        if (spanElements[i] == 0 || (!PackedIsDestination && splits[i] == nullptr)) continue;
+        if (spanElements[i] == 0 || (!nullsAreZeros && splits[i] == nullptr)) continue;
         TypedArray array;
         array.split = static_cast<uint8_t *>(splits[i]);
         // A null source's zeros are of the packed type: its packet and its place among the arrays follow that type.
@@ -1154,8 +1157,9 @@ void launchConcatenate(void *dest,
                        const std::vector<DataType> &sourceDataTypes,
                        uint64_t outerSlices,
                        const std::vector<uint64_t> &spanElements,
-                       Stream stream) {
-    launchTyped<true>(dest, destDataType, sources, sourceDataTypes, outerSlices, spanElements, stream);
+                       Stream stream,
+                       NullSources null_sources) {
+    launchTyped<true>(dest, destDataType, sources, sourceDataTypes, outerSlices, spanElements, null_sources == NullSources::AreZeros, stream);
 }
 
 void launchSplit(const std::vector<void *> &dests,
@@ -1165,5 +1169,5 @@ void launchSplit(const std::vector<void *> &dests,
                  uint64_t outerSlices,
                  const std::vector<uint64_t> &spanElements,
                  Stream stream) {
-    launchTyped<false>(const_cast<void *>(source), sourceDataType, dests, destDataTypes, outerSlices, spanElements, stream);
+    launchTyped<false>(const_cast<void *>(source), sourceDataType, dests, destDataTypes, outerSlices, spanElements, /*nullsAreZeros=*/false, stream);
 }

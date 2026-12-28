@@ -120,7 +120,7 @@ The dense update is:
 - ``w <- w - (m_scale * m + gradient_scale * g) / (sqrt(v) + epsilon)``
 
 where ``m_scale`` and ``gradient_scale`` include the learning rate and NAdam bias-correction terms,
-and ``g`` is Thor's batch/loss-scale normalized gradient.
+and ``g`` is the batch's gradient divided by the batch size.
 
 For sparse-row embedding updates, the same expression is applied to the touched rows.
 

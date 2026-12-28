@@ -1,6 +1,8 @@
 #include "Utilities/Expression/Fp8BlockStoreStage.h"
 
 #include <algorithm>
+#include <functional>
+#include <map>
 #include <stdexcept>
 #include <string>
 
@@ -8,8 +10,14 @@
 #include "Utilities/Expression/DirectConv1dEpilogue.h"
 #include "Utilities/Expression/DirectConvSourceText.h"
 #include "Utilities/Expression/EquationCompiler.h"
+#include "Utilities/Expression/Fp16TensorScale.h"
+#include "Utilities/Expression/Fp16TensorStoreStage.h"
 #include "Utilities/Expression/ExprShapeRules.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
+#include "Utilities/Expression/StageFusion.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
+#include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
+#include "Utilities/TensorOperations/GpuMatrixMultiply/RaggedMatmulCapacityBuckets.h"
 
 namespace ThorImplementation {
 
@@ -53,6 +61,78 @@ std::vector<bool> reachedFrom(const PhysicalExpression& expr, uint32_t root) {
         }
     }
     return reached;
+}
+
+// The kernel's spec for a store of these inputs, and where each input goes: z, a channel operand {eN}, or a value
+// operand {vN}. pitch(k): the elements between input k's rows, where it is rows at a pitch, each dense
+// (Fp8BlockStoreKernel::rowPitch). Throws where an input that is read by rows is not.
+struct Placement {
+    Fp8BlockStore::Spec spec;
+    std::optional<size_t> z;             // the input that is z; none with windows
+    std::vector<size_t> channel_inputs;  // operand N's input
+    std::vector<size_t> value_inputs;
+    uint64_t rows = 0;
+};
+
+Placement placementOf(const CompiledFp8BlockStore& store,
+                      const std::vector<std::vector<uint64_t>>& input_dims,
+                      const std::function<std::optional<uint64_t>(size_t)>& pitch) {
+    Placement placement;
+    const std::vector<uint64_t> matrix = store.matrixDims(input_dims);
+    placement.rows = matrix[0];
+    Fp8BlockStore::Spec& spec = placement.spec;
+    spec.columns = matrix[1];
+    spec.along_rows = store.along_rows;
+    spec.along_columns = store.along_columns;
+    spec.values = store.values_dtype;
+    const auto pitchOf = [&](size_t k, uint64_t dense) {
+        const std::optional<uint64_t> found = pitch(k);
+        if (!found.has_value()) throw std::runtime_error("The FP8 block store reads rows at a pitch, each dense.");
+        return found.value() == dense ? 0 : found.value();
+    };
+    std::vector<std::string> statements = store.producer_statements;
+    std::string result = store.producer_result;
+    if (!store.windows.empty()) {
+        // Every input is a value operand, at its pitch; each window's epilogue reads input k as {vk}. No z.
+        spec.input_dtype = store.input_dtypes.front();
+        spec.windows = store.windows;
+        const uint64_t width = store.windows.front().width;
+        for (size_t k = 0; k < input_dims.size(); ++k) {
+            placement.value_inputs.push_back(k);
+            spec.epilogue.value_operands.push_back(store.input_dtypes[k]);
+            spec.value_operand_pitches.push_back(pitchOf(k, width));
+            for (Fp8BlockStore::Window& window : spec.windows) {
+                for (std::string& statement : window.statements) replaceAll(statement, inputPlaceholder(k), "{v" + std::to_string(k) + "}");
+                replaceAll(window.result, inputPlaceholder(k), "{v" + std::to_string(k) + "}");
+            }
+        }
+        return placement;
+    }
+    // The first matrix-shaped input is z, the others value operands, the rows of it channel operands. z and the value
+    // operands are read at their pitch (rows of a wider tensor: a GLU's halves), a dense one at its columns.
+    for (size_t k = 0; k < input_dims.size(); ++k) {
+        std::string placed;
+        if (roleOf(input_dims[k], matrix) == InputRole::MATRIX && !placement.z.has_value()) {
+            placement.z = k;
+            spec.input_dtype = store.input_dtypes[k];
+            spec.z_pitch = pitchOf(k, spec.columns);
+            placed = "{acc}";
+        } else if (roleOf(input_dims[k], matrix) == InputRole::MATRIX) {
+            placed = "{v" + std::to_string(placement.value_inputs.size()) + "}";
+            placement.value_inputs.push_back(k);
+            spec.epilogue.value_operands.push_back(store.input_dtypes[k]);
+            spec.value_operand_pitches.push_back(pitchOf(k, spec.columns));
+        } else {
+            placed = "{e" + std::to_string(placement.channel_inputs.size()) + "}";
+            placement.channel_inputs.push_back(k);
+            spec.epilogue.channel_operands.push_back(store.input_dtypes[k]);
+        }
+        for (std::string& statement : statements) replaceAll(statement, inputPlaceholder(k), placed);
+        replaceAll(result, inputPlaceholder(k), placed);
+    }
+    spec.epilogue.statements = std::move(statements);
+    spec.epilogue.result = std::move(result);
+    return placement;
 }
 
 }  // namespace
@@ -153,11 +233,21 @@ std::vector<uint64_t> CompiledFp8BlockStore::matrixDims(const std::vector<std::v
     return fp8BlockMatrixDimensions(valueDims(input_dims));
 }
 
+std::vector<std::vector<uint64_t>> CompiledFp8BlockStore::valueInputDims(const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
+    if (stage_input_dims.size() != input_dtypes.size() + (packed() ? 1u : 0u)) {
+        throw std::runtime_error("An FP8 block store stage reads " + std::to_string(input_dtypes.size()) + " values" +
+                                 (packed() ? " and its row partition's offsets." : "."));
+    }
+    return std::vector<std::vector<uint64_t>>(stage_input_dims.begin(), stage_input_dims.begin() + input_dtypes.size());
+}
+
 bool CompiledFp8BlockStore::stageInputTakesStridedSpan(const CompiledExecutionStage& stage, size_t input_idx, const StridedSpan& span) const {
     (void)stage;
-    (void)input_idx;
     // Rows at a pitch, each dense, from 16 bytes: the kernel reads them where they are (a GLU's halves). Any other
-    // span is read as its dense copy.
+    // span is read as its dense copy; so is a packed store's matrix (its tail is zeroed in place) and its offsets, and
+    // the matrix of a tensor-scaled FP16 copy.
+    if (packed() || tensorScaledFp16()) return false;
+    (void)input_idx;
     const std::optional<uint64_t> pitch = Fp8BlockStoreKernel::rowPitch(span);
     return span.isInitialized() && pitch.has_value() && (pitch.value() * DirectConvText::elementBytes(span.getDataType())) % 16 == 0 &&
            span.alignmentBytes(16) >= 16;
@@ -167,12 +257,13 @@ DataType CompiledFp8BlockStore::stageOutputDType(const CompiledExecutionStage& s
     (void)stage;
     if (values_output == output_idx) return values_dtype.value();
     const ExprOp route = route_ops.at(output_idx);
-    if (isFp8BlockScalesRouteOp(route)) return DataType::UINT8;
+    if (isFp8BlockScalesRouteOp(route)) return tensorScaledFp16() ? DataType::UINT32 : DataType::UINT8;
     return isFp8BlockAlongRowsRouteOp(route) ? along_rows.value() : along_columns.value();
 }
 
 void CompiledFp8BlockStore::checkStageArity(const CompiledExecutionStage& stage) const {
-    if (stage.input_value_ids.size() != input_dtypes.size() || stage.outputs.empty() || stage.outputs.size() != route_ops.size()) {
+    if (stage.input_value_ids.size() != input_dtypes.size() + (packed() ? 1u : 0u) || stage.outputs.empty() ||
+        stage.outputs.size() != route_ops.size()) {
         throw std::runtime_error("An FP8 block store stage reads its matrix (or its producer's inputs) and writes its routes.");
     }
 }
@@ -181,10 +272,12 @@ std::vector<uint64_t> CompiledFp8BlockStore::stageOutputDims(const CompiledExecu
                                                              size_t output_idx,
                                                              const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
     (void)stage;
-    const std::vector<uint64_t> matrix = matrixDims(stage_input_dims);
-    if (values_output == output_idx) return valueDims(stage_input_dims);  // the value itself, in its own dims
+    const std::vector<std::vector<uint64_t>> value_dims = valueInputDims(stage_input_dims);
+    const std::vector<uint64_t> matrix = matrixDims(value_dims);
+    if (values_output == output_idx) return valueDims(value_dims);  // the value itself, in its own dims
     const ExprOp route = route_ops.at(output_idx);
     if (!isFp8BlockScalesRouteOp(route)) return matrix;
+    if (tensorScaledFp16()) return {Fp16TensorScale::kScaleElements};
     Fp8BlockStore::Spec spec;
     spec.columns = matrix[1];
     return {isFp8BlockAlongRowsRouteOp(route) ? Fp8BlockStore::alongRowsScaleBytes(spec, matrix[0])
@@ -198,18 +291,26 @@ uint64_t CompiledFp8BlockStore::stageFlops(const CompiledExecutionStage& stage,
     const uint64_t copies = (along_rows.has_value() ? 1u : 0u) + (along_columns.has_value() ? 1u : 0u);
     uint64_t statements = producer_statements.size();
     for (const Fp8BlockStore::Window& window : windows) statements = std::max<uint64_t>(statements, window.statements.size() + 1);
-    return (2 * copies + statements) * numelFromDims(matrixDims(stage_input_dims));
+    return (2 * copies + statements) * numelFromDims(matrixDims(valueInputDims(stage_input_dims)));
 }
 
 StampedFp8BlockStore::StampedFp8BlockStore(std::shared_ptr<CompiledFp8BlockStore> compiled,
                                            std::vector<StridedSpan> inputs,
                                            std::vector<Tensor> outputs,
-                                           const Stream& stream)
-    : compiled_fp8_block_store(std::move(compiled)), inputs(std::move(inputs)), outputs(std::move(outputs)), stream(stream) {
+                                           const Stream& stream,
+                                           std::optional<Tensor> row_partition_offsets)
+    : compiled_fp8_block_store(std::move(compiled)),
+      inputs(std::move(inputs)),
+      outputs(std::move(outputs)),
+      stream(stream),
+      row_partition_offsets(std::move(row_partition_offsets)) {
     if (!compiled_fp8_block_store) {
         throw std::runtime_error("StampedFp8BlockStore requires a compiled descriptor.");
     }
     const CompiledFp8BlockStore& compiled_store = *compiled_fp8_block_store;
+    if (compiled_store.packed() != this->row_partition_offsets.has_value()) {
+        throw std::runtime_error("A packed-row FP8 block store is stamped with its row partition's offsets, and only it.");
+    }
     if (this->inputs.size() != compiled_store.input_dtypes.size()) {
         throw std::runtime_error("StampedFp8BlockStore takes one tensor for each of its inputs.");
     }
@@ -220,71 +321,19 @@ StampedFp8BlockStore::StampedFp8BlockStore(std::shared_ptr<CompiledFp8BlockStore
         }
         input_dims.push_back(this->inputs[k].getDimensions());
     }
-    const std::vector<uint64_t> matrix = compiled_store.matrixDims(input_dims);
-    rows = matrix[0];
-
-    // The producer's inputs as the kernel takes them: the first matrix-shaped one is z, the others value operands, the
-    // rows of it channel operands. z and the value operands are read at their pitch (rows of a wider tensor: a GLU's
-    // halves), a dense one at its columns.
-    Fp8BlockStore::Spec spec;
-    spec.columns = matrix[1];
-    const auto pitchOf = [&](const StridedSpan& span) {
-        const std::optional<uint64_t> pitch = Fp8BlockStoreKernel::rowPitch(span);
-        if (!pitch.has_value()) throw std::runtime_error("StampedFp8BlockStore reads rows at a pitch, each dense.");
-        return pitch.value() == spec.columns ? 0 : pitch.value();
-    };
-    spec.along_rows = compiled_store.along_rows;
-    spec.along_columns = compiled_store.along_columns;
-    spec.values = compiled_store.values_dtype;
-    std::vector<std::string> statements = compiled_store.producer_statements;
-    std::string result = compiled_store.producer_result;
-    bool have_z = false;
-    if (!compiled_store.windows.empty()) {
-        // Every input is a value operand, at its pitch; each window's epilogue reads input k as {vk}.
-        spec.input_dtype = compiled_store.input_dtypes.front();
-        input = this->inputs.front();
-        spec.windows = compiled_store.windows;
-        const uint64_t width = compiled_store.windows.front().width;
-        for (size_t k = 0; k < this->inputs.size(); ++k) {
-            const std::optional<uint64_t> pitch = Fp8BlockStoreKernel::rowPitch(this->inputs[k]);
-            if (!pitch.has_value()) throw std::runtime_error("StampedFp8BlockStore reads rows at a pitch, each dense.");
-            value_operands.push_back(this->inputs[k]);
-            spec.epilogue.value_operands.push_back(compiled_store.input_dtypes[k]);
-            spec.value_operand_pitches.push_back(pitch.value() == width ? 0 : pitch.value());
-            for (Fp8BlockStore::Window& window : spec.windows) {
-                for (std::string& statement : window.statements) replaceAll(statement, inputPlaceholder(k), "{v" + std::to_string(k) + "}");
-                replaceAll(window.result, inputPlaceholder(k), "{v" + std::to_string(k) + "}");
-            }
+    const Placement placement =
+        placementOf(compiled_store, input_dims, [&](size_t k) { return Fp8BlockStoreKernel::rowPitch(this->inputs[k]); });
+    rows = placement.rows;
+    if (compiled_store.packed()) {
+        if (rows != compiled_store.packed_row_capacity || !placement.z.has_value() || this->inputs.size() != 1) {
+            throw std::runtime_error("A packed-row FP8 block store stores its matrix as it is, [capacity rows, columns].");
         }
-        // No z: have_z keeps the loop below from running.
-        have_z = true;
-        statements.clear();
-        result.clear();
+        capacity_buckets = makeRaggedMatmulCapacityBuckets(compiled_store.packed_row_capacity);
     }
-    for (size_t k = 0; k < this->inputs.size() && compiled_store.windows.empty(); ++k) {
-        std::string placed;
-        if (roleOf(input_dims[k], matrix) == InputRole::MATRIX && !have_z) {
-            have_z = true;
-            input = this->inputs[k];
-            spec.input_dtype = compiled_store.input_dtypes[k];
-            spec.z_pitch = pitchOf(input);
-            placed = "{acc}";
-        } else if (roleOf(input_dims[k], matrix) == InputRole::MATRIX) {
-            placed = "{v" + std::to_string(value_operands.size()) + "}";
-            value_operands.push_back(this->inputs[k]);
-            spec.epilogue.value_operands.push_back(compiled_store.input_dtypes[k]);
-            spec.value_operand_pitches.push_back(pitchOf(this->inputs[k]));
-        } else {
-            placed = "{e" + std::to_string(channel_operands.size()) + "}";
-            channel_operands.push_back(this->inputs[k]);
-            spec.epilogue.channel_operands.push_back(compiled_store.input_dtypes[k]);
-        }
-        for (std::string& statement : statements) replaceAll(statement, inputPlaceholder(k), placed);
-        replaceAll(result, inputPlaceholder(k), placed);
-    }
-    spec.epilogue.statements = std::move(statements);
-    spec.epilogue.result = std::move(result);
-    (void)have_z;
+    input = placement.z.has_value() ? this->inputs[placement.z.value()] : this->inputs.front();
+    for (const size_t k : placement.channel_inputs) channel_operands.push_back(this->inputs[k]);
+    for (const size_t k : placement.value_inputs) value_operands.push_back(this->inputs[k]);
+    const Fp8BlockStore::Spec& spec = placement.spec;
 
     if (this->outputs.size() != compiled_store.route_ops.size()) {
         throw std::runtime_error("StampedFp8BlockStore takes one tensor for each of its outputs.");
@@ -320,8 +369,32 @@ StampedFp8BlockStore::StampedFp8BlockStore(std::shared_ptr<CompiledFp8BlockStore
     kernel = std::make_shared<const Fp8BlockStoreKernel>(spec, static_cast<int>(input.getPlacement().getDeviceNum()));
 }
 
+StageIoDiagnostic StampedFp8BlockStore::ioDiagnostic() const {
+    StageIoDiagnostic diagnostic;
+    // What it computes of its inputs is in its compiled descriptor: stages of one descriptor do the same work.
+    diagnostic.detail = "FP8 block store";
+    diagnostic.executable = reinterpret_cast<uintptr_t>(compiled_fp8_block_store.get());
+    for (const StridedSpan& read : inputs) diagnostic.reads.push_back(detail::stageTensorDiagnostic("input", read));
+    for (const Tensor& written : outputs) detail::addStageTensor(diagnostic.writes, "output", written);
+    return diagnostic;
+}
+
+uint64_t StampedFp8BlockStore::rowsOfRun() const {
+    if (!row_partition_offsets.has_value()) return rows;
+    // The GEMM's bucket for the active rows (BucketedCublasGemm, SanitizePackedTail: the same choice).
+    const CompiledFp8BlockStore& store = *compiled_fp8_block_store;
+    RowPartitionRuntime row_partition =
+        RowPartitionRuntime::fromHostStateCarrier(row_partition_offsets.value(), store.packed_batch_size, store.packed_row_capacity);
+    const uint64_t active_rows = row_partition.requireHostActiveValueCount();
+    const uint64_t bucket = active_rows == 0 ? capacity_buckets.front() : chooseRaggedMatmulCapacityBucket(active_rows, capacity_buckets);
+    if (bucket < active_rows || bucket > rows) {
+        throw std::runtime_error("A packed-row FP8 block store selected an invalid row extent.");
+    }
+    return bucket;
+}
+
 void StampedFp8BlockStore::runOn(Stream& run_stream) const {
-    kernel->runOnSpans(input, channel_operands, value_operands, kernel_outputs, rows, run_stream);
+    kernel->runOnSpans(input, channel_operands, value_operands, kernel_outputs, rowsOfRun(), run_stream);
 }
 
 void FusedEquation::StampContext::stampFp8BlockStoreStage(const CompiledExecutionStage& stage,
@@ -333,12 +406,26 @@ void FusedEquation::StampContext::stampFp8BlockStoreStage(const CompiledExecutio
         throw std::runtime_error("FP8 block store stage missing compiled payload.");
     }
     stage.fp8_block_store->checkStageArity(stage);
-    if (stageInputs.size() != stage.fp8_block_store->input_dtypes.size()) {
+    if (stageInputs.size() != stage.fp8_block_store->input_dtypes.size() + (stage.fp8_block_store->packed() ? 1u : 0u)) {
         throw std::runtime_error("FP8 block store stage input count does not match its compiled inputs.");
     }
-    // Whole tensors, and spans of rows at a pitch (stageInputTakesStridedSpan), read in place.
+    // Whole tensors, and spans of rows at a pitch (stageInputTakesStridedSpan), read in place. A packed store's offsets
+    // are its last input; the rows between its matrix's active ones and the GEMM's bucket are zeroed before it runs.
+    const CompiledFp8BlockStore& packed_store = *stage.fp8_block_store;
+    std::optional<Tensor> rowPartitionOffsets;
     std::vector<StridedSpan> inputTensors;
-    for (const RuntimeInputValue& input : stageInputs) inputTensors.push_back(runtimeInputStridedSpan(input));
+    for (size_t k = 0; k < stage.fp8_block_store->input_dtypes.size(); ++k) inputTensors.push_back(runtimeInputStridedSpan(stageInputs[k]));
+    if (packed_store.packed()) {
+        rowPartitionOffsets = runtimeInputTensor(stageInputs.back());
+        ensurePackedTailSanitized(stage.input_value_ids.at(0),
+                                  stage.input_value_ids.back(),
+                                  runtimeInputTensor(stageInputs.at(0)),
+                                  rowPartitionOffsets.value(),
+                                  packed_store.packed_batch_size,
+                                  packed_store.packed_row_capacity,
+                                  dependency_stage_indices);
+        std::sort(dependency_stage_indices.begin(), dependency_stage_indices.end());
+    }
 
     // A matrix quantized as it is (nothing computed, the matrix not an output of the stage) that an earlier store of
     // this plan already quantized: the same value; or the same storage, dims and dtype where both are inputs of the plan
@@ -347,7 +434,7 @@ void FusedEquation::StampContext::stampFp8BlockStoreStage(const CompiledExecutio
     // them no kernel runs. A route that outlives the plan (one of its outputs, or kept for the backward) or that the
     // caller gave a tensor for has storage of its own, so such a stage is stamped as usual.
     const CompiledFp8BlockStore& store = *stage.fp8_block_store;
-    const bool plain = !store.computesItsMatrix() && !store.values_output.has_value() && inputTensors.size() == 1 &&
+    const bool plain = !store.packed() && !store.computesItsMatrix() && !store.values_output.has_value() && inputTensors.size() == 1 &&
                        stage.input_value_ids.size() == 1 && inputTensors[0].isInitialized() && inputTensors[0].isWholeTensor();
     const bool readsPlanInput =
         plain && !producer_stage_by_value_id.contains(stage.input_value_ids[0]) && aliased_preallocated_tensor_ids.empty();
@@ -391,8 +478,18 @@ void FusedEquation::StampContext::stampFp8BlockStoreStage(const CompiledExecutio
                                     : Tensor(inputTensors.front().getPlacement(), TensorDescriptor(stage.outputDType(i), output_dims)));
     }
 
-    std::shared_ptr<StampedFp8BlockStore> stamped =
-        std::make_shared<StampedFp8BlockStore>(stage.fp8_block_store, inputTensors, outputTensors, stream);
+    // A tensor-scaled FP16 copy is the FP16 tensor store's: its matrix whole and dense, its copy and the copy's scale.
+    std::shared_ptr<StampedStage> stamped;
+    if (store.tensorScaledFp16()) {
+        if (inputTensors.size() != 1 || !inputTensors[0].isInitialized() || !inputTensors[0].isWholeTensor() || outputTensors.size() != 2) {
+            throw std::runtime_error("A tensor-scaled FP16 store reads one whole matrix and writes its copy and the copy's scale.");
+        }
+        const size_t scale_output = isFp8BlockScalesRouteOp(store.route_ops[0]) ? 0 : 1;
+        stamped = std::make_shared<StampedFp16TensorStore>(inputTensors[0].getSourceTensor(), outputTensors[1 - scale_output],
+                                                           outputTensors[scale_output], stream);
+    } else {
+        stamped = std::make_shared<StampedFp8BlockStore>(stage.fp8_block_store, inputTensors, outputTensors, stream, rowPartitionOffsets);
+    }
 
     const uint32_t stage_index = static_cast<uint32_t>(stampedStages.size());
     for (size_t i = 0; i < stage.outputs.size(); ++i) {
@@ -415,6 +512,63 @@ void FusedEquation::StampContext::stampFp8BlockStoreStage(const CompiledExecutio
     stampedStages.emplace_back(stamped, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
 }
 
+// The store joins the kernel that makes its matrix (or its producer's input of the matrix's dims, z), across layers: a
+// pointwise JIT kernel before it runs in its loop at z's load (Fp8BlockStore::fusableSource). Of whole tensors: its inputs
+// dense, so no windows.
+StageFusion CompiledFp8BlockStore::stageFusion(const CompiledExecutionStage& stage,
+                                               const std::vector<StageFusionTensor>& inputs,
+                                               const std::vector<StageFusionTensor>& outputs) const {
+    checkStageArity(stage);
+    if (tensorScaledFp16()) return StageFusion::no("it stores a tensor-scaled FP16 copy, whose store joins no kernel yet");
+    if (packed()) return StageFusion::no("it stores a packed-row GEMM's copies over the rows of its bucket");
+    if (inputs.size() != input_dtypes.size() || outputs.size() != route_ops.size())
+        throw std::invalid_argument("An FP8 block store stage's fusion takes a tensor for each of its inputs and outputs.");
+    if (!windows.empty()) return StageFusion::no("it computes its value in column windows");
+    std::vector<std::vector<uint64_t>> input_dims;
+    for (const StageFusionTensor& tensor : inputs) {
+        if (tensor.number_at.has_value()) return StageFusion::no("it reads no number");
+        input_dims.push_back(tensor.dims);
+    }
+    Placement placement;
+    try {
+        placement = placementOf(*this, input_dims, [&](size_t k) { return std::optional<uint64_t>(input_dims[k].empty() ? 1 : input_dims[k].back()); });
+        Fp8BlockStore::validate(placement.spec);
+    } catch (const std::exception& why) {
+        return StageFusion::no(why.what());
+    }
+    if (!placement.z.has_value() || placement.rows == 0) return StageFusion::no("it has no rows of a matrix to load");
+    std::map<std::string, std::string> tensors = {{"z", inputs[placement.z.value()].tensor}};
+    for (size_t n = 0; n < placement.channel_inputs.size(); ++n) tensors.emplace("e" + std::to_string(n), inputs[placement.channel_inputs[n]].tensor);
+    for (size_t n = 0; n < placement.value_inputs.size(); ++n) tensors.emplace("v" + std::to_string(n), inputs[placement.value_inputs[n]].tensor);
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        const char* name = values_output == i ? "y" : nullptr;
+        if (name == nullptr) {
+            switch (route_ops[i]) {
+                case ExprOp::FP8_BLOCKS_ALONG_ROWS:
+                    name = "yr";
+                    break;
+                case ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS:
+                    name = "yr_scales";
+                    break;
+                case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
+                    name = "yc";
+                    break;
+                case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
+                    name = "yc_scales";
+                    break;
+                default:
+                    return StageFusion::no("an output is not a route of the block store");
+            }
+        }
+        tensors.emplace(name, outputs[i].tensor);
+    }
+    try {
+        return {{Fp8BlockStoreKernel::fusable(placement.spec, placement.rows, tensors)}, {}};
+    } catch (const std::invalid_argument& why) {
+        return StageFusion::no(why.what());
+    }
+}
+
 void CompiledFp8BlockStore::stampStage(StageStampRequest& request) const {
     request.context.stampFp8BlockStoreStage(
         request.stage, request.stage_inputs, request.dependency_stage_indices, request.stage_flops, request.logical_stage_bytes);
@@ -429,10 +583,33 @@ std::shared_ptr<CompiledFp8BlockStore> EquationCompiler::compileFp8BlockStore(co
         throw std::runtime_error("An FP8 block store stage writes at least one route.");
     }
     auto compiled = std::make_shared<CompiledFp8BlockStore>();
-    compiled->input_dtypes.assign(expr.numInputs(), DataType::FP32);
-    std::vector<bool> slot_seen(expr.numInputs(), false);
+    // A packed-row GEMM's copies: every route carries the partition, its offsets the stage's last input.
+    uint32_t offsets_slot = UINT32_MAX;
+    for (const CompiledStageOutput& output : outputs) {
+        if (output.local_node_idx >= expr.nodes.size()) continue;
+        const ExprNode& route = expr.nodes[output.local_node_idx];
+        if (!isFp8BlockRouteOp(route.op)) continue;
+        if (route.ragged_runtime_max_active_values != 0 &&
+            (route.ragged_runtime_batch_size == 0 || route.ragged_runtime_offsets_input_slot + 1 != expr.numInputs())) {
+            throw std::runtime_error("A packed-row FP8 block store's routes carry its partition, the offsets its last input.");
+        }
+        if (offsets_slot == UINT32_MAX && compiled->packed_row_capacity == 0 && route.ragged_runtime_max_active_values != 0) {
+            compiled->packed_row_capacity = route.ragged_runtime_max_active_values;
+            compiled->packed_batch_size = route.ragged_runtime_batch_size;
+            offsets_slot = route.ragged_runtime_offsets_input_slot;
+        } else if (route.ragged_runtime_max_active_values != compiled->packed_row_capacity ||
+                   route.ragged_runtime_batch_size != compiled->packed_batch_size) {
+            throw std::runtime_error("The routes of an FP8 block store stage store one matrix over one row partition.");
+        }
+    }
+    const uint32_t value_inputs = expr.numInputs() - (compiled->packed() ? 1u : 0u);
+    if (compiled->packed() && value_inputs != 1) {
+        throw std::runtime_error("A packed-row FP8 block store stores its matrix as it is.");
+    }
+    compiled->input_dtypes.assign(value_inputs, DataType::FP32);
+    std::vector<bool> slot_seen(value_inputs, false);
     for (const ExprNode& node : expr.nodes) {
-        if (node.op != ExprOp::INPUT) continue;
+        if (node.op != ExprOp::INPUT || node.input_slot == offsets_slot) continue;
         if (node.input_slot >= expr.numInputs() || !node.input_tensor_dtype.has_value()) {
             throw std::runtime_error("FP8 block store stage input is malformed.");
         }
@@ -450,6 +627,7 @@ std::shared_ptr<CompiledFp8BlockStore> EquationCompiler::compileFp8BlockStore(co
     uint32_t matrix = UINT32_MAX;
     bool rows_scales = false;
     bool columns_scales = false;
+    std::optional<DataType> scales_dtype;
     for (size_t i = 0; i < outputs.size(); ++i) {
         const CompiledStageOutput& output = outputs[i];
         if (output.local_node_idx >= expr.nodes.size()) {
@@ -475,14 +653,19 @@ std::shared_ptr<CompiledFp8BlockStore> EquationCompiler::compileFp8BlockStore(co
         }
         const bool along_rows = isFp8BlockAlongRowsRouteOp(route.op);
         if (isFp8BlockScalesRouteOp(route.op)) {
-            if (route.output_dtype.value() != DataType::UINT8) {
-                throw std::runtime_error("FP8 block scales are UINT8.");
+            // UINT8, a byte a block; a tensor-scaled FP16 copy's scale is UINT32 (checked against the copy below).
+            if (route.output_dtype.value() != DataType::UINT8 && route.output_dtype.value() != DataType::UINT32) {
+                throw std::runtime_error("FP8 block scales are UINT8, and a tensor-scaled FP16 copy's scale UINT32.");
             }
+            if (scales_dtype.has_value() && scales_dtype != route.output_dtype) {
+                throw std::runtime_error("One store stage writes scales of one kind.");
+            }
+            scales_dtype = route.output_dtype;
             (along_rows ? rows_scales : columns_scales) = true;
         } else {
-            if (!isFp8ElementDType(route.output_dtype.value())) {
-                throw std::runtime_error("An FP8 block store copy is FP8_E4M3 or FP8_E5M2, not " +
-                                         TensorDescriptor::getElementTypeName(route.output_dtype.value()) + ".");
+            if (!isFp8ElementDType(route.output_dtype.value()) && !(route.output_dtype.value() == DataType::FP16 && along_rows)) {
+                throw std::runtime_error("An FP8 block store copy is FP8_E4M3 or FP8_E5M2 (and a tensor-scaled copy FP16, as the one along "
+                                         "rows), not " + TensorDescriptor::getElementTypeName(route.output_dtype.value()) + ".");
             }
             std::optional<DataType>& copy = along_rows ? compiled->along_rows : compiled->along_columns;
             if (copy.has_value() && copy.value() != route.output_dtype.value()) {
@@ -501,10 +684,22 @@ std::shared_ptr<CompiledFp8BlockStore> EquationCompiler::compileFp8BlockStore(co
     if (compiled->values_output.has_value() && outputs[*compiled->values_output].local_node_idx != matrix) {
         throw std::runtime_error("An FP8 block store stage's values output is the matrix it quantizes.");
     }
+    if (scales_dtype != (compiled->tensorScaledFp16() ? DataType::UINT32 : DataType::UINT8)) {
+        throw std::runtime_error("FP8 block scales are UINT8, and a tensor-scaled FP16 copy's scale UINT32.");
+    }
+    if (compiled->tensorScaledFp16()) {
+        // The FP16 tensor store: one matrix as it is into its copy and the copy's scale.
+        if (compiled->along_columns.has_value() || compiled->packed() || compiled->values_output.has_value() || value_inputs != 1 ||
+            expr.nodes[matrix].op != ExprOp::INPUT || expr.nodes[matrix].input_slot != 0) {
+            throw std::runtime_error("A tensor-scaled FP16 store writes one copy of a matrix as it is and the copy's scale: no copy down the "
+                                     "columns, packed rows, producer or values output.");
+        }
+        return compiled;
+    }
 
     const ExprNode& matrix_node = expr.nodes[matrix];
     if (matrix_node.op == ExprOp::INPUT) {
-        if (expr.numInputs() != 1 || matrix_node.input_slot != 0 || compiled->values_output.has_value()) {
+        if (value_inputs != 1 || matrix_node.input_slot != 0 || compiled->values_output.has_value()) {
             throw std::runtime_error("An FP8 block store stage of a matrix as it is reads that matrix alone.");
         }
         return compiled;

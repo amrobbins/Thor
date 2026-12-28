@@ -14,7 +14,6 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Common/Stream.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
-#include "test/DeepLearning/Api/Layers/Loss/LossNumericalTestTolerance.h"
 
 #include "gtest/gtest.h"
 
@@ -386,10 +385,6 @@ TEST(NegativeBinomialNLLLossApi, LogMeanAndLogDispersionForwardAndBackwardMatchF
     vector<float> expectedLoss = referenceRawLoss(logMean, logDispersion, labels, reference);
     vector<float> expectedMeanGradient = numericalGradient(logMean, logDispersion, labels, true, reference);
     vector<float> expectedDispersionGradient = numericalGradient(logMean, logDispersion, labels, false, reference);
-    for (float& value : expectedMeanGradient)
-        value *= Impl::Loss::getLossScalingFactor();
-    for (float& value : expectedDispersionGradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     TwoParameterLossRunResult actual = runTwoParameterLoss(
         "negative_binomial_log_parameter_numerical",
@@ -411,8 +406,8 @@ TEST(NegativeBinomialNLLLossApi, LogMeanAndLogDispersionForwardAndBackwardMatchF
         });
 
     expectClose(actual.loss, expectedLoss, 5.0e-5f);
-    expectClose(actual.firstGradient, expectedMeanGradient, ThorTest::lossScaleAwareGradientTolerance(5.0e-3f));
-    expectClose(actual.secondGradient, expectedDispersionGradient, ThorTest::lossScaleAwareGradientTolerance(7.0e-3f));
+    expectClose(actual.firstGradient, expectedMeanGradient, 5.0e-3f);
+    expectClose(actual.secondGradient, expectedDispersionGradient, 7.0e-3f);
 }
 
 TEST(GammaNLLLossApi, LearnedLogMeanAndLogDispersionForwardAndBackwardMatchFiniteDifferences) {
@@ -436,10 +431,6 @@ TEST(GammaNLLLossApi, LearnedLogMeanAndLogDispersionForwardAndBackwardMatchFinit
     vector<float> expectedLoss = referenceRawLoss(logMean, logDispersion, labels, reference);
     vector<float> expectedMeanGradient = numericalGradient(logMean, logDispersion, labels, true, reference);
     vector<float> expectedDispersionGradient = numericalGradient(logMean, logDispersion, labels, false, reference);
-    for (float& value : expectedMeanGradient)
-        value *= Impl::Loss::getLossScalingFactor();
-    for (float& value : expectedDispersionGradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     TwoParameterLossRunResult actual = runTwoParameterLoss(
         "gamma_log_parameter_numerical",
@@ -461,8 +452,8 @@ TEST(GammaNLLLossApi, LearnedLogMeanAndLogDispersionForwardAndBackwardMatchFinit
         });
 
     expectClose(actual.loss, expectedLoss, 5.0e-5f);
-    expectClose(actual.firstGradient, expectedMeanGradient, ThorTest::lossScaleAwareGradientTolerance(5.0e-3f));
-    expectClose(actual.secondGradient, expectedDispersionGradient, ThorTest::lossScaleAwareGradientTolerance(7.0e-3f));
+    expectClose(actual.firstGradient, expectedMeanGradient, 5.0e-3f);
+    expectClose(actual.secondGradient, expectedDispersionGradient, 7.0e-3f);
 }
 
 
@@ -482,10 +473,6 @@ TEST(LaplaceNLLLossApi, LogScaleForwardAndBackwardMatchFiniteDifferences) {
     vector<float> expectedLoss = referenceRawLoss(location, logScale, labels, reference);
     vector<float> expectedLocationGradient = numericalGradient(location, logScale, labels, true, reference);
     vector<float> expectedLogScaleGradient = numericalGradient(location, logScale, labels, false, reference);
-    for (float& value : expectedLocationGradient)
-        value *= Impl::Loss::getLossScalingFactor();
-    for (float& value : expectedLogScaleGradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     TwoParameterLossRunResult actual = runTwoParameterLoss(
         "laplace_log_scale_numerical",
@@ -506,8 +493,8 @@ TEST(LaplaceNLLLossApi, LogScaleForwardAndBackwardMatchFiniteDifferences) {
         });
 
     expectClose(actual.loss, expectedLoss, 3.0e-5f);
-    expectClose(actual.firstGradient, expectedLocationGradient, ThorTest::lossScaleAwareGradientTolerance(4.0e-3f));
-    expectClose(actual.secondGradient, expectedLogScaleGradient, ThorTest::lossScaleAwareGradientTolerance(5.0e-3f));
+    expectClose(actual.firstGradient, expectedLocationGradient, 4.0e-3f);
+    expectClose(actual.secondGradient, expectedLogScaleGradient, 5.0e-3f);
 }
 
 TEST(LaplaceNLLLossApi, DirectScaleForwardAndBackwardMatchFiniteDifferences) {
@@ -522,10 +509,6 @@ TEST(LaplaceNLLLossApi, DirectScaleForwardAndBackwardMatchFiniteDifferences) {
     vector<float> expectedLoss = referenceRawLoss(location, scale, labels, reference);
     vector<float> expectedLocationGradient = numericalGradient(location, scale, labels, true, reference);
     vector<float> expectedScaleGradient = numericalGradient(location, scale, labels, false, reference);
-    for (float& value : expectedLocationGradient)
-        value *= Impl::Loss::getLossScalingFactor();
-    for (float& value : expectedScaleGradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     TwoParameterLossRunResult actual = runTwoParameterLoss(
         "laplace_direct_scale_numerical",
@@ -546,8 +529,8 @@ TEST(LaplaceNLLLossApi, DirectScaleForwardAndBackwardMatchFiniteDifferences) {
         });
 
     expectClose(actual.loss, expectedLoss, 3.0e-5f);
-    expectClose(actual.firstGradient, expectedLocationGradient, ThorTest::lossScaleAwareGradientTolerance(4.0e-3f));
-    expectClose(actual.secondGradient, expectedScaleGradient, ThorTest::lossScaleAwareGradientTolerance(8.0e-3f));
+    expectClose(actual.firstGradient, expectedLocationGradient, 4.0e-3f);
+    expectClose(actual.secondGradient, expectedScaleGradient, 8.0e-3f);
 }
 
 
@@ -568,10 +551,6 @@ TEST(StudentTNLLLossApi, FixedDegreesOfFreedomForwardAndBackwardMatchFiniteDiffe
     vector<float> expectedLoss = referenceRawLoss(location, logScale, labels, reference);
     vector<float> expectedLocationGradient = numericalGradient(location, logScale, labels, true, reference);
     vector<float> expectedLogScaleGradient = numericalGradient(location, logScale, labels, false, reference);
-    for (float& value : expectedLocationGradient)
-        value *= Impl::Loss::getLossScalingFactor();
-    for (float& value : expectedLogScaleGradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     TwoParameterLossRunResult actual = runTwoParameterLoss(
         "student_t_fixed_df_numerical",
@@ -592,8 +571,8 @@ TEST(StudentTNLLLossApi, FixedDegreesOfFreedomForwardAndBackwardMatchFiniteDiffe
         });
 
     expectClose(actual.loss, expectedLoss, 6.0e-5f);
-    expectClose(actual.firstGradient, expectedLocationGradient, ThorTest::lossScaleAwareGradientTolerance(5.0e-3f));
-    expectClose(actual.secondGradient, expectedLogScaleGradient, ThorTest::lossScaleAwareGradientTolerance(5.0e-3f));
+    expectClose(actual.firstGradient, expectedLocationGradient, 5.0e-3f);
+    expectClose(actual.secondGradient, expectedLogScaleGradient, 5.0e-3f);
 }
 
 TEST(StudentTNLLLossApi, LearnedLogDegreesOfFreedomForwardAndBackwardMatchFiniteDifferences) {
@@ -622,12 +601,6 @@ TEST(StudentTNLLLossApi, LearnedLogDegreesOfFreedomForwardAndBackwardMatchFinite
         numericalThreeParameterGradient(location, logScale, logDegreesOfFreedom, labels, 1, reference);
     vector<float> expectedLogDegreesOfFreedomGradient =
         numericalThreeParameterGradient(location, logScale, logDegreesOfFreedom, labels, 2, reference);
-    for (float& value : expectedLocationGradient)
-        value *= Impl::Loss::getLossScalingFactor();
-    for (float& value : expectedLogScaleGradient)
-        value *= Impl::Loss::getLossScalingFactor();
-    for (float& value : expectedLogDegreesOfFreedomGradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     ThreeParameterLossRunResult actual = runThreeParameterLoss(
         "student_t_learned_df_numerical",
@@ -652,11 +625,11 @@ TEST(StudentTNLLLossApi, LearnedLogDegreesOfFreedomForwardAndBackwardMatchFinite
         });
 
     expectClose(actual.loss, expectedLoss, 8.0e-5f);
-    expectClose(actual.firstGradient, expectedLocationGradient, ThorTest::lossScaleAwareGradientTolerance(6.0e-3f));
-    expectClose(actual.secondGradient, expectedLogScaleGradient, ThorTest::lossScaleAwareGradientTolerance(6.0e-3f));
+    expectClose(actual.firstGradient, expectedLocationGradient, 6.0e-3f);
+    expectClose(actual.secondGradient, expectedLogScaleGradient, 6.0e-3f);
     expectClose(actual.thirdGradient,
                 expectedLogDegreesOfFreedomGradient,
-                ThorTest::lossScaleAwareGradientTolerance(9.0e-3f));
+                9.0e-3f);
 }
 
 TEST(StudentTNLLLossApi, LearnedLogDegreesOfFreedomWithMinimumForwardAndBackwardMatchFiniteDifferences) {
@@ -687,12 +660,6 @@ TEST(StudentTNLLLossApi, LearnedLogDegreesOfFreedomWithMinimumForwardAndBackward
         numericalThreeParameterGradient(location, logScale, logDegreesOfFreedom, labels, 1, reference);
     vector<float> expectedLogDegreesOfFreedomGradient =
         numericalThreeParameterGradient(location, logScale, logDegreesOfFreedom, labels, 2, reference);
-    for (float& value : expectedLocationGradient)
-        value *= Impl::Loss::getLossScalingFactor();
-    for (float& value : expectedLogScaleGradient)
-        value *= Impl::Loss::getLossScalingFactor();
-    for (float& value : expectedLogDegreesOfFreedomGradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     ThreeParameterLossRunResult actual = runThreeParameterLoss(
         "student_t_learned_df_minimum_numerical",
@@ -718,11 +685,11 @@ TEST(StudentTNLLLossApi, LearnedLogDegreesOfFreedomWithMinimumForwardAndBackward
         });
 
     expectClose(actual.loss, expectedLoss, 8.0e-5f);
-    expectClose(actual.firstGradient, expectedLocationGradient, ThorTest::lossScaleAwareGradientTolerance(6.0e-3f));
-    expectClose(actual.secondGradient, expectedLogScaleGradient, ThorTest::lossScaleAwareGradientTolerance(6.0e-3f));
+    expectClose(actual.firstGradient, expectedLocationGradient, 6.0e-3f);
+    expectClose(actual.secondGradient, expectedLogScaleGradient, 6.0e-3f);
     expectClose(actual.thirdGradient,
                 expectedLogDegreesOfFreedomGradient,
-                ThorTest::lossScaleAwareGradientTolerance(9.0e-3f));
+                9.0e-3f);
 }
 
 TEST(GaussianNLLLossApi, LogVarianceForwardAndBackwardMatchFiniteDifferences) {
@@ -741,10 +708,6 @@ TEST(GaussianNLLLossApi, LogVarianceForwardAndBackwardMatchFiniteDifferences) {
     vector<float> expectedLoss = referenceRawLoss(mean, logVariance, labels, reference);
     vector<float> expectedMeanGradient = numericalGradient(mean, logVariance, labels, true, reference);
     vector<float> expectedLogVarianceGradient = numericalGradient(mean, logVariance, labels, false, reference);
-    for (float& value : expectedMeanGradient)
-        value *= Impl::Loss::getLossScalingFactor();
-    for (float& value : expectedLogVarianceGradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     TwoParameterLossRunResult actual = runTwoParameterLoss(
         "gaussian_log_variance_numerical",
@@ -765,8 +728,8 @@ TEST(GaussianNLLLossApi, LogVarianceForwardAndBackwardMatchFiniteDifferences) {
         });
 
     expectClose(actual.loss, expectedLoss, 3.0e-5f);
-    expectClose(actual.firstGradient, expectedMeanGradient, ThorTest::lossScaleAwareGradientTolerance(4.0e-3f));
-    expectClose(actual.secondGradient, expectedLogVarianceGradient, ThorTest::lossScaleAwareGradientTolerance(5.0e-3f));
+    expectClose(actual.firstGradient, expectedMeanGradient, 4.0e-3f);
+    expectClose(actual.secondGradient, expectedLogVarianceGradient, 5.0e-3f);
 }
 
 TEST(DistributionLossApi, LearnedDistributionParametersAreDifferentiableNamedInputsAndWeightsRemainAuxiliary) {

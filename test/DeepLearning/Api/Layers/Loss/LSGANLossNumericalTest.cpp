@@ -11,7 +11,6 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Common/Stream.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
-#include "test/DeepLearning/Api/Layers/Loss/LossNumericalTestTolerance.h"
 
 #include "gtest/gtest.h"
 
@@ -322,8 +321,6 @@ void scaleValues(vector<float>& values, float scale) {
         value *= scale;
 }
 
-void scaleByLossScalingFactor(vector<float>& values) { scaleValues(values, Impl::Loss::getLossScalingFactor()); }
-
 void expectClose(const vector<float>& actual, const vector<float>& expected, float tolerance) {
     ASSERT_EQ(actual.size(), expected.size());
     for (size_t i = 0; i < actual.size(); ++i) {
@@ -348,14 +345,12 @@ TEST(LSGANLossApi, DiscriminatorNumericalRawLossAndBackwardGradientsMatchReferen
     vector<float> referenceLoss = referenceDiscriminatorRawLoss(realScores, fakeScores, realTarget, fakeTarget);
     vector<float> referenceRealGradient = numericalDiscriminatorRealGradient(realScores, fakeScores, realTarget, fakeTarget);
     vector<float> referenceFakeGradient = numericalDiscriminatorFakeGradient(realScores, fakeScores, realTarget, fakeTarget);
-    scaleByLossScalingFactor(referenceRealGradient);
-    scaleByLossScalingFactor(referenceFakeGradient);
 
     DiscriminatorRunResult actual = runRawDiscriminatorLossNetwork(realScores, fakeScores, realTarget, fakeTarget);
 
     expectClose(actual.loss, referenceLoss, 2.0e-5f);
-    expectClose(actual.realGradient, referenceRealGradient, ThorTest::lossScaleAwareGradientTolerance(2.5e-3f));
-    expectClose(actual.fakeGradient, referenceFakeGradient, ThorTest::lossScaleAwareGradientTolerance(2.5e-3f));
+    expectClose(actual.realGradient, referenceRealGradient, 2.5e-3f);
+    expectClose(actual.fakeGradient, referenceFakeGradient, 2.5e-3f);
 }
 
 
@@ -375,14 +370,14 @@ TEST(LSGANLossApi, DiscriminatorLossWeightScalesReportedLossAndAllPredictionGrad
     vector<float> referenceRealGradient = numericalDiscriminatorRealGradient(realScores, fakeScores, realTarget, fakeTarget);
     vector<float> referenceFakeGradient = numericalDiscriminatorFakeGradient(realScores, fakeScores, realTarget, fakeTarget);
     scaleValues(referenceLoss, lossWeight);
-    scaleValues(referenceRealGradient, Impl::Loss::getLossScalingFactor() * lossWeight);
-    scaleValues(referenceFakeGradient, Impl::Loss::getLossScalingFactor() * lossWeight);
+    scaleValues(referenceRealGradient, lossWeight);
+    scaleValues(referenceFakeGradient, lossWeight);
 
     DiscriminatorRunResult actual = runRawDiscriminatorLossNetwork(realScores, fakeScores, realTarget, fakeTarget, lossWeight);
 
     expectClose(actual.loss, referenceLoss, 3.0e-5f);
-    expectClose(actual.realGradient, referenceRealGradient, ThorTest::lossScaleAwareGradientTolerance(5.0e-3f));
-    expectClose(actual.fakeGradient, referenceFakeGradient, ThorTest::lossScaleAwareGradientTolerance(5.0e-3f));
+    expectClose(actual.realGradient, referenceRealGradient, 5.0e-3f);
+    expectClose(actual.fakeGradient, referenceFakeGradient, 5.0e-3f);
 }
 
 TEST(LSGANLossApi, GeneratorNumericalRawLossAndBackwardGradientMatchReference) {
@@ -394,12 +389,11 @@ TEST(LSGANLossApi, GeneratorNumericalRawLossAndBackwardGradientMatchReference) {
 
     vector<float> referenceLoss = referenceGeneratorRawLoss(fakeScores, target);
     vector<float> referenceGradient = numericalGeneratorGradient(fakeScores, target);
-    scaleByLossScalingFactor(referenceGradient);
 
     GeneratorRunResult actual = runRawGeneratorLossNetwork(fakeScores, target);
 
     expectClose(actual.loss, referenceLoss, 2.0e-5f);
-    expectClose(actual.fakeGradient, referenceGradient, ThorTest::lossScaleAwareGradientTolerance(2.5e-3f));
+    expectClose(actual.fakeGradient, referenceGradient, 2.5e-3f);
 }
 
 TEST(LSGANLossApi, GeneratorLossWeightScalesReportedLossAndPredictionGradient) {
@@ -413,10 +407,10 @@ TEST(LSGANLossApi, GeneratorLossWeightScalesReportedLossAndPredictionGradient) {
     vector<float> referenceLoss = referenceGeneratorRawLoss(fakeScores, target);
     vector<float> referenceGradient = numericalGeneratorGradient(fakeScores, target);
     scaleValues(referenceLoss, lossWeight);
-    scaleValues(referenceGradient, Impl::Loss::getLossScalingFactor() * lossWeight);
+    scaleValues(referenceGradient, lossWeight);
 
     GeneratorRunResult actual = runRawGeneratorLossNetwork(fakeScores, target, lossWeight);
 
     expectClose(actual.loss, referenceLoss, 2.0e-5f);
-    expectClose(actual.fakeGradient, referenceGradient, ThorTest::lossScaleAwareGradientTolerance(2.5e-3f));
+    expectClose(actual.fakeGradient, referenceGradient, 2.5e-3f);
 }

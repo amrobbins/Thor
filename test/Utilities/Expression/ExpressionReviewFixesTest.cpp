@@ -1673,6 +1673,35 @@ TEST(ExpressionReviewFixes, GradientsAtTheResultAreTheOperands) {
     }
 }
 
+// Leaky ReLU: x above 0 and the slope times x at and below it, so its gradient at exactly 0 is the slope. With a slope of 0
+// it is ReLU, whose gradient at 0 is 0.
+TEST(ExpressionReviewFixes, LeakyReluIsItsSlopeAtAndBelowZero) {
+    REQUIRE_CUDA_DEVICE_FOR_REVIEW_FIXES();
+    Stream stream(0);
+    const std::vector<float> x_values = {-1.0f, 0.0f, 2.0f, 0.0f, -0.0f, 1.0f, -8.0f, 0.5f};
+    const std::vector<float> dy_values = {1.0f, 1.0f, 1.0f, 2.0f, 3.0f, 4.0f, -2.0f, -1.0f};
+    const std::unordered_map<std::string, Tensor> inputs = {
+        {"x", makeGpuTensor({2, 4}, x_values, stream)},
+        {"dy", makeGpuTensor({2, 4}, dy_values, stream)},
+    };
+    const Expression x = Expression::input("x");
+    // Values: every one of these is exact in FP32.
+    FusedEquation equation = FusedEquation::compile(Expression::outputs({{"y", x.leakyRelu(0.25)}}).physicalOutputs(), 0);
+    StampedExecutionPlan forward = equation.stamp({{"x", inputs.at("x")}}, stream);
+    forward.run();
+    EXPECT_EQ(copyToCpuValues(forward.output("y"), stream), (std::vector<float>{-0.25f, 0.0f, 2.0f, 0.0f, -0.0f, 1.0f, -2.0f, 0.5f}));
+    // Gradients: dy above 0, the slope times dy at and below it.
+    EXPECT_EQ(runGradient(Expression::outputs({{"y", x.leakyRelu(0.25)}}), inputs, "x", stream),
+              (std::vector<float>{0.25f, 0.25f, 1.0f, 0.5f, 0.75f, 4.0f, -0.5f, -1.0f}));
+    // A negative slope is taken as given.
+    EXPECT_EQ(runGradient(Expression::outputs({{"y", x.leakyRelu(-0.5)}}), inputs, "x", stream),
+              (std::vector<float>{-0.5f, -0.5f, 1.0f, -1.0f, -1.5f, 4.0f, 1.0f, -1.0f}));
+    // A slope of 0 is ReLU, at 0 too.
+    EXPECT_EQ(runGradient(Expression::outputs({{"y", x.leakyRelu(0.0)}}), inputs, "x", stream),
+              runGradient(Expression::outputs({{"y", x.relu()}}), inputs, "x", stream));
+    EXPECT_THROW((void)x.leakyRelu(std::numeric_limits<double>::infinity()), std::invalid_argument);
+}
+
 TEST(ExpressionReviewFixes, ReluGradientIsZeroAtZeroAndSoftplusStaysExact) {
     REQUIRE_CUDA_DEVICE_FOR_REVIEW_FIXES();
     Stream stream(0);

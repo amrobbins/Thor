@@ -102,17 +102,16 @@ pair<float, float> referenceLossGradient(Kind kind, float prediction, float labe
     constexpr float exponent = 1.5f;
     const float error = label - prediction;
     const float predictionError = prediction - label;
-    const float scale = Impl::Loss::getLossScalingFactor();
 
     if (kind == Kind::QUANTILE) {
-        if (error > 0.0f) return {level * error, -level * scale};
-        if (error < 0.0f) return {(level - 1.0f) * error, (1.0f - level) * scale};
+        if (error > 0.0f) return {level * error, -level};
+        if (error < 0.0f) return {(level - 1.0f) * error, 1.0f - level};
         return {0.0f, 0.0f};
     }
 
     const float asymmetricWeight = error > 0.0f ? 2.0f * level : 2.0f * (1.0f - level);
     if (kind == Kind::EXPECTILE) {
-        return {asymmetricWeight * error * error, 2.0f * asymmetricWeight * predictionError * scale};
+        return {asymmetricWeight * error * error, 2.0f * asymmetricWeight * predictionError};
     }
 
     const float absError = std::abs(error);
@@ -120,7 +119,7 @@ pair<float, float> referenceLossGradient(Kind kind, float prediction, float labe
     float gradient = 0.0f;
     if (predictionError != 0.0f) {
         const float sign = predictionError > 0.0f ? 1.0f : -1.0f;
-        gradient = asymmetricWeight * exponent * sign * std::pow(std::abs(predictionError), exponent - 1.0f) * scale;
+        gradient = asymmetricWeight * exponent * sign * std::pow(std::abs(predictionError), exponent - 1.0f);
     }
     return {loss, gradient};
 }

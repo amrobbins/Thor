@@ -49,6 +49,7 @@ class StampedTakeAlongAxisBackward final : public StampedStage {
 
     void run() { runOn(stream); }
     void runOn(Stream& run_stream) const override;
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override;
     // The plan binds a stage it runs on its own stream to that stream's scratch (StageScratch).
     void bindScratchToStream(const Stream& scratch_stream) const override { workspace.bindToStream(scratch_stream); }
     void privatizeScratchForGraphCapture() const override { workspace.privatize("take_along_axis_backward_graph_capture"); }

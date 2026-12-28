@@ -1,10 +1,10 @@
-// The R / KR VALUE kernels with their loop (KR/KRSegments.h): Group, Split and Block. One text, compiled two ways:
+// The R / KR VALUE kernels with their loop (KR/KRSegments.h): Group, Split, its Finish, and Block. One text, compiled two ways:
 //   with the library   KR.cu includes this file in its namespace: every reduction Thor runs by itself, and every contest
 //   by NVRTC           CMake embeds it (KRValueText.h) and FusableKRSum.cpp takes a kernel of it by its name
-//                      (Utilities/Expression/AnnotatedKernels.h), where what makes the reducer's input is fused into it. The
-//                      reduction's own contest has chosen the kernel and its shape before.
-// The lines that start with //@stitch say where a kernel fetches its input and where it uses it (KernelStitcher.h,
-// "Annotations"). They are comments, so nvcc compiles the text without them.
+//                      (Utilities/Expression/AnnotatedKernels.h), where what makes the reducer's input is fused into it, and
+//                      what reads its output. The reduction's own contest has chosen the kernel and its shape before.
+// The lines that start with //@stitch say where a kernel fetches its input, where it uses it and where it stores
+// (KernelStitcher.h, "Annotations"). They are comments, so nvcc compiles the text without them.
 //
 // The FP32 loop is in each kernel's body, not in fp8KRAccumulateWords, because the stitcher reads annotations there only.
 // It is that function's FP32 loop: with KR_SLOT 1 nvcc makes the same machine code of both (sm_89 and sm_120, patch 2482).
@@ -184,6 +184,7 @@ __global__ void __launch_bounds__(KR::KR_THREADS) krValueGroupKernel(const uint3
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * groups_per_block;
     for (uint64_t base = static_cast<uint64_t>(blockIdx.x) * groups_per_block; base < rows; base += block_stride) {
         const uint64_t row = base + group;
+        //@stitch early ;; row ;; * ;; lane == 0 && row < rows
         float even = combine.identity();
         float odd = combine.identity();
         if (row < rows) {
@@ -225,7 +226,9 @@ __global__ void __launch_bounds__(KR::KR_THREADS) krValueGroupKernel(const uint3
             total = combine(total, __shfl_xor_sync(0xffffffffU, total, static_cast<int>(offset)));
         }
         if (lane == 0 && row < rows) {
+            //@stitch store ;; output ;; row ;; (total * output_scale)
             fp8KRStoreValue<FixedOp>(output, output_dtype, row, total, fold, output_finalize, output_scale);
+            //@stitch end
         }
     }
 }
@@ -287,6 +290,44 @@ __global__ void __launch_bounds__(KR::KR_THREADS) krValueSplitKernel(const uint3
     }
 }
 
+// ---- Finish: the Split kernel's, one CTA per row over its partials.
+template <int FixedOp>
+__global__ void __launch_bounds__(KR::KR_THREADS) krValueFinishKernel(const float* __restrict__ partials,
+                                                                     uint64_t rows,
+                                                                     uint64_t chunks,
+                                                                     Fp8ExtremumFold fold,
+                                                                     void* output,
+                                                                     DataType output_dtype,
+                                                                     AdditiveFinalizeFp32 output_finalize,
+                                                                     float output_scale) {
+    __shared__ float warp_totals[FP8_KR_WARPS];
+    const Fp8TypedReductionOp<FixedOp> combine{};
+    constexpr uint64_t Threads = KR::KR_THREADS;
+    for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        //@stitch early ;; row ;; * ;; threadIdx.x == 0
+        const float* row_partials = partials + row * chunks;
+        float a = combine.identity();
+        float b = combine.identity();
+        uint64_t chunk = threadIdx.x;
+        for (; chunk + 3 * Threads < chunks; chunk += 4 * Threads) {
+            const float x0 = row_partials[chunk];
+            const float x1 = row_partials[chunk + Threads];
+            const float x2 = row_partials[chunk + 2 * Threads];
+            const float x3 = row_partials[chunk + 3 * Threads];
+            a = combine(combine(a, x0), x2);
+            b = combine(combine(b, x1), x3);
+        }
+        for (; chunk < chunks; chunk += Threads) a = combine(a, row_partials[chunk]);
+        const float row_total = fp8KRBlockCombine<FixedOp>(combine(a, b), warp_totals);
+        if (threadIdx.x == 0) {
+            //@stitch store ;; output ;; row ;; (row_total * output_scale)
+            fp8KRStoreValue<FixedOp>(output, output_dtype, row, row_total, fold, output_finalize, output_scale);
+            //@stitch end
+        }
+        __syncthreads();
+    }
+}
+
 // ---- Block: one CTA per whole row, stored directly (the Split partial kernel's mapping with one chunk, no
 // scratch, no finishing launch).
 template <typename InputT, int FixedOp, int FixedInputTransform>
@@ -303,6 +344,7 @@ __global__ void __launch_bounds__(KR::KR_THREADS) krValueBlockKernel(const uint3
     __shared__ float warp_totals[FP8_KR_WARPS];
     const Fp8TypedReductionOp<FixedOp> combine{};
     for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
+        //@stitch early ;; row ;; * ;; threadIdx.x == 0
         const Fp8KRSegmentBounds bounds = fp8KRSegmentBounds(row, 1, row_bytes, row_bytes, head);
         float even = combine.identity();
         float odd = combine.identity();
@@ -339,7 +381,9 @@ __global__ void __launch_bounds__(KR::KR_THREADS) krValueBlockKernel(const uint3
         }
         const float row_total = fp8KRBlockCombine<FixedOp>(combine(even, odd), warp_totals);
         if (threadIdx.x == 0) {
+            //@stitch store ;; output ;; row ;; (row_total * output_scale)
             fp8KRStoreValue<FixedOp>(output, output_dtype, row, row_total, fold, output_finalize, output_scale);
+            //@stitch end
         }
         __syncthreads();  // warp_totals is rewritten by the next row
     }

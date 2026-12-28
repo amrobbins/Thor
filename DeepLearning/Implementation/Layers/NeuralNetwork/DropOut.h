@@ -1,19 +1,27 @@
 #pragma once
 
+#include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 #include "DeepLearning/Implementation/ThorError.h"
 
+#include "DeepLearning/Implementation/Layers/CustomLayer.h"
 #include "DeepLearning/Implementation/Layers/Layer.h"
+#include "DeepLearning/Implementation/Layers/OwnKernels.h"
 #include "DeepLearning/Implementation/Layers/TrainingDropoutControllable.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Expression/Expression.h"
+#include "Utilities/Expression/FusableKernels.h"
 #include "Utilities/Expression/FusedEquation.h"
+#include "Utilities/Expression/PlanFusion.h"
 #include "Utilities/TensorOperations/Scalar/SetScalar.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
 #include "Utilities/TensorOperations/Ragged/RaggedPartitionRequirement.h"
@@ -39,9 +47,13 @@ inline constexpr RaggedPartitionRequirement kRaggedDropOutPartitionRequirement =
  *
  * However, when it will be used in a network that is being trained, it will need to
  * support both training and inference modes
+ *
+ * Fusing (OwnKernels.h): dense dropout is offered in each pass, to be one kernel with what makes its input and what reads its
+ * output. The mask is a function of the element's index, so it is the same there. In validation, and where training dropout is
+ * off, the kernel offered is the copy that the layer then is.
  */
 
-class DropOut : public Layer, public TrainingDropoutControllable {
+class DropOut : public Layer, public TrainingDropoutControllable, public OwnKernels {
    public:
     struct RaggedConfiguration {
         uint64_t fullCapacityRows;
@@ -52,7 +64,10 @@ class DropOut : public Layer, public TrainingDropoutControllable {
 
     void setTrainingMode(bool training) { this->training = training; }
 
-    void setTrainingDropoutEnabled(bool enabled) override { trainingDropoutEnabled = enabled; }
+    void setTrainingDropoutEnabled(bool enabled) override {
+        if (trainingDropoutEnabled != enabled) ++changes;  // another kernel is fused
+        trainingDropoutEnabled = enabled;
+    }
     [[nodiscard]] bool isTrainingDropoutEnabled() const override { return trainingDropoutEnabled; }
 
     void forward(std::optional<Tensor> arrivingInput, bool validationPass, uint32_t batchSize = 0) override {
@@ -72,7 +87,7 @@ class DropOut : public Layer, public TrainingDropoutControllable {
         // zero-copy path for ragged values too: the structural offsets edge remains
         // connected in the graph, but identity execution neither waits for it nor
         // queries RowPartitionRuntime because no packed rows are read or written.
-        if (!training || probabilityOfDroppingOut == 0.0f) {
+        if (isIdentity()) {
             // HOST_EXTENT routing may intentionally bind the structural port to
             // the same physical values carrier.  In that case one arrival is
             // simultaneously the values and partition arrival and must execute
@@ -154,7 +169,7 @@ class DropOut : public Layer, public TrainingDropoutControllable {
 
     std::optional<Tensor> createFeatureOutputTensor() override {
         THOR_THROW_IF_FALSE(featureInput.has_value());
-        if (!training || probabilityOfDroppingOut == 0.0f) {
+        if (isIdentity()) {
             // Preserve a distinct logical API tensor while aliasing the physical
             // feature storage.  Downstream layers therefore receive the input
             // directly and no dense output allocation or copy is required.
@@ -165,8 +180,16 @@ class DropOut : public Layer, public TrainingDropoutControllable {
 
     void connectToNextLayer(Layer *nextLayer, int driverConnectionType = 0, int loaderConnectionType = 0) override {
         Layer::connectToNextLayer(nextLayer, driverConnectionType, loaderConnectionType);
-        if (!training || probabilityOfDroppingOut == 0.0f)
+        if (isIdentity())
             fuseBackwardIdentityAlias();
+    }
+
+    // An identity's output is its input's tensor.
+    [[nodiscard]] bool handsFeatureInputOn() const override { return isIdentity(); }
+
+    void replaceErrorInput(std::optional<Tensor> oldErrorInput, std::optional<Tensor> newErrorInput) override {
+        Layer::replaceErrorInput(oldErrorInput, newErrorInput);
+        ++changes;
     }
 
     void seed(uint64_t seed) {
@@ -205,12 +228,16 @@ class DropOut : public Layer, public TrainingDropoutControllable {
         }
         // No random-state or keep-mask allocation: Philox is counter based and
         // backward regenerates the exact forward mask from the saved sequence.
-        if (training && probabilityOfDroppingOut > 0.0f) {
+        if (!isIdentity()) {
             stampDropOutPlans(dataType);
         }
+        // Nothing is fused until NetworkKernelFusion says so.
+        fusions.clear();
+        ++changes;
     }
 
     void cleanup() override {
+        fusions.clear();
         forwardPlan.reset();
         backwardPlan.reset();
         nativeForwardSequenceForBackward.reset();
@@ -240,7 +267,7 @@ class DropOut : public Layer, public TrainingDropoutControllable {
                     nativeForwardSequenceForBackward = forwardSequence;
                     if (activeElements > 0) {
                         THOR_THROW_IF_FALSE(inputTensor.value() == featureInput.value() && outputTensor.value() == featureOutput.value());
-                        runDropOutPlan(forwardPlan, forwardScalars, forwardActiveCount, forwardSequence, activeRows, stream);
+                        runRaggedDropOutPlan(forwardPlan, forwardActiveCount, forwardSequence, activeRows, stream);
                     }
                 } else {
                     copyActivePrefix(inputTensor.value(), outputTensor.value(), activeElements, stream);
@@ -249,11 +276,13 @@ class DropOut : public Layer, public TrainingDropoutControllable {
             return;
         }
 
+        if (launchFused(validationForward ? LayerPass::Evaluation : LayerPass::Training, applyDropoutThisForward, stream)) return;
+
         if (applyDropoutThisForward) {
             THOR_THROW_IF_FALSE(inputTensor.value() == featureInput.value() && outputTensor.value() == featureOutput.value());
-            const uint64_t forwardSequence = nativeForwardSequence++;
-            nativeForwardSequenceForBackward = forwardSequence;
-            runDropOutPlan(forwardPlan, forwardScalars, forwardActiveCount, forwardSequence, 0, stream);
+            advanceSequence(stream);
+            if (forwardPlan == nullptr) throw std::runtime_error("DropOut has no stamped dropout plan for its forward.");
+            forwardPlan->runOn(stream);
         } else if (outputTensor.value() != inputTensor.value()) {
             outputTensor.value().copyFromAsync(inputTensor.value(), stream);
         }
@@ -293,7 +322,7 @@ class DropOut : public Layer, public TrainingDropoutControllable {
                     if (!nativeForwardSequenceForBackward.has_value())
                         throw std::runtime_error("Ragged DropOut backward is missing its forward Philox sequence.");
                     THOR_THROW_IF_FALSE(errorIn.value() == errorInput.value() && errorOut.value() == errorOutput.value());
-                    runDropOutPlan(backwardPlan, backwardScalars, backwardActiveCount, nativeForwardSequenceForBackward.value(),
+                    runRaggedDropOutPlan(backwardPlan, backwardActiveCount, nativeForwardSequenceForBackward.value(),
                                    activeRows, stream);
                 }
                 nativeForwardSequenceForBackward.reset();
@@ -311,6 +340,11 @@ class DropOut : public Layer, public TrainingDropoutControllable {
             return;
         }
 
+        if (launchFused(LayerPass::Backward, applyDropout, stream)) {
+            nativeForwardSequenceForBackward.reset();
+            return;
+        }
+
         if (!applyDropout) {
             nativeForwardSequenceForBackward.reset();
             if (errorOut.value() != errorIn.value()) {
@@ -322,9 +356,53 @@ class DropOut : public Layer, public TrainingDropoutControllable {
         if (!nativeForwardSequenceForBackward.has_value())
             throw std::runtime_error("DropOut backward is missing its forward Philox sequence.");
         THOR_THROW_IF_FALSE(errorIn.value() == errorInput.value() && errorOut.value() == errorOutput.value());
-        runDropOutPlan(backwardPlan, backwardScalars, backwardActiveCount, nativeForwardSequenceForBackward.value(), 0, stream);
+        // (The forward wrote the sequence.)
+        if (backwardPlan == nullptr) throw std::runtime_error("DropOut has no stamped dropout plan for its backward.");
+        backwardPlan->runOn(stream);
         nativeForwardSequenceForBackward.reset();
     }
+
+    // Fusing kernels across layers (OwnKernels.h): the one launch of a pass.
+    [[nodiscard]] std::vector<Launch> ownLaunchesIn(LayerPass pass) override {
+        if (isIdentity() || raggedConfiguration.has_value() || !isCompiled()) return {};
+        const std::optional<Tensor>& from = pass == LayerPass::Backward ? errorInput : featureInput;
+        const std::optional<Tensor>& to = pass == LayerPass::Backward ? errorOutput : featureOutput;
+        if (!from.has_value() || !to.has_value()) return {};
+        std::vector<Launch> launches(1);
+        launches[0].reads = {from.value()};
+        launches[0].writes = {to.value()};
+        if (!from->isDenseContiguous() || !to->isDenseContiguous()) return launches;
+        const bool drops = pass != LayerPass::Evaluation && trainingDropoutEnabled;
+        auto offer = std::make_shared<StageFusionOffer>();
+        offer->inputs = launches[0].reads;
+        offer->outputs = launches[0].writes;
+        if (drops) {
+            offer->numbers = {{1, scalars.buffer, 0}};
+            if (pass == LayerPass::Training) offer->before = [this](Stream& on) { advanceSequence(on); };
+        }
+        offer->own_kernel = [drops, elements = from->getTotalNumElements(), probability = probabilityOfDroppingOut](
+                                const std::vector<StageFusionTensor>& reads, const std::vector<StageFusionTensor>& writes) {
+            const StageFusionTensor &x = reads.at(0), &y = writes.at(0);
+            return StageFusion{{drops ? fusableDropOut(x.tensor, y.tensor, x.dtype, elements, reads.at(1).tensor, probability)
+                                      : fusableCopy(x.tensor, y.tensor, x.dtype, elements)},
+                               {}};
+        };
+        launches[0].offer = std::move(offer);
+        return launches;
+    }
+    [[nodiscard]] Stream ownKernelsStream() const override { return stream; }
+    [[nodiscard]] std::string ownKernelsLabel() const override { return "DropOut#" + std::to_string(getId()); }
+    [[nodiscard]] std::vector<Layer*> layersReadingOwnOutput(LayerPass pass, const Tensor& output) const override {
+        const std::optional<Layer*>& next = pass == LayerPass::Backward ? previousLayer : nextLayer;
+        if (!next.has_value() || next.value() == nullptr) return {};
+        return pass == LayerPass::Backward ? CustomLayer::layersReadingGradient(next.value(), output) : CustomLayer::layersReadingFeature(next.value());
+    }
+    [[nodiscard]] bool ownBackwardMayRead(const Tensor&) const override { return false; }
+    void setOwnKernelFusion(LayerPass pass, std::shared_ptr<const PlanFusion> fusion) override {
+        fusions.erase(pass);
+        if (fusion != nullptr) fusions.emplace(pass, Fused{std::move(fusion), pass != LayerPass::Evaluation && trainingDropoutEnabled});
+    }
+    [[nodiscard]] uint64_t ownKernelsGeneration() const override { return changes; }
 
     bool isTrainingMode() { return training; }
 
@@ -347,8 +425,21 @@ class DropOut : public Layer, public TrainingDropoutControllable {
     float getDropOutRate() const { return probabilityOfDroppingOut; }
 
    private:
-    // One INT64 device buffer per direction: [seed, sequence]. Forward and backward each write their own sequence (and
-    // their own active count) right before their run, so neither waits on the other's values.
+    // The layer's output is its input's tensor.
+    [[nodiscard]] bool isIdentity() const { return !training || probabilityOfDroppingOut == 0.0f; }
+
+    // Where the pass's kernel is in a fused one: launches that, where it is to run here, and returns true. drops: whether the
+    // pass drops, which it was fused for (setTrainingDropoutEnabled has the network fused again before its next forward).
+    bool launchFused(LayerPass pass, bool drops, Stream& on) {
+        const auto fused = fusions.find(pass);
+        if (fused == fusions.end() || fused->second.fusion->stages.at(0) == PlanFusion::Launches::AsStamped) return false;
+        THOR_THROW_IF_FALSE(fused->second.drops == drops);
+        if (const auto group = fused->second.fusion->launched_at.find(0); group != fused->second.fusion->launched_at.end()) group->second->run(on);
+        return true;
+    }
+
+    // The INT64 device buffer [seed, sequence]. A forward that drops writes the sequence before its run; its backward reads
+    // the same one.
     struct DropOutScalars {
         Tensor buffer;
         [[nodiscard]] int64_t* seed() { return buffer.getMemPtr<int64_t>(); }
@@ -361,7 +452,7 @@ class DropOut : public Layer, public TrainingDropoutControllable {
 
     // y = x.dropout(seed, sequence, p), over the active values when ragged (a device active-count extent the layer fills
     // from the host row partition), stamped once for forward (featureInput -> featureOutput) and once for backward
-    // (errorInput -> errorOutput): dropout's gradient is dropout with the forward's mask.
+    // (errorInput -> errorOutput): dropout's gradient is dropout with the forward's mask, by the numbers it left.
     void stampDropOutPlans(DataType dataType) {
         const TensorPlacement placement = featureInput.value().getPlacement();
         THOR_THROW_IF_FALSE(placement.getMemDevice() == TensorPlacement::MemDevices::GPU);
@@ -380,39 +471,36 @@ class DropOut : public Layer, public TrainingDropoutControllable {
         const FusedEquation equation =
             FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), placement.getDeviceNum());
 
-        auto stampPlan = [&](const Tensor& in, const Tensor& out, DropOutScalars& scalars, Tensor& activeCount) {
-            scalars.buffer = Tensor(placement, TensorDescriptor(DataType::INT64, {2}));
+        // The seed is fixed once compiled; each forward writes its sequence.
+        scalars.buffer = Tensor(placement, TensorDescriptor(DataType::INT64, {2}));
+        launchSetInt64Pair(scalars.seed(), static_cast<int64_t>(randomSeed), scalars.sequence(), 0, stream);
+        auto stampPlan = [&](const Tensor& in, const Tensor& out, Tensor& activeCount) {
             std::unordered_map<std::string, Tensor> inputs{{"x", in}};
             if (raggedConfiguration.has_value()) {
                 activeCount = Tensor(placement, TensorDescriptor(DataType::UINT64, {1}));
                 inputs.emplace("active_count", activeCount);
             }
-            // The seed is fixed once compiled; each run writes only its sequence (and active count).
-            launchSetInt64Pair(scalars.seed(), static_cast<int64_t>(randomSeed), scalars.sequence(), 0, stream);
             return std::make_unique<StampedExecutionPlan>(equation.stamp(inputs, stream, scalars.bindings(), {{"y", out}}));
         };
         THOR_THROW_IF_FALSE(featureOutput.has_value() && featureOutput.value() != featureInput.value());
-        forwardPlan = stampPlan(featureInput.value(), featureOutput.value(), forwardScalars, forwardActiveCount);
+        forwardPlan = stampPlan(featureInput.value(), featureOutput.value(), forwardActiveCount);
         if (errorInput.has_value() && errorOutput.has_value()) {
-            backwardPlan = stampPlan(errorInput.value(), errorOutput.value(), backwardScalars, backwardActiveCount);
+            backwardPlan = stampPlan(errorInput.value(), errorOutput.value(), backwardActiveCount);
         }
     }
 
-    void runDropOutPlan(const std::unique_ptr<StampedExecutionPlan>& plan,
-                        DropOutScalars& scalars,
-                        Tensor& activeCount,
-                        uint64_t sequence,
-                        uint64_t activeRows,
-                        Stream& runStream) {
+    // The next forward's sequence, for its kernel and its backward's.
+    void advanceSequence(Stream& on) {
+        const uint64_t sequence = nativeForwardSequence++;
+        nativeForwardSequenceForBackward = sequence;
+        ScopedGpu scopedGpu(on.getGpuNum());
+        launchSetInt64Pair(scalars.sequence(), static_cast<int64_t>(sequence), scalars.sequence(), static_cast<int64_t>(sequence), on);
+    }
+
+    void runRaggedDropOutPlan(const std::unique_ptr<StampedExecutionPlan>& plan, Tensor& activeCount, uint64_t sequence, uint64_t activeRows, Stream& runStream) {
         if (plan == nullptr) throw std::runtime_error("DropOut has no stamped dropout plan for this direction.");
-        int64_t* second = scalars.sequence();
-        int64_t secondValue = static_cast<int64_t>(sequence);
-        if (raggedConfiguration.has_value()) {
-            second = static_cast<int64_t*>(activeCount.getMemPtr());
-            secondValue = static_cast<int64_t>(activeRows);
-        }
         ScopedGpu scopedGpu(runStream.getGpuNum());
-        launchSetInt64Pair(scalars.sequence(), static_cast<int64_t>(sequence), second, secondValue, runStream);
+        launchSetInt64Pair(scalars.sequence(), static_cast<int64_t>(sequence), static_cast<int64_t*>(activeCount.getMemPtr()), static_cast<int64_t>(activeRows), runStream);
         plan->runOn(runStream);
     }
 
@@ -467,6 +555,7 @@ class DropOut : public Layer, public TrainingDropoutControllable {
         const bool applyDropout =
             training && trainingDropoutEnabled && !validationPass && probabilityOfDroppingOut > 0.0f;
         applyDropoutThisForward = applyDropout;
+        validationForward = validationPass;
         try {
             Layer::forward(valuesInput, validationPass, batchSize);
         } catch (...) {
@@ -497,6 +586,7 @@ class DropOut : public Layer, public TrainingDropoutControllable {
     bool training;
     bool trainingDropoutEnabled = true;
     bool applyDropoutThisForward = false;
+    bool validationForward = false;
     bool applyDropoutForBackward = false;
     bool lastForwardAppliedDropoutForLogicalWorkAccounting = false;
     bool lastBackwardAppliedDropoutForLogicalWorkAccounting = false;
@@ -504,8 +594,7 @@ class DropOut : public Layer, public TrainingDropoutControllable {
     uint64_t randomSeed = 0;
     std::unique_ptr<StampedExecutionPlan> forwardPlan;
     std::unique_ptr<StampedExecutionPlan> backwardPlan;
-    DropOutScalars forwardScalars;
-    DropOutScalars backwardScalars;
+    DropOutScalars scalars;
     Tensor forwardActiveCount;
     Tensor backwardActiveCount;
     uint64_t nativeForwardSequence = 0;
@@ -518,6 +607,12 @@ class DropOut : public Layer, public TrainingDropoutControllable {
     std::optional<bool> pendingRaggedValidationPass;
     std::optional<uint32_t> pendingRaggedBatchSize;
 
+    struct Fused {
+        std::shared_ptr<const PlanFusion> fusion;
+        bool drops = false;
+    };
+    std::map<LayerPass, Fused> fusions;
+    uint64_t changes = 0;  // of its launches, for NetworkKernelFusion
 };
 
 }  // namespace ThorImplementation

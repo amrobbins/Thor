@@ -2,6 +2,7 @@
 
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Common/ScopedGpu.h"
+#include "Utilities/Common/Rounding.h"
 #include "Utilities/Expression/AnnotatedKernels.h"
 #include "Utilities/Expression/CudaHelpers.h"
 #include "Utilities/TensorOperations/DeepLearning/LayerNormForwardText.h"
@@ -260,6 +261,89 @@ void NormForwardKernel::launch(const Tensor& input,
     for (FusableLaunch::Scalar& scalar : launch.scalars) arguments.at(count++) = std::visit([](auto& value) { return static_cast<void*>(&value); }, scalar);
     ScopedGpu scopedGpu(device_num_);
     CU_CHECK(cuLaunchKernel(kernel_.function, static_cast<unsigned int>(launch.blocks), 1, 1, kThreadsPerBlock, 1, 1, 0, stream.getStream(),
+                            arguments.data(), nullptr));
+}
+
+bool normForwardFp8RowsCovers(DataType ioDataType, uint64_t features) {
+    const uint64_t bytes = elementBytes(ioDataType);
+    return bytes != 0 && features != 0 && features % 16 == 0 && features * bytes / kPacketBytes <= kMaxPackets;
+}
+
+NormForwardFp8RowsKernel::NormForwardFp8RowsKernel(DataType io_dtype, DataType fp8, uint64_t features, int device_num)
+    : io_dtype_(io_dtype), fp8_(fp8), features_(features), device_num_(device_num) {
+    if (!normForwardFp8RowsCovers(io_dtype, features) || (fp8 != DataType::FP8_E4M3 && fp8 != DataType::FP8_E5M2))
+        throw std::invalid_argument("A norm writing an FP8 copy takes rows of up to 256 whole packets, features a multiple of 16, into E4M3 or E5M2.");
+    const uint64_t packets = features * elementBytes(io_dtype) / kPacketBytes;
+    const std::string label = "thor_row_norm_forward_fp8_rows";
+    const KernelSource kernel = annotatedKernel(thor::normforward::kHeaderSource,
+                                                "normRowPacketsFp8Rows",
+                                                {elementType(io_dtype), std::to_string(packetsPerThread(packets, kMaxLanes, 1)),
+                                                 fp8 == DataType::FP8_E5M2 ? "true" : "false"});
+    ScopedGpu scopedGpu(device_num_);
+    kernel_ = compileDirectKernel(standaloneSource(kernel, label, {io_dtype, fp8}), label, 3, device_num_, kThreadsPerBlock);
+}
+
+void NormForwardFp8RowsKernel::launch(const Tensor& input,
+                                      const std::optional<Tensor>& output,
+                                      const Tensor& copy,
+                                      const Tensor& copy_scales,
+                                      const Tensor& scale,
+                                      const std::optional<Tensor>& bias,
+                                      const std::optional<Tensor>& mean,
+                                      const std::optional<Tensor>& inv_std,
+                                      uint64_t rows,
+                                      uint64_t rows_per_scale,
+                                      bool centered,
+                                      double epsilon,
+                                      Stream stream) const {
+    THOR_THROW_IF_FALSE(stream.isInitialized() && stream.getGpuNum() == device_num_);
+    THOR_THROW_IF_FALSE(rows >= 1 && rows <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()));
+    THOR_THROW_IF_FALSE(rows_per_scale >= 1 && rows % rows_per_scale == 0);
+    THOR_THROW_IF_FALSE(epsilon > 0.0);
+    THOR_THROW_IF_FALSE(centered || !mean.has_value());
+    const auto pointerOf = [&](const Tensor& tensor, DataType dtype, uint64_t elements) -> const void* {
+        THOR_THROW_IF_FALSE(tensor.isInitialized() && tensor.getDataType() == dtype && tensor.getTotalNumElements() >= elements);
+        THOR_THROW_IF_FALSE(tensor.getPlacement().getMemDevice() == TensorPlacement::MemDevices::GPU &&
+                            tensor.getPlacement().getDeviceNum() == device_num_);
+        THOR_THROW_IF_FALSE(tensor.isAligned(kPacketBytes));
+        return tensor.getMemPtr<void>();
+    };
+    const auto pointerOrNull = [&](const std::optional<Tensor>& tensor, DataType dtype, uint64_t elements) -> const void* {
+        return tensor.has_value() ? pointerOf(tensor.value(), dtype, elements) : nullptr;
+    };
+    const uint64_t of_scale = rows / rows_per_scale * features_;
+    std::array<const void*, 8> pointers = {pointerOf(input, io_dtype_, rows * features_),
+                                           pointerOrNull(output, io_dtype_, rows * features_),
+                                           pointerOf(copy, fp8_, rows * features_),
+                                           pointerOf(copy_scales, DataType::UINT8, thor::rounding::ue8m0ScaleBytes(rows, features_)),
+                                           pointerOf(scale, DataType::FP32, of_scale),
+                                           pointerOrNull(bias, DataType::FP32, of_scale),
+                                           nullptr,
+                                           nullptr};
+    // The statistics are one float a row: 4-byte aligned.
+    for (const auto& [at, statistic] : {std::pair<size_t, const std::optional<Tensor>*>{6, &mean}, {7, &inv_std}}) {
+        if (!statistic->has_value()) continue;
+        const Tensor& tensor = statistic->value();
+        THOR_THROW_IF_FALSE(tensor.isInitialized() && tensor.getDataType() == DataType::FP32 && tensor.getTotalNumElements() >= rows &&
+                            tensor.getPlacement() == input.getPlacement());
+        pointers[at] = tensor.getMemPtr<void>();
+    }
+    unsigned int rows32 = static_cast<unsigned int>(rows);
+    unsigned int packets = static_cast<unsigned int>(features_ * elementBytes(io_dtype_) / kPacketBytes);
+    float inv_features = 1.0f / static_cast<float>(features_);
+    float epsilon32 = static_cast<float>(epsilon);
+    unsigned int rows_per_scale32 = static_cast<unsigned int>(rows_per_scale);
+    bool centered_flag = centered;
+    std::array<void*, 14> arguments{};
+    size_t count = 0;
+    for (const void*& pointer : pointers) arguments.at(count++) = &pointer;
+    for (void* scalar : {static_cast<void*>(&rows32), static_cast<void*>(&packets), static_cast<void*>(&inv_features), static_cast<void*>(&epsilon32),
+                         static_cast<void*>(&rows_per_scale32), static_cast<void*>(&centered_flag)})
+        arguments.at(count++) = scalar;
+    // A block a pair of rows of each of a tile's four 32-row quarters: 16 blocks a tile of 128 rows.
+    const uint64_t blocks = ceilDiv(rows, 128) * 16;
+    ScopedGpu scopedGpu(device_num_);
+    CU_CHECK(cuLaunchKernel(kernel_.function, static_cast<unsigned int>(blocks), 1, 1, kThreadsPerBlock, 1, 1, 0, stream.getStream(),
                             arguments.data(), nullptr));
 }
 

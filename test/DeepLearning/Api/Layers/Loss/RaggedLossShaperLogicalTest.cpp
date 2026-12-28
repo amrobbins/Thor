@@ -362,7 +362,7 @@ TEST(RaggedLossShaperLogical, ReportingBranchDoesNotPruneRawTerminalGradient) {
             for (uint32_t f = 0; f < 2; ++f) {
                 const uint64_t index = t * 2 + f;
                 const float d = packed.getMemPtr<float>()[index] - targets.getMemPtr<float>()[index];
-                EXPECT_NEAR(gradient[index], 2.0f * d * Impl::Loss::getLossScalingFactor(), 6e-3f);
+                EXPECT_NEAR(gradient[index], 2.0f * d, 6e-3f);
             }
     }
     filesystem::remove_all(archive);

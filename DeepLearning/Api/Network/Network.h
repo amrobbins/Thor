@@ -262,11 +262,20 @@ class Network {
     // and a loss, its gradient and the batch or per-example sum it reports. Where a fused kernel would hold a convolution,
     // place() times it against the kernels apart and keeps the fastest.
     // Between fused kernels a value keeps its FP32 precision instead of the tensor's dtype, so results differ in their last
-    // bits from the same network placed without. A network composed from others (cloneSubgraphInto) is placed without where
-    // any of them is. Used by future placements, not serialized. THOR_KERNEL_FUSION=0 turns it off for every network of the
-    // process.
+    // bits from the same network placed without (for an FP8 tensor, see setFp8PromotedBetweenFusedKernels). A network
+    // composed from others (cloneSubgraphInto) is placed without where any of them is. Used by future placements, not
+    // serialized. THOR_KERNEL_FUSION=0 turns it off for every network of the process.
     void setKernelFusionEnabled(bool enabled) { kernelFusionEnabled = enabled; }
     [[nodiscard]] bool isKernelFusionEnabled() const { return kernelFusionEnabled; }
+
+    // Whether a value of an FP8 tensor keeps FP32 between fused kernels, as other dtypes' values do (on unless set off).
+    // On is more accurate, but changes an FP8 network's results by up to a step of FP8 (6 % in E4M3, 12 % in E5M2) from
+    // the same network placed without fusing; and what fuses can depend on a placement's timings, so two placements may
+    // differ by as much. Off, such a value is rounded to FP8 where an unfused network would store it: fused and unfused
+    // compute the same. A network composed from others is placed with it off where any of them has it off. Used by future
+    // placements, not serialized.
+    void setFp8PromotedBetweenFusedKernels(bool promoted) { fp8PromotedBetweenFusedKernels = promoted; }
+    [[nodiscard]] bool isFp8PromotedBetweenFusedKernels() const { return fp8PromotedBetweenFusedKernels; }
 
     // Whether a training placement gives gradient work streams of its own (on unless set off). On, a layer updates its
     // parameters on one of three gradient-update streams the model shares, beside the backward of the layers before
@@ -352,6 +361,7 @@ class Network {
 
     std::optional<ThorImplementation::ReductionTuningDepth> reductionTuningDepth;
     bool kernelFusionEnabled = true;
+    bool fp8PromotedBetweenFusedKernels = true;
     bool gradientStreamsEnabled = true;
 
     friend class Trainer;

@@ -260,11 +260,24 @@ one, and what only they read is not written to memory. Where a fused kernel woul
 against the kernels apart and keeps the fastest.
 
 Between fused kernels a value keeps its FP32 precision instead of the tensor's data type, so results differ in their last
-bits from the same network placed without fusing. A network composed from several networks is placed without where any of
-them is. The setting applies to future placements, including those made by trainers and training runs, and is not
-serialized. The environment variable THOR_KERNEL_FUSION=0 turns fusing off for every network of the process.
+bits from the same network placed without fusing (for FP8 tensors, see set_fp8_promoted_between_fused_kernels). A network
+composed from several networks is placed without where any of them is. The setting applies to future placements, including
+those made by trainers and training runs, and is not serialized. The environment variable THOR_KERNEL_FUSION=0 turns fusing
+off for every network of the process.
 )nbdoc");
     network.def("is_kernel_fusion_enabled", &Network::isKernelFusionEnabled);
+    network.def("set_fp8_promoted_between_fused_kernels",
+                &Network::setFp8PromotedBetweenFusedKernels,
+                "promoted"_a,
+                R"nbdoc(
+Set whether a value of an FP8 tensor keeps FP32 between fused kernels, as other data types' values do (on by default). On is
+more accurate, but changes an FP8 network's results by up to a step of FP8 (6 % in E4M3, 12 % in E5M2) from the same network
+placed without fusing, and what fuses can depend on a placement's timings, so two placements may differ by as much. Off,
+such a value is rounded to FP8 where an unfused network would store it, so fused and unfused compute the same. A network
+composed from several networks is placed with it off where any of them has it off. The setting applies to future
+placements and is not serialized.
+)nbdoc");
+    network.def("is_fp8_promoted_between_fused_kernels", &Network::isFp8PromotedBetweenFusedKernels);
     network.def("set_gradient_streams_enabled",
                 &Network::setGradientStreamsEnabled,
                 "enabled"_a,

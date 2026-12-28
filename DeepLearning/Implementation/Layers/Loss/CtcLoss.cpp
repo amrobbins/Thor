@@ -264,7 +264,6 @@ void CtcLoss::runCudnn(Stream stream) {
     // every valid step. launchFinishCtcLossOutputs repairs those rows on the device, zeroes the gradient past each
     // input length, and applies the loss and gradient scaling.
     const float materializedLossWeight = materializeLossWeight(lossWeight);
-    const float gradientScale = static_cast<float>(lossScalingFactor) * materializedLossWeight;
     launchFinishCtcLossOutputs(featureInput.value().getMemPtr<float>(),
                                generatedLabelLengths.value().getMemPtr<int>(),
                                inputLengthsInput.value().getMemPtr<int>(),
@@ -274,8 +273,8 @@ void CtcLoss::runCudnn(Stream stream) {
                                maxTimeSteps,
                                numClasses,
                                errorOutput.has_value(),
-                               materializedLossWeight,
-                               gradientScale,
+                               /*lossScale=*/materializedLossWeight,
+                               /*gradientScale=*/materializedLossWeight,
                                stream);
 }
 

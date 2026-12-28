@@ -205,13 +205,13 @@ void applyAdamReferenceStep(AdamReferenceState& state,
 
     state.t += 1.0f;
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     const double alphaT64 = static_cast<double>(alpha) * std::sqrt(1.0 - std::pow(static_cast<double>(beta2), state.t)) /
                             (1.0 - std::pow(static_cast<double>(beta1), state.t));
     const float alphaT = static_cast<float>(alphaT64);
 
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
-        const float g = rawGradient[i] * invBatchLossScale;
+        const float g = rawGradient[i] * invBatchSize;
 
         state.m[i] = beta1 * state.m[i] + (1.0f - beta1) * g;
         state.v[i] = beta2 * state.v[i] + (1.0f - beta2) * g * g;
@@ -242,7 +242,7 @@ void applySparseAdamReferenceStep(AdamReferenceState& state,
 
     state.t += 1.0f;
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     const double alphaT64 = static_cast<double>(alpha) * std::sqrt(1.0 - std::pow(static_cast<double>(beta2), state.t)) /
                             (1.0 - std::pow(static_cast<double>(beta1), state.t));
     const float alphaT = static_cast<float>(alphaT64);
@@ -252,7 +252,7 @@ void applySparseAdamReferenceStep(AdamReferenceState& state,
         for (uint64_t d = 0; d < embeddingDim; ++d) {
             const uint64_t denseIndex = row * embeddingDim + d;
             ASSERT_LT(denseIndex, state.weights.size());
-            const float g = sparseGradientValues[u * embeddingDim + d] * invBatchLossScale;
+            const float g = sparseGradientValues[u * embeddingDim + d] * invBatchSize;
 
             state.m[denseIndex] = beta1 * state.m[denseIndex] + (1.0f - beta1) * g;
             state.v[denseIndex] = beta2 * state.v[denseIndex] + (1.0f - beta2) * g * g;
@@ -391,7 +391,7 @@ void applyAdamReferenceStepE5M2Weights(AdamReferenceState& state,
 
     state.t += 1.0f;
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     const double alphaT64 = static_cast<double>(alpha) * std::sqrt(1.0 - std::pow(static_cast<double>(beta2), state.t)) /
                             (1.0 - std::pow(static_cast<double>(beta1), state.t));
     const float alphaT = static_cast<float>(alphaT64);
@@ -399,7 +399,7 @@ void applyAdamReferenceStepE5M2Weights(AdamReferenceState& state,
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
         // The gradient tensor is cloned from FP8 weights, so the injected gradient
         // is quantized before Adam reads it as FP32.
-        const float g = quantizeE5M2ToFloat(rawGradient[i]) * invBatchLossScale;
+        const float g = quantizeE5M2ToFloat(rawGradient[i]) * invBatchSize;
 
         state.m[i] = beta1 * state.m[i] + (1.0f - beta1) * g;
         state.v[i] = beta2 * state.v[i] + (1.0f - beta2) * g * g;
@@ -993,7 +993,7 @@ TEST(AdamTest, QueuedSparseRowUpdatesCaptureRuntimeScalarsBeforeRuntimeStateMuta
         adam.updateSparseRows(batchSize);
 
         // Mutate the CPU RuntimeState immediately after enqueue. The sparse update
-        // must have copied alphaT/invBatchLossScale into this launch's parameters.
+        // must have copied alphaT/invBatchSize into this launch's parameters.
         adam.setAlpha(200.0f + static_cast<float>(stepIdx));
         adam.setT(2000.0f + static_cast<float>(stepIdx));
     }
@@ -1152,7 +1152,7 @@ void applyAdamBf16StateReferenceStep(AdamReferenceState& state,
     ASSERT_EQ(elements.size(), rawGradient.size());
     state.t += 1.0f;
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     const double alphaT64 = static_cast<double>(alpha) * std::sqrt(1.0 - std::pow(static_cast<double>(beta2), state.t)) /
                             (1.0 - std::pow(static_cast<double>(beta1), state.t));
     const float alphaT = static_cast<float>(alphaT64);
@@ -1163,7 +1163,7 @@ void applyAdamBf16StateReferenceStep(AdamReferenceState& state,
     for (uint64_t k = 0; k < elements.size(); ++k) {
         const uint64_t i = elements[k];
         ASSERT_LT(i, state.weights.size());
-        const float g = rawGradient[k] * invBatchLossScale;
+        const float g = rawGradient[k] * invBatchSize;
         if (requireExactProducts) {
             const double g64 = static_cast<double>(g);
             const double m64 = static_cast<double>(state.m[i]);
@@ -1172,8 +1172,8 @@ void applyAdamBf16StateReferenceStep(AdamReferenceState& state,
             const double b2 = static_cast<double>(beta2);
             const double c1 = static_cast<double>(oneMinusBeta1);
             const double c2 = static_cast<double>(oneMinusBeta2);
-            ASSERT_TRUE(isExactFp32(static_cast<double>(rawGradient[k]) * static_cast<double>(invBatchLossScale)))
-                << "gradient " << rawGradient[k] << " scaled by " << invBatchLossScale;
+            ASSERT_TRUE(isExactFp32(static_cast<double>(rawGradient[k]) * static_cast<double>(invBatchSize)))
+                << "gradient " << rawGradient[k] << " scaled by " << invBatchSize;
             ASSERT_TRUE(isExactFp32(b1 * m64) && isExactFp32(c1 * g64)) << "m " << state.m[i] << ", gradient " << g;
             ASSERT_TRUE(isExactFp32(b2 * v64) && isExactFp32(c2 * g64) && isExactFp32(g64 * g64) && isExactFp32(c2 * g64 * g64))
                 << "v " << state.v[i] << ", gradient " << g;
@@ -1588,7 +1588,7 @@ TEST(AdamTest, Bf16StateWithDefaultBetasStaysWithinOneBf16StepOfTheFp32Moments) 
     adam.compile(weights, stream);
     stream.synchronize();
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     std::vector<float> m(count, 0.0f);
     std::vector<float> v(count, 0.0f);
     for (uint32_t step = 0; step < steps; ++step) {
@@ -1601,7 +1601,7 @@ TEST(AdamTest, Bf16StateWithDefaultBetasStaysWithinOneBf16StepOfTheFp32Moments) 
 
         const float seed = stochasticRoundSeed(step);
         for (uint64_t i = 0; i < count; ++i) {
-            const float g = gradient[i] * invBatchLossScale;
+            const float g = gradient[i] * invBatchSize;
             const float mKept = beta1 * m[i];
             const float mAdded = (1.0f - beta1) * g;
             const float vKept = beta2 * v[i];
@@ -1663,13 +1663,12 @@ TEST(AdamTest, Bf16SecondMomentFollowsTheGradientDown) {
     stream.synchronize();
 
     const std::vector<float> v = copyGpuBf16TensorToValues(adam.getOptimizerParameterTensor("v"), stream);
-    const double scale = 1.0 / static_cast<double>(Loss::getLossScalingFactor());
     const double decay = std::pow(static_cast<double>(beta2), static_cast<double>(smallSteps));
     const double largePart = (1.0 - std::pow(static_cast<double>(beta2), static_cast<double>(largeSteps))) * decay;
     const double smallPart = static_cast<double>(smallScale) * static_cast<double>(smallScale) * (1.0 - decay);
     double meanRatio = 0.0;
     for (uint64_t i = 0; i < count; ++i) {
-        const double g = static_cast<double>(magnitude[i]) * scale;
+        const double g = static_cast<double>(magnitude[i]);
         const double exact = g * g * (largePart + smallPart);
         const double ratio = static_cast<double>(v[i]) / exact;
         // One element's v wanders around the exact value: 3,000 roundings of a decaying value leave it about 12% off

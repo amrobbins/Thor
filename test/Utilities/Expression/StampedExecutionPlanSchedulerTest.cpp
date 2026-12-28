@@ -78,6 +78,38 @@ TEST(StampedExecutionPlanScheduler, NestedForksOnlyCreateLanesForParallelBranche
     EXPECT_EQ(schedule.lane_gpu_nums, (std::vector<uint32_t>{0, 0, 0}));
 }
 
+// A mean metric's plan: values, their sum, the sum of the valid values on a helper lane, the division. A kernel of the first
+// two that were left until the division's turn would start only after the third.
+TEST(StampedExecutionPlanScheduler, KnowsWhetherAReaderWaitsForWorkBesideAStage) {
+    std::vector<StampedExecutionStage> mean;
+    mean.push_back(barrier());       // 0: values
+    mean.push_back(barrier({0}));    // 1: their sum
+    mean.push_back(barrier());       // 2: the other sum
+    mean.push_back(barrier({1, 2})); // 3: the division
+    mean.push_back(barrier({3}));    // 4: what reads that, through the division
+    const auto waits = [](const std::vector<StampedExecutionStage>& stages, size_t stage, size_t reader, bool in_order = false) {
+        return detail::readerWaitsForWorkBeside(stages, detail::buildStampedExecutionSchedule(stages, 0, in_order), stage, reader);
+    };
+    EXPECT_TRUE(waits(mean, 1, 3));
+    EXPECT_TRUE(waits(mean, 1, 4));
+    EXPECT_FALSE(waits(mean, 1, 3, /*in_order=*/true));
+
+    std::vector<StampedExecutionStage> chain;
+    chain.push_back(barrier());
+    chain.push_back(barrier({0}));
+    chain.push_back(barrier({1}));
+    EXPECT_FALSE(waits(chain, 1, 2));
+
+    // What the sum waits for itself is no reason, on whichever lane.
+    std::vector<StampedExecutionStage> joined;
+    joined.push_back(barrier());          // 0
+    joined.push_back(barrier());          // 1: a helper lane's
+    joined.push_back(barrier({0, 1}));    // 2: the sum
+    joined.push_back(barrier({1, 2}));    // 3: its reader
+    EXPECT_NE(detail::buildStampedExecutionSchedule(joined, 0).stage_lane_indices[1], 0u);
+    EXPECT_FALSE(waits(joined, 2, 3));
+}
+
 // In order (StampedExecutionPlan::runStagesInOrder): the same forks on the caller's lane alone, one after another, with
 // no events; a plan with a stage on another GPU keeps its lanes; and the order is still checked.
 TEST(StampedExecutionPlanScheduler, InOrderPutsEveryStageOnTheCallerLane) {

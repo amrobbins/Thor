@@ -501,7 +501,7 @@ TEST(RaggedMAEApi, PlacedBatchReportingAndBackwardUseLogicalRowsAndActivePrefix)
         ASSERT_TRUE(physicalLoss->getErrorOutput().has_value());
         const vector<float> gradient = copyFp32ToHost(physicalLoss->getErrorOutput().value());
         ASSERT_EQ(gradient.size(), maxTotalValues * trailingWidth);
-        const float magnitude = Impl::Loss::getLossScalingFactor() * lossWeight;
+        const float magnitude = lossWeight;
         for (size_t i = 0; i < activePredictions.size(); ++i) {
             EXPECT_FLOAT_EQ(gradient[i], activePredictions[i] > 0.0f ? magnitude : -magnitude) << "index=" << i;
         }
@@ -610,10 +610,9 @@ TEST(RaggedMAEApi, PerRowExampleWeightsScaleActiveLossAndGradientAndPreserveLogi
         ASSERT_TRUE(physicalLoss->getErrorOutput().has_value());
         const vector<float> gradient = copyFp32ToHost(physicalLoss->getErrorOutput().value());
         ASSERT_EQ(gradient.size(), maxTotalValues * trailingWidth);
-        const float scale = Impl::Loss::getLossScalingFactor();
         for (size_t i = 0; i < activePredictions.size(); ++i) {
             const float rowWeight = i < 4 ? 0.5f : 2.0f;
-            EXPECT_FLOAT_EQ(gradient[i], (activePredictions[i] > 0.0f ? 1.0f : -1.0f) * rowWeight * scale) << "index=" << i;
+            EXPECT_FLOAT_EQ(gradient[i], (activePredictions[i] > 0.0f ? 1.0f : -1.0f) * rowWeight) << "index=" << i;
         }
     }
 }

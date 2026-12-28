@@ -61,6 +61,7 @@ class StampedConditional final : public StampedStage {
     void run(const std::unordered_map<std::string, float>& runtime_scalars);
     void runOn(Stream& run_stream) const override;
     void runOnWithRuntimeScalars(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const override;
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override;
     [[nodiscard]] bool requiresRuntimeScalars() const;
     [[nodiscard]] std::unordered_set<std::string> runtimeScalarNames() const override;
     uint32_t gpuNum() const override;

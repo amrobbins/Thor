@@ -96,6 +96,10 @@ std::string krShapeName(const KRSegmentShape& shape) {
     return "unknown";
 }
 
+bool krBlockFirst(uint64_t rows, uint64_t row_bytes, uint32_t multiprocessors) {
+    return row_bytes >= 2 * KR_MIN_BLOCK_ROW_BYTES && row_bytes < 64 * KR_MIN_BLOCK_ROW_BYTES && rows >= std::max<uint32_t>(multiprocessors, 1);
+}
+
 std::vector<KRSegmentShape> fp8KRCandidateShapes(uint64_t rows, uint64_t row_bytes, uint32_t multiprocessors) {
     if (rows == 0 || row_bytes == 0) return {};
     const uint64_t sms = std::max<uint32_t>(multiprocessors, 1);
@@ -143,11 +147,7 @@ std::vector<KRSegmentShape> fp8KRCandidateShapes(uint64_t rows, uint64_t row_byt
         // Many long rows: chunks of 8, 4, 16 and 32 KiB (the winners there), many waves, so no wave sizing.
         for (uint64_t chunk : {8192u, 4096u, 16384u, 32768u}) add_split(chunk);
     }
-    // Block first for rows of 2-64 KiB and at least one row per SM. In a sweep, Block there beat every other shape in
-    // 81-100% of cells by 2-24% (2.4x where Group had a few hundred rows and so only ~74 CTAs); below 2 KiB Group won,
-    // from 64 KiB Split won, and with fewer rows than SMs Block left SMs idle.
-    const bool block_first = row_bytes >= 2 * KR_MIN_BLOCK_ROW_BYTES &&
-                             row_bytes < 64 * KR_MIN_BLOCK_ROW_BYTES && rows >= sms;
+    const bool block_first = krBlockFirst(rows, row_bytes, multiprocessors);
     if (!split.empty()) {
         // Group shapes with less than one warp per SM cannot compete with a split row (and cost tuning time).
         std::erase_if(group, [&](const KRSegmentShape& shape) { return rows * shape.group_lanes < sms * 32; });

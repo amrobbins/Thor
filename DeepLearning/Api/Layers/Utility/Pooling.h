@@ -2,134 +2,93 @@
 #include "DeepLearning/Implementation/ThorError.h"
 
 #include "DeepLearning/Api/Layers/Layer.h"
-#include "DeepLearning/Implementation/Layers/NeuralNetwork/Pooling.h"
+
 #include <optional>
+#include <stdexcept>
+#include <vector>
+
+namespace ThorImplementation {
+class Expression;
+}
 
 namespace Thor {
 
+/**
+ * Max or average pooling of a channels-last feature tensor [spatial..., C] over its spatial axes: one for [W, C], two
+ * for [H, W, C], three for [D, H, W, C]. The layer takes its rank from its input.
+ *
+ * A window, a stride and a padding before and after are given for each spatial axis, outermost first. A window's first
+ * position along an axis is output * stride - paddingBefore, and an axis has the outputs whose windows fit in its
+ * padded input. Padding is not part of a window: a maximum is of the input positions inside, and an average divides by
+ * how many are inside. Of equal maxima the first in row order takes the gradient.
+ *
+ * It runs as an expression (Expression::maxPool, Expression::averagePool) on Thor's pooling kernels, or on Thor's
+ * reducer where an average's windows tile its input or are the whole of it.
+ */
 class Pooling : public Layer {
    public:
     class Builder;
 
     Pooling() { initialized = false; }
 
-    ~Pooling() {}
+    ~Pooling() override {}
 
     std::shared_ptr<Layer> clone() const override { return std::make_shared<Pooling>(*this); }
 
     enum class Type { AVERAGE = 3, MAX };
 
     std::vector<uint64_t> getOutputDimensions() { return featureOutput.value().getDimensions(); }
-    Type getPoolingType() { return type; }
-    uint32_t getWindowHeight() { return windowHeight; }
-    uint32_t getWindowWidth() { return windowWidth; }
-    uint32_t getVerticalStride() { return verticalStride; }
-    uint32_t getHorizontalStride() { return horizontalStride; }
-    uint32_t getVerticalPadding() { return verticalPadding; }
-    uint32_t getHorizontalPadding() { return horizontalPadding; }
+    Type getPoolingType() const { return type; }
+    // One entry a spatial axis, outermost first.
+    uint32_t getSpatialRank() const { return static_cast<uint32_t>(window.size()); }
+    const std::vector<uint32_t>& getWindow() const { return window; }
+    const std::vector<uint32_t>& getStride() const { return stride; }
+    const std::vector<uint32_t>& getPaddingBefore() const { return paddingBefore; }
+    const std::vector<uint32_t>& getPaddingAfter() const { return paddingAfter; }
 
     std::string getLayerType() const override { return "Pooling"; }
 
     nlohmann::json architectureJson() const override;
     static void deserialize(const nlohmann::json &j, Network *network);
 
+    // What the layer computes of its placed input [N, spatial..., C], an input named "feature_input": the expression its
+    // stamp compiles. A pooling of the windows, an axis of one output given a stride of its window.
+    ThorImplementation::Expression outputExpression() const;
+
+    // The output, and beside it each maximum's place where a maximum's windows share positions.
+    uint64_t getFirstInstanceMemRequirementInBytes(uint32_t batchSize, ThorImplementation::TensorPlacement tensorPlacement) const override;
+
+    // An axis's outputs: the windows that fit in its padded input.
+    static uint32_t computeOutputDimension(uint32_t inputSize, uint32_t stride, uint32_t windowSize, uint32_t paddingBefore, uint32_t paddingAfter);
+    // The paddings that give ceil(inputSize / stride) outputs: their sum split in two, the odd one after.
+    static void computeSamePadding(uint32_t inputSize, uint32_t stride, uint32_t windowSize, uint32_t &paddingBefore, uint32_t &paddingAfter);
+
    protected:
     std::shared_ptr<ThorImplementation::Layer> stamp(ThorImplementation::TensorPlacement placement,
                                                      std::shared_ptr<ThorImplementation::Layer> drivingLayer,
                                                      std::shared_ptr<Thor::Layer> drivingApiLayer,
                                                      Thor::Tensor connectingApiTensor,
-                                                     const bool inferenceOnly) const override {
-        (void)inferenceOnly;
-        THOR_THROW_IF_FALSE(initialized);
-        THOR_THROW_IF_FALSE(connectingApiTensor == getFeatureInput().value());
-
-        ThorImplementation::Pooling::Type implementationPoolingType;
-        implementationPoolingType =
-            type == Type::AVERAGE ? ThorImplementation::Pooling::Type::AVERAGE : ThorImplementation::Pooling::Type::MAX;
-
-        std::shared_ptr<ThorImplementation::Pooling> pooling = std::make_shared<ThorImplementation::Pooling>(
-            implementationPoolingType, windowHeight, windowWidth, verticalStride, horizontalStride, verticalPadding, horizontalPadding);
-        return pooling;
-    }
-
-    uint64_t getFirstInstanceMemRequirementInBytes(uint32_t batchSize, ThorImplementation::TensorPlacement tensorPlacement) const override {
-        return batchSize * featureOutput.value().getTotalSizeInBytes();
-    }
+                                                     const bool inferenceOnly) const override;
 
    private:
-    Type type;
-    uint32_t windowHeight;
-    uint32_t windowWidth;
-    uint32_t verticalStride;
-    uint32_t horizontalStride;
-    uint32_t verticalPadding;
-    uint32_t horizontalPadding;
+    // Sets the feature output from the feature input and the windows, which it checks.
+    void resolveOutput();
+    // A maximum whose windows share positions: its training forward keeps each maximum's place.
+    bool keepsPlaces() const;
 
-    // friend class Network;
+    Type type = Type::MAX;
+    std::vector<uint32_t> window, stride, paddingBefore, paddingAfter;
 };
 
-// featureInput, windowHeight and windowWidth are required, all other parameters are optional.
+// featureInput, type and window are required, each with one entry a spatial axis, outermost first. The stride
+// defaults to 1 and the padding to 0 along each axis; padding({..}) is the same before and after an axis,
+// padding(before, after) is each side's, samePadding() gives each axis ceil(input / stride) outputs, and noPadding()
+// says there is none. The padding is said one way.
 class Pooling::Builder {
    public:
-    virtual Pooling build() {
-        THOR_THROW_IF_FALSE(_network.has_value());
-        THOR_THROW_IF_FALSE(_featureInput.has_value());
-        THOR_THROW_IF_FALSE(_type.has_value());
-        THOR_THROW_IF_FALSE(_featureInput.value().getDimensions().size() == 3);
-        THOR_THROW_IF_FALSE(_windowHeight.has_value());
-        THOR_THROW_IF_FALSE(_windowWidth.has_value());
+    virtual ~Builder() = default;
 
-        if (!_verticalStride.has_value())
-            _verticalStride = 1;
-        if (!_horizontalStride.has_value())
-            _horizontalStride = 1;
-        if (!_computeVerticalSamePadding.has_value())
-            _computeVerticalSamePadding = false;
-        if (!_verticalPadding.has_value() && !_computeVerticalSamePadding.value())
-            _verticalPadding = 0;
-        if (!_computeHorizontalSamePadding.has_value())
-            _computeHorizontalSamePadding = false;
-        if (!_horizontalPadding.has_value() && !_computeHorizontalSamePadding.value())
-            _horizontalPadding = 0;
-
-        Pooling pooling;
-
-        pooling.featureInput = _featureInput;
-        pooling.type = _type.value();
-        pooling.windowHeight = _windowHeight.value();
-        pooling.windowWidth = _windowWidth.value();
-        pooling.verticalStride = _verticalStride.value();
-        pooling.horizontalStride = _horizontalStride.value();
-        if (_computeVerticalSamePadding.value()) {
-            THOR_THROW_IF_FALSE(pooling.verticalStride == 1);
-            pooling.verticalPadding =
-                computeSamePadding(pooling.featureInput.value().getDimensions()[0], pooling.verticalStride, pooling.windowHeight);
-        } else {
-            pooling.verticalPadding = _verticalPadding.value();
-        }
-        if (_computeHorizontalSamePadding.value()) {
-            THOR_THROW_IF_FALSE(pooling.horizontalStride == 1);
-            pooling.horizontalPadding =
-                computeSamePadding(pooling.featureInput.value().getDimensions()[1], pooling.horizontalStride, pooling.windowWidth);
-        } else {
-            pooling.horizontalPadding = _horizontalPadding.value();
-        }
-
-        THOR_THROW_IF_FALSE(pooling.verticalPadding < pooling.windowHeight);
-        THOR_THROW_IF_FALSE(pooling.horizontalPadding < pooling.windowWidth);
-
-        // Channels-last: [H, W, C].
-        uint32_t outputHeight = computeOutputDimension(
-            pooling.featureInput.value().getDimensions()[0], pooling.verticalStride, pooling.windowHeight, pooling.verticalPadding);
-        uint32_t outputWidth = computeOutputDimension(
-            pooling.featureInput.value().getDimensions()[1], pooling.horizontalStride, pooling.windowWidth, pooling.horizontalPadding);
-        pooling.featureOutput =
-            Tensor(pooling.featureInput.value().getDataType(), {outputHeight, outputWidth, pooling.featureInput.value().getDimensions()[2]});
-
-        pooling.initialized = true;
-        pooling.addToNetwork(_network.value());
-        return pooling;
-    }
+    virtual Pooling build();
 
     virtual Pooling::Builder &network(Network &_network) {
         THOR_THROW_IF_FALSE(!this->_network.has_value());
@@ -149,115 +108,49 @@ class Pooling::Builder {
         return *this;
     }
 
-    virtual Pooling::Builder &windowHeight(uint32_t _windowHeight) {
-        THOR_THROW_IF_FALSE(!this->_windowHeight.has_value());
-        this->_windowHeight = _windowHeight;
+    virtual Pooling::Builder &window(std::vector<uint32_t> _window) {
+        THOR_THROW_IF_FALSE(!this->_window.has_value());
+        this->_window = std::move(_window);
         return *this;
     }
 
-    virtual Pooling::Builder &windowWidth(uint32_t _windowWidth) {
-        THOR_THROW_IF_FALSE(!this->_windowWidth.has_value());
-        this->_windowWidth = _windowWidth;
+    virtual Pooling::Builder &stride(std::vector<uint32_t> _stride) {
+        THOR_THROW_IF_FALSE(!this->_stride.has_value());
+        this->_stride = std::move(_stride);
         return *this;
     }
 
-    virtual Pooling::Builder &verticalStride(uint32_t _verticalStride) {
-        THOR_THROW_IF_FALSE(_verticalStride != 0);
-        THOR_THROW_IF_FALSE(!this->_verticalStride.has_value());
-        this->_verticalStride = _verticalStride;
+    // The same padding before and after each axis.
+    virtual Pooling::Builder &padding(std::vector<uint32_t> _padding) { return padding(_padding, _padding); }
+
+    virtual Pooling::Builder &padding(std::vector<uint32_t> _paddingBefore, std::vector<uint32_t> _paddingAfter) {
+        requireNoPaddingYet();
+        this->_paddingBefore = std::move(_paddingBefore);
+        this->_paddingAfter = std::move(_paddingAfter);
         return *this;
     }
 
-    virtual Pooling::Builder &horizontalStride(uint32_t _horizontalStride) {
-        THOR_THROW_IF_FALSE(_horizontalStride != 0);
-        THOR_THROW_IF_FALSE(!this->_horizontalStride.has_value());
-        this->_horizontalStride = _horizontalStride;
-        return *this;
-    }
-
-    virtual Pooling::Builder &verticalPadding(uint32_t _verticalPadding) {
-        THOR_THROW_IF_FALSE(!this->_verticalPadding.has_value());
-        THOR_THROW_IF_FALSE(!this->_computeVerticalSamePadding.has_value());
-        this->_verticalPadding = _verticalPadding;
-        return *this;
-    }
-
-    virtual Pooling::Builder &horizontalPadding(uint32_t _horizontalPadding) {
-        THOR_THROW_IF_FALSE(!this->_horizontalPadding.has_value());
-        THOR_THROW_IF_FALSE(!this->_computeHorizontalSamePadding.has_value());
-        this->_horizontalPadding = _horizontalPadding;
-        return *this;
-    }
-
+    // Every axis: ceil(input / stride) outputs.
     virtual Pooling::Builder &samePadding() {
-        THOR_THROW_IF_FALSE(!this->_verticalPadding.has_value());
-        THOR_THROW_IF_FALSE(!this->_horizontalPadding.has_value());
-        THOR_THROW_IF_FALSE(!this->_computeVerticalSamePadding.has_value());
-        THOR_THROW_IF_FALSE(!this->_computeHorizontalSamePadding.has_value());
-        this->_verticalPadding = 0;
-        this->_horizontalPadding = 0;
-        this->_computeHorizontalSamePadding = true;
-        this->_computeVerticalSamePadding = true;
-        return *this;
-    }
-
-    virtual Pooling::Builder &verticalSamePadding() {
-        THOR_THROW_IF_FALSE(!this->_verticalPadding.has_value());
-        THOR_THROW_IF_FALSE(!this->_computeVerticalSamePadding.has_value());
-        this->_verticalPadding = 0;
-        this->_computeVerticalSamePadding = true;
-        return *this;
-    }
-
-    virtual Pooling::Builder &horizontalSamePadding() {
-        THOR_THROW_IF_FALSE(!this->_horizontalPadding.has_value());
-        THOR_THROW_IF_FALSE(!this->_computeHorizontalSamePadding.has_value());
-        this->_horizontalPadding = 0;
-        this->_computeHorizontalSamePadding = true;
+        requireNoPaddingYet();
+        this->_samePadding = true;
         return *this;
     }
 
     virtual Pooling::Builder &noPadding() {
-        THOR_THROW_IF_FALSE(!this->_verticalPadding.has_value());
-        THOR_THROW_IF_FALSE(!this->_horizontalPadding.has_value());
-        THOR_THROW_IF_FALSE(!this->_computeVerticalSamePadding.has_value());
-        THOR_THROW_IF_FALSE(!this->_computeHorizontalSamePadding.has_value());
-        this->_verticalPadding = 0;
-        this->_horizontalPadding = 0;
+        requireNoPaddingYet();
+        this->_noPadding = true;
         return *this;
     }
 
-    static uint32_t computeOutputDimension(uint32_t inputSize, uint32_t stride, uint32_t windowSize, uint32_t padding) {
-        THOR_THROW_IF_FALSE(windowSize <= inputSize + 2 * padding);
-        THOR_THROW_IF_FALSE(stride > 0);
-        return 1 + (((inputSize + 2 * padding) - windowSize) / stride);
-    }
-
-    // outputSize = 1 + (((inputSize+ 2*padding) - windowSize) / windowStride);
-    // padding = ((outputSize - 1) * windowStride + windowSize - inputSize) / 2
-    // where outputSize == inputSize, so
-    // padding = ((inputSize - 1) * windowStride + windowSize - inputSize) / 2
-    //         = ((windowStride-1)*inputSize - windowStride + windowSize) / 2
-    static uint32_t computeSamePadding(uint32_t inputSize, uint32_t stride, uint32_t windowSize) {
-        if (((stride - 1) * inputSize - stride + windowSize) % 2 == 1)
-            throw std::invalid_argument(
-                "Can't compute SAME padding: required total padding is odd, but this implementation requires equal padding on both sides.");
-
-        return ((stride - 1) * inputSize - stride + windowSize) / 2;
-    }
-
    private:
+    void requireNoPaddingYet() const { THOR_THROW_IF_FALSE(!_paddingBefore.has_value() && !_samePadding && !_noPadding); }
+
     std::optional<Network *> _network;
     std::optional<Tensor> _featureInput;
     std::optional<Pooling::Type> _type;
-    std::optional<uint32_t> _windowHeight;
-    std::optional<uint32_t> _windowWidth;
-    std::optional<uint32_t> _verticalStride;
-    std::optional<uint32_t> _horizontalStride;
-    std::optional<bool> _computeVerticalSamePadding;
-    std::optional<bool> _computeHorizontalSamePadding;
-    std::optional<uint32_t> _verticalPadding;
-    std::optional<uint32_t> _horizontalPadding;
+    std::optional<std::vector<uint32_t>> _window, _stride, _paddingBefore, _paddingAfter;
+    bool _samePadding = false, _noPadding = false;
 };
 
 NLOHMANN_JSON_SERIALIZE_ENUM(Pooling::Type,

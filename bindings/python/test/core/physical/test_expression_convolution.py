@@ -704,13 +704,14 @@ def test_conv3d_grouped_forward_and_backward_match_independent_reference():
     w_np = np.linspace(-0.25, 0.30, num=np.prod(w_shape), dtype=np.float32).reshape(w_shape)
     grad_np = np.linspace(-0.40, 0.45, num=np.prod(y_shape), dtype=np.float32).reshape(y_shape)
 
+    # Held to TF32: cuDNN may run an FP32 convolution on tensor cores, which keep ten bits of an operand's mantissa.
     expected_y = _conv3d_ncdhw_ref(x_np, w_np, pad_d=1, pad_h=1, pad_w=1, groups=groups)
     expected_x, expected_w = _conv3d_grads_ref(x_np, w_np, grad_np, pad_d=1, pad_h=1, pad_w=1, groups=groups)
 
     stream = Stream(gpu_num=0)
     fwd = fwd_eq.stamp({"x": _host_to_gpu_channels_last(x_np, thor.DataType.fp32, stream), "w": _host_to_gpu_channels_last(w_np, thor.DataType.fp32, stream)}, stream)
     fwd.run()
-    np.testing.assert_allclose(_copy_to_host_fp32_channels_first(fwd.output(), stream), expected_y, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(_copy_to_host_fp32_channels_first(fwd.output(), stream), expected_y, rtol=1e-3, atol=1e-3)
 
     bwd = bwd_eq.stamp(
         {
@@ -721,8 +722,8 @@ def test_conv3d_grouped_forward_and_backward_match_independent_reference():
         stream,
     )
     bwd.run()
-    np.testing.assert_allclose(_copy_to_host_fp32_channels_first(bwd.output("x_grad"), stream), expected_x, rtol=2e-4, atol=2e-4)
-    np.testing.assert_allclose(_copy_to_host_fp32_channels_first(bwd.output("w_grad"), stream), expected_w, rtol=2e-4, atol=2e-4)
+    np.testing.assert_allclose(_copy_to_host_fp32_channels_first(bwd.output("x_grad"), stream), expected_x, rtol=1e-3, atol=1e-3)
+    np.testing.assert_allclose(_copy_to_host_fp32_channels_first(bwd.output("w_grad"), stream), expected_w, rtol=1e-3, atol=1e-3)
 
 
 def test_conv3d_rejects_zero_groups():

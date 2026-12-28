@@ -25,6 +25,7 @@
 #include "cuda_runtime.h"
 #include "gtest/gtest.h"
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <map>
@@ -74,6 +75,9 @@ struct LossCase {
     // The loss on the inputs (by name, in their dtypes), reporting the given shape; returns the reported loss.
     function<Api::Tensor(Api::Network&, map<string, Api::Tensor>&, LossShape)> build;
     vector<LossShape> shapes = {LossShape::BATCH, LossShape::PER_EXAMPLE};
+    // The shapes a native kernel runs (the fused cross-entropy), whose gradient of FP8 logits is FP8 as its kernels write
+    // it. Elsewhere a gradient is in the input's gradient dtype: BF16 for FP8 (gradientDataTypeOf).
+    vector<LossShape> fp8GradientShapes = {};
 };
 
 uint64_t elementCount(const vector<uint64_t>& dimensions) {
@@ -171,7 +175,8 @@ RunResult runCase(const LossCase& lossCase, DataType dtype, LossShape shape) {
             ADD_FAILURE() << lossCase.name << ": no gradient reaches " << name;
             continue;
         }
-        EXPECT_EQ(gradient->getDataType(), dtype) << name;
+        const bool native = std::find(lossCase.fp8GradientShapes.begin(), lossCase.fp8GradientShapes.end(), shape) != lossCase.fp8GradientShapes.end();
+        EXPECT_EQ(gradient->getDataType(), native ? dtype : Impl::gradientDataTypeOf(dtype)) << name;
         result.gradients[name] = toHostFloats(gradient.value(), stream);
     }
     return result;
@@ -302,7 +307,8 @@ TEST(LossDTypeMatrix, CrossEntropyLossesMatchTheirFp32Run) {
                                       builder.network(network).predictions(in.at("logits")).labels(in.at("labels"));
                                       return report(builder, shape);
                                   },
-                                  {LossShape::BATCH, LossShape::PER_EXAMPLE, LossShape::PER_OUTPUT}});
+                                  {LossShape::BATCH, LossShape::PER_EXAMPLE, LossShape::PER_OUTPUT},
+                                  {LossShape::BATCH, LossShape::PER_EXAMPLE}});
     InputSpec classIndex{"labels", {1}, [](uint64_t example, uint64_t) { return static_cast<float>((example * 2 + 1) % classes); },
                          /*differentiable=*/false, DataType::UINT32};
     expectMatchesFp32Run(LossCase{"sparse_categorical_cross_entropy",
@@ -311,7 +317,9 @@ TEST(LossDTypeMatrix, CrossEntropyLossesMatchTheirFp32Run) {
                                       Api::SparseCategoricalCrossEntropy::Builder builder;
                                       builder.network(network).predictions(in.at("logits")).labels(in.at("labels")).numClasses(classes);
                                       return report(builder, shape);
-                                  }});
+                                  },
+                                  {LossShape::BATCH, LossShape::PER_EXAMPLE},
+                                  {LossShape::BATCH, LossShape::PER_EXAMPLE}});
 }
 
 TEST(LossDTypeMatrix, DistributionAndGanLossesMatchTheirFp32Run) {

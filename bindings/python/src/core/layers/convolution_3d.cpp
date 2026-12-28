@@ -19,6 +19,7 @@
 #include "DeepLearning/Api/Tensor/Tensor.h"
 #include "Utilities/Expression/Expression.h"
 #include "bindings/python/src/core/cast.h"
+#include "bindings/python/src/core/layers/learning_layer_options.h"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -198,7 +199,7 @@ void bind_convolution_3d(nb::module_ &m) {
            uint32_t depthStride,
            uint32_t verticalStride,
            uint32_t horizontalStride,
-           bool hasBias,
+           std::optional<bool> hasBias,
            nb::object activation,
            shared_ptr<Initializer> weights_initializer,
            shared_ptr<Initializer> biases_initializer,
@@ -207,7 +208,11 @@ void bind_convolution_3d(nb::module_ &m) {
            uint32_t groups,
            DataType computeDataType,
            nb::object padding,
-           nb::object dilation) {
+           nb::object dilation,
+           bool batchNormalization,
+           std::optional<double> batchNormalizationExponentialRunningAverageFactor,
+           std::optional<double> batchNormalizationEpsilon,
+           float dropOut) {
             const auto &dims = featureInput.getDimensions();
             if (dims.size() != 4) {
                 string msg = "Convolution3d instance: feature_input must be a 4D DHWC tensor (no batch) but tensor format is " +
@@ -286,7 +291,7 @@ void bind_convolution_3d(nb::module_ &m) {
                 .horizontalDilation(dilationW)
                 .groups(groups)
                 .computeDataType(computeDataType)
-                .hasBias(hasBias);
+                .hasBias(Thor::PythonBindings::resolveHasBias(hasBias, batchNormalization, "Convolution3d"));
             switch (paddingSpec.mode) {
                 case Convolution3dPaddingMode::VALID:
                     builder.validPadding();
@@ -313,6 +318,9 @@ void bind_convolution_3d(nb::module_ &m) {
             if (biases_initializer != nullptr)
                 builder.biasInitializer(biases_initializer);
 
+            Thor::PythonBindings::applyBatchNormalizationAndDropOut(
+                builder, batchNormalization, batchNormalizationExponentialRunningAverageFactor, batchNormalizationEpsilon, dropOut, "Convolution3d");
+
             Convolution3d built = builder.build();
             new (self) Convolution3d(std::move(built));
         },
@@ -325,7 +333,7 @@ void bind_convolution_3d(nb::module_ &m) {
         "depth_stride"_a = 1,
         "vertical_stride"_a = 1,
         "horizontal_stride"_a = 1,
-        "has_bias"_a = true,
+        "has_bias"_a.none() = nb::none(),
         "activation"_a.none() = nb::str(DEFAULT_ACTIVATION_SENTINEL),
         "weights_initializer"_a = nb::none(),
         "biases_initializer"_a = nb::none(),
@@ -334,7 +342,11 @@ void bind_convolution_3d(nb::module_ &m) {
         "groups"_a = 1,
         "compute_data_type"_a = DataType::FP32,
         "padding"_a = nb::str("valid"),
-        "dilation"_a = nb::int_(1));
+        "dilation"_a = nb::int_(1),
+        "batch_normalization"_a = false,
+        "batch_normalization_exponential_running_average_factor"_a.none() = nb::none(),
+        "batch_normalization_epsilon"_a.none() = nb::none(),
+        "drop_out"_a = 0.0f);
 
     convolution_3d.def_static(
         "epilogue_input",
@@ -403,5 +415,15 @@ void bind_convolution_3d(nb::module_ &m) {
         faster on the layer's own shapes, timed once when the layer is placed
         (``get_contests_direct_kernel()``): a training layer may run cuDNN's forward
         with the kernels' backward. Every other convolution runs on cuDNN.
+
+        ``has_bias`` defaults to a bias, unless ``batch_normalization`` is set.
+        ``batch_normalization=True`` follows the layer with a ``BatchNormalization`` and runs the
+        layer's activation after the normalization (in its kernels where they can run it): layer,
+        normalization, activation. The layer then has no bias (the normalization's shift is the
+        bias; ``has_bias=True`` is refused) and takes no epilogue.
+        ``batch_normalization_exponential_running_average_factor`` (in (0, 1]) and
+        ``batch_normalization_epsilon`` (above 0) are the normalization's; ``None`` is its default.
+        ``drop_out`` (0 to 1, default 0: none) follows the layer's output, after the activation and
+        the normalization, with a ``DropOut`` of that proportion.
         )nbdoc";
 }

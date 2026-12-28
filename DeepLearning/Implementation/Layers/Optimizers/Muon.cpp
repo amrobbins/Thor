@@ -1,6 +1,5 @@
 #include "DeepLearning/Implementation/Layers/Optimizers/Muon.h"
 
-#include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Implementation/Layers/Optimizers/CustomOptimizer.h"
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Expression/Expression.h"
@@ -55,10 +54,10 @@ CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<
         const DataType weightsDType = context.weightsTensor().getDescriptor().getDataType();
         auto alpha = context.runtimeScalar("alpha", DataType::FP32, DataType::FP32);
         auto alphaWeightDecay = context.runtimeScalar("alphaWeightDecay", DataType::FP32, DataType::FP32);
-        auto invBatchLossScale = context.runtimeScalar("invBatchLossScale", DataType::FP32, DataType::FP32);
+        auto invBatchSize = context.runtimeScalar("invBatchSize", DataType::FP32, DataType::FP32);
 
         auto w = context.weights(DataType::FP32, DataType::FP32);
-        auto g = context.gradient() * invBatchLossScale;
+        auto g = context.gradient() * invBatchSize;
         auto momentum = context.state("momentum", DataType::FP32, DataType::FP32);
 
         Expression beta = Expression::constantScalar(state->beta);
@@ -86,13 +85,11 @@ CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<
 CustomOptimizer::RuntimeScalarBuilder makeRuntimeScalarBuilder(shared_ptr<Muon::RuntimeState> state) {
     return [state](uint32_t batchSize, const string& namePrefix) {
         THOR_THROW_IF_FALSE(batchSize > 0);
-        const float lossScalingFactor = Loss::getLossScalingFactor();
-        THOR_THROW_IF_FALSE(lossScalingFactor > 0.0f);
 
-        const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * lossScalingFactor);
+        const float invBatchSize = 1.0f / static_cast<float>(batchSize);
         return unordered_map<string, float>{{namePrefix + "alpha", state->alpha},
                                             {namePrefix + "alphaWeightDecay", state->alpha * state->weightDecay},
-                                            {namePrefix + "invBatchLossScale", invBatchLossScale}};
+                                            {namePrefix + "invBatchSize", invBatchSize}};
     };
 }
 

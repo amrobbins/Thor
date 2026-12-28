@@ -142,12 +142,12 @@ void applyAdamaxReferenceStep(AdamaxReferenceState& state,
     ASSERT_GT(batchSize, 0u);
 
     state.t += 1.0f;
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     const double alphaT64 = static_cast<double>(alpha) / (1.0 - std::pow(static_cast<double>(beta1), state.t));
     const float alphaT = static_cast<float>(alphaT64);
 
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
-        const float g = rawGradient[i] * invBatchLossScale;
+        const float g = rawGradient[i] * invBatchSize;
         state.m[i] = beta1 * state.m[i] + (1.0f - beta1) * g;
         state.u[i] = std::max(beta2 * state.u[i], std::fabs(g));
         state.weights[i] -= alphaT * state.m[i] / (state.u[i] + epsilon);

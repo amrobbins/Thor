@@ -8,8 +8,10 @@
 #include "Utilities/Expression/EquationCompilerInternal.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
 #include "Utilities/TensorOperations/Ragged/RowPartitionDTypePolicy.h"
+#include "Utilities/TensorOperations/Reduction/Joined/JoinedReduction.h"
 #include "Utilities/TensorOperations/Reduction/KR/FusableKRSum.h"
 
 // The reduction code came from StampedEquation.cpp and FusedEquation.cpp, which both use namespace std.
@@ -53,6 +55,20 @@ void StampedReduction::runOn(Stream& run_stream) const {
 StageFusion StampedReduction::stageFusion(const CompiledExecutionStage& stage,
                                           const std::vector<StageFusionTensor>& inputs,
                                           const std::vector<StageFusionTensor>& outputs) const {
+    if (isJoined()) {
+        if (inputs.size() != 1 || outputs.size() != 1) throw std::invalid_argument("A joined reduction's fusion takes its input and its output.");
+        const StampedReducer::FusableJoined joined = cub_reduction->fusableJoined().value();
+        return {{ReductionInternal::Joined::fusableJoinedReduction(joined.shape, joined.semantics, inputs.front().dtype, outputs.front().dtype, inputs.front().tensor,
+                                                                   outputs.front().tensor, joined.output_scale, joined.input_alignment, joined.output_alignment)}, {}};
+    }
+    if (isFusableInRows()) {
+        namespace Joined = ReductionInternal::Joined;
+        if (inputs.size() != 1 || outputs.size() != 2) throw std::invalid_argument("A sum of rows' fusion takes its input, its output and its partials.");
+        const StampedReducer::FusableRows sum = cub_reduction->fusableRows().value();
+        FusableKernel rows = Joined::fusableJoinedReduction(sum.rows.pass, {}, inputs.front().dtype, DataType::FP32, inputs.front().tensor, outputs.back().tensor, 1.0f, sum.input_alignment);
+        rows.source.label = "sum_rows";
+        return {{std::move(rows)}, {}};
+    }
     const std::optional<StampedReducer::FusableSum> sum = cub_reduction == nullptr ? std::nullopt : cub_reduction->fusableSum();
     if (!sum.has_value()) return StageFusion::no("it is not a sum to FP32 by one kernel of the rows' last elements");
     if (const std::string why = ReductionInternal::KR::whyNoFusableKRSum(sum->shape, input.getDataType()); !why.empty()) return StageFusion::no(why);
@@ -62,6 +78,18 @@ StageFusion StampedReduction::stageFusion(const CompiledExecutionStage& stage,
 }
 
 std::vector<Tensor> StampedReduction::alsoWrites() const {
+    if (isFusableInRows()) {
+        if (partials_sum == nullptr) {
+            const StampedReducer::FusableRows sum = cub_reduction->fusableRows().value();
+            const ScopedGpuAllocationContext allocation_context("reduction_fused_partials");
+            const Tensor partials(output.getPlacement(), TensorDescriptor(DataType::FP32, {sum.rows.outer, sum.rows.shards, sum.rows.pass.inner}));
+            Tensor sums = output;
+            sums.reshape({sum.rows.outer, sum.rows.pass.inner});
+            partials_sum = Reducer(ReductionOp::Sum, 1U, output.getDataType(), sum.output_scale).stamp(partials, sums, stream);
+            fused_partials = partials;
+        }
+        return {fused_partials};
+    }
     const std::optional<StampedReducer::FusableSum> sum = cub_reduction == nullptr ? std::nullopt : cub_reduction->fusableSum();
     if (!sum.has_value() || !sum->shape.staged()) return {};
     if (!fused_partials.isInitialized()) fused_partials = cub_reduction->fusedSumPartials();
@@ -70,6 +98,10 @@ std::vector<Tensor> StampedReduction::alsoWrites() const {
 
 void StampedReduction::runRestOn(Stream& run_stream) const {
     THOR_THROW_IF_FALSE(cub_reduction != nullptr);
+    if (partials_sum != nullptr) {
+        partials_sum->runOn(run_stream);
+        return;
+    }
     cub_reduction->finishFusedSumOn(fused_partials, run_stream, cub_reduction->getOutputScale());
 }
 
@@ -147,7 +179,7 @@ StampedArgMinMax::StampedArgMinMax(std::shared_ptr<BuiltReduction> built,
                                    const StridedSpan& input,
                                    const Tensor& output,
                                    const Stream& stream)
-    : built_reduction(std::move(built)), output(output), stream(stream) {
+    : built_reduction(std::move(built)), input(input), output(output), stream(stream) {
     if (built_reduction->key.result_kind != ReductionResultKind::Indices || !built_reduction->arg_op.has_value()
         || !built_reduction->geometry.has_value()) {
         throw std::runtime_error("StampedArgMinMax requires an index-producing reduction plan.");
@@ -390,6 +422,40 @@ std::optional<uint64_t> StampedReduceMinMaxBackward::runtimeLogicalByteCount(uin
 }
 
 void StampedReduceMinMaxBackward::run() { runOn(stream); }
+
+namespace {
+
+std::string axesText(const BuiltReduction& reduction) {
+    std::string text;
+    for (const uint64_t axis : reduction.key.reduction_axes) text += " " + std::to_string(axis);
+    return text;
+}
+
+}  // namespace
+
+StageIoDiagnostic StampedArgMinMax::ioDiagnostic() const {
+    StageIoDiagnostic diagnostic;
+    diagnostic.detail = std::string(built_reduction->arg_op == ArgReductionOp::ArgMin ? "argmin" : "argmax") + ", axes" + axesText(*built_reduction);
+    diagnostic.reads.push_back(detail::stageTensorDiagnostic("input", input));
+    diagnostic.writes.push_back(detail::stageTensorDiagnostic("output", output));
+    return diagnostic;
+}
+
+// The winners are read either way: the forward's once linked, else what this stage has just written.
+StageIoDiagnostic StampedReduceMinMaxBackward::ioDiagnostic() const {
+    StageIoDiagnostic diagnostic;
+    diagnostic.detail = built_reduction != nullptr ? "axes" + axesText(*built_reduction) : std::string("segments");
+    if (linked_forward_winners) {
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("winners", indices));
+    } else {
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("input", input));
+        diagnostic.writes.push_back(detail::stageTensorDiagnostic("winners", indices));
+    }
+    diagnostic.reads.push_back(detail::stageTensorDiagnostic("dOutput", grad_output));
+    detail::addStageTensor(diagnostic.reads, "offsets", segment_offsets);
+    diagnostic.writes.push_back(detail::stageTensorDiagnostic("dInput", output));
+    return diagnostic;
+}
 
 void StampedReduceMinMaxBackward::runOn(Stream& run_stream) const {
     if (segment_offsets.has_value()) {

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -664,6 +665,9 @@ std::pair<StampedExecutionPlan, StampedExecutionPlan> FusedEquation::stampForwar
         forward_input_dims.emplace(forward_input.name, value_it->second.getDimensions());
     }
 
+    // As a layer's (CustomLayer): the forward's outputs are at hand, so ReLU's gradient and its like is taken at the result, and
+    // the forward need not keep what the activation reads.
+    const SavedForwardValueInputNames gradients_at_results = gradientAtResultInputNames(forward_outputs);
     BackwardBuildResult backward_build;
     if (backward_config->upstream_input_names_by_output.has_value()) {
         std::unordered_map<std::string, DataType> upstream_input_dtypes_by_output;
@@ -682,14 +686,16 @@ std::pair<StampedExecutionPlan, StampedExecutionPlan> FusedEquation::stampForwar
             backward_config->upstream_input_names_by_output.value(),
             upstream_input_dtypes_by_output,
             forward_input_dims,
-            backward_config->accumulate_grad_outputs);
+            backward_config->accumulate_grad_outputs,
+            gradients_at_results);
     } else {
         backward_build = buildBackwardOutputsWithForwardValueRequirements(
             forward_outputs,
             backward_config->wrt_names,
             std::nullopt,
             forward_input_dims,
-            backward_config->accumulate_grad_outputs);
+            backward_config->accumulate_grad_outputs,
+            gradients_at_results);
     }
 
     ConditionalForwardRetentionMap retained_forward_nodes;
@@ -942,6 +948,57 @@ std::optional<Tensor> FusedEquation::StampContext::planTemporaryForStageOutput(c
     // read of them before the producer writes them is NaN.
     if (raggedTailPoisonCovers(dtype)) poisoned_before_run.push_back(temporary);
     return temporary;
+}
+
+std::optional<Tensor> FusedEquation::StampContext::inputToWriteOver(const CompiledExecutionStage& stage,
+                                                                    const CompiledEquation& compiled,
+                                                                    size_t output_idx,
+                                                                    const std::vector<RuntimeInputValue>& stage_inputs,
+                                                                    const std::vector<std::vector<uint64_t>>& output_dims,
+                                                                    const TensorPlacement& output_placement) const {
+    if (may_write_over.empty() || !ScopedKernelFusion::active() || plan_temporaries == nullptr || persistent_value_ids.contains(stage.outputs[output_idx].value_id)) return std::nullopt;
+    const TensorDescriptor output(compiled.output_dtypes.at(output_idx), output_dims[output_idx]);
+    const auto sourceOf = [&](uint32_t value_id) {  // whose storage the value is in
+        for (auto alias = alias_by_value_id.find(value_id); alias != alias_by_value_id.end(); alias = alias_by_value_id.find(value_id)) value_id = alias->second.source_value_id;
+        return value_id;
+    };
+    for (size_t i = 0; i < stage_inputs.size(); ++i) {
+        const Tensor* const input = std::get_if<Tensor>(&stage_inputs[i]);
+        if (input == nullptr || std::find(may_write_over.begin(), may_write_over.end(), input->getTensorId()) == may_write_over.end()) continue;
+        if (!input->isInitialized() || input->valuesReleased() || !input->isDenseContiguous() || input->getPlacement() != output_placement || input->getDataType() != output.getDataType() ||
+            input->getTotalNumElements() != output.getTotalNumElements())
+            continue;
+        // Nothing else of the plan reads it, or hands it out.
+        const uint32_t source = sourceOf(stage.input_value_ids[i]);
+        size_t reads = 0;
+        for (const CompiledExecutionStage& other : compiled_outputs->stages)
+            reads += static_cast<size_t>(std::count_if(other.input_value_ids.begin(), other.input_value_ids.end(), [&](uint32_t value_id) { return sourceOf(value_id) == source; }));
+        const bool handed_out = std::any_of(compiled_outputs->final_outputs.begin(), compiled_outputs->final_outputs.end(), [&](const CompiledStageOutput& final_output) { return sourceOf(final_output.value_id) == source; });
+        const auto isInput = [&](const auto& named) { return named.second.isInitialized() && !named.second.valuesReleased() && named.second.template getMemPtr<void>() == input->getMemPtr<void>(); };
+        if (reads != 1 || handed_out || std::count_if(inputs.begin(), inputs.end(), isInput) != 1 || std::any_of(preallocated_outputs.begin(), preallocated_outputs.end(), isInput)) continue;
+        // Each element is read where the same one is written: as the stitcher sees the stage's kernel.
+        std::vector<StageFusionTensor> read, written;
+        for (size_t r = 0; r < stage_inputs.size(); ++r) {
+            const std::string name = "in" + std::to_string(r);
+            if (const Tensor* const tensor = std::get_if<Tensor>(&stage_inputs[r]); tensor != nullptr)
+                read.push_back({name, tensor->getDataType(), tensor->getDimensions()});
+            else if (const TensorScalarBinding* const number = std::get_if<TensorScalarBinding>(&stage_inputs[r]); number != nullptr && number->sourceDType == DataType::INT64)
+                read.push_back({name, DataType::INT64, {1}, number->byteOffset / sizeof(int64_t)});
+        }
+        if (read.size() != stage_inputs.size()) return std::nullopt;
+        for (size_t o = 0; o < output_dims.size(); ++o) written.push_back({"out" + std::to_string(o), compiled.output_dtypes.at(o), output_dims[o]});
+        const StageFusion fusion = compiled.stageFusion(stage, read, written);
+        if (!fusion.fusable() || fusion.kernels.size() != 1 || fusion.kernels.front().source.separate_memory) return std::nullopt;
+        const KernelStitcher::KernelSource& kernel = fusion.kernels.front().source;
+        const auto byElement = [](const std::vector<KernelStitcher::KernelPort>& ports, const std::string& tensor) {
+            return std::all_of(ports.begin(), ports.end(), [&](const KernelStitcher::KernelPort& port) { return port.tensor != tensor || port.access == KernelStitcher::PortAccess::Elementwise; });
+        };
+        if (!byElement(kernel.inputs, "in" + std::to_string(i)) || !byElement(kernel.outputs, "out" + std::to_string(output_idx))) continue;
+        Tensor over = *input;
+        over.reshape(output_dims[output_idx]);
+        return over;
+    }
+    return std::nullopt;
 }
 
 bool FusedEquation::StampContext::readByActiveRowsAlone(uint32_t value_id) const {
@@ -1374,6 +1431,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
 }
 
 StampedExecutionPlan FusedEquation::StampContext::stamp() {
+    if (ScopedPlanTemporaries* const temporaries = ScopedPlanTemporaries::active(); temporaries != nullptr) may_write_over = temporaries->takeMayWriteOver();
     compileAndBindRootValues();
     checkRetainedForwardPreactivationRequests();
     routeFinalOutputsToPreallocatedStorage();
@@ -1812,16 +1870,26 @@ void FusedEquation::StampContext::stampCompiledStage(const CompiledExecutionStag
                                     .logical_stage_flops = logical_stage_flops,
                                     .logical_stage_bytes = logical_stage_bytes};
     std::vector<Tensor> tensors_to_offer;
-    // Whole tensors only: a kernel that reads a strided span reads other elements than the stitcher would give it.
-    const auto isWholeTensor = [](const RuntimeInputValue& input) { return std::holds_alternative<Tensor>(input); };
-    if (ScopedKernelFusion::active() && std::all_of(stageInputs.begin(), stageInputs.end(), isWholeTensor)) {
-        for (const RuntimeInputValue& input : stageInputs) tensors_to_offer.push_back(std::get<Tensor>(input));
+    std::vector<StageFusionOffer::Number> numbers_to_offer;
+    // Whole tensors only: a kernel that reads a strided span reads other elements than the stitcher would give it. And a
+    // dropout's integers.
+    const auto isOffered = [](const RuntimeInputValue& input) {
+        const TensorScalarBinding* const scalar = std::get_if<TensorScalarBinding>(&input);
+        return std::holds_alternative<Tensor>(input) || (scalar != nullptr && scalar->sourceDType == DataType::INT64 && scalar->byteOffset % sizeof(int64_t) == 0);
+    };
+    if (ScopedKernelFusion::active() && std::all_of(stageInputs.begin(), stageInputs.end(), isOffered)) {
+        for (size_t i = 0; i < stageInputs.size(); ++i) {
+            if (const TensorScalarBinding* const scalar = std::get_if<TensorScalarBinding>(&stageInputs[i]); scalar != nullptr)
+                numbers_to_offer.push_back({i, scalar->buffer, scalar->byteOffset / sizeof(int64_t)});
+            else
+                tensors_to_offer.push_back(std::get<Tensor>(stageInputs[i]));
+        }
     }
     stage.payload->stampStage(stamp_request);
 
     const uint32_t stamped_stage_end = static_cast<uint32_t>(stampedStages.size());
     if (!tensors_to_offer.empty() && stamped_stage_end == stamped_stage_begin + 1) {
-        stampedStages.back().fusion_offer = fusionOfferOf(stage, tensors_to_offer, stampedStages.back().stage);
+        stampedStages.back().fusion_offer = fusionOfferOf(stage, tensors_to_offer, std::move(numbers_to_offer), stampedStages.back().stage);
     }
 #ifdef THOR_DEBUG
     for (uint32_t stamped_stage_idx = stamped_stage_begin; stamped_stage_idx < stamped_stage_end; ++stamped_stage_idx) {
@@ -1850,11 +1918,14 @@ const CompiledExecutionStage* FusedEquation::StampContext::onlyReaderOf(const Co
 
 std::shared_ptr<const StageFusionOffer> FusedEquation::StampContext::fusionOfferOf(const CompiledExecutionStage& stage,
                                                                                     const std::vector<Tensor>& stage_inputs,
+                                                                                    std::vector<StageFusionOffer::Number> numbers,
                                                                                     std::shared_ptr<const StampedStage> stamped) const {
     auto offer = std::make_shared<StageFusionOffer>();
     offer->stage = std::shared_ptr<const CompiledExecutionStage>(compiled_outputs, &stage);  // one of compiled_outputs->stages
     offer->stamped = std::move(stamped);
     offer->inputs = stage_inputs;
+    offer->numbers = std::move(numbers);
+    if (std::any_of(offer->numbers.begin(), offer->numbers.end(), [](const StageFusionOffer::Number& number) { return number.tensor.getDataType() != DataType::INT64; })) return nullptr;
     for (const CompiledStageOutput& output : stage.outputs) {
         const auto value = values.find(output.value_id);
         if (value == values.end() || !std::holds_alternative<Tensor>(value->second)) return nullptr;
@@ -1871,14 +1942,12 @@ std::shared_ptr<const StageFusionOffer> FusedEquation::StampContext::fusionOffer
     }
     offer->opted_out = equation.outputs_template.kernel_fusion_opted_out ||
                        (equation.backward_config.has_value() && equation.backward_config->forward_outputs_template.kernel_fusion_opted_out);
-    const auto has_plan_temporary = [&](const std::vector<Tensor>& tensors) {
-        return plan_temporary_arena != nullptr && std::any_of(tensors.begin(), tensors.end(), [&](const Tensor& tensor) {
-                   return plan_temporary_arena->contains(tensor.getMemPtr<void>());
-               });
-    };
-    offer->reads_plan_temporary = has_plan_temporary(offer->inputs);
-    offer->writes_plan_temporary = has_plan_temporary(offer->fusedOutputs());
-    offer->within_plan = offer->stamped->kind() == StampedStageKind::Reduction;
+    const auto is_plan_temporary = [&](const Tensor& tensor) { return plan_temporary_arena != nullptr && plan_temporary_arena->contains(tensor.getMemPtr<void>()); };
+    std::copy_if(offer->inputs.begin(), offer->inputs.end(), std::back_inserter(offer->plan_temporaries_read), is_plan_temporary);
+    const std::vector<Tensor> fused_outputs = offer->fusedOutputs();
+    offer->writes_plan_temporary = std::any_of(fused_outputs.begin(), fused_outputs.end(), is_plan_temporary);
+    const auto* const reduction = dynamic_cast<const StampedReduction*>(offer->stamped.get());
+    offer->within_plan = reduction != nullptr && !reduction->isFusableAcrossPlans();
     offer->only_reader = onlyReaderOf(stage);
     return offer;
 }
@@ -2431,6 +2500,7 @@ void FusedEquation::StampContext::stampFusedKernelStage(const CompiledExecutionS
     stageOutputs.reserve(stage.outputs.size());
     std::vector<Tensor> preallocatedStageOutputs;  // THOR_RAGGED_POISON_TAILS=2: their tails, once the partition is known
     const TensorPlacement outputPlacement = pickStageOutputPlacement(stageInputs, values);
+    bool written_over = false;
     for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
         const CompiledStageOutput& stageOutput = stage.outputs[output_idx];
         // Stage-local names are an implementation detail and need not match the
@@ -2473,12 +2543,10 @@ void FusedEquation::StampContext::stampFusedKernelStage(const CompiledExecutionS
             // stages). The compiled kernel decides this, not the telemetry models: those can be absent for a ragged
             // kernel (two partitions) or present for a dense one (a host-extent marker).
             const bool writes_every_element = !compiledEq->uses_device_runtime_extent;
-            std::optional<Tensor> temporary =
-                writes_every_element ? planTemporaryForStageOutput(stageOutput,
-                                                                   compiledEq->output_dtypes.at(output_idx),
-                                                                   expected_output_dims[output_idx],
-                                                                   outputPlacement)
-                                     : std::nullopt;
+            std::optional<Tensor> temporary = written_over ? std::nullopt : inputToWriteOver(stage, *compiledEq, output_idx, stageInputs, expected_output_dims, outputPlacement);
+            written_over = written_over || temporary.has_value();  // one output is there
+            if (!temporary.has_value() && writes_every_element)
+                temporary = planTemporaryForStageOutput(stageOutput, compiledEq->output_dtypes.at(output_idx), expected_output_dims[output_idx], outputPlacement);
             Tensor outputTensor =
                 temporary.has_value()
                     ? temporary.value()

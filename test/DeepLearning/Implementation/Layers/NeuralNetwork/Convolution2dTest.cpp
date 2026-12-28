@@ -336,16 +336,16 @@ void attachAdam(Convolution2d& conv, bool hasBias) {
         conv.setOptimizer("biases", make_shared<Adam>(3001, 0.001f, 0.9f, 0.999f, 1e-7f));
 }
 
-vector<float> adamFirstMomentReference(const vector<float>& rawGradient, uint64_t batchSize, float lossScalingFactor, float beta1) {
-    const float scale = 1.0f / (static_cast<float>(batchSize) * lossScalingFactor);
+vector<float> adamFirstMomentReference(const vector<float>& rawGradient, uint64_t batchSize, float beta1) {
+    const float scale = 1.0f / static_cast<float>(batchSize);
     vector<float> m(rawGradient.size(), 0.0f);
     for (uint64_t i = 0; i < rawGradient.size(); ++i)
         m[i] = (1.0f - beta1) * (rawGradient[i] * scale);
     return m;
 }
 
-vector<float> adamFirstVelocityReference(const vector<float>& rawGradient, uint64_t batchSize, float lossScalingFactor, float beta2) {
-    const float scale = 1.0f / (static_cast<float>(batchSize) * lossScalingFactor);
+vector<float> adamFirstVelocityReference(const vector<float>& rawGradient, uint64_t batchSize, float beta2) {
+    const float scale = 1.0f / static_cast<float>(batchSize);
     vector<float> v(rawGradient.size(), 0.0f);
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
         const float g = rawGradient[i] * scale;
@@ -357,13 +357,12 @@ vector<float> adamFirstVelocityReference(const vector<float>& rawGradient, uint6
 vector<float> adamFirstUpdatedWeightsReference(const vector<float>& initialWeights,
                                                const vector<float>& rawGradient,
                                                uint64_t batchSize,
-                                               float lossScalingFactor,
                                                float alpha,
                                                float beta1,
                                                float beta2,
                                                float epsilon) {
     const double alphaT = static_cast<double>(alpha) * sqrt(1.0 - static_cast<double>(beta2)) / (1.0 - static_cast<double>(beta1));
-    const float scale = 1.0f / (static_cast<float>(batchSize) * lossScalingFactor);
+    const float scale = 1.0f / static_cast<float>(batchSize);
     vector<float> updated(initialWeights.size(), 0.0f);
     for (uint64_t i = 0; i < initialWeights.size(); ++i) {
         const float g = rawGradient[i] * scale;
@@ -403,7 +402,6 @@ Convolution2dDirectBackwardReference computeConvolution2dDirectBackwardReference
                                                                                  uint32_t padH,
                                                                                  uint32_t padW,
                                                                                  bool hasBias,
-                                                                                 float lossScalingFactor,
                                                                                  float alpha,
                                                                                  float beta1,
                                                                                  float beta2,
@@ -452,17 +450,17 @@ Convolution2dDirectBackwardReference computeConvolution2dDirectBackwardReference
                                                 strideW,
                                                 padH,
                                                 padW);
-    ref.weightsM = adamFirstMomentReference(ref.weightsGrad, batchSize, lossScalingFactor, beta1);
-    ref.weightsV = adamFirstVelocityReference(ref.weightsGrad, batchSize, lossScalingFactor, beta2);
+    ref.weightsM = adamFirstMomentReference(ref.weightsGrad, batchSize, beta1);
+    ref.weightsV = adamFirstVelocityReference(ref.weightsGrad, batchSize, beta2);
     ref.weightsAfter =
-        adamFirstUpdatedWeightsReference(weightValues, ref.weightsGrad, batchSize, lossScalingFactor, alpha, beta1, beta2, epsilon);
+        adamFirstUpdatedWeightsReference(weightValues, ref.weightsGrad, batchSize, alpha, beta1, beta2, epsilon);
 
     if (hasBias) {
         ref.biasesGrad = conv2dBiasGradReference(errorInputValues, batchSize, numOutputChannels, outputH, outputW);
-        ref.biasesM = adamFirstMomentReference(ref.biasesGrad, batchSize, lossScalingFactor, beta1);
-        ref.biasesV = adamFirstVelocityReference(ref.biasesGrad, batchSize, lossScalingFactor, beta2);
+        ref.biasesM = adamFirstMomentReference(ref.biasesGrad, batchSize, beta1);
+        ref.biasesV = adamFirstVelocityReference(ref.biasesGrad, batchSize, beta2);
         ref.biasesAfter =
-            adamFirstUpdatedWeightsReference(biasValues, ref.biasesGrad, batchSize, lossScalingFactor, alpha, beta1, beta2, epsilon);
+            adamFirstUpdatedWeightsReference(biasValues, ref.biasesGrad, batchSize, alpha, beta1, beta2, epsilon);
     }
 
     return ref;
@@ -485,7 +483,6 @@ vector<Convolution2dDirectBackwardReference> computeConvolution2dDirectBackwardR
     uint32_t padH,
     uint32_t padW,
     bool hasBias,
-    float lossScalingFactor,
     float alpha,
     float beta1,
     float beta2,
@@ -501,7 +498,7 @@ vector<Convolution2dDirectBackwardReference> computeConvolution2dDirectBackwardR
     vector<float> biases = initialBiasValues;
     vector<float> biasesM(hasBias ? biases.size() : 0, 0.0f);
     vector<float> biasesV(hasBias ? biases.size() : 0, 0.0f);
-    const float scale = 1.0f / (static_cast<float>(batchSize) * lossScalingFactor);
+    const float scale = 1.0f / static_cast<float>(batchSize);
     const auto [outputH, outputW] = convOutputSpatial(inputH, inputW, filterH, filterW, strideH, strideW, padH, padW);
 
     for (uint64_t pass = 0; pass < inputValuesByPass.size(); ++pass) {
@@ -895,7 +892,6 @@ TEST(Convolution2d, DirectBackwardConnectionNumerical) {
         const vector<float> actualWeightsM = readCpuTensor(weightsM_h);
         const vector<float> actualWeightsV = readCpuTensor(weightsV_h);
 
-        const float lossScalingFactor = Loss::getLossScalingFactor();
         const Convolution2dDirectBackwardReference reference = computeConvolution2dDirectBackwardReference(inputValues,
                                                                                                            weightValues,
                                                                                                            biasValues,
@@ -912,7 +908,6 @@ TEST(Convolution2d, DirectBackwardConnectionNumerical) {
                                                                                                            padH,
                                                                                                            padW,
                                                                                                            hasBias,
-                                                                                                           lossScalingFactor,
                                                                                                            0.001f,
                                                                                                            0.9f,
                                                                                                            0.999f,
@@ -968,7 +963,6 @@ TEST(Convolution2d, DirectBackwardConnectionNumericalThreePasses) {
             errorInputValuesByPass[pass] = randomFloatVector(rng, batchSize * numOutputChannels * outputH * outputW, -0.4f, 0.4f);
         }
 
-        const float lossScalingFactor = Loss::getLossScalingFactor();
         const vector<Convolution2dDirectBackwardReference> references =
             computeConvolution2dDirectBackwardReferenceSequence(inputValuesByPass,
                                                                 errorInputValuesByPass,
@@ -986,7 +980,6 @@ TEST(Convolution2d, DirectBackwardConnectionNumericalThreePasses) {
                                                                 padH,
                                                                 padW,
                                                                 hasBias,
-                                                                lossScalingFactor,
                                                                 0.001f,
                                                                 0.9f,
                                                                 0.999f,

@@ -157,7 +157,7 @@ TEST(WeightsStochasticRounding, Bf16WeightsAreTheHostsStochasticRoundingOfTheExa
     constexpr float learningRate = 0.125f;
     constexpr uint32_t batchSize = 4;
     constexpr uint32_t steps = 5;
-    const float step = learningRate / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float step = learningRate / static_cast<float>(batchSize);
 
     std::vector<float> expected = gridValues(kCount, 3, 1.0f / 16.0f, 64);
     SgdOnNarrowWeights f(4100, DataType::BF16, learningRate, expected);
@@ -191,8 +191,8 @@ TEST(WeightsStochasticRounding, Bf16WeightsAreTheHostsStochasticRoundingOfTheExa
 TEST(WeightsStochasticRounding, Bf16WeightsFollowUpdatesUnderHalfABf16StepOnAverage) {
     constexpr uint32_t batchSize = 4;
     constexpr uint32_t steps = 64;
-    const float learningRate = std::ldexp(1.0f, -8) * Loss::getLossScalingFactor();
-    const float step = learningRate / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float learningRate = std::ldexp(1.0f, -8);
+    const float step = learningRate / static_cast<float>(batchSize);
     ASSERT_EQ(step, std::ldexp(1.0f, -10));
 
     std::vector<float> initial(kCount);
@@ -234,7 +234,7 @@ TEST(WeightsStochasticRounding, Bf16WeightsFollowUpdatesUnderHalfABf16StepOnAver
 TEST(WeightsStochasticRounding, Fp16WeightsStayRoundedToNearest) {
     constexpr uint32_t batchSize = 4;
     constexpr uint32_t steps = 16;
-    const float learningRate = std::ldexp(1.0f, -11) * Loss::getLossScalingFactor();  // step 2^-13; FP16 steps 2^-10
+    const float learningRate = std::ldexp(1.0f, -11);  // step 2^-13; FP16 steps 2^-10
 
     std::vector<float> initial(kCount);
     for (uint64_t k = 0; k < kCount; ++k) initial[k] = 1.0f + static_cast<float>(k) / 1024.0f;
@@ -264,7 +264,7 @@ static void expectWeightsAreTheHostsRoundingOfTheExactSgdUpdate(uint64_t id,
     SCOPED_TRACE(TensorDescriptor::getElementTypeName(dtype));
     constexpr uint32_t batchSize = 4;
     constexpr uint32_t steps = 5;
-    const float step = learningRate / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float step = learningRate / static_cast<float>(batchSize);
 
     std::vector<float> expected = gridValues(kCount, 3, weightQuantum, weightLevels);
     SgdOnNarrowWeights f(id, dtype, learningRate, expected);
@@ -299,14 +299,14 @@ static void expectWeightsAreTheHostsRoundingOfTheExactSgdUpdate(uint64_t id,
 TEST(WeightsStochasticRounding, Fp16WeightsRoundStochasticallyWhenTheSettingSaysSo) {
     const StochasticRoundingForTest set(thor::rounding::kStochasticRoundingDefault | thor::rounding::kStochasticRoundingFp16);
     expectWeightsAreTheHostsRoundingOfTheExactSgdUpdate(
-        4500, DataType::FP16, std::ldexp(1.0f, -6) * Loss::getLossScalingFactor(), 1.0f / 16.0f, 64, 1.0f / 8.0f, 128, true);
+        4500, DataType::FP16, std::ldexp(1.0f, -6), 1.0f / 16.0f, 64, 1.0f / 8.0f, 128, true);
 }
 
 // FP8 weights round stochastically by default. E4M3: w multiples of 1/4 under 4 (4 significant bits), gradients
 // multiples of 1/2 under 8, steps multiples of 2^-6 (up to 9 bits). E5M2: w multiples of 1/4 under 2 (3 bits),
 // gradients multiples of 1/2 under 4.
 TEST(WeightsStochasticRounding, Fp8WeightsRoundStochasticallyByDefault) {
-    const float learningRate = std::ldexp(1.0f, -3) * Loss::getLossScalingFactor();
+    const float learningRate = std::ldexp(1.0f, -3);
     expectWeightsAreTheHostsRoundingOfTheExactSgdUpdate(4600, DataType::FP8_E4M3, learningRate, 0.25f, 16, 0.5f, 16, true);
     expectWeightsAreTheHostsRoundingOfTheExactSgdUpdate(4700, DataType::FP8_E5M2, learningRate, 0.25f, 8, 0.5f, 8, true);
 }
@@ -316,7 +316,7 @@ TEST(WeightsStochasticRounding, Fp8WeightsRoundStochasticallyByDefault) {
 TEST(WeightsStochasticRounding, WeightsRoundToNearestWhenTheSettingTurnsTheirDtypeOff) {
     const StochasticRoundingForTest set(0U);
     expectWeightsAreTheHostsRoundingOfTheExactSgdUpdate(4800, DataType::BF16, 0.125f, 1.0f / 16.0f, 64, 1.0f / 8.0f, 128, false);
-    const float learningRate = std::ldexp(1.0f, -3) * Loss::getLossScalingFactor();
+    const float learningRate = std::ldexp(1.0f, -3);
     expectWeightsAreTheHostsRoundingOfTheExactSgdUpdate(4900, DataType::FP8_E4M3, learningRate, 0.25f, 16, 0.5f, 16, false);
     expectWeightsAreTheHostsRoundingOfTheExactSgdUpdate(5000, DataType::FP8_E5M2, learningRate, 0.25f, 8, 0.5f, 8, false);
 }

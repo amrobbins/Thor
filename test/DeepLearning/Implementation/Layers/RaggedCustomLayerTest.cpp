@@ -678,7 +678,7 @@ TEST(RaggedCustomLayer, TrainableParameterGradientAndSgdUpdateIgnoreInactivePack
             dScale[col] += xValues[row * width + col] * dYValues[row * width + col];
         }
     }
-    const float step = learningRate / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float step = learningRate / static_cast<float>(batchSize);
     std::vector<float> expectedScale = initialScale;
     for (uint64_t col = 0; col < width; ++col) expectedScale[col] -= step * dScale[col];
 

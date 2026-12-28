@@ -1,11 +1,15 @@
 #include "Utilities/Expression/ConditionalStage.h"
 
+#include <iterator>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "Utilities/CudaDriver/CudaGraphConditional.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Expression/MatmulScalarKernel.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
 
 namespace ThorImplementation {
@@ -558,6 +562,22 @@ std::unordered_set<std::string> StampedConditional::runtimeScalarNames() const {
     names.insert(then_names.begin(), then_names.end());
     names.insert(else_names.begin(), else_names.end());
     return names;
+}
+
+// Everything any of its three plans may read or write: which branch runs is not known here.
+StageIoDiagnostic StampedConditional::ioDiagnostic() const {
+    StageIoDiagnostic diagnostic;
+    diagnostic.detail = "conditional";
+    diagnostic.executable = reinterpret_cast<uintptr_t>(this);  // the plans' stages are not said: it is like no other
+    for (const StampedExecutionPlan* const plan : {predicate_plan.get(), then_plan.get(), else_plan.get()}) {
+        std::vector<StageIoDiagnostic> parts = plan->stageIoDiagnostics();
+        for (StageIoDiagnostic& copy : plan->outputCopyIoDiagnostics()) parts.push_back(std::move(copy));
+        for (StageIoDiagnostic& part : parts) {
+            std::move(part.reads.begin(), part.reads.end(), std::back_inserter(diagnostic.reads));
+            std::move(part.writes.begin(), part.writes.end(), std::back_inserter(diagnostic.writes));
+        }
+    }
+    return diagnostic;
 }
 
 void StampedConditional::run() { run({}); }

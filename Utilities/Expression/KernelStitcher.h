@@ -10,8 +10,11 @@
 //                 the first and an elementwise input of the second. A kernel's input and output may have different
 //                 elements (a reduction's do): what must agree is the one tensor between them.
 //   Channel       one value a channel of the kernel's elementwise tensors (a bias, a scale)
-//   Row           one value a row of them, of a kernel that runs in any loop: with n elements to a value, element i's is
-//                 i / n (a batch's validity, one value an example)
+//   Mapped        an element of the tensor for each of theirs, at an index computed from it (IndexMap), of a kernel that runs in
+//                 any loop: one value a row (a batch's validity), what a broadcast repeats (an upsampling by whole factors),
+//                 or an input's place in a concatenation, which may be an output too
+//   Part          the tensor has some of their elements: of every slice of so many, those of one span (KernelPart). For the
+//                 others the kernel, which runs in any loop, neither loads nor stores it. A split's outputs, or their gradients
 //   Other         anything else: a window, a filter
 //
 // And it either has a loop of its own or runs in any.
@@ -27,7 +30,10 @@
 //
 // A kernel that runs in any loop gives `value`, its text for one element, in which
 //   {name}      is the port's value at the element: an input's (an FP32 value), or an output's to assign (a float). A
-//               Channel input's is the element's channel's, a Row input's its row's
+//               Channel input's is the element's channel's, a Mapped input's the one its index says
+//   {i}         is the element's index, an unsigned long long (a dropout's mask is a function of it). It is written so that the
+//               compiler sees which four of a slot are of one index / 4
+//   {name?}     is whether the element is among a Part port's
 //   {j}         is a suffix that keeps the text's own locals apart
 //
 // Any kernel may opt out (KernelSource::opted_out): it is then never one kernel with another, whatever its ports say.
@@ -37,7 +43,9 @@
 // fusing (up to 2.2 times; zip 2409's run): the compiler cannot move a load above a store that may overlap it, so
 // every element then waited for its own load.
 //
-// Between fused kernels a value stays FP32: it is not rounded to the tensor's dtype.
+// Between fused kernels a value stays FP32: it is not rounded to its tensor's dtype. Under a ScopedFp8RoundedBetweenKernels
+// one of an FP8 tensor is rounded to FP8 and back, as the tensor would hold it: what FP8 layers compute fused is then what
+// they compute apart (but for the compiler's contraction of a multiply and an add).
 
 #include "DeepLearning/Implementation/Tensor/DataType.h"
 
@@ -49,15 +57,48 @@
 
 namespace ThorImplementation::KernelStitcher {
 
-enum class PortAccess { Elementwise, Channel, Other, Row };
+enum class PortAccess { Elementwise, Channel, Other, Mapped, Part };
+
+// Where the element for element i of a kernel is in a tensor: at offset + the sum over the steps of (i / inner % extent) * stride.
+struct IndexMap {
+    struct Step {
+        uint64_t inner = 1, extent = 1, stride = 1;
+        bool operator==(const Step&) const = default;
+    };
+    uint64_t offset = 0;
+    std::vector<Step> steps;  // the innermost first; none where every element's is the one at offset
+
+    bool operator==(const IndexMap&) const = default;
+};
+
+// An axis of a kernel's elements, and how far apart in the tensor what is read or written along it is: 0 where it is the same.
+struct IndexAxis {
+    uint64_t extent = 1, stride = 0;
+};
+// The map of axes, the outermost first. Axes that run on into each other are one step.
+[[nodiscard]] IndexMap indexMapOf(const std::vector<IndexAxis>& axes, uint64_t offset = 0);
+// Whether no two of a kernel's elements are at one place.
+[[nodiscard]] bool isOnePlaceEach(const IndexMap& map, uint64_t elements);
+
+// Which of a kernel's elements a tensor has: of each slice of [slice], the [span] from [offset] on, one slice's after another's.
+struct KernelPart {
+    uint64_t slice = 0, offset = 0, span = 0;
+    bool operator==(const KernelPart&) const = default;
+};
 
 struct KernelPort {
     std::string name;    // in the kernel's text
     std::string tensor;  // which tensor it is: ports of one sequence that name the same tensor are connected
-    DataType dtype = DataType::FP32;  // FP32, FP16 or BF16
+    // FP32, FP16, BF16 or FP8; UINT8 or UINT32 too of an Other port that is a parameter of a kernel that gives its own
+    // (KernelSource::parameters: an annotated kernel, or the FP8 block store): only its author's text touches that tensor (a
+    // pooling's places, a block store's scales). INT64 of a Mapped input that is one value for all elements (a
+    // dropout's seed): the text has it as it is.
+    DataType dtype = DataType::FP32;
     PortAccess access = PortAccess::Elementwise;
     uint64_t elements = 0;  // the tensor's
     uint32_t alignment_bytes = 0;  // Other: what the kernel's loads need the tensor aligned to (0: an element)
+    IndexMap map;                  // Mapped
+    KernelPart part;               // Part
 
     bool operator==(const KernelPort&) const = default;
 };
@@ -92,10 +133,16 @@ struct KernelSource {
     // slot is then 4 bytes of the narrowest tensor these load or store, or less where the rows or channels are no multiple.
     // (Reducers, measured at 4096 x 4096 and 8192 x 8192 on an RTX 5090: plans/Thor_Reducer_Fusion_Log2_2026-12-24.md.)
     uint32_t widest_slot = 0;
+    // Of an annotated loop whose elementwise outputs have other elements than its inputs (a reducer's one value a row): the
+    // elements of a slot of the outputs, which the kernels after it then run at. Theirs are the outputs' elements and
+    // channels, and those of the kernels before it the inputs'. 0: a slot, and the channels, are the same on both sides.
+    uint32_t output_slot = 0;
 
-    // Of a kernel whose body has annotations, the rest of the function as its author wrote it (annotatedKernel gives these
-    // and the body).
-    std::string prelude;                      // at file scope before it: what it calls, its template arguments
+    // At file scope before the function: what its text calls, and a template's arguments. What several kernels of a group have
+    // is there once.
+    std::string prelude;
+    // Of a kernel whose body has annotations, the rest of the function as its author wrote it (annotatedKernel gives these,
+    // the prelude and the body).
     std::string attributes;                   // before its name: __launch_bounds__(256)
     // In order: each the name of a port or of a scalar, and of each there is one. Of a struct its members are.
     std::vector<KernelParameter> parameters;
@@ -140,8 +187,10 @@ namespace Marks {
 // Annotations: the marks of a body that is given as its author wrote it. Each is a comment on a line of its own, its fields
 // apart by " ;; ". An index is a slot's first element in the elementwise tensors, a channel that element's channel; both are
 // expressions of the text around them. A slot's marks are in one scope of the text, and scopes with the same slot do not nest.
-//   //@stitch early ;; <index> ;; <channel>
-//       Where the operands of the kernels that run after this one are loaded: once the thread is known to have the slot.
+//   //@stitch early ;; <index> ;; <channel>[ ;; <guard>]
+//       Where the operands of the kernels that run after this one are loaded, for the slot at <index> of the output: once the
+//       thread is known to have it, or where <guard> says that it does. A <channel> of * is <index> modulo the channels of
+//       the kernels after this one, for a loop that has none.
 //   //@stitch load ;; <input> ;; <index> ;; <channel> ;; <packet>
 //       <lines>
 //   //@stitch end
@@ -170,12 +219,18 @@ namespace Marks {
 //   //@stitch end
 //       The lines give the <which>-th slot's FP32 values, where the thread has it, to <values>: one variable, or an
 //       expression with * for the element of the slot. The input stays FP32 where it is made: it is not rounded.
+// Beside these three, where a loop reads some element more than once:
+//   //@stitch peek ;; <input> ;; <index> ;; <values>
+//       <lines>
+//   //@stitch end
+//       The lines give the FP32 values of the slot at <index> to <values>, as use's do, to a thread that need not have it: what
+//       makes the input is run for it there too, and stores nothing.
 // An input a kernel has no load annotation for is a port of access Other; so is one that has it, in a form of the kernel that
 // reads it several times. The lines then stay.
 inline constexpr const char* kAnnotation = "//@stitch";
 
-// The loop of kernels none of which has one, as Thor's flat expression kernels have it: a thread takes one slot. Blocks of
-// this many threads.
+// The loop of kernels none of which has one, as Thor's flat expression kernels have it: a thread takes one slot, or several
+// where a slot is less than 16 bytes and the launch is large (StitchedKernel::slots_per_thread). Blocks of this many threads.
 inline constexpr uint32_t kStandardLoopThreads = 256;
 
 struct StitchedKernel {
@@ -195,12 +250,32 @@ struct StitchedKernel {
     std::string name, source;
     std::vector<Argument> arguments;  // the function's, in order
     uint32_t block_threads = 0;
-    uint32_t elements_per_slot = 1;
+    uint32_t elements_per_slot = 1;  // of an owner with an output_slot of its own, the inputs'
+    uint32_t slots_per_thread = 1;   // of the standard loop
     // The loop: the kernel of the group that owns it, or -1 and the standard one, whose one scalar is its slots (unsigned
     // long long).
     int owner = -1;
-    uint64_t elements = 0;  // of the elementwise tensors
+    // Of the elementwise tensors. Of a loop's owner whose input and output differ in size (a reduction), of those after it
+    // where kernels run there, else of those before it.
+    uint64_t elements = 0;
     uint64_t channels = 0;
+};
+
+// While alive with `rounded`, the groups stitched on this thread round a value of an FP8 tensor to FP8 before a later kernel
+// of the group reads it, as the tensor would hold it. Otherwise, as by default, it keeps FP32 as other dtypes' values do: more
+// accurate, but what fuses (which can depend on a placement's timings) then changes an FP8 network's results by up to a
+// step of FP8 (Network::setFp8PromotedBetweenFusedKernels). Scopes nest.
+class ScopedFp8RoundedBetweenKernels final {
+   public:
+    explicit ScopedFp8RoundedBetweenKernels(bool rounded);
+    ~ScopedFp8RoundedBetweenKernels();
+    ScopedFp8RoundedBetweenKernels(const ScopedFp8RoundedBetweenKernels&) = delete;
+    ScopedFp8RoundedBetweenKernels& operator=(const ScopedFp8RoundedBetweenKernels&) = delete;
+
+    [[nodiscard]] static bool active();
+
+   private:
+    bool previous_;
 };
 
 // One kernel of a group: its kernels in the order they would run alone. `stored`: the tensors made in the group that

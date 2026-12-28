@@ -25,6 +25,14 @@ enum class DataType {
     TF32 = 25,
 };
 
+// The dtype of a tensor's gradient between layers (a layer's error input, and its error output for an input): BF16 for an
+// FP8 tensor, the tensor's own dtype for any other (the owner, 27 Dec 2026). No GEMM writes FP8 (cuBLASLt's FP8 GEMMs write
+// 2- or 4-byte types), and a gradient has a range that unscaled FP8 does not hold. A layer that writes such a gradient may
+// still write it in the FP8 tensor's own dtype where its kernels have only that (the native cross-entropy losses do).
+[[nodiscard]] constexpr DataType gradientDataTypeOf(DataType dataType) {
+    return dataType == DataType::FP8_E4M3 || dataType == DataType::FP8_E5M2 ? DataType::BF16 : dataType;
+}
+
 NLOHMANN_JSON_SERIALIZE_ENUM(DataType,
                              {
                                  {DataType::BOOLEAN, "boolean"},

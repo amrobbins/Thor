@@ -397,7 +397,6 @@ TEST(CategoricalCrossEntropyFused, DenseTrainingPassReportsTheLossThePredictions
 
         const vector<float> loss = toHost(outputs.at("loss"));
         ASSERT_EQ(loss.size(), kRows);
-        const double scale = Impl::Loss::getLossScalingFactor();
         ASSERT_TRUE(physical->getErrorOutput().has_value());
         const vector<float> gradient = toHost(physical->getErrorOutput().value());
         vector<float> predictions;
@@ -409,7 +408,7 @@ TEST(CategoricalCrossEntropyFused, DenseTrainingPassReportsTheLossThePredictions
             for (uint64_t c = 0; c < kClasses; ++c) want -= labels[r * kClasses + c] * log(p[c]);
             EXPECT_NEAR(loss[r], want, 1e-5 * (1.0 + want)) << "row " << r;
             for (uint64_t c = 0; c < kClasses; ++c) {
-                EXPECT_NEAR(gradient[r * kClasses + c], (p[c] - labels[r * kClasses + c]) * scale, 1e-5 * scale) << r << " " << c;
+                EXPECT_NEAR(gradient[r * kClasses + c], p[c] - labels[r * kClasses + c], 1e-5) << r << " " << c;
                 if (predictionsOutput) EXPECT_NEAR(predictions[r * kClasses + c], p[c], 1e-6) << r << " " << c;
             }
         }
@@ -462,7 +461,6 @@ TEST(CategoricalCrossEntropyFused, SparseLabelSmoothingReachesTheKernelAndThePre
     const vector<float> lossValues = toHost(outputs.at("loss"));
     const vector<float> predictions = toHost(outputs.at("predictions"));
     const vector<float> gradient = toHost(physical->getErrorOutput().value());
-    const double scale = Impl::Loss::getLossScalingFactor();
     ASSERT_EQ(lossValues.size(), kRows);
     for (uint32_t r = 0; r < kRows; ++r) {
         const vector<double> p = softmaxRow(&logitValues[r * kClasses]);
@@ -470,7 +468,7 @@ TEST(CategoricalCrossEntropyFused, SparseLabelSmoothingReachesTheKernelAndThePre
         for (uint64_t c = 0; c < kClasses; ++c) {
             const double target = (c == labelValues[r] ? 1.0 - epsilon : 0.0) + epsilon / kClasses;
             want -= target * log(p[c]);
-            EXPECT_NEAR(gradient[r * kClasses + c], (p[c] - target) * scale, 1e-5 * scale) << r << " " << c;
+            EXPECT_NEAR(gradient[r * kClasses + c], p[c] - target, 1e-5) << r << " " << c;
             EXPECT_NEAR(predictions[r * kClasses + c], p[c], 1e-6) << r << " " << c;
         }
         EXPECT_NEAR(lossValues[r], want, 1e-5 * (1.0 + want)) << "row " << r;

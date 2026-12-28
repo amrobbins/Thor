@@ -18,6 +18,7 @@
 #include "DeepLearning/Api/Tensor/Tensor.h"
 #include "Utilities/Expression/Expression.h"
 #include "bindings/python/src/core/cast.h"
+#include "bindings/python/src/core/layers/learning_layer_options.h"
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -139,7 +140,7 @@ void bind_convolution_1d(nb::module_ &m) {
            uint32_t filterWidth,
            uint32_t stride,
            nb::object padding,
-           bool hasBias,
+           std::optional<bool> hasBias,
            nb::object activation,
            shared_ptr<Initializer> weightsInitializer,
            shared_ptr<Initializer> biasesInitializer,
@@ -147,7 +148,11 @@ void bind_convolution_1d(nb::module_ &m) {
            nb::object epilogueInputs,
            uint32_t dilation,
            uint32_t groups,
-           DataType computeDataType) {
+           DataType computeDataType,
+           bool batchNormalization,
+           std::optional<double> batchNormalizationExponentialRunningAverageFactor,
+           std::optional<double> batchNormalizationEpsilon,
+           float dropOut) {
             const bool useRagged = nb::isinstance<RaggedTensor>(featureInput);
             if (!useRagged && !nb::isinstance<Tensor>(featureInput))
                 throw nb::type_error("Convolution1d feature_input must be thor.Tensor or thor.RaggedTensor.");
@@ -165,7 +170,7 @@ void bind_convolution_1d(nb::module_ &m) {
                 .stride(stride)
                 .dilation(dilation)
                 .computeDataType(computeDataType)
-                .hasBias(hasBias);
+                .hasBias(Thor::PythonBindings::resolveHasBias(hasBias, batchNormalization, "Convolution1d"));
             switch (paddingSpec.mode) {
                 case Convolution1dPaddingMode::VALID:
                     builder.validPadding();
@@ -188,6 +193,10 @@ void bind_convolution_1d(nb::module_ &m) {
             if (biasesInitializer != nullptr)
                 builder.biasInitializer(biasesInitializer);
 
+            Thor::PythonBindings::applyBatchNormalizationAndDropOut(
+                builder, batchNormalization, batchNormalizationExponentialRunningAverageFactor, batchNormalizationEpsilon, dropOut, "Convolution1d",
+                !useRagged);
+
             Convolution1d built = builder.build();
             new (self) Convolution1d(std::move(built));
         },
@@ -197,7 +206,7 @@ void bind_convolution_1d(nb::module_ &m) {
         "filter_width"_a,
         "stride"_a = 1,
         "padding"_a = nb::str("valid"),
-        "has_bias"_a = true,
+        "has_bias"_a.none() = nb::none(),
         "activation"_a.none() = nb::str(DEFAULT_ACTIVATION_SENTINEL),
         "weights_initializer"_a = nb::none(),
         "biases_initializer"_a = nb::none(),
@@ -205,7 +214,11 @@ void bind_convolution_1d(nb::module_ &m) {
         "epilogue_inputs"_a.none() = nb::none(),
         "dilation"_a = 1,
         "groups"_a = 1,
-        "compute_data_type"_a = DataType::FP32);
+        "compute_data_type"_a = DataType::FP32,
+        "batch_normalization"_a = false,
+        "batch_normalization_exponential_running_average_factor"_a.none() = nb::none(),
+        "batch_normalization_epsilon"_a.none() = nb::none(),
+        "drop_out"_a = 0.0f);
 
     convolution_1d.def_static("epilogue_input",
                               &makePythonEpilogueInput,
@@ -273,5 +286,15 @@ void bind_convolution_1d(nb::module_ &m) {
         ``compute_data_type=thor.DataType.fp32`` requests strict FP32 convolution
         math. ``thor.DataType.tf32`` explicitly permits TensorFloat-32 execution
         for FP32 input, weight, and output storage.
+
+        ``has_bias`` defaults to a bias, unless ``batch_normalization`` is set.
+        ``batch_normalization=True`` follows the layer with a ``BatchNormalization`` and runs the
+        layer's activation after the normalization (in its kernels where they can run it): layer,
+        normalization, activation. The layer then has no bias (the normalization's shift is the
+        bias; ``has_bias=True`` is refused) and takes no epilogue.
+        ``batch_normalization_exponential_running_average_factor`` (in (0, 1]) and
+        ``batch_normalization_epsilon`` (above 0) are the normalization's; ``None`` is its default.
+        ``drop_out`` (0 to 1, default 0: none) follows the layer's output, after the activation and
+        the normalization, with a ``DropOut`` of that proportion.
         )nbdoc";
 }

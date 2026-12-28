@@ -1,7 +1,12 @@
 #include "Utilities/Expression/Fp8BlockCopies.h"
 
+#include "Utilities/Common/Rounding.h"
+#include "Utilities/Expression/Fp16TensorRoutes.h"
+#include "Utilities/Expression/Fp16TensorScale.h"
+
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -15,9 +20,11 @@ std::string elementSuffix(DataType element_dtype) {
             return "e4m3";
         case DataType::FP8_E5M2:
             return "e5m2";
+        case DataType::FP16:
+            return "fp16";  // the tensor-scaled copy
         default:
-            throw std::invalid_argument("An FP8 block copy is FP8_E4M3 or FP8_E5M2, not " + TensorDescriptor::getElementTypeName(element_dtype) +
-                                        ".");
+            throw std::invalid_argument("An FP8 block copy is FP8_E4M3 or FP8_E5M2 (and a tensor-scaled copy FP16), not " +
+                                        TensorDescriptor::getElementTypeName(element_dtype) + ".");
     }
 }
 
@@ -33,6 +40,38 @@ std::set<uint32_t> inputNodesNamed(const PhysicalExpression& expr, const std::st
 }
 
 DataType elementDTypeOf(const ExprNode& quantize) { return quantize.output_dtype.value_or(DataType::FP8_E4M3); }
+
+// Whether a MATMUL's lhs / rhs is its packed rows: their copies are stored over the rows of the GEMM's bucket, by its own
+// plan (Fp8BlockLowering.h), never read from another layer's copies (those are over all the rows).
+bool packedRowsOperand(const ExprNode& matmul, bool lhs) {
+    const MatmulPackedRowBinding binding = matmul.matmul_packed_row_binding;
+    return lhs ? (binding == MatmulPackedRowBinding::RowsA || binding == MatmulPackedRowBinding::RowsAAndRowsB)
+               : (binding == MatmulPackedRowBinding::RowsB || binding == MatmulPackedRowBinding::RowsAAndRowsB);
+}
+
+// Whether the input is stored as FP8: its quantizations are the tensor itself, taken for what it is (Fp8BlockLowering.h),
+// so it has no copies to ask for, give or read.
+bool storedAsFp8(const PhysicalExpression& expr, const std::set<uint32_t>& inputs) {
+    for (uint32_t i : inputs) {
+        const ExprNode& node = expr.nodes[i];
+        const std::optional<DataType> dtype = node.input_tensor_dtype.has_value() ? node.input_tensor_dtype : node.output_dtype;
+        if (dtype == DataType::FP8_E4M3 || dtype == DataType::FP8_E5M2) return true;
+    }
+    return false;
+}
+
+// Whether the input is stored as FP16: a tensor-scaled FP16 GEMM reads it as it is (Fp8BlockLowering.h), so it has no
+// FP16 copy to ask for, give or read.
+bool storedAsFp16(const PhysicalExpression& expr, const std::set<uint32_t>& inputs) {
+    for (uint32_t i : inputs) {
+        const ExprNode& node = expr.nodes[i];
+        const std::optional<DataType> dtype = node.input_tensor_dtype.has_value() ? node.input_tensor_dtype : node.output_dtype;
+        if (dtype == DataType::FP16) return true;
+    }
+    return false;
+}
+
+const Fp8BlockCopyKey kFp16TensorCopy{true, DataType::FP16};
 
 // The nodes whose value is the input's matrix (fp8BlockMatrixDimensions of its dims): the input's INPUT nodes, and each
 // reshape of one to that matrix, as a layer flattens a [batch, tokens, features] input for its GEMM. Without the dims,
@@ -58,7 +97,7 @@ bool fp8BlockInputReadOnlyThroughCopies(const PhysicalOutputs& outputs,
     if (outputs.isConditional() || !outputs.expr) return false;
     const PhysicalExpression& expr = *outputs.expr;
     const std::set<uint32_t> inputs = inputNodesNamed(expr, input_name);
-    if (inputs.empty()) return false;
+    if (inputs.empty() || storedAsFp8(expr, inputs)) return false;
     // The input is read as its matrix (itself, or flattened to it) and the matrix only by quantizations.
     const std::set<uint32_t> matrices = matrixNodesOf(expr, inputs, input_dims);
     std::set<uint32_t> quantizations;
@@ -67,7 +106,8 @@ bool fp8BlockInputReadOnlyThroughCopies(const PhysicalOutputs& outputs,
         const ExprNode& node = expr.nodes[i];
         forEachNodeOperandOfKind(node, [&](uint32_t operand, LogicalDependencyKind kind) {
             if (!matrices.contains(operand)) return;
-            if (isFp8QuantizeBlocksOp(node.op) && kind == LogicalDependencyKind::Lhs) {
+            // (A tensor-scaled FP16 quantization is not read through FP8 copies: it is any other reader here.)
+            if (isFp8BlockQuantization(node) && kind == LogicalDependencyKind::Lhs) {
                 quantizations.insert(i);
             } else if (!(matrices.contains(i) && inputs.contains(operand))) {
                 only_quantized = false;
@@ -84,6 +124,10 @@ bool fp8BlockInputReadOnlyThroughCopies(const PhysicalOutputs& outputs,
                 return;
             }
             const bool as_lhs = kind == LogicalDependencyKind::Lhs;
+            if (packedRowsOperand(node, as_lhs)) {
+                fine = false;
+                return;
+            }
             const DataType dtype = elementDTypeOf(expr.nodes[operand]);
             // The forward reads it along its K; the gradient GEMM that reads it, the other way.
             const bool forward_along_rows = as_lhs ? !node.transpose_lhs : node.transpose_rhs;
@@ -94,6 +138,30 @@ bool fp8BlockInputReadOnlyThroughCopies(const PhysicalOutputs& outputs,
         if (!fine) return false;
     }
     return true;
+}
+
+Tensor newFp8BlockCopyTensor(const TensorPlacement& placement, Fp8BlockCopyKey key, uint64_t rows, uint64_t columns) {
+    Tensor copy(placement, TensorDescriptor(key.element_dtype, {rows, columns}));
+    if (isFp16TensorCopy(key)) {
+        if (!key.along_rows) {
+            throw std::invalid_argument("A tensor-scaled FP16 copy is kept as the copy along rows.");
+        }
+        copy.setFp8BlockScales(true, Tensor(placement, TensorDescriptor(DataType::UINT32, {Fp16TensorScale::kScaleElements})));
+        return copy;
+    }
+    const uint64_t scale_bytes = thor::rounding::ue8m0ScaleBytes(key.along_rows ? rows : columns, key.along_rows ? columns : rows);
+    copy.setFp8BlockScales(key.along_rows, Tensor(placement, TensorDescriptor(DataType::UINT8, {scale_bytes})));
+    return copy;
+}
+
+std::string fp8BlockCopiesText(const std::set<Fp8BlockCopyKey>& copies) {
+    size_t fp16 = 0;
+    for (const Fp8BlockCopyKey& key : copies) fp16 += isFp16TensorCopy(key) ? 1 : 0;
+    const size_t fp8 = copies.size() - fp16;
+    const std::string fp16_text = std::to_string(fp16) + (fp16 == 1 ? " tensor-scaled FP16 copy" : " tensor-scaled FP16 copies");
+    if (fp16 == 0) return std::to_string(fp8) + " FP8 copies";
+    if (fp8 == 0) return fp16_text;
+    return std::to_string(fp8) + " FP8 copies and " + fp16_text;
 }
 
 std::string fp8BlockCopyName(const std::string& tensor_name, Fp8BlockCopyKey key) {
@@ -107,7 +175,7 @@ std::string fp8BlockCopyScalesName(const std::string& tensor_name, Fp8BlockCopyK
 std::optional<std::string> fp8BlockCopySourceName(const std::string& name) {
     const std::string prefix = "__thor_fp8_";
     if (!name.starts_with(prefix)) return std::nullopt;
-    for (const char* suffix : {"_rows_e4m3", "_rows_e5m2", "_columns_e4m3", "_columns_e5m2"}) {
+    for (const char* suffix : {"_rows_e4m3", "_rows_e5m2", "_columns_e4m3", "_columns_e5m2", "_rows_fp16"}) {
         const std::string tail(suffix);
         if (name.size() > prefix.size() + tail.size() && name.ends_with(tail)) {
             return name.substr(prefix.size(), name.size() - prefix.size() - tail.size());
@@ -123,23 +191,35 @@ std::set<Fp8BlockCopyKey> fp8BlockCopiesReadOfInput(const PhysicalOutputs& outpu
     std::set<Fp8BlockCopyKey> copies;
     if (outputs.isConditional() || !outputs.expr) return copies;
     const PhysicalExpression& expr = *outputs.expr;
-    const std::set<uint32_t> matrices = matrixNodesOf(expr, inputNodesNamed(expr, input_name), input_dims);
+    const std::set<uint32_t> inputs = inputNodesNamed(expr, input_name);
+    if (storedAsFp8(expr, inputs)) return copies;
+    const bool as_fp16 = storedAsFp16(expr, inputs);
+    const std::set<uint32_t> matrices = matrixNodesOf(expr, inputs, input_dims);
     const auto quantizesInput = [&](uint32_t node) {
         return node < expr.nodes.size() && isFp8QuantizeBlocksOp(expr.nodes[node].op) && matrices.contains(expr.nodes[node].lhs);
     };
     for (const ExprNode& node : expr.nodes) {
         if (node.op != ExprOp::MATMUL) continue;
         // lhs: K runs along its rows unless it is transposed; rhs: down its columns unless it is transposed. The
-        // gradient GEMM that reads an operand reads it the other way.
-        if (quantizesInput(node.lhs)) {
+        // gradient GEMM that reads an operand reads it the other way. A tensor-scaled FP16 copy is one, read either way
+        // (and a matrix stored as FP16 is read as it is).
+        if (quantizesInput(node.lhs) && !packedRowsOperand(node, true)) {
             const DataType dtype = elementDTypeOf(expr.nodes[node.lhs]);
-            copies.insert({!node.transpose_lhs, dtype});
-            if (training && node.matmul_fp8_rhs_gradient) copies.insert({node.transpose_lhs, dtype});
+            if (dtype == DataType::FP16) {
+                if (!as_fp16) copies.insert(kFp16TensorCopy);
+            } else {
+                copies.insert({!node.transpose_lhs, dtype});
+                if (training && node.matmul_fp8_rhs_gradient) copies.insert({node.transpose_lhs, dtype});
+            }
         }
-        if (quantizesInput(node.rhs)) {
+        if (quantizesInput(node.rhs) && !packedRowsOperand(node, false)) {
             const DataType dtype = elementDTypeOf(expr.nodes[node.rhs]);
-            copies.insert({node.transpose_rhs, dtype});
-            if (training && node.matmul_fp8_lhs_gradient) copies.insert({!node.transpose_rhs, dtype});
+            if (dtype == DataType::FP16) {
+                if (!as_fp16) copies.insert(kFp16TensorCopy);
+            } else {
+                copies.insert({node.transpose_rhs, dtype});
+                if (training && node.matmul_fp8_lhs_gradient) copies.insert({!node.transpose_rhs, dtype});
+            }
         }
     }
     return copies;
@@ -160,6 +240,9 @@ PhysicalOutputs withFp8BlockCopyOutputs(const PhysicalOutputs& outputs, const st
     result.expr = std::make_shared<PhysicalExpression>(*outputs.expr);
     PhysicalExpression& expr = *result.expr;
     for (const Fp8BlockCopyKey& key : copies) {
+        if (isFp16TensorCopy(key) && !key.along_rows) {
+            throw std::invalid_argument("withFp8BlockCopyOutputs: a tensor-scaled FP16 copy is kept as the copy along rows.");
+        }
         // As Expression::fp8BlockCopy / fp8BlockScales make them.
         ExprNode values{};
         values.op = key.along_rows ? ExprOp::FP8_BLOCKS_ALONG_ROWS : ExprOp::FP8_BLOCKS_ALONG_COLUMNS;
@@ -169,8 +252,8 @@ PhysicalOutputs withFp8BlockCopyOutputs(const PhysicalOutputs& outputs, const st
         ExprNode scales{};
         scales.op = key.along_rows ? ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS : ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS;
         scales.lhs = matrix;
-        scales.output_dtype = DataType::UINT8;
-        scales.compute_dtype = DataType::UINT8;
+        scales.output_dtype = isFp16TensorCopy(key) ? DataType::UINT32 : DataType::UINT8;
+        scales.compute_dtype = scales.output_dtype;
         expr.nodes.push_back(std::move(values));
         result.outputs.push_back(NamedOutput{fp8BlockCopyName(output_name, key), static_cast<uint32_t>(expr.nodes.size() - 1), {}});
         expr.nodes.push_back(std::move(scales));
@@ -191,6 +274,7 @@ PhysicalOutputs withStoredFp8BlockInputs(const PhysicalOutputs& outputs,
     std::vector<uint32_t> quantizations;
     for (uint32_t i = 0; i < source.nodes.size(); ++i) {
         const ExprNode& node = source.nodes[i];
+        // (A tensor-scaled FP16 quantization takes the one FP16 copy, {along rows, FP16}.)
         if (!isFp8QuantizeBlocksOp(node.op) || !matrices.contains(node.lhs)) continue;
         if (copies.contains({true, elementDTypeOf(node)}) || copies.contains({false, elementDTypeOf(node)})) quantizations.push_back(i);
     }
@@ -212,7 +296,7 @@ PhysicalOutputs withStoredFp8BlockInputs(const PhysicalOutputs& outputs,
     };
     for (const Fp8BlockCopyKey& key : copies) {
         addInput(fp8BlockCopyName(input_name, key), key.element_dtype);
-        addInput(fp8BlockCopyScalesName(input_name, key), DataType::UINT8);
+        addInput(fp8BlockCopyScalesName(input_name, key), isFp16TensorCopy(key) ? DataType::UINT32 : DataType::UINT8);
     }
     const uint32_t shift = static_cast<uint32_t>(expr.nodes.size());
     for (const ExprNode& source_node : source.nodes) {

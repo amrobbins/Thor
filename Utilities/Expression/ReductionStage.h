@@ -253,13 +253,29 @@ class StampedReduction final : public StampedStage {
     void runOn(Stream& run_stream) const override;
 
     // A sum to FP32 by one R / KR kernel takes part in fusing: what makes its input is made as it is added up
-    // (KR/FusableKRSum.h), by the kernel and shape the reducer selected. A Split's finishing kernel is the rest.
+    // (KR/FusableKRSum.h), by the kernel and shape the reducer selected. A Split's finishing kernel is the rest. So does a
+    // reduction by one joined pass (Joined/JoinedReduction.h), of any operation, with what reads its output too.
     [[nodiscard]] StageFusion stageFusion(const CompiledExecutionStage& stage,
                                           const std::vector<StageFusionTensor>& inputs,
                                           const std::vector<StageFusionTensor>& outputs) const override;
-    [[nodiscard]] std::vector<Tensor> alsoWrites() const override;  // a Split's partials, as a fused kernel writes them
+    // And a sum over one middle run of its input, a bias's gradient: a joined pass makes partials of it, which a reducer of
+    // its own then adds up (StampedReducer::fusableRows). By itself it runs the reducer's precompiled kernels.
+    [[nodiscard]] std::vector<Tensor> alsoWrites() const override;  // a Split's partials or a sum of rows', as a fused kernel writes them
+    [[nodiscard]] bool restWritesOutputs() const override { return isFusableInRows(); }
     void runRestOn(Stream& run_stream) const override;
-    void releaseFusionMemory() const override { fused_partials = Tensor(); }
+    void releaseFusionMemory() const override {
+        fused_partials = Tensor();
+        partials_sum.reset();
+    }
+    // Whether it is a joined pass: fused with other plans' stages and its own plan's, as an elementwise kernel is.
+    [[nodiscard]] bool isJoined() const { return arg_reduction == nullptr && cub_reduction != nullptr && cub_reduction->fusableJoined().has_value(); }
+    // Whether it is fused as a sum of rows, with other plans' stages.
+    [[nodiscard]] bool isFusableInRows() const { return arg_reduction == nullptr && cub_reduction != nullptr && cub_reduction->fusableRows().has_value(); }
+    // Whether it may be fused with other plans' stages. The other kernels are fused within their plan
+    // (StampedExecutionPlan::fuseReductions), and a loss's sum with the loss.
+    [[nodiscard]] bool isFusableAcrossPlans() const { return isJoined() || isFusableInRows(); }
+    // The reducer whose sum is fused (StampedReducer::fusedSumShapes); null where it is no such sum.
+    [[nodiscard]] const StampedReducer* fusableReducer() const { return cub_reduction != nullptr && cub_reduction->fusableSum().has_value() ? cub_reduction.get() : nullptr; }
 
     uint32_t gpuNum() const override { return output.getPlacement().getDeviceNum(); }
 
@@ -325,6 +341,7 @@ class StampedReduction final : public StampedStage {
     std::shared_ptr<StampedArgReducer> arg_reduction;
     std::optional<Tensor> winner_indices;
     mutable Tensor fused_partials;
+    mutable std::shared_ptr<StampedReducer> partials_sum;  // of a sum of rows' partials, over the shards, to the output
     Stream stream;
 };
 
@@ -338,6 +355,7 @@ class StampedArgMinMax final : public StampedStage {
 
     void run();
     void runOn(Stream& run_stream) const override;
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override;
 
     uint32_t gpuNum() const override { return output.getPlacement().getDeviceNum(); }
 
@@ -350,6 +368,7 @@ class StampedArgMinMax final : public StampedStage {
 
    private:
     const std::shared_ptr<BuiltReduction> built_reduction;
+    const StridedSpan input;
     Tensor output;
     std::shared_ptr<StampedArgReducer> cub_arg_reduction;
     Stream stream;
@@ -363,6 +382,7 @@ class StampedReduceMinMaxBackward final : public StampedStage {
 
     void run();
     void runOn(Stream& run_stream) const override;
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override;
 
     uint32_t gpuNum() const override { return output.getPlacement().getDeviceNum(); }
 

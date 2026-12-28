@@ -2088,3 +2088,30 @@ TEST(TensorFp8Blocks, ScalesCopiesAndRequestsBelongToTheAllocation) {
     tokens.setFp8BlockCopy(copy);
     EXPECT_TRUE(tokens.getFp8BlockCopy(rows).has_value());
 }
+
+// A tensor-scaled FP16 copy (Fp16TensorScale.h) travels on its matrix's tensor as an FP8 copy does, under the key
+// {along rows, FP16}: an FP16 matrix carrying its scale, 4 UINT32, in place of block scales.
+TEST(TensorFp8Blocks, ATensorScaledFp16CopyCarriesItsScale) {
+    const TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
+    Tensor matrix(cpuPlacement, TensorDescriptor(DataType::FP32, {4, 8, 16}));
+    const Fp8BlockCopyKey key{true, DataType::FP16};
+    Tensor copy(cpuPlacement, TensorDescriptor(DataType::FP16, {32, 16}));
+    EXPECT_THROW(copy.setFp8BlockScales(true, Tensor(cpuPlacement, TensorDescriptor(DataType::UINT8, {4}))), std::invalid_argument);
+    EXPECT_THROW(copy.setFp8BlockScales(true, Tensor(cpuPlacement, TensorDescriptor(DataType::UINT32, {8}))), std::invalid_argument);
+    EXPECT_THROW(copy.setFp8BlockScales(false, Tensor(cpuPlacement, TensorDescriptor(DataType::UINT32, {4}))), std::invalid_argument)
+        << "it has no direction: it is kept as the copy along rows";
+    EXPECT_FALSE(copy.hasFp8BlockScales());
+    const Tensor scale(cpuPlacement, TensorDescriptor(DataType::UINT32, {4}));
+    copy.setFp8BlockScales(true, scale);
+    EXPECT_TRUE(copy.fp8BlocksRunAlongRows());
+    matrix.requestFp8BlockCopies({key});
+    EXPECT_EQ(matrix.getFp8BlockCopyRequests(), (std::set<Fp8BlockCopyKey>{key}));
+    matrix.setFp8BlockCopy(copy);
+    ASSERT_TRUE(matrix.getFp8BlockCopy(key).has_value());
+    EXPECT_TRUE(matrix.getFp8BlockCopy(key).value() == copy);
+    EXPECT_TRUE(matrix.getFp8BlockCopy(key)->getFp8BlockScales() == scale);
+    EXPECT_FALSE(matrix.getFp8BlockCopy(Fp8BlockCopyKey{true, DataType::FP8_E4M3}).has_value());
+    // A rank-3 FP16 tensor is no copy: a copy is its matrix.
+    Tensor sameShape(cpuPlacement, TensorDescriptor(DataType::FP16, {4, 8, 16}));
+    EXPECT_THROW(sameShape.setFp8BlockScales(true, scale), std::invalid_argument);
+}

@@ -153,7 +153,7 @@ The dense update is:
 - ``v <- momentum * v + alpha * trust_ratio * u``
 - ``w <- w - v``
 
-where ``g`` is Thor's batch/loss-scale normalized gradient. For 1-D tensors,
+where ``g`` is the batch's gradient divided by the batch size. For 1-D tensors,
 Thor uses a trust ratio of 1.0, matching the common practice of excluding bias
 and normalization parameters from layer-wise scaling.
 

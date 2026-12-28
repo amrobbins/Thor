@@ -344,7 +344,7 @@ void CategoricalCrossEntropyWithLogits::infer(optional<Tensor> logits, optional<
     }
     args.classes = numClasses;
     const float weight = materializeLossWeight(lossWeight);
-    args.gradientScale = static_cast<float>(lossScalingFactor) * weight;
+    args.gradientScale = weight;
     args.lossScale = weight;
     launchCategoricalCrossEntropyWithLogits(args, stream);
 }

@@ -32,6 +32,8 @@ enum class ExecutionStageKind {
     DirectConv1d,
     DirectConv1dBackward,
     TakeAlongAxisBackward,
+    Pooling,
+    Upsampling,
     DirectConvNd,
     DirectConvNdBackward,
     Fp8BlockStore,
@@ -93,6 +95,10 @@ enum class ExecutionStageKind {
             return "DirectConvNdBackward";
         case ExecutionStageKind::TakeAlongAxisBackward:
             return "TakeAlongAxisBackward";
+        case ExecutionStageKind::Pooling:
+            return "Pooling";
+        case ExecutionStageKind::Upsampling:
+            return "Upsampling";
         case ExecutionStageKind::Fp8BlockStore:
             return "Fp8BlockStore";
         case ExecutionStageKind::Einsum:

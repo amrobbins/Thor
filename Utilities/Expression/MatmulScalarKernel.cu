@@ -1,5 +1,7 @@
 #include "Utilities/Expression/MatmulScalarKernel.h"
 
+#include "Utilities/Expression/Fp16TensorScale.h"
+
 #include <stdexcept>
 
 namespace ThorImplementation {
@@ -17,7 +19,23 @@ __global__ void writeFp32DeviceScalarKernel(float* output, float value) {
     }
 }
 
+__global__ void fp16ScaledGemmFactorsKernel(const int* lhs_scale, const int* rhs_scale, float* factors) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const int lhs_exponent = lhs_scale != nullptr ? lhs_scale[0] : 0;
+        const int rhs_exponent = rhs_scale != nullptr ? rhs_scale[0] : 0;
+        factors[0] = Fp16TensorScale::gemmAlpha(lhs_exponent, rhs_exponent);
+        factors[1] = 0.0f;
+    }
+}
+
 }  // namespace
+
+void launchFp16ScaledGemmFactors(const uint32_t* lhs_scale, const uint32_t* rhs_scale, float* factors, cudaStream_t stream) {
+    if (factors == nullptr) {
+        throw std::runtime_error("launchFp16ScaledGemmFactors received null factors pointer.");
+    }
+    fp16ScaledGemmFactorsKernel<<<1, 1, 0, stream>>>(reinterpret_cast<const int*>(lhs_scale), reinterpret_cast<const int*>(rhs_scale), factors);
+}
 
 void launchScaleFp32DeviceScalar(const float* input, float* output, float scale, cudaStream_t stream) {
     if (input == nullptr || output == nullptr) {

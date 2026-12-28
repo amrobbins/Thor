@@ -289,7 +289,7 @@ TEST(ConnectedLogicalRaggedLearning, SavedB2AndB7TrainWithRawReportingFanoutAndA
                 ASSERT_TRUE(isfinite(grads[idx])) << idx;
                 EXPECT_GE(losses[idx], -1e-5f);
                 EXPECT_NEAR(fabs(grads[idx]),
-                    2.f * sqrtf(max(0.f, losses[idx])) * Impl::Loss::getLossScalingFactor(), 6e-2f);
+                    2.f * sqrtf(max(0.f, losses[idx])), 6e-2f);
                 sawNonZeroGradient |= fabsf(grads[idx]) > 1e-5f;
             }
         EXPECT_TRUE(sawNonZeroGradient);
@@ -475,7 +475,7 @@ TEST(ConnectedLogicalRaggedLayerNormTraining, SavedB2B7BackpropagatesThroughLaye
             EXPECT_TRUE(isfinite(gradients[i])) << i;
             nonzero |= isfinite(gradients[i]) && fabsf(gradients[i]) > 1e-6f;
             EXPECT_NEAR(fabsf(gradients[i]),
-                        2.f * sqrtf(max(0.f, losses[i])) * Impl::Loss::getLossScalingFactor(), 6e-2f);
+                        2.f * sqrtf(max(0.f, losses[i])), 6e-2f);
         }
         EXPECT_TRUE(nonzero);
         ASSERT_EQ(reports.size(), b);

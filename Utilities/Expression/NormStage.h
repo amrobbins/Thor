@@ -27,6 +27,23 @@
 
 namespace ThorImplementation {
 
+// A norm stage that writes its rows as the FP8 operand along rows of the GEMM that reads them (ExecutionPlanner joins
+// an FP8 block store of a norm's rows into the norm: NormForwardFp8RowsKernel): which of its outputs is which. The rows
+// themselves are an output only where something else reads them.
+struct NormFp8Rows {
+    DataType fp8 = DataType::FP8_E4M3;
+    std::optional<size_t> values_output;
+    size_t copy_output = 0;
+    size_t scales_output = 0;
+
+    [[nodiscard]] size_t outputs() const { return values_output.has_value() ? 3 : 2; }
+};
+// Its tensors, as stamped; `values` uninitialized where the rows are not written.
+struct NormFp8RowsTensors {
+    Tensor copy;
+    Tensor scales;
+};
+
 struct CompiledRmsNorm : public CompiledStagePayload {
     uint64_t normalized_feature_count = 0;
     // Non-zero for packed ragged values. The flattened outer dimension may
@@ -41,6 +58,7 @@ struct CompiledRmsNorm : public CompiledStagePayload {
     DataType output_dtype = DataType::FP16;
     DataType compute_dtype = DataType::FP32;
     std::string debug_name = "thor_expr_rms_norm";
+    std::optional<NormFp8Rows> fp8_rows;  // the rows as an FP8 copy along rows (NormFp8Rows)
 
     [[nodiscard]] constexpr RaggedPartitionRequirement raggedPartitionRequirement() const noexcept override {
         return ragged_offsets_input_slot != UINT32_MAX ? RaggedPartitionRequirement::HOST_EXTENT
@@ -121,6 +139,7 @@ struct CompiledLayerNorm : public CompiledStagePayload {
     DataType output_dtype = DataType::FP16;
     DataType compute_dtype = DataType::FP32;
     std::string debug_name = "thor_expr_layer_norm";
+    std::optional<NormFp8Rows> fp8_rows;  // as CompiledRmsNorm's
 
     [[nodiscard]] constexpr RaggedPartitionRequirement raggedPartitionRequirement() const noexcept override {
         return ragged_offsets_input_slot != UINT32_MAX ? RaggedPartitionRequirement::HOST_EXTENT
@@ -265,7 +284,7 @@ class StampedRmsNorm final : public StampedStage {
     [[nodiscard]] std::vector<Tensor> alsoWrites() const override;
     void ranFused() const override;
 
-    uint32_t gpuNum() const override { return output.getPlacement().getDeviceNum(); }
+    uint32_t gpuNum() const override { return input.getPlacement().getDeviceNum(); }
 
     Tensor getOutputTensor() const { return output; }
     [[nodiscard]] std::optional<uint64_t> runtimeLogicalFlopCount(uint64_t valid_example_count = 0) const override;
@@ -278,20 +297,28 @@ class StampedRmsNorm final : public StampedStage {
                                    const std::optional<Tensor>& backward_row_partition_offsets) const;
     void retainForwardStateForBackward();
 
+    // fp8_rows: the compiled stage's FP8 copy and its scales; output is then uninitialized where the rows are not written.
     StampedRmsNorm(std::shared_ptr<CompiledRmsNorm> compiled,
                    const Tensor& input,
                    const Tensor& scale,
                    const Tensor& output,
                    const Stream& stream,
                    std::optional<Tensor> row_partition_offsets = std::nullopt,
-                   std::shared_ptr<RmsNormForwardState> forward_state = nullptr);
+                   std::shared_ptr<RmsNormForwardState> forward_state = nullptr,
+                   std::optional<NormFp8RowsTensors> fp8_rows = std::nullopt);
+
+    [[nodiscard]] const std::optional<NormFp8RowsTensors>& fp8RowsTensors() const { return fp8_rows; }
 
     [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override {
         StageIoDiagnostic diagnostic;
-        diagnostic.detail = "rms norm";
+        diagnostic.detail = fp8_rows.has_value() ? "rms norm, fp8 rows" : "rms norm";
         diagnostic.reads.push_back(detail::stageTensorDiagnostic("input", input));
         diagnostic.reads.push_back(detail::stageTensorDiagnostic("scale", scale));
-        diagnostic.writes.push_back(detail::stageTensorDiagnostic("output", output));
+        if (output.isInitialized()) diagnostic.writes.push_back(detail::stageTensorDiagnostic("output", output));
+        if (fp8_rows.has_value()) {
+            diagnostic.writes.push_back(detail::stageTensorDiagnostic("fp8_rows", fp8_rows->copy));
+            diagnostic.writes.push_back(detail::stageTensorDiagnostic("fp8_rows_scales", fp8_rows->scales));
+        }
         return diagnostic;
     }
 
@@ -305,6 +332,8 @@ class StampedRmsNorm final : public StampedStage {
     std::shared_ptr<RmsNormForwardState> forward_state;
     PackedRowNormBuckets packed_buckets;
     std::optional<NormForwardKernel> kernel;  // made when it is stamped
+    std::optional<NormFp8RowsTensors> fp8_rows;
+    std::optional<NormForwardFp8RowsKernel> fp8_kernel;  // in place of `kernel` where it writes them
 };
 
 class StampedRmsNormBackward final : public StampedStage {
@@ -398,7 +427,7 @@ class StampedLayerNorm final : public StampedStage {
     void runOn(Stream& run_stream) const override;
     [[nodiscard]] std::vector<Tensor> alsoWrites() const override;
     void ranFused() const override;
-    uint32_t gpuNum() const override { return output.getPlacement().getDeviceNum(); }
+    uint32_t gpuNum() const override { return input.getPlacement().getDeviceNum(); }
     Tensor getOutputTensor() const { return output; }
     [[nodiscard]] std::optional<uint64_t> runtimeLogicalFlopCount(uint64_t valid_example_count = 0) const override;
     [[nodiscard]] std::optional<uint64_t> runtimeLogicalByteCount(uint64_t valid_example_count = 0) const noexcept override;
@@ -415,6 +444,7 @@ class StampedLayerNorm final : public StampedStage {
                                                 const Tensor& backward_dy,
                                                 const std::optional<Tensor>& backward_row_partition_offsets) const;
 
+    // fp8_rows: as StampedRmsNorm's.
     StampedLayerNorm(std::shared_ptr<CompiledLayerNorm> compiled,
                      Tensor input,
                      Tensor scale,
@@ -422,15 +452,22 @@ class StampedLayerNorm final : public StampedStage {
                      Tensor output,
                      const Stream& stream,
                      std::optional<Tensor> row_partition_offsets = std::nullopt,
-                     std::shared_ptr<LayerNormForwardState> forward_state = nullptr);
+                     std::shared_ptr<LayerNormForwardState> forward_state = nullptr,
+                     std::optional<NormFp8RowsTensors> fp8_rows = std::nullopt);
+
+    [[nodiscard]] const std::optional<NormFp8RowsTensors>& fp8RowsTensors() const { return fp8_rows; }
 
     [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override {
         StageIoDiagnostic diagnostic;
-        diagnostic.detail = "layer norm";
+        diagnostic.detail = fp8_rows.has_value() ? "layer norm, fp8 rows" : "layer norm";
         diagnostic.reads.push_back(detail::stageTensorDiagnostic("input", input));
         diagnostic.reads.push_back(detail::stageTensorDiagnostic("scale", scale));
         diagnostic.reads.push_back(detail::stageTensorDiagnostic("bias", bias));
-        diagnostic.writes.push_back(detail::stageTensorDiagnostic("output", output));
+        if (output.isInitialized()) diagnostic.writes.push_back(detail::stageTensorDiagnostic("output", output));
+        if (fp8_rows.has_value()) {
+            diagnostic.writes.push_back(detail::stageTensorDiagnostic("fp8_rows", fp8_rows->copy));
+            diagnostic.writes.push_back(detail::stageTensorDiagnostic("fp8_rows_scales", fp8_rows->scales));
+        }
         return diagnostic;
     }
 
@@ -446,6 +483,8 @@ class StampedLayerNorm final : public StampedStage {
     std::optional<NormForwardKernel> kernel;  // made when it is stamped
     bool prepared_training_forward = false;
     std::shared_ptr<LayerNormForwardState> forward_state;
+    std::optional<NormFp8RowsTensors> fp8_rows;
+    std::optional<NormForwardFp8RowsKernel> fp8_kernel;  // in place of `kernel` where it writes them
 };
 
 // Stamp-local backward for the three LayerNorm gradient routes, on Thor's LayerNorm backward kernel

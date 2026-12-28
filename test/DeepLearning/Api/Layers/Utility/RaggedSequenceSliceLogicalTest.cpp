@@ -309,8 +309,7 @@ TEST(RaggedSequenceSliceLogical, SavedForwardAndBackwardAtTwoAndSeven) {
             for (uint32_t col = 0; col < length; ++col)
                 for (uint32_t f = 0; f < 2; ++f) {
                     const bool selected = col >= 1 && col < 4;
-                    const float expected = selected ? 2.0f * upstreamDelta(row, col - 1, f) *
-                        Impl::Loss::getLossScalingFactor() : 0.0f;
+                    const float expected = selected ? 2.0f * upstreamDelta(row, col - 1, f) : 0.0f;
                     EXPECT_NEAR(sourceGrad[(offsets[row] + col) * 2 + f], expected, 7e-3f)
                         << "source gradient row=" << row << " col=" << col;
                 }

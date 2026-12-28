@@ -120,7 +120,7 @@ class CudaSourceEmitter {
 
     // A pointwise expression as statements for another kernel: one declaration per node the output reads, named with
     // `suffix`, and the output as an FP32 C++ expression. input_slot_value gives the C++ value of each input slot (in the
-    // slot's resolved dtype). expr must be dtype-resolved and pointwise (DirectConv1dEpilogue checks the ops).
+    // slot's resolved dtype); index, where given, the element's (a dropout, which needs it, is refused without). expr must be dtype-resolved and pointwise (DirectConv1dEpilogue checks the ops).
     struct ScalarFragment {
         std::vector<std::string> statements;
         std::string result;
@@ -128,7 +128,8 @@ class CudaSourceEmitter {
     static ScalarFragment emitScalarFragment(const PhysicalExpression& expr,
                                              uint32_t output_node,
                                              const std::function<std::string(uint32_t)>& input_slot_value,
-                                             const std::string& suffix);
+                                             const std::string& suffix,
+                                             const std::string& index = {});
 };
 
 // One FP32 value's unary / binary op as the fused kernels write it (CudaSourceEmitterNodes.cpp). Kernels built outside

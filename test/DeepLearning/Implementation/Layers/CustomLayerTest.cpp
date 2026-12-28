@@ -152,11 +152,10 @@ void subtractScaledInPlace(std::vector<float>& lhs, const std::vector<float>& rh
 }
 
 float sgdReferenceStep(float learningRate, uint64_t effectiveBatchSize) {
-    const float lossScalingFactor = Loss::getLossScalingFactor();
-    if (effectiveBatchSize == 0 || lossScalingFactor <= 0.0f) {
+    if (effectiveBatchSize == 0) {
         throw std::runtime_error("Invalid SGD reference step inputs.");
     }
-    return learningRate / (static_cast<float>(effectiveBatchSize) * lossScalingFactor);
+    return learningRate / static_cast<float>(effectiveBatchSize);
 }
 
 std::vector<float> applySgdReferenceUpdate(std::vector<float> weights,
@@ -194,13 +193,12 @@ void applyAdamDenseReference(AdamDenseReferenceState& state,
     requireSameSize(state.m, rawGradient, "applyAdamDenseReference m/gradient");
     requireSameSize(state.v, rawGradient, "applyAdamDenseReference v/gradient");
 
-    const float lossScalingFactor = Loss::getLossScalingFactor();
     state.t += 1.0f;
     const float alphaT = alpha * std::sqrt(1.0f - std::pow(beta2, state.t)) / (1.0f - std::pow(beta1, state.t));
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * lossScalingFactor);
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
 
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
-        const float g = rawGradient[i] * invBatchLossScale;
+        const float g = rawGradient[i] * invBatchSize;
         const float mNext = beta1 * state.m[i] + (1.0f - beta1) * g;
         const float vNext = beta2 * state.v[i] + (1.0f - beta2) * g * g;
         state.weights[i] = state.weights[i] - alphaT * mNext / (std::sqrt(vNext) + epsilon);
@@ -1824,7 +1822,7 @@ TEST(CustomLayer, ConditionalTrainingFallsBackToMaterializedCustomLossAndOptimiz
             const uint64_t f = i % features;
             const float prediction = inputValues[i] * expectedScale[f] * branchFactor;
             const float diff = prediction - labels[i];
-            const float predictionGrad = 2.0f * Loss::getLossScalingFactor() * diff;
+            const float predictionGrad = 2.0f * diff;
             expectedLoss[i] = diff * diff;
             expectedInputGrad[i] = predictionGrad * expectedScale[f] * branchFactor;
             rawScaleGradient[f] += inputValues[i] * predictionGrad * branchFactor;
@@ -3488,7 +3486,7 @@ TEST(CustomLayer, CustomLossGradientFusesIntoDrivingCustomLayerAndMatchesNumeric
         const float prediction = summedInput * initialScale[f];
         const float diff = prediction - labelValues[i];
         expectedLoss[i] = diff * diff;
-        expectedPredictionGrad[i] = 2.0f * Loss::getLossScalingFactor() * diff;
+        expectedPredictionGrad[i] = 2.0f * diff;
         expectedXGrad[i] = expectedPredictionGrad[i] * initialScale[f];
         expectedYGrad[i] = expectedXGrad[i];
         expectedScaleGrad[f] += summedInput * expectedPredictionGrad[i];
@@ -3575,7 +3573,7 @@ TEST(CustomLayer, CustomLossGradientFusesIntoATwoInputLayerWhoseInputGradientsDi
         const uint64_t f = i % features;
         const float product = xValues[i] * yValues[i];
         const float diff = product * initialScale[f] - labelValues[i];
-        const float predictionGrad = 2.0f * Loss::getLossScalingFactor() * diff;
+        const float predictionGrad = 2.0f * diff;
         expectedXGrad[i] = predictionGrad * initialScale[f] * yValues[i];
         expectedYGrad[i] = predictionGrad * initialScale[f] * xValues[i];
         expectedScaleGrad[f] += product * predictionGrad;
@@ -3651,13 +3649,13 @@ TEST(CustomLayer, CustomLossGradientFusionFeedsMaterializedSgdOptimizerUpdateNum
         const uint64_t f = i % features;
         const float prediction = xValues[i] * initialScale[f];
         const float diff = prediction - labelValues[i];
-        const float predictionGrad = 2.0f * Loss::getLossScalingFactor() * diff;
+        const float predictionGrad = 2.0f * diff;
         expectedLoss[i] = diff * diff;
         expectedInputGrad[i] = predictionGrad * initialScale[f];
         rawScaleGradient[f] += xValues[i] * predictionGrad;
     }
 
-    const float optimizerScale = learningRate / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float optimizerScale = learningRate / static_cast<float>(batchSize);
     subtractScaledInPlace(expectedScale, rawScaleGradient, optimizerScale);
 
     input.forward(x_h, false, batchSize);
@@ -3733,13 +3731,13 @@ void expectMaterializedSgdOptimizerAppliesConstraintNumericallyDuringBr63a(std::
         const uint64_t f = i % features;
         const float prediction = xValues[i] * initialScale[f];
         const float diff = prediction - labelValues[i];
-        const float predictionGrad = 2.0f * Loss::getLossScalingFactor() * diff;
+        const float predictionGrad = 2.0f * diff;
         expectedLoss[i] = diff * diff;
         expectedInputGrad[i] = predictionGrad * initialScale[f];
         rawScaleGradient[f] += xValues[i] * predictionGrad;
     }
 
-    const float optimizerScale = learningRate / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float optimizerScale = learningRate / static_cast<float>(batchSize);
     subtractScaledInPlace(expectedScale, rawScaleGradient, optimizerScale);
     for (float& value : expectedScale) {
         value = projectValue(value);
@@ -3854,13 +3852,13 @@ TEST(CustomLayer, CustomLossGradientStaysFusedWhenLossIsMaterializedToNetworkOut
         const uint64_t f = i % features;
         const float prediction = xValues[i] * initialScale[f];
         const float diff = prediction - labelValues[i];
-        const float predictionGrad = 2.0f * Loss::getLossScalingFactor() * diff;
+        const float predictionGrad = 2.0f * diff;
         expectedLoss[i] = diff * diff;
         expectedInputGrad[i] = predictionGrad * initialScale[f];
         rawScaleGradient[f] += xValues[i] * predictionGrad;
     }
 
-    const float optimizerScale = learningRate / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float optimizerScale = learningRate / static_cast<float>(batchSize);
     subtractScaledInPlace(expectedScale, rawScaleGradient, optimizerScale);
 
     input.forward(x_h, false, batchSize);
@@ -3941,14 +3939,14 @@ TEST(CustomLayer, CustomLossGradientFusesThroughForwardOnlyFanoutAndStillMateria
         const uint64_t f = i % features;
         const float prediction = xValues[i] * initialScale[f];
         const float diff = prediction - labelValues[i];
-        const float predictionGrad = 2.0f * Loss::getLossScalingFactor() * diff;
+        const float predictionGrad = 2.0f * diff;
         expectedScores[i] = prediction;
         expectedLoss[i] = diff * diff;
         expectedInputGrad[i] = predictionGrad * initialScale[f];
         rawScaleGradient[f] += xValues[i] * predictionGrad;
     }
 
-    const float optimizerScale = learningRate / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float optimizerScale = learningRate / static_cast<float>(batchSize);
     subtractScaledInPlace(expectedScale, rawScaleGradient, optimizerScale);
 
     input.forward(x_h, false, batchSize);

@@ -217,7 +217,7 @@ void runSavedTraining(const filesystem::path& archive, uint32_t b, uint64_t inpu
             const float swish = gate * sigmoid;
             const float expectedY = value * swish;
             const float delta = expectedY - targetAt(token, c);
-            const float expectedDY = 2.0f * delta * Impl::Loss::getLossScalingFactor();
+            const float expectedDY = 2.0f * delta;
             const float expectedDV = expectedDY * swish;
             const float expectedDG = expectedDY * value * (sigmoid + gate * sigmoid * (1.0f - sigmoid));
             const uint64_t out = token * kOutputWidth + c;

@@ -8,11 +8,23 @@
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Expression/RopeFrequencies.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
 
 // The compile functions came from EquationCompiler.cpp, which uses namespace std.
 using namespace std;
 
 namespace ThorImplementation {
+
+StageIoDiagnostic StampedInPlaceRope::ioDiagnostic() const {
+    StageIoDiagnostic diagnostic;
+    diagnostic.detail = "in place";
+    for (size_t t = 0; t < tensors.size(); ++t) {
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("tensor", tensors[t]));
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("turns", turns_tables[t]));
+        diagnostic.writes.push_back(detail::stageTensorDiagnostic("tensor", tensors[t]));
+    }
+    return diagnostic;
+}
 
 DataType CompiledInPlaceRope::stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const {
     (void)stage;

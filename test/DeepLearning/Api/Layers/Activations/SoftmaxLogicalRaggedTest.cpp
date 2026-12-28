@@ -226,7 +226,7 @@ void exerciseSavedTrainingGraph(const filesystem::path& archive, uint32_t b,
         for (uint64_t c = 0; c < kChannels; ++c) {
             const uint64_t i = base + c;
             expectedY[c] = exp(xValues[i] - maximum) / denominator;
-            expectedDY[c] = 2.0f * (expectedY[c] - tValues[i]) * Impl::Loss::getLossScalingFactor();
+            expectedDY[c] = 2.0f * (expectedY[c] - tValues[i]);
             contraction += expectedDY[c] * expectedY[c];
             EXPECT_NEAR(y[i], expectedY[c], 6e-5f) << "Softmax output " << i;
             EXPECT_NEAR(raw[i], (expectedY[c] - tValues[i]) * (expectedY[c] - tValues[i]), 6e-5f)

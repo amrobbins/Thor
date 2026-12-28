@@ -1,6 +1,5 @@
 #include "DeepLearning/Implementation/Layers/Loss/LossGradientExpression.h"
 
-#include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Implementation/Layers/Loss/WeightedLossExpression.h"
 #include "Utilities/Expression/AutoDiff.h"
 #include "Utilities/Expression/Expression.h"
@@ -113,14 +112,13 @@ Outputs deriveFlat(const PhysicalOutputs& loss,
         for (const string& name : lossOutputNames)
             named.emplace_back(name, forwardValues.outputExpression(name));
     }
-    const double scale = static_cast<double>(Loss::getLossScalingFactor());
     for (const string& wrtName : wrtInputNames) {
         const string gradientName = lossGradientName(wrtName);
         auto dtypeIt = gradientDTypes.find(gradientName);
         if (dtypeIt == gradientDTypes.end())
             throw runtime_error(what + " has no storage dtype for gradient '" + gradientName + "'.");
 
-        Expression gradient = [&]() {
+        const Expression gradient = [&]() {
             if (find(active.begin(), active.end(), wrtName) == active.end()) {
                 // The loss (or this branch of it) does not read the input: its gradient is zero, as autodiff writes it.
                 return Expression::input(wrtName) * Expression(0.0);
@@ -139,8 +137,6 @@ Outputs deriveFlat(const PhysicalOutputs& loss,
                 derived = derived + Expression::input(wrtName) * Expression(0.0);
             return derived;
         }();
-        if (scale != 1.0)
-            gradient = gradient * Expression(scale);
         named.emplace_back(gradientName, gradient.withOutputDType(dtypeIt->second));
     }
     return Expression::outputs(named);
@@ -270,12 +266,44 @@ DynamicExpression autodiffLossAndGradientExpression(DynamicExpression lossExpres
         std::move(lossExpression), std::move(wrtInputNames), std::move(gradientDTypes), std::move(what), true);
 }
 
-DynamicExpression scaledSuppliedLossGradientExpression(DynamicExpression gradientExpression,
+DynamicExpression suppliedLossGradientExpression(DynamicExpression gradientExpression,
                                                        unordered_map<string, DataType> gradientDTypes,
                                                        string what) {
-    // The loss weight path scales and stores every output; the loss scaling factor is the weight here.
-    return applyLossWeightToDynamicExpression(
-        std::move(gradientExpression), std::move(gradientDTypes), Loss::getLossScalingFactor(), std::move(what));
+    // A supplied expression is used as it is, but where it writes an output in another dtype than the gradient's:
+    // a loss's own gradient expression is written in its predictions' dtype, and an FP8 prediction's gradient is BF16
+    // (gradientDataTypeOf). That output is stored in the gradient's dtype, once.
+    return DynamicExpression(
+        gradientExpression.getExpectedInputNames(),
+        gradientExpression.getExpectedOutputNames(),
+        [gradientExpression, gradientDTypes = std::move(gradientDTypes), what = std::move(what)](
+            const DynamicExpression::TensorMap& inputs, const DynamicExpression::TensorMap& outputs, Stream& stream) {
+            DynamicExpressionBuild build = gradientExpression.build(inputs, outputs, stream);
+            const PhysicalOutputs& raw = build.equation->physicalOutputs();
+            bool differs = raw.isConditional();
+            for (const NamedOutput& output : raw.outputs) {
+                const auto wanted = gradientDTypes.find(output.name);
+                if (differs || wanted == gradientDTypes.end() || raw.expr == nullptr || output.node_idx >= raw.expr->nodes.size()) continue;
+                const std::optional<DataType>& has = raw.expr->nodes[output.node_idx].output_dtype;
+                differs = has.has_value() && has.value() != wanted->second;
+            }
+            if (!differs) return build;
+            const PhysicalOutputs cast = detail::transformDynamicExpressionOutputsRecursively(
+                raw,
+                [&](const string& outputName, const Expression& value) {
+                    const auto wanted = gradientDTypes.find(outputName);
+                    return wanted == gradientDTypes.end() ? value : value.withOutputDType(wanted->second);
+                },
+                what);
+            return DynamicExpressionBuild{
+                .equation = std::make_shared<FusedEquation>(FusedEquation::compile(cast, stream.getGpuNum())),
+                .stamp_inputs = std::move(build.stamp_inputs),
+                .tensor_scalar_inputs = std::move(build.tensor_scalar_inputs),
+                .preallocated_outputs = outputs,
+                .requested_output_shapes = std::move(build.requested_output_shapes),
+                .pre_forward_hook = std::move(build.pre_forward_hook),
+                .pre_forward_only_inputs = std::move(build.pre_forward_only_inputs),
+            };
+        });
 }
 
 optional<DynamicExpressionBuild> combineLossAndGradientBuilds(DynamicExpressionBuild loss,

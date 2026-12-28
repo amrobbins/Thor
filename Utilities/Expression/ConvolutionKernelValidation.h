@@ -37,6 +37,9 @@ struct ConvolutionKernelValidationSpec {
     int32_t dilation_w = 1;
 
     DataType compute_dtype = DataType::FP32;
+    // What the candidate rounded its output to before it stored it in the output's type: FP16 of an FP16 convolution's FP32
+    // filter gradient (ScaledFp16.h). FP32: nothing narrower.
+    DataType rounded_to = DataType::FP32;
 };
 
 struct ConvolutionKernelValidationResult {

@@ -117,10 +117,9 @@ Reference gaussianReference(double meanInput, double target, double varianceInpu
     const double diff = meanInput - target;
     const double variance = logVariance ? exp(varianceInput) : max(varianceInput, eps);
     const double loss = 0.5 * (log(variance) + diff * diff / variance) + (full ? 0.5 * logTwoPi : 0.0);
-    const double meanGradient = diff / variance * Impl::Loss::getLossScalingFactor();
+    const double meanGradient = diff / variance;
     const double varianceGradient = (logVariance ? 0.5 * (1.0 - diff * diff / variance)
-                                                 : 0.5 * (1.0 / variance - diff * diff / (variance * variance))) *
-                                    Impl::Loss::getLossScalingFactor();
+                                                 : 0.5 * (1.0 / variance - diff * diff / (variance * variance)));
     return {loss, meanGradient, varianceGradient};
 }
 
@@ -132,10 +131,9 @@ Reference laplaceReference(double location, double target, double scaleInput, bo
     const double scale = logScale ? exp(scaleInput) : max(scaleInput, eps);
     const double sign = diff > 0.0 ? 1.0 : (diff < 0.0 ? -1.0 : 0.0);
     const double loss = logTwo + log(scale) + absDiff / scale;
-    const double locationGradient = sign / scale * Impl::Loss::getLossScalingFactor();
+    const double locationGradient = sign / scale;
     const double scaleGradient = (logScale ? 1.0 - absDiff / scale
-                                           : 1.0 / scale - absDiff / (scale * scale)) *
-                                 Impl::Loss::getLossScalingFactor();
+                                           : 1.0 / scale - absDiff / (scale * scale));
     return {loss, locationGradient, scaleGradient};
 }
 

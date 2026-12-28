@@ -66,7 +66,7 @@ struct SparseCategoricalCrossEntropyWithLogitsArgs {
     DataType activeRowCountDataType = DataType::UINT32;  // UINT32, UINT64
     uint64_t rows = 0;
     uint64_t classes = 0;
-    float gradientScale = 1.0f;  // the layer: lossScalingFactor x lossWeight
+    float gradientScale = 1.0f;  // the layer: lossWeight
     float lossScale = 1.0f;      // the layer: lossWeight
     std::optional<uint32_t> ignoreIndex;
     float labelSmoothing = 0.0f;  // epsilon, 0 .. 1

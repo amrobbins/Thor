@@ -94,6 +94,10 @@ def _stable_hard_tanh_expr(x):
     return ex.hard_tanh(x, -0.25, 0.75)
 
 
+def _stable_leaky_relu_expr(x):
+    return ex.leaky_relu(x, 0.125)
+
+
 def _stable_hard_swish_expr(x):
     return ex.hard_swish(x)
 
@@ -152,6 +156,10 @@ def _stable_hard_tanh_np(x: np.ndarray) -> np.ndarray:
     return np.minimum(np.maximum(x, -0.25), 0.75)
 
 
+def _stable_leaky_relu_np(x: np.ndarray) -> np.ndarray:
+    return np.where(x > 0.0, x, 0.125 * x)
+
+
 def _stable_hard_swish_np(x: np.ndarray) -> np.ndarray:
     return x * _stable_relu6_np(x + 3.0) / 6.0
 
@@ -175,6 +183,7 @@ def _stable_threshold_np(x: np.ndarray) -> np.ndarray:
         ("mish", _stable_mish_expr, _stable_mish_np),
         ("relu6", _stable_relu6_expr, _stable_relu6_np),
         ("hard_tanh", _stable_hard_tanh_expr, _stable_hard_tanh_np),
+        ("leaky_relu", _stable_leaky_relu_expr, _stable_leaky_relu_np),
         ("hard_swish", _stable_hard_swish_expr, _stable_hard_swish_np),
         ("threshold", _stable_threshold_expr, _stable_threshold_np),
     ],

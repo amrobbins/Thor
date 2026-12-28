@@ -1029,6 +1029,17 @@ thor_embed_jit_header(Utilities/TensorOperations/DeepLearning/LayerNormForwardKe
 # PackedLayerNormBackwardKernels.cuh: their backward kernels, which PackedLayerNormBackwardKernel.cpp takes the same way.
 thor_embed_jit_header(Utilities/Expression/PackedLayerNormBackwardKernels.cuh
         Utilities/Expression/PackedLayerNormBackwardText.h thor::normbackward ThorNormBackwardKernels)
+# ChannelSlots.cuh: a channels-last tensor's slots, the text in front of the pooling and the upsampling kernels' text
+# (ChannelSlotKernels.cpp).
+thor_embed_jit_header(Utilities/TensorOperations/DeepLearning/ChannelSlots.cuh
+        Utilities/TensorOperations/DeepLearning/ChannelSlotsText.h thor::channelslots ThorChannelSlots)
+# UpsamplingKernels.cuh: nearest upsampling at ranks 1 to 3, forward and backward. UpsamplingKernels.cpp takes them.
+thor_embed_jit_header(Utilities/TensorOperations/DeepLearning/UpsamplingKernels.cuh
+        Utilities/TensorOperations/DeepLearning/UpsamplingKernelsText.h thor::upsampling ThorUpsamplingKernels)
+# PoolingKernels.cuh: max and average pooling at ranks 1 to 3, forward and backward. PoolingKernels.cpp takes them out of
+# the text.
+thor_embed_jit_header(Utilities/TensorOperations/DeepLearning/PoolingKernels.cuh
+        Utilities/TensorOperations/DeepLearning/PoolingKernelsText.h thor::pooling ThorPoolingKernels)
 # BatchNormKernels.cuh: the batch, instance and group normalization kernels, which BatchNormKernels.cpp and
 # Utilities/Expression/BatchNormEpilogueKernels.cpp (those with an activation) take the same way.
 thor_embed_jit_header(Utilities/TensorOperations/DeepLearning/BatchNormKernels.cuh
@@ -1037,6 +1048,9 @@ thor_embed_jit_header(Utilities/TensorOperations/DeepLearning/BatchNormKernels.c
 # them out of the text where what makes a reduction's input is fused into it.
 thor_embed_jit_header(Utilities/TensorOperations/Reduction/Kernels/KRValueKernels.cuh
         Utilities/TensorOperations/Reduction/Kernels/KRValueText.h thor::krvalue ThorKRValueKernels)
+# JoinedReductionKernels.cuh: several separate runs of reduced axes in one pass. JoinedReduction.cpp takes its kernel.
+thor_embed_jit_header(Utilities/TensorOperations/Reduction/Kernels/JoinedReductionKernels.cuh
+        Utilities/TensorOperations/Reduction/Kernels/JoinedReductionText.h thor::joinedreduction ThorJoinedReductionKernels)
 
 # cuDNN frontend specializes nlohmann::adl_serializer<float> (floats as hex strings). A source that includes it compiles
 # nlohmann in its own ABI namespace, so its nlohmann symbols cannot replace the rest of Thor's at link time (see
@@ -1118,6 +1132,11 @@ list(APPEND THOR_SELF_CONTAINED_CUDA_SOURCES
 # measured both ways: the censuses up to the fifth (log 96) ran it under device LTO.
 list(APPEND THOR_SELF_CONTAINED_CUDA_SOURCES
         "${CMAKE_SOURCE_DIR}/Utilities/Expression/TakeAlongAxisBackwardKernel.cu"
+)
+# The kernels that scale the operands of an FP16 filter gradient: no cross-translation-unit device dependencies either, and
+# self-contained from the start.
+list(APPEND THOR_SELF_CONTAINED_CUDA_SOURCES
+        "${CMAKE_SOURCE_DIR}/Utilities/Expression/ScaledFp16.cu"
 )
 if (NOT THOR_SELF_CONTAINED_CUDA_SOURCES)
     message(FATAL_ERROR "Thor self-contained CUDA source set is empty")
@@ -2572,6 +2591,14 @@ thor_apply_linker_settings(thor_dense_production_audit)
 target_link_libraries(thor_dense_production_audit PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
 target_include_directories(thor_dense_production_audit PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
+# Several separate runs of reduced axes: one joined pass (Joined/JoinedReduction.h) against a pass a run and what the bytes
+# cost to move (TB/s, cold L2), and which of them the reducer takes.
+add_executable(thor_joined_reduction_benchmark EXCLUDE_FROM_ALL
+        benchmarks/JoinedReductionBenchmark.cpp)
+thor_apply_linker_settings(thor_joined_reduction_benchmark)
+target_link_libraries(thor_joined_reduction_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_include_directories(thor_joined_reduction_benchmark PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
 # Production SegmentedReducer / SegmentedArgReducer stamps under every distribution of segment lengths, timed cold
 # against the copy curve (TB/s).
 add_executable(thor_ragged_reduction_audit EXCLUDE_FROM_ALL
@@ -2732,6 +2759,54 @@ target_compile_options(thor_dropout_benchmark PRIVATE
         $<$<CONFIG:Debug>:-O0 -ggdb>
 )
 
+# What pooling costs on cuDNN's legacy pooling API (as the Pooling layer called it), on Thor's pooling kernels and as the
+# expression the layer stamps, against what its bytes cost to move, at public models' pooling shapes.
+add_executable(thor_pooling_benchmark EXCLUDE_FROM_ALL
+        benchmarks/PoolingBenchmark.cpp
+        benchmarks/PoolingPrototypeKernels.cu
+)
+thor_apply_linker_settings(thor_pooling_benchmark)
+# A CUDA translation unit: no host-only IPO (it would enable CUDA device LTO without the device-link configuration).
+thor_enable_release_no_semantic_interposition(thor_pooling_benchmark)
+target_link_libraries(thor_pooling_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_pooling_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_pooling_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_pooling_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0>
+        $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-G>
+)
+
+# What a nearest upsampling by whole factors costs as the expressions the tree has (a broadcast between two reshapes, and
+# its gradient on the reducer), against what its bytes cost to move: the measurement in front of an Upsample layer.
+add_executable(thor_upsampling_benchmark EXCLUDE_FROM_ALL
+        benchmarks/UpsamplingBenchmark.cpp
+)
+thor_apply_linker_settings(thor_upsampling_benchmark)
+target_link_libraries(thor_upsampling_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_upsampling_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_upsampling_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_upsampling_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0 -ggdb>
+)
+
+# Places networks and says what fusing their kernels across layers saves, and what keeps the others apart. Runs none.
+add_executable(thor_fusion_census EXCLUDE_FROM_ALL
+        benchmarks/FusionCensusBenchmark.cpp
+)
+thor_apply_linker_settings(thor_fusion_census)
+target_link_libraries(thor_fusion_census PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_fusion_census PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_fusion_census PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_fusion_census PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0 -ggdb>
+)
+
 add_executable(thor_conv1d_benchmark EXCLUDE_FROM_ALL
         benchmarks/Convolution1dBenchmark.cpp
 )
@@ -2834,6 +2909,21 @@ target_compile_options(thor_fp8_block_store_benchmark PRIVATE
         $<$<CONFIG:Debug>:-O0 -ggdb>
 )
 
+# FP16 GEMMs under tensor-wide, delayed scales (Utilities/Expression/Fp16TensorScale.h): the operand's store beside what
+# moving its bytes costs, the GEMM beside BF16's and TF32's, and each precision's error.
+add_executable(thor_fp16_tensor_scale_benchmark EXCLUDE_FROM_ALL
+        benchmarks/Fp16TensorScaleBenchmark.cpp
+)
+thor_apply_linker_settings(thor_fp16_tensor_scale_benchmark)
+target_link_libraries(thor_fp16_tensor_scale_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_fp16_tensor_scale_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_fp16_tensor_scale_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_fp16_tensor_scale_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0 -ggdb>
+)
+
 # Thor's normal CDF (thor/Math.h) against CUDA's normcdff: accuracy over every FP32 input, and GELU's cost with each.
 add_executable(thor_normcdf_benchmark EXCLUDE_FROM_ALL
         benchmarks/NormalCdfBenchmark.cpp
@@ -2907,6 +2997,23 @@ target_link_libraries(thor_conv_production_benchmark PRIVATE PkgConfig::LIBURING
 # The ragged rows feed their row offsets through StampedNetwork's test accessor, as thor_tests does.
 target_compile_definitions(thor_conv_production_benchmark PRIVATE THOR_GTEST)
 target_compile_options(thor_conv_production_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0 -ggdb>
+)
+
+# The convolutional layers of public models (benchmarks/PublicModels.h), each as its network runs it against the least time
+# its work could take, ranked by what the gaps are of each model.
+add_executable(thor_model_gap_benchmark EXCLUDE_FROM_ALL
+        benchmarks/ModelGapBenchmark.cpp
+        # The rivets that make the layer compute dX are test-only API layers.
+        test/DeepLearning/Api/Helpers/GradientRivet.cpp
+)
+thor_apply_linker_settings(thor_model_gap_benchmark)
+target_link_libraries(thor_model_gap_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_model_gap_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_model_gap_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_model_gap_benchmark PRIVATE
         $<$<CONFIG:Release>:-O3>
         $<$<CONFIG:RelWithDebInfo>:-O3>
         $<$<CONFIG:Debug>:-O0 -ggdb>

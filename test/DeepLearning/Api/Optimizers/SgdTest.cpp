@@ -52,7 +52,7 @@ float computeCurrentLearningRate(float initialLearningRate, float decay, uint64_
 
 float computeStep(float currentLearningRate, uint32_t batchSize) {
     EXPECT_GT(batchSize, 0u);
-    return currentLearningRate / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+    return currentLearningRate / static_cast<float>(batchSize);
 }
 
 void writeCpuFp32Tensor(Impl::Tensor& tensor, const std::vector<float>& values) {

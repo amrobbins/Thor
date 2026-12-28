@@ -2,28 +2,41 @@
 #include "Utilities/Expression/CudnnChannelSliceConv2dProbe.h"
 #include "Utilities/Expression/CudnnConvNdPassProbe.h"
 #include "Utilities/Expression/CudnnFusedConv1dProbe.h"
+#include "Utilities/Expression/CudnnFusedConvolution.h"
 
 #include "Utilities/Common/CudnnFrontendInclude.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
+#include <iomanip>
+#include <map>
 #include <mutex>
+#include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <unordered_map>
 
 #include "Utilities/Common/CudnnFrontendPlanContest.h"
 #include "Utilities/Common/DiagnosticsLevel.h"
 #include "Utilities/CudaDriver/CudaGraph.h"
 #include "Utilities/Expression/ConvolutionKernelValidation.h"
+#include "Utilities/Expression/ConvolutionForms.h"
 #include "Utilities/Expression/ConvolutionWorkspacePolicy.h"
+#include "Utilities/Expression/CudnnConvolutionEpilogue.h"
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/EquationCompilerInternal.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/Fp8ConvolutionStage.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
+#include "Utilities/TensorOperations/Copy/StridedCopy.h"
 #include "Utilities/TensorOperations/DeepLearning/CudnnTensorContract.h"
 
 // The compile functions came from EquationCompiler.cpp, which uses namespace std.
@@ -112,6 +125,73 @@ static void executeFrontendConvolutionGraph(const BuiltConvolution& built,
                                             const StageScratch& workspace,
                                             const char* op_name);
 
+uint64_t bytesOf(const std::vector<MovedPlanTensor>& moved) {
+    uint64_t bytes = 0;
+    for (const MovedPlanTensor& tensor : moved) bytes += tensor.bytes();
+    return bytes;
+}
+
+static void launchMove(const MovedPlanTensor& tensor, const void* from, void* to, const Stream& stream) {
+    if (const auto* const turn = std::get_if<FilterTurn>(&tensor.move)) return launchFilterTurn(*turn, from, to, tensor.element_bytes, stream);
+    if (const auto* const scaled = std::get_if<ScaledOperand>(&tensor.move)) return launchScaledOperand(*scaled, from, to, stream);
+    launchCopyToDense(std::get<DenseCopyPlan>(tensor.move), from, to, stream);
+}
+
+// The exponents of the scaled operand of that UID among the pass's tensors, at the plan's addresses `at`.
+static const int32_t* scaledExponents(const std::vector<MovedPlanTensor>& moved, const std::array<const void*, 3>& at, int64_t uid) {
+    for (size_t i = 0; i < moved.size(); ++i) {
+        const auto* const scaled = std::get_if<ScaledOperand>(&moved[i].move);
+        if (scaled == nullptr || moved[i].uid != uid) continue;
+        return reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(at[i]) + scaled->exponentsAt());
+    }
+    throw std::logic_error("A filter gradient of scaled operands has none of that UID.");
+}
+
+// Queues a plan on the pass's tensors: run(pack, workspace). Those that the plan has otherwise lie in front of its own
+// workspace, one after another, made before the plan or read after it.
+template <typename Run>
+static void queueConvolutionPlan(const std::vector<MovedPlanTensor>& moved,
+                                 std::unordered_map<int64_t, void*>& pack,
+                                 void* workspace,
+                                 const Stream& stream,
+                                 const Run& run) {
+    if (moved.empty()) {
+        run(pack, workspace);
+        return;
+    }
+    struct Bound {
+        void** in_pack = nullptr;
+        void* layers = nullptr;
+    };
+    struct Restore {  // the layer's tensors back in the pack, whatever happens
+        std::array<Bound, 3> bound;  // a convolution has x, w and y
+        ~Restore() {
+            for (const Bound& of : bound)
+                if (of.in_pack != nullptr) *of.in_pack = of.layers;
+        }
+    } tensors;
+    auto* own = static_cast<uint8_t*>(workspace);
+    std::array<const void*, 3> plans{};
+    for (size_t i = 0; i < moved.size(); ++i) {
+        void*& in_pack = pack.at(moved[i].uid);
+        plans.at(i) = own;
+        tensors.bound.at(i) = {&in_pack, in_pack};
+        if (!moved[i].written) launchMove(moved[i], in_pack, own, stream);
+        in_pack = own;
+        own += moved[i].bytes();
+    }
+    run(pack, own);
+    for (size_t i = 0; i < moved.size(); ++i) {
+        if (!moved[i].written) continue;
+        if (const auto* const unscaled = std::get_if<UnscaledFilter>(&moved[i].move)) {
+            launchUnscaledFilter(*unscaled, plans[i], scaledExponents(moved, plans, CUDNN_FRONTEND_CONV_X_UID),
+                                 scaledExponents(moved, plans, CUDNN_FRONTEND_CONV_Y_UID), tensors.bound[i].layers, stream);
+        } else {
+            launchMove(moved[i], plans[i], tensors.bound[i].layers, stream);
+        }
+    }
+}
+
 static CudnnFrontendConvolutionOwnershipDiagnostic convolutionOwnershipDiagnostic(
     const std::shared_ptr<BuiltConvolution>& built,
     const StageScratch& workspace,
@@ -121,6 +201,7 @@ static CudnnFrontendConvolutionOwnershipDiagnostic convolutionOwnershipDiagnosti
     }
     CudnnFrontendConvolutionOwnershipDiagnostic diagnostic;
     diagnostic.selection = built->frontend_plan->selection();
+    diagnostic.form = built->form.name;
     diagnostic.executable_id = built->frontend_plan->executableId();
     diagnostic.workspace_bytes = built->workspace_bytes;
     diagnostic.workspace_id = workspace.identity();
@@ -181,6 +262,14 @@ void StampedConvolution::runOn(Stream& run_stream) const {
 
     executeFrontendConvolutionGraph(
         *built_convolution, run_stream, *launch, workspace, compiled_convolution->is_3d ? "CONV3D forward" : "CONV2D forward");
+}
+
+std::function<void(Stream&)> StampedConvolution::launchOn(const Tensor& x, const Tensor& w, const Tensor& sums) const {
+    std::shared_ptr<CudnnConvolutionLaunch> other = makeConvolutionLaunch(
+        {{CUDNN_FRONTEND_CONV_X_UID, cudnnPackPointer(x)}, {CUDNN_FRONTEND_CONV_W_UID, cudnnPackPointer(w)}, {CUDNN_FRONTEND_CONV_Y_UID, cudnnPackPointer(sums)}});
+    return [built = built_convolution, workspace = workspace, other = std::move(other), x, w, sums](Stream& run_stream) {
+        executeFrontendConvolutionGraph(*built, run_stream, *other, workspace, "convolution on other tensors");
+    };
 }
 
 // The backward's variant pack: data gradient W = input, dY = grad_output, dX = output; filter gradient X = input,
@@ -405,18 +494,14 @@ static void checkFrontendStatus(cudnn_frontend::error_t status, const std::strin
     }
 }
 
-static void buildFrontendConvolutionCandidatePlans(fe::graph::Graph& graph,
-                                                   const Stream& stream,
-                                                   const char* op_name,
-                                                   DataType compute_dtype,
-                                                   DataType lhs_dtype,
-                                                   DataType rhs_dtype) {
-    ScopedGpu scopedGpu(stream.getGpuNum());
-    checkFrontendStatus(graph.validate(), std::string("Failed to validate cuDNN Frontend ") + op_name + " graph");
-    checkFrontendStatus(graph.build_operation_graph(stream.getCudnnHandle()),
-                        std::string("Failed to build cuDNN Frontend ") + op_name + " operation graph");
-    checkFrontendStatus(graph.create_execution_plans({fe::HeurMode_t::A, fe::HeurMode_t::B, fe::HeurMode_t::FALLBACK}),
-                        std::string("Failed to enumerate cuDNN Frontend ") + op_name + " execution plans");
+// Which plans of a graph a contest takes, by where their kernels come from.
+struct FrontendPlanKernels {
+    bool from_cache = false;        // the graph has a kernel cache (kernelCacheOf), in which its plans find what they compile
+    bool precompiled_only = false;  // cuDNN's own: a plan that would compile one is left out
+};
+
+// Bars the plans that Thor does not take, by their notes.
+static void barFrontendConvolutionPlans(fe::graph::Graph& graph, DataType compute_dtype, DataType lhs_dtype, DataType rhs_dtype, const FrontendPlanKernels& kernels) {
     // Numerical-note policy (owner's decision, 2026-11-29):
     // - NONDETERMINISTIC engines (atomic split-K, mostly backward-filter) are allowed: Thor accepts library results
     //   that are not bitwise identical run to run when they are faster. Every winner still passes Thor's independent
@@ -432,6 +517,23 @@ static void buildFrontendConvolutionCandidatePlans(fe::graph::Graph& graph,
     } else if (fp32_compute_contract) {
         graph.deselect_numeric_notes({fe::NumericalNote_t::REDUCED_PRECISION_REDUCTION});
     }
+    if (kernels.precompiled_only) graph.deselect_behavior_notes({fe::BehaviorNote_t::RUNTIME_COMPILATION});
+}
+
+static void buildFrontendConvolutionCandidatePlans(fe::graph::Graph& graph,
+                                                   const Stream& stream,
+                                                   const char* op_name,
+                                                   DataType compute_dtype,
+                                                   DataType lhs_dtype,
+                                                   DataType rhs_dtype,
+                                                   const FrontendPlanKernels& kernels = {}) {
+    ScopedGpu scopedGpu(stream.getGpuNum());
+    checkFrontendStatus(graph.validate(), std::string("Failed to validate cuDNN Frontend ") + op_name + " graph");
+    checkFrontendStatus(graph.build_operation_graph(stream.getCudnnHandle()),
+                        std::string("Failed to build cuDNN Frontend ") + op_name + " operation graph");
+    checkFrontendStatus(graph.create_execution_plans({fe::HeurMode_t::A, fe::HeurMode_t::B, fe::HeurMode_t::FALLBACK}),
+                        std::string("Failed to enumerate cuDNN Frontend ") + op_name + " execution plans");
+    barFrontendConvolutionPlans(graph, compute_dtype, lhs_dtype, rhs_dtype, kernels);
     checkFrontendStatus(graph.check_support(stream.getCudnnHandle()),
                         std::string("Failed to check support for cuDNN Frontend ") + op_name + " execution plans");
 }
@@ -439,6 +541,9 @@ static void buildFrontendConvolutionCandidatePlans(fe::graph::Graph& graph,
 namespace {
 
 constexpr int64_t kConvolutionAutotuneMaxCandidatePlans = 16;
+// cuDNN's engine that takes every convolution and is 150 to 530 times slower than its best (seconds a run on a 3x3x3 at
+// 128^3): one graph of a pass has it timed, in case there is no other.
+constexpr int64_t kReferenceEngine = 0;
 
 // The contest's candidate cap: kConvolutionAutotuneMaxCandidatePlans, or THOR_CONVOLUTION_AUTOTUNE_MAX_CANDIDATES (a
 // positive integer) for diagnosis, e.g. to time every eligible plan and see whether a faster one sits past the cap.
@@ -556,6 +661,7 @@ static std::string frontendConvolutionSelectionCacheKey(
 
 static std::string frontendConvolutionCandidateIdentityString(const FrontendConvolutionAutotuneCandidate& candidate) {
     std::ostringstream out;
+    if (candidate.selection.graph != 0) out << "form=" << candidate.selection.graph << ' ';
     out << "plan=" << candidate.plan_index << " engine=" << candidate.selection.engine_id << " knobs={";
     for (size_t i = 0; i < candidate.selection.knobs.size(); ++i) {
         if (i != 0) {
@@ -645,6 +751,7 @@ static ConvolutionKernelValidationResult validateFrontendConvolutionCandidate(
     FrontendConvolutionValidationBuffers& buffers,
     const TensorPlacement& workspace_placement,
     const FrontendConvolutionCorrectnessValidation& validation,
+    const std::vector<MovedPlanTensor>& moved,
     uint64_t workspace_bytes,
     const char* op_name) {
 
@@ -670,7 +777,8 @@ static ConvolutionKernelValidationResult validateFrontendConvolutionCandidate(
                               : nullptr;
 
     try {
-        candidate_plan.execute(stream.getCudnnHandle(), buffers.tensor_pack, workspace_ptr);
+        queueConvolutionPlan(moved, buffers.tensor_pack, workspace_ptr, stream,
+                             [&](std::unordered_map<int64_t, void*>& pack, void* own) { candidate_plan.execute(stream.getCudnnHandle(), pack, own); });
     } catch (const std::exception& e) {
         throw std::runtime_error(std::string("Failed to execute exact-replay cuDNN Frontend ") + op_name +
                                  " candidate during correctness validation: " + e.what());
@@ -757,17 +865,21 @@ static FrontendConvolutionAutotuneTensorPool createFrontendConvolutionAutotuneTe
     return pool;
 }
 
-static void touchFrontendConvolutionAutotuneTensorPool(FrontendConvolutionAutotuneTensorPool& pool, const Stream& stream) {
-    Stream touch_stream = stream;
+// Random values in the contest's tensors, as a layer's are. On zeros, which they were through patch 2587, plans of 1 ms and more
+// timed up to 1.3 times as fast as in a layer (FP32 filter gradients on engine 20 the most, BF16 ones by about 8%: Log 285), and not
+// all by the same, so what was chosen on zeros need not be the fastest there. Likely it is the clock: a core that multiplies zeros
+// draws less power.
+static void fillFrontendConvolutionAutotuneTensorPool(FrontendConvolutionAutotuneTensorPool& pool, const Stream& stream) {
+    Stream fill_stream = stream;
     for (std::vector<Tensor>& tensors : pool.rotating_tensors_by_binding) {
         for (Tensor& tensor : tensors) {
-            tensor.memsetAsync(touch_stream, 0);
+            tensor.fillRandom(-1.0, 1.0, fill_stream);
         }
     }
     if (pool.workspace.has_value()) {
-        pool.workspace->memsetAsync(touch_stream, 0);
+        pool.workspace->memsetAsync(fill_stream, 0);
     }
-    touch_stream.synchronize();
+    fill_stream.synchronize();
 }
 
 static void* frontendConvolutionAutotuneWorkspacePointer(FrontendConvolutionAutotuneTensorPool& pool) {
@@ -778,6 +890,7 @@ static void* frontendConvolutionAutotuneWorkspacePointer(FrontendConvolutionAuto
 }
 
 static void executeFrontendConvolutionPlanOnce(fe::graph::Graph& graph,
+                                               const std::vector<MovedPlanTensor>& moved,
                                                const Stream& stream,
                                                FrontendConvolutionAutotuneTensorPool& pool,
                                                int iteration,
@@ -788,11 +901,13 @@ static void executeFrontendConvolutionPlanOnce(fe::graph::Graph& graph,
 
     std::unordered_map<int64_t, void*>& tensor_pack = pool.tensor_packs[static_cast<size_t>(iteration) % pool.tensor_packs.size()];
     void* workspace_ptr = frontendConvolutionAutotuneWorkspacePointer(pool);
-    auto status = graph.execute(stream.getCudnnHandle(), tensor_pack, workspace_ptr);
-    if (!status.is_good()) {
-        throw std::runtime_error(std::string("Failed to execute cuDNN Frontend ") + op_name +
-                                 " plan during autotune: " + status.get_message());
-    }
+    queueConvolutionPlan(moved, tensor_pack, workspace_ptr, stream, [&](std::unordered_map<int64_t, void*>& pack, void* own) {
+        auto status = graph.execute(stream.getCudnnHandle(), pack, own);
+        if (!status.is_good()) {
+            throw std::runtime_error(std::string("Failed to execute cuDNN Frontend ") + op_name +
+                                     " plan during autotune: " + status.get_message());
+        }
+    });
 }
 
 }  // namespace
@@ -805,19 +920,63 @@ uint64_t cudnnFrontendConvolutionSelectionCacheHitCountForTests() { return front
 
 uint64_t cudnnFrontendConvolutionSelectionCacheMissCountForTests() { return frontendConvolutionSelectionCache().missCount(); }
 
+// One of the graphs that run a pass: a form of its convolution (ConvolutionForms.h).
+struct FrontendConvolutionGraph {
+    CudnnFrontendGraphFactory make;
+    std::string name = "as it is";
+    std::vector<MovedPlanTensor> moved;
+    FrontendPlanKernels kernels;
+};
+
+// Runs a candidate on tensors of its own and compares what it writes with what it should.
+using FrontendConvolutionValidator = std::function<ConvolutionKernelValidationResult(const CudnnFrontendExecutablePlan& candidate, uint64_t workspace_bytes)>;
+// Makes one, once the contest's tensors are gone.
+using FrontendConvolutionValidatorFactory = std::function<FrontendConvolutionValidator()>;
+
+// Builds the plans of those indices on graphs of their own, on threads: their kernels are then in the graphs' kernel cache, and
+// built again on another graph each takes no compile. What does not build says so there.
+static void compileFrontendPlansAhead(const std::vector<int64_t>& plan_indices,
+                                      const std::function<std::shared_ptr<fe::graph::Graph>()>& graph_factory,
+                                      int device_num,
+                                      const char* op_name,
+                                      DataType compute_dtype,
+                                      DataType lhs_dtype,
+                                      DataType rhs_dtype) {
+    std::atomic<size_t> next{0};
+    const auto compile = [&]() {
+        try {
+            ScopedGpu gpu(device_num);
+            const Stream stream(device_num);  // for a cuDNN handle of the thread's own
+            std::shared_ptr<fe::graph::Graph> graph;
+            for (size_t i = next++; i < plan_indices.size(); i = next++) {
+                if (graph == nullptr) {
+                    graph = graph_factory();
+                    buildFrontendConvolutionCandidatePlans(*graph, stream, op_name, compute_dtype, lhs_dtype, rhs_dtype);
+                }
+                if (plan_indices[i] < graph->get_execution_plan_count()) (void)graph->build_plan_at_index(stream.getCudnnHandle(), plan_indices[i]);
+            }
+        } catch (const std::exception& error) {
+            if (thorConvolutionDiagnosticsEnabled()) std::fprintf(stderr, "[thor convolution] %s compiling ahead stopped: %s\n", op_name, error.what());
+        }
+    };
+    std::vector<std::jthread> threads;
+    const size_t count = std::min<size_t>(plan_indices.size(), std::max(1U, std::thread::hardware_concurrency()));
+    for (size_t thread = 0; thread < count; ++thread) threads.emplace_back(compile);
+}
+
 static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
     const Stream& stream,
     const std::vector<FrontendConvolutionAutotuneBinding>& autotune_bindings,
     const TensorPlacement& workspace_placement,
     const char* op_name,
-    const std::function<std::shared_ptr<fe::graph::Graph>()>& graph_factory,
+    const std::vector<FrontendConvolutionGraph>& graphs,
     DataType compute_dtype,
     DataType lhs_dtype,
     DataType rhs_dtype,
-    const FrontendConvolutionCorrectnessValidation& correctness_validation,
-    uint64_t workspace_limit_bytes) {
-    if (!graph_factory) {
-        throw std::runtime_error(std::string("cuDNN Frontend ") + op_name + " autotune requires a graph factory.");
+    const FrontendConvolutionValidatorFactory& make_validator,
+    const ConvolutionWorkspaceLimits& workspace_limits) {
+    if (graphs.empty()) {
+        throw std::runtime_error(std::string("cuDNN Frontend ") + op_name + " autotune requires a graph.");
     }
 
     // Wall time of each phase, for the diagnostics: the graph and cuDNN's heuristics, building the candidates, the
@@ -828,96 +987,129 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
     };
     const auto autotune_start = phase_clock();
 
-    std::shared_ptr<fe::graph::Graph> autotune_graph = graph_factory();
-    if (!autotune_graph || autotune_graph.use_count() != 1) {
-        throw std::runtime_error(std::string("cuDNN Frontend ") + op_name +
-                                 " autotune requires a pristine operation-local scratch graph.");
+    std::vector<std::shared_ptr<fe::graph::Graph>> autotune_graphs;
+    for (const FrontendConvolutionGraph& graph : graphs) {
+        std::shared_ptr<fe::graph::Graph> made = graph.make();
+        if (!made || made.use_count() != 1) {
+            throw std::runtime_error(std::string("cuDNN Frontend ") + op_name +
+                                     " autotune requires a pristine operation-local scratch graph.");
+        }
+        try {
+            buildFrontendConvolutionCandidatePlans(*made, stream, op_name, compute_dtype, lhs_dtype, rhs_dtype, graph.kernels);
+        } catch (const std::exception&) {
+            // The convolution as it is says why there is no plan; another form of it that cuDNN does not take is none.
+            if (autotune_graphs.empty()) throw;
+            made.reset();
+        }
+        autotune_graphs.push_back(std::move(made));
     }
-    buildFrontendConvolutionCandidatePlans(
-        *autotune_graph, stream, op_name, compute_dtype, lhs_dtype, rhs_dtype);
     const auto graph_done = phase_clock();
 
-    const int64_t plan_count = autotune_graph->get_execution_plan_count();
-    if (plan_count <= 0) {
+    if (autotune_graphs.front()->get_execution_plan_count() <= 0) {
         throw std::runtime_error(std::string("cuDNN Frontend ") + op_name + " produced no execution plans.");
     }
 
     // cuDNN Frontend returns execution plans in heuristic-ranked order for the requested modes.
-    // Autotune only the front of that ordered pool so placement does not devolve into measuring
+    // Autotune only the front of that ordered pool, a graph, so placement does not devolve into measuring
     // every possible engine/configuration. If this pool cannot produce a runnable plan, fail loudly.
-    const int64_t candidate_limit = std::min(plan_count, convolutionAutotuneMaxCandidatePlans());
-
     std::vector<FrontendConvolutionAutotuneCandidate> candidates;
-    candidates.reserve(static_cast<size_t>(candidate_limit));
+    const auto workspaceOf = [&](const FrontendConvolutionAutotuneCandidate& candidate) {
+        return candidate.selection.expected_workspace_bytes + bytesOf(graphs[candidate.selection.graph].moved);
+    };
     uint64_t max_workspace_bytes = 0;
-    // Plans whose workspace is over the limit are not timed (ConvolutionWorkspacePolicy.h). If every plan is, the one
+    // Plans whose workspace is over the ceiling are not timed (ConvolutionWorkspacePolicy.h). If every plan is, the one
     // with the smallest workspace is timed alone, so there is still a plan.
     size_t over_limit_count = 0;
     std::optional<FrontendConvolutionAutotuneCandidate> smallest_over_limit;
-
-    // Numerical-note and support filtering may bar some of the highest-ranked raw
-    // plan indices. Scan the heuristic list until we have the desired number of
-    // buildable eligible candidates rather than letting barred plans consume the cap.
-    // Modes A, B and FALLBACK can list one configuration more than once: a repeat is skipped before it is built.
-    std::vector<CudnnFrontendPlanConfigIdentity> seen_configs;
     size_t repeated_config_count = 0;
-    for (int64_t plan_index = 0; plan_index < plan_count &&
-                                 static_cast<int64_t>(candidates.size()) < candidate_limit;
-         ++plan_index) {
-        if (const std::optional<CudnnFrontendPlanConfigIdentity> config =
-                cudnnFrontendPlanConfigIdentityAtIndex(*autotune_graph, plan_index);
-            config.has_value()) {
-            if (std::find(seen_configs.begin(), seen_configs.end(), config.value()) != seen_configs.end()) {
-                ++repeated_config_count;
+    int64_t listed_plans = 0;
+    bool reference_engine = false;  // the first graph has a plan of kReferenceEngine
+
+    for (uint32_t form = 0; form < autotune_graphs.size(); ++form) {
+        if (autotune_graphs[form] == nullptr) continue;
+        fe::graph::Graph& autotune_graph = *autotune_graphs[form];
+        const int64_t plan_count = autotune_graph.get_execution_plan_count();
+        const int64_t candidate_limit = std::min(plan_count, convolutionAutotuneMaxCandidatePlans());
+        listed_plans += plan_count;
+        const size_t before = candidates.size();
+        const auto built = [&]() { return static_cast<int64_t>(candidates.size() - before); };
+
+        // Numerical-note and support filtering may bar some of the highest-ranked raw
+        // plan indices. Scan the heuristic list until we have the desired number of
+        // buildable eligible candidates rather than letting barred plans consume the cap.
+        // Modes A, B and FALLBACK can list one configuration more than once: a repeat is skipped before it is built.
+        std::vector<CudnnFrontendPlanConfigIdentity> seen_configs;
+        int64_t compiled_ahead = 0;  // the plans before this index
+        const auto compileNextAhead = [&](int64_t first) {
+            std::vector<CudnnFrontendPlanConfigIdentity> configs = seen_configs;
+            std::vector<int64_t> indices;
+            for (compiled_ahead = first; compiled_ahead < plan_count && static_cast<int64_t>(indices.size()) + built() < candidate_limit; ++compiled_ahead) {
+                const std::optional<CudnnFrontendPlanConfigIdentity> config = cudnnFrontendPlanConfigIdentityAtIndex(autotune_graph, compiled_ahead);
+                if (config.has_value() && std::find(configs.begin(), configs.end(), *config) != configs.end()) continue;
+                if (config.has_value()) configs.push_back(*config);
+                indices.push_back(compiled_ahead);
+            }
+            compileFrontendPlansAhead(indices, graphs[form].make, stream.getGpuNum(), op_name, compute_dtype, lhs_dtype, rhs_dtype);
+        };
+        for (int64_t plan_index = 0; plan_index < plan_count && built() < candidate_limit; ++plan_index) {
+            if (graphs[form].kernels.from_cache && plan_index >= compiled_ahead) compileNextAhead(plan_index);
+            if (const std::optional<CudnnFrontendPlanConfigIdentity> config =
+                    cudnnFrontendPlanConfigIdentityAtIndex(autotune_graph, plan_index);
+                config.has_value()) {
+                if (std::find(seen_configs.begin(), seen_configs.end(), config.value()) != seen_configs.end()) {
+                    ++repeated_config_count;
+                    continue;
+                }
+                seen_configs.push_back(config.value());
+                if (form != 0 && reference_engine && config->engine_id == kReferenceEngine) continue;
+            }
+            auto status = autotune_graph.build_plan_at_index(stream.getCudnnHandle(), plan_index);
+            if (!status.is_good()) {
                 continue;
             }
-            seen_configs.push_back(config.value());
-        }
-        auto status = autotune_graph->build_plan_at_index(stream.getCudnnHandle(), plan_index);
-        if (!status.is_good()) {
-            continue;
-        }
 
-        FrontendConvolutionAutotuneCandidate candidate;
-        candidate.plan_index = plan_index;
-        try {
-            candidate.selection = cudnnFrontendPlanSelectionAtIndex(*autotune_graph, plan_index, op_name);
-        } catch (const std::exception&) {
-            // A candidate that cannot expose a stable structured identity cannot be
-            // replayed safely on an operation-local production graph. Do not autotune it.
-            continue;
-        }
-        bool duplicate_identity = false;
-        for (const FrontendConvolutionAutotuneCandidate& existing : candidates) {
-            if (sameFrontendConvolutionCandidateIdentity(existing, candidate)) {
-                duplicate_identity = true;
-                break;
+            FrontendConvolutionAutotuneCandidate candidate;
+            candidate.plan_index = plan_index;
+            try {
+                candidate.selection = cudnnFrontendPlanSelectionAtIndex(autotune_graph, plan_index, op_name);
+                candidate.selection.graph = form;
+            } catch (const std::exception&) {
+                // A candidate that cannot expose a stable structured identity cannot be
+                // replayed safely on an operation-local production graph. Do not autotune it.
+                continue;
             }
-        }
-        if (duplicate_identity) {
-            continue;
-        }
-        if (candidate.selection.expected_workspace_bytes > workspace_limit_bytes) {
-            ++over_limit_count;
-            if (!smallest_over_limit.has_value() ||
-                candidate.selection.expected_workspace_bytes < smallest_over_limit->selection.expected_workspace_bytes) {
-                smallest_over_limit = candidate;
+            bool duplicate_identity = false;
+            for (const FrontendConvolutionAutotuneCandidate& existing : candidates) {
+                if (sameFrontendConvolutionCandidateIdentity(existing, candidate)) {
+                    duplicate_identity = true;
+                    break;
+                }
             }
-            continue;
+            if (duplicate_identity) {
+                continue;
+            }
+            reference_engine = reference_engine || (form == 0 && candidate.selection.engine_id == kReferenceEngine);
+            if (workspaceOf(candidate) > workspace_limits.ceiling_bytes) {
+                ++over_limit_count;
+                if (!smallest_over_limit.has_value() || workspaceOf(candidate) < workspaceOf(*smallest_over_limit)) {
+                    smallest_over_limit = candidate;
+                }
+                continue;
+            }
+            max_workspace_bytes = std::max(max_workspace_bytes, workspaceOf(candidate));
+            candidates.push_back(std::move(candidate));
         }
-        max_workspace_bytes = std::max(max_workspace_bytes, candidate.selection.expected_workspace_bytes);
-        candidates.push_back(std::move(candidate));
     }
 
     if (candidates.empty() && smallest_over_limit.has_value()) {
-        max_workspace_bytes = smallest_over_limit->selection.expected_workspace_bytes;
+        max_workspace_bytes = workspaceOf(*smallest_over_limit);
         candidates.push_back(std::move(smallest_over_limit.value()));
         if (thorConvolutionDiagnosticsEnabled()) {
             std::fprintf(stderr,
-                         "[thor convolution] %s every plan's workspace is over the %llu-byte limit; timing only the "
+                         "[thor convolution] %s every plan's workspace is over the %llu-byte ceiling; timing only the "
                          "smallest, %s\n",
                          op_name,
-                         static_cast<unsigned long long>(workspace_limit_bytes),
+                         static_cast<unsigned long long>(workspace_limits.ceiling_bytes),
                          frontendConvolutionCandidateIdentityString(candidates.back()).c_str());
             std::fflush(stderr);
         }
@@ -938,16 +1130,21 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
     if (thorConvolutionDiagnosticsVerbose()) {
         std::fprintf(stderr,
                      "[thor convolution] %s stream=%llu cudnn=%zu plans=%lld repeats=%zu candidates=%zu (cap %lld) "
-                     "workspace_limit=%llu over_limit=%zu\n",
+                     "workspace_limit=%llu ceiling=%llu over_ceiling=%zu\n",
                      op_name,
                      static_cast<unsigned long long>(stream.getId()),
                      static_cast<size_t>(cudnnGetVersion()),
-                     static_cast<long long>(plan_count),
+                     static_cast<long long>(listed_plans),
                      repeated_config_count,
                      candidates.size(),
                      static_cast<long long>(convolutionAutotuneMaxCandidatePlans()),
-                     static_cast<unsigned long long>(workspace_limit_bytes),
+                     static_cast<unsigned long long>(workspace_limits.limit_bytes),
+                     static_cast<unsigned long long>(workspace_limits.ceiling_bytes),
                      over_limit_count);
+        for (size_t form = 1; form < graphs.size(); ++form) {
+            const char* const refused = autotune_graphs[form] == nullptr ? ": cuDNN does not take it" : "";
+            std::fprintf(stderr, "[thor convolution]   form=%zu %s%s\n", form, graphs[form].name.c_str(), refused);
+        }
         for (const FrontendConvolutionAutotuneCandidate& candidate : candidates) {
             std::fprintf(stderr, "[thor convolution]   candidate %s\n", frontendConvolutionCandidateIdentityString(candidate).c_str());
         }
@@ -964,7 +1161,7 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
     {
         FrontendConvolutionAutotuneTensorPool timing_pool =
             createFrontendConvolutionAutotuneTensorPool(autotune_bindings, workspace_placement, max_workspace_bytes, candidates.size());
-        touchFrontendConvolutionAutotuneTensorPool(timing_pool, stream);
+        fillFrontendConvolutionAutotuneTensorPool(timing_pool, stream);
         pool_done = phase_clock();
 
         // The contest (CudnnFrontendPlanContest.h): warm-up, calibration and timed rounds on rotating operands.
@@ -973,12 +1170,16 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
         for (FrontendConvolutionAutotuneCandidate& candidate : candidates) {
             contestants.push_back(&candidate);
         }
+        uint32_t running = 0;  // the graph of the candidate that runs
         runCudnnFrontendPlanContest(
-            *autotune_graph,
+            [&](const CudnnFrontendContestCandidate& candidate) -> fe::graph::Graph& {
+                running = static_cast<const FrontendConvolutionAutotuneCandidate&>(candidate).selection.graph;
+                return *autotune_graphs[running];
+            },
             stream,
             contestants,
             [&](fe::graph::Graph& graph, int iteration) {
-                executeFrontendConvolutionPlanOnce(graph, stream, timing_pool, iteration, op_name);
+                executeFrontendConvolutionPlanOnce(graph, graphs[running].moved, stream, timing_pool, iteration, op_name);
             },
             op_name);
     }
@@ -1024,8 +1225,7 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
         std::fflush(stderr);
     }
 
-    FrontendConvolutionValidationBuffers validation_buffers =
-        createFrontendConvolutionValidationBuffers(autotune_bindings, correctness_validation, stream);
+    const FrontendConvolutionValidator validate = make_validator();
 
     FrontendConvolutionAutotuneCandidate* best_candidate = nullptr;
     float best_score_ms = std::numeric_limits<float>::infinity();
@@ -1040,11 +1240,12 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
             const bool eligible = !candidate.failed && !candidate.correctness_validated && std::isfinite(candidate.score_ms);
             contestants.push_back(ConvolutionContestScore{
                 .score_ms = eligible ? candidate.score_ms : std::numeric_limits<float>::infinity(),
-                .workspace_bytes = candidate.selection.expected_workspace_bytes,
-                .plan_index = candidate.plan_index,
+                .workspace_bytes = workspaceOf(candidate),
+                // In a tie the convolution as it is, and then cuDNN's rank.
+                .plan_index = (static_cast<int64_t>(candidate.selection.graph) << 32) + candidate.plan_index,
             });
         }
-        const std::optional<size_t> chosen = chooseConvolutionContestant(contestants);
+        const std::optional<size_t> chosen = chooseConvolutionContestant(contestants, workspace_limits.limit_bytes);
         if (!chosen.has_value()) {
             break;
         }
@@ -1057,16 +1258,10 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
             // production subsequently replays a fresh stamp-local executable from it.
             ScopedGpu candidate_graph_gpu(stream.getGpuNum());
             CudnnFrontendExecutablePlan candidate_plan = replayCudnnFrontendExecutablePlan(
-                graph_factory, candidate_to_validate->selection, stream.getCudnnHandle(), op_name);
+                graphs[candidate_to_validate->selection.graph].make, candidate_to_validate->selection, stream.getCudnnHandle(), op_name,
+                graphs[candidate_to_validate->selection.graph].kernels.from_cache);
 
-            const uint64_t candidate_workspace_bytes = candidate_plan.workspaceBytes();
-            const ConvolutionKernelValidationResult validation_result = validateFrontendConvolutionCandidate(candidate_plan,
-                                                                                                               stream,
-                                                                                                               validation_buffers,
-                                                                                                               workspace_placement,
-                                                                                                               correctness_validation,
-                                                                                                               candidate_workspace_bytes,
-                                                                                                               op_name);
+            const ConvolutionKernelValidationResult validation_result = validate(candidate_plan, workspaceOf(*candidate_to_validate));
             if (!validation_result.passed) {
                 const std::string reason = describeConvolutionKernelValidationFailure(validation_result);
                 correctness_rejections.push_back(frontendConvolutionCandidateIdentityString(*candidate_to_validate) + " => " + reason);
@@ -1152,7 +1347,7 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
                      static_cast<double>(best_score_ms),
                      static_cast<double>(fastest_score_ms),
                      best_candidate->host_us,
-                     static_cast<unsigned long long>(workspace_limit_bytes),
+                     static_cast<unsigned long long>(workspace_limits.limit_bytes),
                      static_cast<long long>(selected_plan->planIndex()),
                      static_cast<unsigned long long>(stream.getId()));
         size_t screened = 0;
@@ -1192,19 +1387,20 @@ static void prepareFrontendConvolutionExecutable(
     const std::vector<FrontendConvolutionAutotuneBinding>& autotune_bindings,
     const TensorPlacement& workspace_placement,
     const char* op_name,
-    const CudnnFrontendGraphFactory& graph_factory,
+    const std::vector<FrontendConvolutionGraph>& graphs,
     DataType compute_dtype,
     DataType lhs_dtype,
     DataType rhs_dtype,
-    const FrontendConvolutionCorrectnessValidation& correctness_validation) {
+    const FrontendConvolutionValidatorFactory& make_validator) {
     ScopedGpu scoped_gpu(stream.getGpuNum());
 
-    // The workspace limit depends on free memory, so it is part of the key: a choice made with room to spare is not
-    // reused once memory is scarce. It is a power of two, so it changes only when free memory halves.
-    const uint64_t workspace_limit_bytes = convolutionWorkspaceLimitBytes(
+    // The workspace limits depend on free memory, so they are part of the key: a choice made with room to spare is not
+    // reused once memory is scarce. They are powers of two, so they change only when free memory halves.
+    const ConvolutionWorkspaceLimits workspace_limits = convolutionWorkspaceLimits(
         static_cast<uint64_t>(MachineEvaluator::instance().getFreeMemBytes(stream.getGpuNum())));
-    const std::string selection_cache_key =
-        base_selection_cache_key + "workspace_limit=" + std::to_string(workspace_limit_bytes) + ';';
+    std::string selection_cache_key = base_selection_cache_key + "workspace_limit=" + std::to_string(workspace_limits.limit_bytes) + ',' +
+                                      std::to_string(workspace_limits.ceiling_bytes) + ';';
+    for (const FrontendConvolutionGraph& graph : graphs) selection_cache_key += graph.name + ';';
 
     // The selector is the only path that can publish a new recipe.  It returns
     // only after exact replay plus Thor's independent full-output oracle has
@@ -1217,20 +1413,21 @@ static void prepareFrontendConvolutionExecutable(
                                                     autotune_bindings,
                                                     workspace_placement,
                                                     op_name,
-                                                    graph_factory,
+                                                    graphs,
                                                     compute_dtype,
                                                     lhs_dtype,
                                                     rhs_dtype,
-                                                    correctness_validation,
-                                                    workspace_limit_bytes);
+                                                    make_validator,
+                                                    workspace_limits);
     });
 
     // Cache values are recipes, never executables.  Every stamp replays its own
     // fresh graph/plan even on a cache hit so descriptors, handles and workspace
     // ownership cannot cross execution domains.
     const auto replay_start = std::chrono::steady_clock::now();
+    const FrontendConvolutionGraph& graph = graphs.at(selection.graph);
     CudnnFrontendExecutablePlan executable =
-        replayCudnnFrontendExecutablePlan(graph_factory, selection, stream.getCudnnHandle(), op_name);
+        replayCudnnFrontendExecutablePlan(graph.make, selection, stream.getCudnnHandle(), op_name, graph.kernels.from_cache);
     if (thorConvolutionDiagnosticsEnabled()) {
         const auto replay_done = std::chrono::steady_clock::now();
         std::fprintf(stderr,
@@ -1245,11 +1442,12 @@ static void prepareFrontendConvolutionExecutable(
         throw std::runtime_error(std::string("cuDNN Frontend ") + op_name +
                                  " local replay diverged from its correctness-validated cached selection recipe.");
     }
-    if (executable.workspaceBytes() > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+    if (executable.workspaceBytes() > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) - bytesOf(graph.moved)) {
         throw std::runtime_error(std::string("cuDNN Frontend ") + op_name + " workspace does not fit size_t.");
     }
 
-    built.workspace_bytes = static_cast<size_t>(executable.workspaceBytes());
+    built.workspace_bytes = static_cast<size_t>(executable.workspaceBytes() + bytesOf(graph.moved));
+    built.moved = graph.moved;
     built.frontend_plan.emplace(std::move(executable));
     built.correctness_validated = true;
 }
@@ -1266,7 +1464,7 @@ static void executeFrontendConvolutionGraph(const BuiltConvolution& built,
         throw std::runtime_error(std::string(op_name) +
                                  " has no independently correctness-validated cuDNN Frontend execution plan.");
     }
-    if (built.workspace_bytes != built.frontend_plan->workspaceBytes()) {
+    if (built.workspace_bytes != built.frontend_plan->workspaceBytes() + bytesOf(built.moved)) {
         throw std::runtime_error(std::string(op_name) + " cuDNN Frontend workspace metadata diverged from its executable plan.");
     }
 
@@ -1329,8 +1527,10 @@ static void executeFrontendConvolutionGraph(const BuiltConvolution& built,
     }
 
     const auto execute = [&]() {
+        const std::lock_guard<std::mutex> queueing(built.queueing);
         try {
-            built.frontend_plan->execute(handle, launch.tensor_pack, workspace_ptr);
+            queueConvolutionPlan(built.moved, launch.tensor_pack, workspace_ptr, run_stream,
+                                 [&](std::unordered_map<int64_t, void*>& pack, void* own) { built.frontend_plan->execute(handle, pack, own); });
         } catch (const std::exception& e) {
             throw std::runtime_error(std::string("Failed to execute autotuned cuDNN Frontend ") + op_name + " graph: " + e.what());
         }
@@ -1417,11 +1617,10 @@ static void executeFrontendConvolutionGraph(const BuiltConvolution& built,
     launch.graph->launch(run_stream);
 }
 
-// One convolution pass as a cuDNN Frontend graph: the forward, backward-data and backward-filter builds differ only in
-// which tensors are the graph's two operands and its output, and in the graph node.
-//   forward:          lhs x, rhs w,  out y  (conv_fprop(x, w))
-//   backward-data:    lhs w, rhs dy, out dx (conv_dgrad(dy, w))
-//   backward-filter:  lhs x, rhs dy, out dw (conv_wgrad(dy, x))
+// One convolution pass on its tensors: which of them are its two operands and its output.
+//   forward:          lhs x, rhs w,  out y
+//   backward-data:    lhs w, rhs dy, out dx
+//   backward-filter:  lhs x, rhs dy, out dw
 struct FrontendConvolutionPass {
     ConvolutionKernelValidationKind kind;
     bool is_3d;
@@ -1437,73 +1636,234 @@ struct FrontendConvolutionPass {
     const Tensor& out;
 };
 
+// The dtypes of the tensors where a convolution's x, w and y lie.
+struct ConvolutionPassTypes {
+    DataType x, w, y, compute;
+};
+
+// THOR_CUDNN_KERNEL_CACHE=0, to compare: no graph has a kernel cache.
+static bool kernelCacheTurnedOff() {
+    const char* const setting = std::getenv("THOR_CUDNN_KERNEL_CACHE");
+    return setting != nullptr && std::string(setting) == "0";
+}
+static bool kernelCacheUsed() { return !kernelCacheTurnedOff() && cudnnGetVersion() >= 90500; }  // cuDNN before it has none
+
+// The kernels cuDNN has compiled for graphs of the same operations, whatever their sizes: the convolution of that form with
+// `behind` it. A graph has it with set_dynamic_shape_enabled(true), for it caches for graphs of any shape alone. The fastest
+// engines behind a small filter compile a kernel for the graph (engine 1: about 300 ms), and a graph is built again for every
+// layer: without the cache ResNet's two graphs took 5.7 s to choose, and 0.3 to 0.4 s a layer after that (RTX 5090, 27 Dec 2026).
+// It is of compiled code alone; plans stay each layer's own.
+static std::shared_ptr<fe::KernelCache> kernelCacheOf(const ConvolutionForm& form, const ConvolutionPassTypes& types, const std::string& behind, int device_num) {
+    std::ostringstream key;
+    key << "gpu=" << device_num << ";rank=" << form.y.size() << ";groups=" << form.groups << ";turned=" << form.turned
+        << ";exchanged=" << form.exchanged << ";x=" << static_cast<int>(types.x) << ";w=" << static_cast<int>(types.w)
+        << ";y=" << static_cast<int>(types.y) << ";compute=" << static_cast<int>(types.compute) << ';';
+    appendFrontendConvolutionCacheVector(key, "stride", form.strides);
+    appendFrontendConvolutionCacheVector(key, "dilation", form.dilations);
+    appendFrontendConvolutionCacheVector(key, "pre", form.pre_padding);
+    appendFrontendConvolutionCacheVector(key, "post", form.post_padding);
+    key << behind;
+    // Never freed: cuDNN may be unloaded before a static of this file.
+    static std::mutex mutex;
+    static auto& caches = *new std::map<std::string, std::shared_ptr<fe::KernelCache>>();
+    const std::lock_guard<std::mutex> lock(mutex);
+    std::shared_ptr<fe::KernelCache>& cache = caches[key.str()];
+    if (cache == nullptr) cache = std::make_shared<fe::KernelCache>();
+    return cache;
+}
+
+// What a pass of the layer's is to cuDNN in that form.
+static ConvolutionKernelValidationKind nodeOf(const ConvolutionForm& form, ConvolutionKernelValidationKind pass) {
+    using Kind = ConvolutionKernelValidationKind;
+    if (form.exchanged) return Kind::Forward;
+    if (!form.turned || pass == Kind::BackwardFilter) return pass;
+    return pass == Kind::Forward ? Kind::BackwardData : Kind::Forward;
+}
+
+// A pass as a cuDNN Frontend graph of one node, by a form of its convolution. A tensor keeps the UID of what it is to the layer
+// (X, W or Y), whatever it is to the graph: of a convolution turned round x is the layer's y or its gradient, and its forward is
+// the layer's input gradient (conv_fprop(dy, w')), its input gradient the layer's forward (conv_dgrad(x, w')), and its filter
+// gradient the layer's, turned (conv_wgrad(x, dy)). With the examples as channels it is the layer's filter gradient as
+// conv_fprop(x, dy).
+static std::shared_ptr<fe::graph::Graph> frontendConvolutionPassGraph(const ConvolutionForm& form,
+                                                                      ConvolutionKernelValidationKind kind,
+                                                                      const ConvolutionPassTypes& types,
+                                                                      const std::shared_ptr<fe::KernelCache>& kernel_cache) {
+    using Kind = ConvolutionKernelValidationKind;
+    const std::string prefix = "thor_expr_conv" + std::to_string(form.strides.size()) + "d";
+    struct Operand {
+        const char* name;
+        int64_t uid;
+        const std::vector<uint64_t>& dims;
+        DataType dtype;
+    };
+    const auto layersX = [&](const std::vector<uint64_t>& dims) { return Operand{"_x", CUDNN_FRONTEND_CONV_X_UID, dims, types.x}; };
+    const auto layersW = [&](const std::vector<uint64_t>& dims) { return Operand{"_w", CUDNN_FRONTEND_CONV_W_UID, dims, types.w}; };
+    const auto layersY = [&](const std::vector<uint64_t>& dims) { return Operand{"_y", CUDNN_FRONTEND_CONV_Y_UID, dims, types.y}; };
+    const Operand x = form.turned ? layersY(form.x) : layersX(form.x);
+    const Operand w = form.exchanged ? layersY(form.w) : layersW(form.w);
+    const Operand y = form.turned ? layersX(form.y) : form.exchanged ? layersW(form.y) : layersY(form.y);
+    const Kind node = nodeOf(form, kind);
+    const Operand& written = node == Kind::Forward ? y : node == Kind::BackwardData ? x : w;
+
+    const fe::DataType_t compute_dtype = toFrontendDataType(types.compute);
+    auto graph = std::make_shared<fe::graph::Graph>();
+    if (kernel_cache != nullptr) graph->set_dynamic_shape_enabled(true).set_kernel_cache(kernel_cache);
+    graph->set_io_data_type(toFrontendDataType(written.dtype)).set_intermediate_data_type(compute_dtype).set_compute_data_type(compute_dtype);
+    const auto read = [&](const Operand& operand) { return createFrontendConvolutionTensor(graph, prefix + operand.name, operand.uid, operand.dims, operand.dtype); };
+    const auto configure = [&](auto attributes, const char* name) {
+        attributes.set_name(prefix + name)
+            .set_stride(form.strides)
+            .set_dilation(form.dilations)
+            .set_compute_data_type(compute_dtype)
+            .set_convolution_mode(fe::ConvolutionMode_t::CROSS_CORRELATION);
+        attributes.set_pre_padding(form.pre_padding);
+        attributes.set_post_padding(form.post_padding);
+        return attributes;
+    };
+    std::shared_ptr<fe::graph::Tensor_attributes> out;
+    switch (node) {
+        case Kind::Forward:
+            out = graph->conv_fprop(read(x), read(w), configure(fe::graph::Conv_fprop_attributes(), "_fprop"));
+            break;
+        case Kind::BackwardData:
+            out = graph->conv_dgrad(read(y), read(w), configure(fe::graph::Conv_dgrad_attributes(), "_dgrad"));
+            break;
+        case Kind::BackwardFilter:
+            out = graph->conv_wgrad(read(y), read(x), configure(fe::graph::Conv_wgrad_attributes(), "_wgrad"));
+            break;
+    }
+    setFrontendConvolutionOutputTensor(out, prefix + written.name + "_out", written.uid, written.dims, written.dtype);
+    return graph;
+}
+
 static std::shared_ptr<BuiltConvolution> buildFrontendConvolutionPass(const FrontendConvolutionPass& pass, const Stream& stream) {
     using Kind = ConvolutionKernelValidationKind;
     const bool is_3d = pass.is_3d;
     if (is_3d) {
         validateConv3dSpatial(pass.spatial_3d);
     }
-    const auto strides = is_3d ? convolutionFrontendStrides(pass.spatial_3d) : convolutionFrontendStrides(pass.spatial_2d);
-    const auto dilations = is_3d ? convolutionFrontendDilations(pass.spatial_3d) : convolutionFrontendDilations(pass.spatial_2d);
-    const auto pre_padding = is_3d ? convolutionFrontendPrePadding(pass.spatial_3d) : convolutionFrontendPrePadding(pass.spatial_2d);
-    const auto post_padding = is_3d ? convolutionFrontendPostPadding(pass.spatial_3d) : convolutionFrontendPostPadding(pass.spatial_2d);
-    const fe::DataType_t compute_dtype = toFrontendDataType(pass.compute_dtype);
-
-    const std::string prefix = is_3d ? "conv3d" : "conv2d";
     struct PassNames {
         int64_t lhs_uid, rhs_uid, out_uid;
-        const char *lhs, *rhs, *out, *node, *op;
+        const char* op;
     };
     const PassNames names = [&]() -> PassNames {
         switch (pass.kind) {
             case Kind::Forward:
-                return {CUDNN_FRONTEND_CONV_X_UID, CUDNN_FRONTEND_CONV_W_UID, CUDNN_FRONTEND_CONV_Y_UID,
-                        "_x", "_w", "_y", "_fprop", is_3d ? "CONV3D forward" : "CONV2D forward"};
+                return {CUDNN_FRONTEND_CONV_X_UID, CUDNN_FRONTEND_CONV_W_UID, CUDNN_FRONTEND_CONV_Y_UID, is_3d ? "CONV3D forward" : "CONV2D forward"};
             case Kind::BackwardData:
-                return {CUDNN_FRONTEND_CONV_W_UID, CUDNN_FRONTEND_CONV_Y_UID, CUDNN_FRONTEND_CONV_X_UID,
-                        "_bwd_data_w", "_bwd_data_dy", "_bwd_data_dx", "_dgrad",
-                        is_3d ? "CONV3D backward-data" : "CONV2D backward-data"};
+                return {CUDNN_FRONTEND_CONV_W_UID, CUDNN_FRONTEND_CONV_Y_UID, CUDNN_FRONTEND_CONV_X_UID, is_3d ? "CONV3D backward-data" : "CONV2D backward-data"};
             case Kind::BackwardFilter:
-                return {CUDNN_FRONTEND_CONV_X_UID, CUDNN_FRONTEND_CONV_Y_UID, CUDNN_FRONTEND_CONV_W_UID,
-                        "_bwd_filter_x", "_bwd_filter_dy", "_bwd_filter_dw", "_wgrad",
-                        is_3d ? "CONV3D backward-filter" : "CONV2D backward-filter"};
+                return {CUDNN_FRONTEND_CONV_X_UID, CUDNN_FRONTEND_CONV_Y_UID, CUDNN_FRONTEND_CONV_W_UID, is_3d ? "CONV3D backward-filter" : "CONV2D backward-filter"};
         }
         throw std::runtime_error("Unknown convolution pass kind.");
     }();
+    const auto at = [&](int64_t uid) { return names.lhs_uid == uid ? &pass.lhs : names.rhs_uid == uid ? &pass.rhs : &pass.out; };
+    const auto dtypeAt = [&](int64_t uid) { return names.lhs_uid == uid ? pass.lhs_dtype : names.rhs_uid == uid ? pass.rhs_dtype : pass.output_dtype; };
 
-    const auto graph_factory = [&]() {
-        auto graph = std::make_shared<fe::graph::Graph>();
-        graph->set_io_data_type(toFrontendDataType(pass.output_dtype))
-            .set_intermediate_data_type(compute_dtype)
-            .set_compute_data_type(compute_dtype);
-
-        auto lhs = createFrontendConvolutionTensor(graph, prefix + names.lhs, names.lhs_uid, pass.lhs.getDimensions(), pass.lhs_dtype);
-        auto rhs = createFrontendConvolutionTensor(graph, prefix + names.rhs, names.rhs_uid, pass.rhs.getDimensions(), pass.rhs_dtype);
-        const auto configure = [&](auto attrs) {
-            attrs.set_name("thor_expr_" + prefix + names.node)
-                .set_stride(strides)
-                .set_dilation(dilations)
-                .set_compute_data_type(compute_dtype)
-                .set_convolution_mode(fe::ConvolutionMode_t::CROSS_CORRELATION);
-            attrs.set_pre_padding(pre_padding);
-            attrs.set_post_padding(post_padding);
-            return attrs;
-        };
-        std::shared_ptr<fe::graph::Tensor_attributes> out;
-        switch (pass.kind) {
-            case Kind::Forward:
-                out = graph->conv_fprop(lhs, rhs, configure(fe::graph::Conv_fprop_attributes()));
-                break;
-            case Kind::BackwardData:
-                out = graph->conv_dgrad(rhs, lhs, configure(fe::graph::Conv_dgrad_attributes()));
-                break;
-            case Kind::BackwardFilter:
-                out = graph->conv_wgrad(rhs, lhs, configure(fe::graph::Conv_wgrad_attributes()));
-                break;
-        }
-        setFrontendConvolutionOutputTensor(out, prefix + names.out, names.out_uid, pass.out.getDimensions(), pass.output_dtype);
-        return graph;
+    ConvolutionForm as_it_is;
+    as_it_is.x = at(CUDNN_FRONTEND_CONV_X_UID)->getDimensions();
+    as_it_is.w = at(CUDNN_FRONTEND_CONV_W_UID)->getDimensions();
+    as_it_is.y = at(CUDNN_FRONTEND_CONV_Y_UID)->getDimensions();
+    as_it_is.groups = pass.groups;
+    const auto setSpatial = [&](const auto& spatial) {
+        as_it_is.strides = convolutionFrontendStrides(spatial);
+        as_it_is.dilations = convolutionFrontendDilations(spatial);
+        as_it_is.pre_padding = convolutionFrontendPrePadding(spatial);
+        as_it_is.post_padding = convolutionFrontendPostPadding(spatial);
     };
+    is_3d ? setSpatial(pass.spatial_3d) : setSpatial(pass.spatial_2d);
+
+    // A forward is not timed turned round: what follows it in a network may run in one graph with it (CudnnFusedConvolution.h),
+    // which reads the layer's own filter. Convolution3d times that form as an expression (ConvNdLayerContest.h).
+    std::vector<ConvolutionForm> forms = convolutionFormsTimed() ? convolutionForms(as_it_is) : std::vector<ConvolutionForm>{as_it_is};
+    if (pass.kind == Kind::Forward) std::erase_if(forms, [](const ConvolutionForm& form) { return form.turned; });
+    // And what is a forward to cuDNN, its input gradient turned round among them, once more as a graph of any size, for which
+    // cuDNN has another engine (71): RegNetX's 432 channels in 9 groups at 14x14 in 29 us and not 45 (BF16), ResNet-50's 1x1 at
+    // stride 2 in 81 and not 178 (FP32); ResNeXt's 4 channels a group in 1300 and not 59 (Log 282). It takes no gradient so.
+    // A grouped filter gradient is one as well with the examples as the channels, and timed as that of any size alone: 3-d ResNeXt's
+    // 512 channels in 32 groups at 2x7x7 took 45 us so and 4 to write x and dY in that order, not 216 (FP32), RegNetX's 1008 in 21
+    // at 7x7 14 and 8, not 57 (BF16). What cuDNN lists for the size itself was slower wherever this won, and no dense one gained (Log 284).
+    if (convolutionFormsTimed() && kernelCacheUsed()) {
+        if (pass.kind == Kind::BackwardFilter && pass.groups > 1 && as_it_is.w.back() > 1)
+            if (std::optional<ConvolutionForm> exchanged = filterGradientAsForward(as_it_is)) forms.push_back(*std::move(exchanged));
+        for (size_t form = 0, sized = forms.size(); form < sized; ++form) {
+            if (nodeOf(forms[form], pass.kind) != Kind::Forward) continue;
+            ConvolutionForm any_size = forms[form];
+            any_size.name += kAnySizeForm;
+            any_size.any_size = true;
+            forms.push_back(std::move(any_size));
+        }
+        std::erase_if(forms, [](const ConvolutionForm& form) { return form.exchanged && !form.any_size; });
+    }
+    // An FP32 filter gradient of FP16 tensors is of scaled operands in every form (ScaledFp16.h; the owner's decision, 27 Dec 2026):
+    // cuDNN writes none in FP32 (Log 289). Not in the one that is a forward, whose operands are moved already.
+    if (pass.kind == Kind::BackwardFilter && pass.lhs_dtype == DataType::FP16 && pass.rhs_dtype == DataType::FP16 && pass.output_dtype == DataType::FP32) {
+        std::erase_if(forms, [](const ConvolutionForm& form) { return form.exchanged; });
+        for (ConvolutionForm& form : forms) {
+            form.name += kScaledFp16Form;
+            form.scaled_fp16 = true;
+        }
+    }
+    if (const std::optional<std::string>& only = convolutionFormForTests()) {
+        const auto found = std::find_if(forms.begin(), forms.end(), [&](const ConvolutionForm& form) { return form.name == *only; });
+        if (found != forms.end()) forms = {ConvolutionForm(*found)};
+    }
+    const ConvolutionPassTypes types{dtypeAt(CUDNN_FRONTEND_CONV_X_UID), dtypeAt(CUDNN_FRONTEND_CONV_W_UID), dtypeAt(CUDNN_FRONTEND_CONV_Y_UID), pass.compute_dtype};
+    // The tensor of the pass that a plan has in another order: turned, or by an order of the layer's elements or of its own.
+    const auto movedTensor = [&](int64_t uid, bool written, const auto& how) {
+        const Tensor& layers = *at(uid);
+        MovedPlanTensor tensor{.uid = uid, .written = written, .elements = layers.getTotalNumElements()};
+        tensor.element_bytes = static_cast<uint32_t>(layers.getArraySizeInBytes() / tensor.elements);
+        if constexpr (std::is_same_v<std::decay_t<decltype(how)>, FilterTurn>) {
+            tensor.move = written ? how.back() : how;
+        } else {
+            // The layer's tensor may lie at any element, the plan's at 256 bytes.
+            const uintptr_t layers_at = tensor.element_bytes, plans_at = 256;
+            tensor.move = planCopyToDense(how.dims, how.strides, tensor.element_bytes, written ? plans_at : layers_at, written ? layers_at : plans_at);
+        }
+        return tensor;
+    };
+    // An FP16 operand of a filter gradient, its channels scaled, and the gradient that the plan writes of the two.
+    const auto scaledTensor = [&](int64_t uid) {
+        const uint64_t elements = at(uid)->getTotalNumElements(), channels = at(uid)->getDimensions().back();
+        return MovedPlanTensor{.uid = uid,
+                               .move = ScaledOperand{.rows = elements / channels, .channels = static_cast<uint32_t>(channels)},
+                               .elements = elements,
+                               .element_bytes = 2};
+    };
+    const auto unscaledTensor = [&](const ConvolutionForm& form) {
+        const uint64_t elements = at(CUDNN_FRONTEND_CONV_W_UID)->getTotalNumElements(), outputs = as_it_is.w.front(), group_inputs = as_it_is.w.back();
+        return MovedPlanTensor{.uid = CUDNN_FRONTEND_CONV_W_UID,
+                               .written = true,
+                               .move = UnscaledFilter{.outputs = outputs,
+                                                      .taps = elements / outputs / group_inputs,
+                                                      .group_inputs = group_inputs,
+                                                      .groups = as_it_is.groups,
+                                                      .turned = form.turned},
+                               .elements = elements,
+                               .element_bytes = 2};
+    };
+    std::vector<FrontendConvolutionGraph> graphs;
+    for (const ConvolutionForm& form : forms) {
+        FrontendConvolutionGraph& graph = graphs.emplace_back();
+        const ConvolutionPassTypes graph_types =
+            form.scaled_fp16 ? ConvolutionPassTypes{DataType::FP16, DataType::FP16, DataType::FP16, pass.compute_dtype} : types;
+        const std::shared_ptr<fe::KernelCache> kernel_cache = form.any_size ? kernelCacheOf(form, types, "alone", stream.getGpuNum()) : nullptr;
+        graph.make = [&form, &pass, graph_types, kernel_cache]() { return frontendConvolutionPassGraph(form, pass.kind, graph_types, kernel_cache); };
+        graph.kernels.from_cache = form.any_size;
+        graph.name = form.name;
+        if (form.scaled_fp16) {
+            graph.moved = {scaledTensor(CUDNN_FRONTEND_CONV_X_UID), scaledTensor(CUDNN_FRONTEND_CONV_Y_UID), unscaledTensor(form)};
+            continue;
+        }
+        if (form.turned) graph.moved = {movedTensor(CUDNN_FRONTEND_CONV_W_UID, pass.kind == Kind::BackwardFilter, form.turn())};
+        if (form.exchanged) {
+            const ConvolutionForm::Exchange exchange = form.exchange();
+            graph.moved = {movedTensor(CUDNN_FRONTEND_CONV_X_UID, false, exchange.x), movedTensor(CUDNN_FRONTEND_CONV_Y_UID, false, exchange.dy),
+                           movedTensor(CUDNN_FRONTEND_CONV_W_UID, true, exchange.dw)};
+        }
+    }
 
     const std::vector<FrontendConvolutionAutotuneBinding> autotune_bindings = {
         {names.lhs_uid, pass.lhs, true}, {names.rhs_uid, pass.rhs, true}, {names.out_uid, pass.out, true}};
@@ -1528,19 +1888,32 @@ static std::shared_ptr<BuiltConvolution> buildFrontendConvolutionPass(const Fron
     spec.compute_dtype = pass.compute_dtype;
 
     const std::string selection_cache_key = frontendConvolutionSelectionCacheKey(
-        stream, pass.kind, is_3d, pass.groups, pass.compute_dtype, strides, dilations, pre_padding, post_padding, autotune_bindings);
+        stream, pass.kind, is_3d, pass.groups, pass.compute_dtype, as_it_is.strides, as_it_is.dilations, as_it_is.pre_padding, as_it_is.post_padding, autotune_bindings);
+    const TensorPlacement workspace_placement = pass.kind == Kind::Forward ? pass.lhs.getPlacement() : pass.out.getPlacement();
+    // By Thor's independent oracle.
+    const auto make_validator = [&]() -> FrontendConvolutionValidator {
+        auto buffers = std::make_shared<FrontendConvolutionValidationBuffers>(createFrontendConvolutionValidationBuffers(autotune_bindings, correctness_validation, stream));
+        return [&, buffers](const CudnnFrontendExecutablePlan& candidate, uint64_t workspace_bytes) {
+            const uint32_t graph = candidate.selection().graph;
+            FrontendConvolutionCorrectnessValidation validation = correctness_validation;
+            validation.spec.rounded_to = forms[graph].scaled_fp16 ? DataType::FP16 : DataType::FP32;
+            return validateFrontendConvolutionCandidate(candidate, stream, *buffers, workspace_placement, validation, graphs[graph].moved, workspace_bytes,
+                                                        names.op);
+        };
+    };
     auto built = std::make_shared<BuiltConvolution>();
     prepareFrontendConvolutionExecutable(*built,
                                          stream,
                                          selection_cache_key,
                                          autotune_bindings,
-                                         pass.kind == Kind::Forward ? pass.lhs.getPlacement() : pass.out.getPlacement(),
+                                         workspace_placement,
                                          names.op,
-                                         graph_factory,
+                                         graphs,
                                          pass.compute_dtype,
                                          pass.lhs_dtype,
                                          pass.rhs_dtype,
-                                         correctness_validation);
+                                         make_validator);
+    built->form = forms[built->frontend_plan->selection().graph];
     return built;
 }
 
@@ -2491,7 +2864,7 @@ CudnnFusedConv1dProbeResult runFusedConv1dProbeGraph(fe::graph::Graph& graph,
     result.plans = graph.get_execution_plan_count();
 
     const uint64_t workspace_limit_bytes =
-        convolutionWorkspaceLimitBytes(static_cast<uint64_t>(MachineEvaluator::instance().getFreeMemBytes(stream.getGpuNum())));
+        convolutionWorkspaceLimits(static_cast<uint64_t>(MachineEvaluator::instance().getFreeMemBytes(stream.getGpuNum()))).ceiling_bytes;
     std::vector<FrontendConvolutionAutotuneCandidate> candidates;
     std::vector<CudnnFrontendPlanConfigIdentity> seen_configs;
     std::string last_build_failure;
@@ -2534,9 +2907,9 @@ CudnnFusedConv1dProbeResult runFusedConv1dProbeGraph(fe::graph::Graph& graph,
     }
     FrontendConvolutionAutotuneTensorPool pool = createFrontendConvolutionAutotuneTensorPool(
         bindings, TensorPlacement(TensorPlacement::MemDevices::GPU, stream.getGpuNum()), workspace_bytes, candidates.size());
-    touchFrontendConvolutionAutotuneTensorPool(pool, stream);
+    fillFrontendConvolutionAutotuneTensorPool(pool, stream);
     const auto execute = [&](fe::graph::Graph& selected, int iteration) {
-        executeFrontendConvolutionPlanOnce(selected, stream, pool, iteration, op_name);
+        executeFrontendConvolutionPlanOnce(selected, {}, stream, pool, iteration, op_name);
     };
 
     std::vector<CudnnFrontendContestCandidate*> contestants;
@@ -2576,6 +2949,18 @@ CudnnFusedConv1dProbeResult runFusedConv1dProbeGraph(fe::graph::Graph& graph,
     result.us = 1000.0 * static_cast<double>(winner.score_ms);
     result.host_us = std::isfinite(winner.host_us) ? winner.host_us : 0.0;
     result.winner = frontendConvolutionCandidateIdentityString(winner);
+    std::vector<const FrontendConvolutionAutotuneCandidate*> by_time;
+    for (const FrontendConvolutionAutotuneCandidate& candidate : candidates)
+        if (candidate.rejection_reason.empty() && std::isfinite(candidate.score_ms)) by_time.push_back(&candidate);
+    std::sort(by_time.begin(), by_time.end(), [](const auto* a, const auto* b) { return a->score_ms < b->score_ms; });
+    std::set<int64_t> engines;
+    for (const FrontendConvolutionAutotuneCandidate* const candidate : by_time) {
+        if (!engines.insert(candidate->selection.engine_id).second) continue;
+        std::ostringstream one;
+        one << (result.timed.empty() ? "e" : " e") << candidate->selection.engine_id << ' ';
+        one << std::fixed << std::setprecision(1) << 1000.0 * candidate->score_ms;
+        result.timed += one.str();
+    }
     return result;
 }
 
@@ -2726,10 +3111,13 @@ struct ConvolutionPassProbe {
     FrontendConvolutionDescriptor x, w, y;
     std::vector<int64_t> stride, dilation, pre_padding, post_padding;
     DataType dtype = DataType::BF16;
+    std::optional<DataType> written_dtype = std::nullopt;  // CudnnConvNdPassProbeSpec's
     DataType compute_dtype = DataType::FP32;
     const char* forward_name = "";
     const char* backward_data_name = "";
     const char* backward_filter_name = "";
+    CudnnBehindPass behind = CudnnBehindPass::NOTHING;
+    bool any_size = false;  // CudnnConvNdPassProbeSpec's
 };
 
 static CudnnFusedConv1dProbeResult runConvolutionPassProbe(const ConvolutionPassProbe& probe, Tensor& x, Tensor& w, Tensor& y, const Stream& stream) {
@@ -2737,24 +3125,47 @@ static CudnnFusedConv1dProbeResult runConvolutionPassProbe(const ConvolutionPass
     types.dtype = probe.dtype;
     types.compute_dtype = probe.compute_dtype;
     auto graph = fusedConv1dProbeGraph(types);
-    const auto input = [&](const char* name, int64_t uid, const FrontendConvolutionDescriptor& described) {
+    if (probe.any_size) graph->set_dynamic_shape_enabled(true).set_kernel_cache(std::make_shared<fe::KernelCache>());
+    const DataType written = probe.written_dtype.value_or(probe.dtype);
+    const auto tensorOf = [&](const char* name, int64_t uid, const FrontendConvolutionDescriptor& described, DataType dtype) {
         return graph->tensor(fe::graph::Tensor_attributes()
                                  .set_name(name)
                                  .set_uid(uid)
                                  .set_dim(described.dims)
                                  .set_stride(described.strides)
-                                 .set_data_type(toFrontendDataType(probe.dtype)));
+                                 .set_data_type(toFrontendDataType(dtype)));
     };
-    const auto output = [&](const std::shared_ptr<fe::graph::Tensor_attributes>& tensor,
+    const auto input = [&](const char* name, int64_t uid, const FrontendConvolutionDescriptor& described) {
+        return tensorOf(name, uid, described, probe.dtype);
+    };
+    std::vector<FrontendConvolutionAutotuneBinding> bindings = {
+        {CUDNN_FRONTEND_CONV_X_UID, x, true}, {CUDNN_FRONTEND_CONV_W_UID, w, true}, {CUDNN_FRONTEND_CONV_Y_UID, y, true}};
+    const auto output = [&](std::shared_ptr<fe::graph::Tensor_attributes> tensor,
                             const char* name,
                             int64_t uid,
                             const FrontendConvolutionDescriptor& described) {
+        fe::graph::Pointwise_attributes step;
+        step.set_name("probe_step").set_compute_data_type(fe::DataType_t::FLOAT);
+        if (probe.behind == CudnnBehindPass::IDENTITY) {
+            tensor = graph->pointwise(tensor, step.set_mode(fe::PointwiseMode_t::IDENTITY));
+        } else if (probe.behind != CudnnBehindPass::NOTHING) {
+            constexpr int64_t kZerosUid = 7'100'000;
+            std::vector<uint64_t> channels(described.dims.size(), 1);  // a packed channels-last tensor of one position
+            channels.back() = static_cast<uint64_t>(described.dims[1]);
+            Tensor zeros(y.getPlacement(), TensorDescriptor(written, channels));
+            zeros.fill(0.0F, stream);
+            bindings.push_back({kZerosUid, zeros, true});
+            tensor = graph->pointwise(tensor, tensorOf("probe_zeros", kZerosUid, frontendConvolutionDescriptor(channels, "probe_zeros"), written),
+                                      step.set_mode(fe::PointwiseMode_t::ADD));
+            if (probe.behind == CudnnBehindPass::ZERO_BIAS_RELU)
+                tensor = graph->pointwise(tensor, step.set_name("probe_relu").set_mode(fe::PointwiseMode_t::RELU_FWD));
+        }
         tensor->set_output(true)
             .set_name(name)
             .set_uid(uid)
             .set_dim(described.dims)
             .set_stride(described.strides)
-            .set_data_type(toFrontendDataType(probe.dtype));
+            .set_data_type(toFrontendDataType(written));
     };
     const auto configure = [&](auto attributes, const char* name) {
         attributes.set_name(name)
@@ -2792,8 +3203,6 @@ static CudnnFusedConv1dProbeResult runConvolutionPassProbe(const ConvolutionPass
             break;
         }
     }
-    const std::vector<FrontendConvolutionAutotuneBinding> bindings = {
-        {CUDNN_FRONTEND_CONV_X_UID, x, true}, {CUDNN_FRONTEND_CONV_W_UID, w, true}, {CUDNN_FRONTEND_CONV_Y_UID, y, true}};
     return runFusedConv1dProbeGraph(*graph, bindings, types, stream, op_name);
 }
 
@@ -2841,14 +3250,24 @@ CudnnFusedConv1dProbeResult probeCudnnChannelSliceConv2d(const CudnnChannelSlice
 CudnnFusedConv1dProbeResult probeCudnnConvNdPass(const CudnnConvNdPassProbeSpec& spec, Tensor& x, Tensor& w, Tensor& y, const Stream& stream) {
     const std::vector<uint64_t> xd = x.getDimensions(), wd = w.getDimensions(), yd = y.getDimensions();
     const size_t axes = spec.stride.size();
-    const auto probed = [&](const Tensor& tensor) {
-        return tensor.getDimensions().size() == axes + 2 && tensor.getDataType() == spec.dtype &&
+    using Pass = CudnnConv2dProbePass;
+    const auto probed = [&](const Tensor& tensor, Pass writes_it) {
+        return tensor.getDimensions().size() == axes + 2 &&
+               tensor.getDataType() == (spec.pass == writes_it ? spec.written_dtype.value_or(spec.dtype) : spec.dtype) &&
                tensor.getPlacement().getMemDevice() == TensorPlacement::MemDevices::GPU;
     };
     if ((axes != 2 && axes != 3) || spec.dilation.size() != axes || spec.pre_padding.size() != axes || spec.post_padding.size() != axes ||
-        !probed(x) || !probed(w) || !probed(y) || xd.front() != yd.front() || wd.front() != yd.back() || wd.back() == 0 ||
+        !probed(x, Pass::BACKWARD_DATA) || !probed(w, Pass::BACKWARD_FILTER) || !probed(y, Pass::FORWARD) || xd.front() != yd.front() || wd.front() != yd.back() || wd.back() == 0 ||
         xd.back() % wd.back() != 0 || yd.back() % (xd.back() / wd.back()) != 0) {
         throw std::invalid_argument("cuDNN convNd pass probe: x, w and y do not match the spec (rank, dims, dtype, GPU).");
+    }
+    const bool grouped = xd.back() != wd.back(), strided = std::any_of(spec.stride.begin(), spec.stride.end(), [](int64_t stride) { return stride != 1; });
+    if (spec.behind != CudnnBehindPass::NOTHING && (spec.pass == CudnnConv2dProbePass::BACKWARD_FILTER ||
+                                                    (spec.pass == CudnnConv2dProbePass::BACKWARD_DATA && (grouped || strided)))) {
+        CudnnFusedConv1dProbeResult refused;
+        refused.message = "cuDNN takes nothing behind a filter gradient (9.29 ends the process) "
+                          "nor, by its documentation, behind a grouped or a strided backward-data pass";
+        return refused;
     }
     ConvolutionPassProbe probe;
     probe.pass = spec.pass;
@@ -2860,11 +3279,497 @@ CudnnFusedConv1dProbeResult probeCudnnConvNdPass(const CudnnConvNdPassProbeSpec&
     probe.pre_padding = spec.pre_padding;
     probe.post_padding = spec.post_padding;
     probe.dtype = spec.dtype;
+    probe.written_dtype = spec.written_dtype;
     probe.compute_dtype = spec.compute_dtype;
+    probe.behind = spec.behind;
+    probe.any_size = spec.any_size;
     probe.forward_name = "convNd forward probe";
     probe.backward_data_name = "convNd backward-data probe";
     probe.backward_filter_name = "convNd backward-filter probe";
     return runConvolutionPassProbe(probe, x, w, y, stream);
+}
+
+// A convolution with the pointwise kernels behind it as one graph (CudnnFusedConvolution.h).
+namespace {
+
+constexpr int64_t CUDNN_FUSED_INPUT_UID = 7'200'000;   // of the epilogue's first; the others follow
+constexpr int64_t CUDNN_FUSED_OUTPUT_UID = 7'300'000;
+constexpr const char* kFusedConvolution = "convolution with its epilogue";
+
+std::optional<CudnnFusedGraph> scoped_fused_graph;  // ScopedCudnnFusedGraph's
+
+fe::PointwiseMode_t toFrontendMode(CudnnEpilogue::Op op) {
+    using Op = CudnnEpilogue::Op;
+    using Mode = fe::PointwiseMode_t;
+    switch (op) {
+        case Op::Add: return Mode::ADD;
+        case Op::Subtract: return Mode::SUB;
+        case Op::Multiply: return Mode::MUL;
+        case Op::Divide: return Mode::DIV;
+        case Op::Maximum: return Mode::MAX;
+        case Op::Minimum: return Mode::MIN;
+        case Op::Negate: return Mode::NEG;
+        case Op::Absolute: return Mode::ABS;
+        case Op::Exponential: return Mode::EXP;
+        case Op::Logarithm: return Mode::LOG;
+        case Op::SquareRoot: return Mode::SQRT;
+        case Op::Sine: return Mode::SIN;
+        case Op::Cosine: return Mode::COS;
+        case Op::Tangent: return Mode::TAN;
+        case Op::Floor: return Mode::FLOOR;
+        case Op::Ceiling: return Mode::CEIL;
+        case Op::ErrorFunction: return Mode::ERF;
+        case Op::Sigmoid: return Mode::SIGMOID_FWD;
+        case Op::Tanh: return Mode::TANH_FWD;
+        case Op::Relu: return Mode::RELU_FWD;
+        case Op::Gelu: return Mode::GELU_FWD;
+        case Op::Swish: return Mode::SWISH_FWD;
+    }
+    throw std::logic_error("CudnnEpilogue: an unknown operation.");
+}
+
+// What makes the plans of a convolution with its epilogue. Each has the fastest somewhere: with a bias alone behind the
+// convolution, cuDNN's precompiled kernels at 512 channels (28x28) and those compiled for graphs of any size at 64 (112x112).
+enum class FusedKernels {
+    Precompiled,
+    AnySize,  // compiled for these operations, whatever the sizes, and kept (kernelCacheOf)
+    OneSize,  // for this one size: oneSizeGraphs'; or, for comparison, all of cuDNN's, compiled again for each graph (THOR_CUDNN_KERNEL_CACHE=0)
+};
+const char* nameOf(FusedKernels kernels) { return kernels == FusedKernels::Precompiled ? "precompiled" : kernels == FusedKernels::AnySize ? "for any size" : "for one size"; }
+
+std::vector<FusedKernels> fusedKernelsTried() {
+    if (kernelCacheTurnedOff()) return {FusedKernels::OneSize};
+    if (!kernelCacheUsed()) return {FusedKernels::Precompiled};
+    return {FusedKernels::Precompiled, FusedKernels::AnySize};
+}
+
+std::shared_ptr<fe::graph::Graph> fusedConvolutionGraph(const CompiledConvolution& convolution,
+                                                        const ConvolutionForm& geometry,
+                                                        const CudnnEpilogue& epilogue,
+                                                        const std::shared_ptr<fe::KernelCache>& kernel_cache) {
+    using Value = CudnnEpilogue::Value;
+    auto graph = std::make_shared<fe::graph::Graph>();
+    if (kernel_cache != nullptr) graph->set_dynamic_shape_enabled(true).set_kernel_cache(kernel_cache);
+    graph->set_io_data_type(toFrontendDataType(convolution.output_dtype)).set_intermediate_data_type(fe::DataType_t::FLOAT).set_compute_data_type(toFrontendDataType(convolution.compute_dtype));
+
+    const auto x = createFrontendConvolutionTensor(graph, "fused_x", CUDNN_FRONTEND_CONV_X_UID, geometry.x, convolution.input_dtype);
+    const auto w = createFrontendConvolutionTensor(graph, "fused_w", CUDNN_FRONTEND_CONV_W_UID, geometry.w, convolution.filter_dtype);
+    fe::graph::Conv_fprop_attributes attributes;
+    attributes.set_name("thor_fused_fprop")
+        .set_stride(geometry.strides)
+        .set_dilation(geometry.dilations)
+        .set_compute_data_type(toFrontendDataType(convolution.compute_dtype))
+        .set_convolution_mode(fe::ConvolutionMode_t::CROSS_CORRELATION);
+    attributes.set_pre_padding(geometry.pre_padding);
+    attributes.set_post_padding(geometry.post_padding);
+    const std::shared_ptr<fe::graph::Tensor_attributes> sums = graph->conv_fprop(x, w, attributes);
+
+    std::vector<uint64_t> channels(geometry.y.size(), 1);  // a packed channels-last tensor of one position
+    channels.back() = geometry.y.back();
+    std::vector<std::shared_ptr<fe::graph::Tensor_attributes>> inputs, steps;
+    for (size_t i = 0; i < epilogue.inputs.size(); ++i) {
+        const CudnnEpilogue::Input& input = epilogue.inputs[i];
+        inputs.push_back(createFrontendConvolutionTensor(graph, "fused_in" + std::to_string(i), CUDNN_FUSED_INPUT_UID + static_cast<int64_t>(i), input.by_channel ? channels : geometry.y, input.dtype));
+    }
+    const auto valueOf = [&](const Value& value) {
+        switch (value.kind) {
+            case Value::Kind::Sums: return sums;
+            case Value::Kind::Input: return inputs.at(value.index);
+            case Value::Kind::Step: return steps.at(value.index);
+            case Value::Kind::Constant: break;
+        }
+        return graph->tensor(fe::graph::Tensor_attributes(value.constant));
+    };
+    for (size_t s = 0; s < epilogue.steps.size(); ++s) {
+        const CudnnEpilogue::Step& step = epilogue.steps[s];
+        fe::graph::Pointwise_attributes pointwise;
+        pointwise.set_name("thor_fused_step" + std::to_string(s)).set_mode(toFrontendMode(step.op)).set_compute_data_type(fe::DataType_t::FLOAT);
+        if (step.most.has_value()) pointwise.set_relu_upper_clip(*step.most);
+        if (step.slope != 0.0F) pointwise.set_relu_lower_clip_slope(step.slope);
+        steps.push_back(step.b.has_value() ? graph->pointwise(valueOf(step.a), valueOf(*step.b), pointwise) : graph->pointwise(valueOf(step.a), pointwise));
+    }
+    for (size_t o = 0; o < epilogue.outputs.size(); ++o) {
+        std::shared_ptr<fe::graph::Tensor_attributes> value = valueOf(epilogue.outputs[o].value);
+        setFrontendConvolutionOutputTensor(value, "fused_out" + std::to_string(o), CUDNN_FUSED_OUTPUT_UID + static_cast<int64_t>(o), geometry.y, epilogue.outputs[o].dtype);
+    }
+    return graph;
+}
+
+using NamedTensorsOf = std::unordered_map<std::string, Tensor>;
+
+// The tensors of the graph on those of these names.
+std::unordered_map<int64_t, void*> fusedConvolutionPack(const ConvolutionWithKernels& of, const CudnnEpilogue& epilogue, const NamedTensorsOf& tensors) {
+    std::unordered_map<int64_t, void*> pack = {{CUDNN_FRONTEND_CONV_X_UID, cudnnPackPointer(tensors.at(of.x))}, {CUDNN_FRONTEND_CONV_W_UID, cudnnPackPointer(tensors.at(of.w))}};
+    for (size_t i = 0; i < epilogue.inputs.size(); ++i) pack.emplace(CUDNN_FUSED_INPUT_UID + static_cast<int64_t>(i), cudnnPackPointer(tensors.at(epilogue.inputs[i].tensor)));
+    for (size_t o = 0; o < epilogue.outputs.size(); ++o) pack.emplace(CUDNN_FUSED_OUTPUT_UID + static_cast<int64_t>(o), cudnnPackPointer(tensors.at(epilogue.outputs[o].tensor)));
+    return pack;
+}
+
+std::vector<float> valuesOnHost(const Tensor& tensor, Stream& stream) {
+    const std::vector<uint64_t> elements = {tensor.getTotalNumElements()};
+    Tensor values = tensor;
+    if (tensor.getDataType() != DataType::FP32) {
+        values = Tensor(tensor.getPlacement(), TensorDescriptor(DataType::FP32, elements));
+        values.copyFromAsync(tensor, stream);
+    }
+    std::vector<float> host(elements.front());
+    CUDA_CHECK(cudaMemcpyAsync(host.data(), values.getMemPtr<void>(), host.size() * sizeof(float), cudaMemcpyDeviceToHost, stream.getStream()));
+    stream.synchronize();
+    return host;
+}
+
+// Whether each value is that of the convolution and the kernels run apart, up to rounding. The operands are +-1/16
+// (fillConvolutionKernelValidationTensor), so the sums are some tenths, and a term too few or a wrong one shows as sixteenths.
+void compareWithKernels(const std::vector<float>& actual, const std::vector<float>& expected, float rounding, ConvolutionKernelValidationResult& result) {
+    float largest = 0.0F;
+    for (const float value : expected)
+        if (std::isfinite(value)) largest = std::max(largest, std::fabs(value));
+    const float tolerance = rounding * largest;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const float difference = std::fabs(actual[i] - expected[i]);
+        if (actual[i] == expected[i] || (std::isnan(actual[i]) && std::isnan(expected[i]))) continue;
+        if (difference <= tolerance) {
+            result.max_abs_error = std::max(result.max_abs_error, difference);
+            continue;
+        }
+        if (result.bad_elements++ == 0) {
+            result.first_bad_index = i;
+            result.first_bad_actual = actual[i];
+            result.first_bad_expected = expected[i];
+            result.first_bad_tolerance = tolerance;
+        }
+        result.max_abs_error = std::max(result.max_abs_error, std::isnan(difference) ? std::numeric_limits<float>::infinity() : difference);
+    }
+    result.checked_elements += expected.size();
+}
+
+// made: the epilogue's kernels, storing its outputs.
+FrontendConvolutionValidator fusedConvolutionValidator(const ConvolutionWithKernels& of, const CudnnEpilogue& epilogue, const StitchedKernels& made, Stream stream) {
+    struct Reference {
+        NamedTensorsOf tensors;
+        std::map<std::string, uint64_t> seeds;                        // of the inputs
+        std::map<std::string, std::vector<float>> expected;           // of the outputs
+    };
+    auto reference = std::make_shared<Reference>();
+    const TensorPlacement placement(TensorPlacement::MemDevices::GPU, stream.getGpuNum());
+    const auto likeNetworks = [&](const std::string& name) -> Tensor& {
+        const auto found = reference->tensors.find(name);
+        return found != reference->tensors.end() ? found->second : reference->tensors.emplace(name, Tensor(placement, of.tensors.at(name).getDescriptor())).first->second;
+    };
+    const auto addInput = [&](const std::string& name) {
+        if (reference->seeds.emplace(name, reference->seeds.size() + 1).second) (void)likeNetworks(name);
+    };
+    addInput(of.x);
+    addInput(of.w);
+    (void)likeNetworks(of.sums);
+    for (const auto& [name, need] : made.tensors()) {
+        if (need.written || name == of.sums) {
+            (void)likeNetworks(name);
+        } else {
+            addInput(name);
+        }
+    }
+    for (const auto& [name, seed] : reference->seeds) fillConvolutionKernelValidationTensor(reference->tensors.at(name), seed, stream);
+    of.convolution->launchOn(reference->tensors.at(of.x), reference->tensors.at(of.w), reference->tensors.at(of.sums))(stream);
+    made.run(reference->tensors, stream);
+    bool all_fp32 = of.convolution->compiled().output_dtype == DataType::FP32;
+    for (const CudnnEpilogue::Input& input : epilogue.inputs) all_fp32 = all_fp32 && input.dtype == DataType::FP32;
+    for (const CudnnEpilogue::Output& output : epilogue.outputs) {
+        all_fp32 = all_fp32 && output.dtype == DataType::FP32;
+        reference->expected.emplace(output.tensor, valuesOnHost(reference->tensors.at(output.tensor), stream));
+    }
+    // Sixteen bits round to 2^-9 of a value, twice on the way of the kernels and once on the graph's.
+    const float rounding = all_fp32 ? 0x1p-10F : 0x1p-6F;
+    return [&of, &epilogue, reference, rounding, stream](const CudnnFrontendExecutablePlan& candidate, uint64_t workspace_bytes) mutable {
+        for (const auto& [name, seed] : reference->seeds) fillConvolutionKernelValidationTensor(reference->tensors.at(name), seed, stream);
+        for (const CudnnEpilogue::Output& output : epilogue.outputs) reference->tensors.at(output.tensor).fill(kConvolutionValidationOutputSentinel, stream);
+        std::optional<Tensor> workspace;
+        if (workspace_bytes > 0) workspace.emplace(TensorPlacement(TensorPlacement::MemDevices::GPU, stream.getGpuNum()), TensorDescriptor(DataType::UINT8, {workspace_bytes}), 256);
+        std::unordered_map<int64_t, void*> pack = fusedConvolutionPack(of, epilogue, reference->tensors);
+        candidate.execute(stream.getCudnnHandle(), pack, workspace.has_value() ? cudnnPackPointer(*workspace) : nullptr);
+        for (const auto& [name, seed] : reference->seeds)
+            if (const ConvolutionKernelValidationResult unchanged = validateConvolutionKernelValidationInputUnchanged(reference->tensors.at(name), seed, stream); !unchanged.passed)
+                throw std::runtime_error("it writes over an input: " + describeConvolutionKernelValidationFailure(unchanged));
+        ConvolutionKernelValidationResult result;
+        for (const CudnnEpilogue::Output& output : epilogue.outputs) compareWithKernels(valuesOnHost(reference->tensors.at(output.tensor), stream), reference->expected.at(output.tensor), rounding, result);
+        result.passed = result.bad_elements == 0;
+        return result;
+    };
+}
+
+// The graph and the kernels after it, on their tensors.
+class FusedConvolutionLaunch final : public FusedLaunch {
+   public:
+    FusedConvolutionLaunch(std::shared_ptr<const BuiltConvolution> built, StageScratch workspace, std::unordered_map<int64_t, void*> pack, std::optional<StitchedKernels::Bound> rest, NamedTensorsOf tensors)
+        : built_(std::move(built)), workspace_(std::move(workspace)), launch_(makeConvolutionLaunch(std::move(pack))), rest_(std::move(rest)), tensors_(std::move(tensors)) {}
+
+    void run(Stream& stream) const override {
+        executeFrontendConvolutionGraph(*built_, stream, *launch_, workspace_, kFusedConvolution);
+        if (rest_.has_value()) rest_->run(stream);
+    }
+
+   private:
+    std::shared_ptr<const BuiltConvolution> built_;
+    StageScratch workspace_;
+    std::shared_ptr<CudnnConvolutionLaunch> launch_;
+    std::optional<StitchedKernels::Bound> rest_;
+    NamedTensorsOf tensors_;  // kept
+};
+
+// What a contest times is a plan past its first runs, which set it up and may capture it (CudnnConvolutionLaunch).
+std::function<void(Stream&)> pastItsFirstRuns(std::function<void(Stream&)> run, Stream stream) {
+    for (int first = 0; first < 3; ++first) run(stream);
+    return run;
+}
+
+struct GraphOfKernels {
+    FusedKernels kernels = FusedKernels::Precompiled;
+    std::shared_ptr<const BuiltConvolution> built;
+    std::string name;     // for the contest's key
+    bool shared = false;  // by all graphs of the size, whatever stream launches them
+};
+
+// cuDNN's kernels for exactly this size, by the engine it has for that alone: 3 to 7 % faster than those for any size where its
+// engine 7 is the fastest of these, and 175 ms to compile, for no cache of cuDNN's keeps them. So only the two of its kernels are
+// compiled that won (KERNEL_CFG 9 for 3x3 filters and 64 channels, 10 for 3x3 and 128 and for 1x1; ConvNeXt's and residual blocks,
+// RTX 5090 and cuDNN 9.29, 27 Dec 2026), side by side, and every layer of the size runs the one plan of each. Kept for the life of the
+// process. Called under NoFusedGraphs' mutex.
+constexpr int64_t kOneSizeEngine = 1, kAnySizeEngineBesideIt = 7;
+constexpr std::array<int64_t, 2> kOneSizeKernels = {9, 10};
+
+std::vector<GraphOfKernels> oneSizeGraphs(const std::string& key,
+                                          const CudnnFrontendGraphFactory& graph_factory,
+                                          const std::function<void(fe::graph::Graph&)>& bar_plans,
+                                          const FrontendConvolutionValidatorFactory& make_validator,
+                                          int device_num) {
+    // Neither is ever freed: cuDNN may be unloaded before a static of this file. The handles the plans were built with stay too.
+    static auto& kept = *new std::map<std::string, std::shared_ptr<const BuiltConvolution>>();  // null: cuDNN has none, or a wrong one
+    static auto& streams = *new std::map<std::pair<int, size_t>, Stream>();
+    const auto keyOf = [&](size_t kernel) { return key + "one_size=" + std::to_string(kOneSizeKernels[kernel]); };
+
+    std::array<std::optional<CudnnFrontendExecutablePlan>, kOneSizeKernels.size()> plans;
+    std::array<std::string, kOneSizeKernels.size()> why;
+    {
+        std::vector<std::jthread> threads;
+        for (size_t kernel = 0; kernel < kOneSizeKernels.size(); ++kernel) {
+            if (kept.contains(keyOf(kernel))) continue;
+            const cudnnHandle_t handle = streams.try_emplace({device_num, kernel}, device_num).first->second.getCudnnHandle();  // this thread's alone meanwhile
+            threads.emplace_back([&, kernel, handle]() {
+                try {
+                    ScopedGpu gpu(device_num);
+                    const CudnnFrontendPlanConfigIdentity config{kOneSizeEngine, {{static_cast<int64_t>(fe::KnobType_t::KERNEL_CFG), kOneSizeKernels[kernel]}}};
+                    plans[kernel].emplace(buildCudnnFrontendExecutablePlan(graph_factory, config, bar_plans, handle, kFusedConvolution));
+                } catch (const std::exception& error) {
+                    why[kernel] = error.what();
+                }
+            });
+        }
+    }
+    std::vector<GraphOfKernels> graphs;
+    for (size_t kernel = 0; kernel < kOneSizeKernels.size(); ++kernel) {
+        auto found = kept.find(keyOf(kernel));
+        if (found == kept.end()) {
+            std::shared_ptr<BuiltConvolution> built;
+            if (plans[kernel].has_value()) {
+                try {
+                    const ConvolutionKernelValidationResult result = make_validator()(*plans[kernel], plans[kernel]->workspaceBytes());
+                    if (!result.passed) throw std::runtime_error(describeConvolutionKernelValidationFailure(result));
+                    built = std::make_shared<BuiltConvolution>();
+                    built->workspace_bytes = static_cast<size_t>(plans[kernel]->workspaceBytes());
+                    built->frontend_plan = std::move(plans[kernel]);
+                    built->correctness_validated = true;
+                } catch (const std::exception& error) {
+                    built.reset();
+                    why[kernel] = error.what();
+                }
+            }
+            if (built == nullptr && thorConvolutionDiagnosticsEnabled())
+                std::fprintf(stderr, "[thor convolution] %s has no kernel %lld for one size: %s\n", kFusedConvolution, static_cast<long long>(kOneSizeKernels[kernel]), why[kernel].c_str());
+            found = kept.emplace(keyOf(kernel), std::move(built)).first;
+        }
+        if (found->second != nullptr) graphs.push_back({FusedKernels::OneSize, found->second, std::to_string(kOneSizeKernels[kernel]), true});
+    }
+    return graphs;
+}
+
+// Why cuDNN has no graph of a kind, so that it is asked once. By frontendConvolutionSelectionCacheKey.
+struct NoFusedGraphs {
+    std::mutex mutex;
+    std::map<std::string, std::string> why;
+};
+NoFusedGraphs& noFusedGraphs() {
+    static NoFusedGraphs none;
+    return none;
+}
+
+}  // namespace
+
+CudnnFusedGraph cudnnFusedGraphSetting() {
+    if (scoped_fused_graph.has_value()) return *scoped_fused_graph;
+    const char* const setting = std::getenv("THOR_CUDNN_FUSED_GRAPH");
+    if (setting == nullptr) return CudnnFusedGraph::WhereFaster;
+    return std::string(setting) == "0" ? CudnnFusedGraph::Never : std::string(setting) == "always" ? CudnnFusedGraph::Always : CudnnFusedGraph::WhereFaster;
+}
+
+ScopedCudnnFusedGraph::ScopedCudnnFusedGraph(CudnnFusedGraph setting) : previous_(scoped_fused_graph) { scoped_fused_graph = setting; }
+ScopedCudnnFusedGraph::~ScopedCudnnFusedGraph() { scoped_fused_graph = previous_; }
+
+FusedConvolution fuseWithConvolution(const ConvolutionWithKernels& of, const Stream& stream) {
+    FusedConvolution fused;
+    const CompiledConvolution& convolution = of.convolution->compiled();
+    const auto isTaken = [](DataType dtype) { return dtype == DataType::FP32 || dtype == DataType::BF16 || dtype == DataType::FP16; };
+    if (convolution.fp8 || !isTaken(convolution.input_dtype) || !isTaken(convolution.filter_dtype) || !isTaken(convolution.output_dtype)) {
+        fused.why_not = "the convolution is not of FP32, BF16 or FP16 tensors";
+        return fused;
+    }
+    // In the form that is the fastest without them.
+    const ConvolutionForm& geometry = of.convolution->form();
+    const Tensor sums = of.convolution->getOutputTensor();
+
+    // As many of the kernels as cuDNN takes; the others run after the graph and read what it writes.
+    std::optional<CudnnEpilogue> epilogue;
+    std::set<std::string> stored_by_graph;
+    std::vector<FusableKernel> taken, rest;
+    for (size_t count = of.kernels.size(); count > 0 && !epilogue.has_value(); --count) {
+        const auto after = of.kernels.begin() + static_cast<std::ptrdiff_t>(count);
+        taken.assign(of.kernels.begin(), after);
+        rest.assign(after, of.kernels.end());
+        stored_by_graph = of.stored;
+        for (const FusableKernel& kernel : rest)
+            for (const KernelStitcher::KernelPort& port : kernel.source.inputs) stored_by_graph.insert(port.tensor);
+        CudnnEpilogueFound found = cudnnEpilogueOf(taken, of.sums, sums.getTotalNumElements(), geometry.y.back(), stored_by_graph);
+        epilogue = std::move(found.epilogue);
+        fused.why_not = std::move(found.why_not);
+        fused.kernels = count;
+    }
+    if (!epilogue.has_value()) {
+        fused.kernels = 0;
+        return fused;
+    }
+    if (stored_by_graph.contains(of.sums)) epilogue->outputs.push_back({of.sums, convolution.output_dtype, {CudnnEpilogue::Value::Kind::Sums, 0, 0.0F}});
+    const auto storedOf = [&](const std::vector<FusableKernel>& kernels) {
+        std::set<std::string> stored;
+        for (const FusableKernel& kernel : kernels)
+            for (const KernelStitcher::KernelPort& port : kernel.source.outputs)
+                if (stored_by_graph.contains(port.tensor)) stored.insert(port.tensor);
+        return stored;
+    };
+
+    // The convolution's own plan runs on the stream it was stamped on, and so do the contests.
+    Stream stamping = of.convolution->stampingStream();
+    std::vector<FrontendConvolutionAutotuneBinding> bindings = {{CUDNN_FRONTEND_CONV_X_UID, of.tensors.at(of.x)}, {CUDNN_FRONTEND_CONV_W_UID, of.tensors.at(of.w)}};
+    for (size_t i = 0; i < epilogue->inputs.size(); ++i) bindings.push_back({CUDNN_FUSED_INPUT_UID + static_cast<int64_t>(i), of.tensors.at(epilogue->inputs[i].tensor)});
+    for (size_t o = 0; o < epilogue->outputs.size(); ++o) bindings.push_back({CUDNN_FUSED_OUTPUT_UID + static_cast<int64_t>(o), of.tensors.at(epilogue->outputs[o].tensor)});
+    const std::string key = frontendConvolutionSelectionCacheKey(stamping, ConvolutionKernelValidationKind::Forward, geometry.strides.size() == 3, convolution.groups, convolution.compute_dtype, geometry.strides,
+                                                                 geometry.dilations, geometry.pre_padding, geometry.post_padding, bindings) +
+                            "epilogue=" + epilogue->key() + ';';
+    NoFusedGraphs& none = noFusedGraphs();
+    const std::lock_guard<std::mutex> lock(none.mutex);
+    std::optional<FrontendConvolutionValidator> validator;  // one for all of the contests
+    const auto make_validator = [&]() {
+        if (!validator.has_value()) validator = fusedConvolutionValidator(of, *epilogue, StitchedKernels(taken, storedOf(taken), {}, stamping), stamping);
+        return *validator;
+    };
+    // What is FP32 among the operands is not to be rounded to 16 bits (buildFrontendConvolutionCandidatePlans).
+    const bool reads_fp32 = std::any_of(epilogue->inputs.begin(), epilogue->inputs.end(), [](const CudnnEpilogue::Input& input) { return input.dtype == DataType::FP32; });
+    const DataType lhs_dtype = reads_fp32 ? DataType::FP32 : convolution.input_dtype;
+    const auto build = [&](FusedKernels kernels, const Stream& on) {
+        const ConvolutionPassTypes types{convolution.input_dtype, convolution.filter_dtype, convolution.output_dtype, convolution.compute_dtype};
+        const std::shared_ptr<fe::KernelCache> kernel_cache = kernels == FusedKernels::AnySize ? kernelCacheOf(geometry, types, epilogue->key(), on.getGpuNum()) : nullptr;
+        const auto graph_factory = [&]() { return fusedConvolutionGraph(convolution, geometry, *epilogue, kernel_cache); };
+        auto built = std::make_shared<BuiltConvolution>();
+        prepareFrontendConvolutionExecutable(*built, on, key + "kernels=" + nameOf(kernels) + ';', bindings, sums.getPlacement(), kFusedConvolution,
+                                             {{.make = graph_factory, .kernels = {.from_cache = kernel_cache != nullptr, .precompiled_only = kernels == FusedKernels::Precompiled}}},
+                                             convolution.compute_dtype, lhs_dtype, convolution.filter_dtype, make_validator);
+        return built;
+    };
+    const auto workspaceOn = [&](const Stream& on, const BuiltConvolution& built) { return StageScratch::leased(on, built.workspace_bytes, "convolution_forward", kFusedConvolution); };
+    // The fastest plan of each kind.
+    std::vector<GraphOfKernels> graphs;
+    for (const FusedKernels kernels : fusedKernelsTried()) {
+        const std::string of_kind = key + nameOf(kernels);
+        if (const auto found = none.why.find(of_kind); found != none.why.end()) {
+            fused.why_not = found->second;
+            continue;
+        }
+        try {
+            graphs.push_back({kernels, build(kernels, stamping), nameOf(kernels)});
+        } catch (const std::exception& error) {
+            fused.why_not = error.what();
+            none.why.emplace(of_kind, fused.why_not);
+        }
+    }
+    if (!graphs.empty() && graphs.back().kernels == FusedKernels::AnySize && graphs.back().built->frontend_plan->selection().engine_id == kAnySizeEngineBesideIt) {
+        const std::vector<GraphOfKernels> one_size = oneSizeGraphs(
+            key, [&]() { return fusedConvolutionGraph(convolution, geometry, *epilogue, nullptr); },
+            [&](fe::graph::Graph& graph) { barFrontendConvolutionPlans(graph, convolution.compute_dtype, lhs_dtype, convolution.filter_dtype, {}); }, make_validator, stamping.getGpuNum());
+        graphs.insert(graphs.end(), one_size.begin(), one_size.end());
+    }
+    validator.reset();  // and with it its tensors
+    if (graphs.empty()) return fused;
+    fused.why_not.clear();
+
+    std::optional<StitchedKernels> after;
+    if (!rest.empty()) {
+        StitchedKernels::LastUses last_uses = of.last_uses_of_kernels;
+        for (const CudnnEpilogue::Output& output : epilogue->outputs) last_uses[output.tensor] = 0;  // just written
+        after.emplace(rest, storedOf(rest), last_uses, stamping);
+    }
+    std::string ways_key = key;
+    for (const GraphOfKernels& graph : graphs) ways_key += graph.name + ';';
+    std::unordered_map<std::string, StitchedKernels::TensorNeed> needs;
+    const auto need = [&](const std::string& name, const Tensor& tensor, bool written) {
+        StitchedKernels::TensorNeed& of_name = needs[name];
+        of_name.dtype = tensor.getDataType();
+        of_name.elements = std::max(of_name.elements, tensor.getTotalNumElements());
+        of_name.written = of_name.written || written;
+    };
+    need(of.x, of.tensors.at(of.x), false);
+    need(of.w, of.tensors.at(of.w), false);
+    need(of.sums, sums, true);
+    for (const CudnnEpilogue::Input& input : epilogue->inputs) need(input.tensor, of.tensors.at(input.tensor), false);
+    for (const CudnnEpilogue::Output& output : epilogue->outputs) need(output.tensor, of.tensors.at(output.tensor), true);
+    for (const StitchedKernels* const kernels : std::initializer_list<const StitchedKernels*>{&of.stitched, after.has_value() ? &*after : nullptr}) {
+        if (kernels == nullptr) continue;
+        for (const auto& [name, tensor] : kernels->tensors()) need(name, of.tensors.at(name), tensor.written);
+        for (const StitchedKernels::Kernel& kernel : kernels->kernels()) ways_key += "\n|kernel=" + std::to_string(kernel.register_limit) + kernel.text.source;
+        ways_key += "\n|";
+    }
+    std::vector<WayToRun> ways = {{[&](const NamedTensorsOf& tensors) -> std::function<void(Stream&)> {
+        return pastItsFirstRuns([convolution = of.convolution->launchOn(tensors.at(of.x), tensors.at(of.w), tensors.at(of.sums)),
+                                 kernels = std::make_shared<const StitchedKernels::Bound>(of.stitched.bind(tensors, stamping.getGpuNum()))](Stream& on) {
+                                    convolution(on);
+                                    kernels->run(on);
+                                },
+                                stamping);
+    }}};
+    for (const GraphOfKernels& graph : graphs) {
+        ways.push_back({[&, built = graph.built](const NamedTensorsOf& tensors) -> std::function<void(Stream&)> {
+            auto launch = std::make_shared<const FusedConvolutionLaunch>(built, workspaceOn(stamping, *built), fusedConvolutionPack(of, *epilogue, tensors),
+                                                                         after.has_value() ? std::optional<StitchedKernels::Bound>(after->bind(tensors, stamping.getGpuNum())) : std::nullopt, tensors);
+            return pastItsFirstRuns([launch](Stream& on) { launch->run(on); }, stamping);
+        }});
+    }
+    const std::vector<WayTimed> timed = timeWaysToRun(ways_key, ways, needs, of.last_uses, stamping);
+    fused.apart_microseconds = timed.front().microseconds;
+    size_t fastest = 1;
+    for (size_t way = 2; way < timed.size(); ++way)
+        if (timed[way].microseconds < timed[fastest].microseconds) fastest = way;
+    fused.graph_microseconds = timed[fastest].microseconds;
+    if (!std::isfinite(fused.graph_microseconds)) {
+        fused.why_not = "the graph does not run: " + timed[fastest].failure;
+        return fused;
+    }
+    const GraphOfKernels& graph = graphs[fastest - 1];
+    fused.engine = "engine " + std::to_string(graph.built->frontend_plan->selection().engine_id) + ", " + nameOf(graph.kernels) + (graph.shared ? ", its kernel " + graph.name : "");
+    // Not in a tie, as the stitcher's contests have it: there is no text of Thor's that the graph saves.
+    if (cudnnFusedGraphSetting() != CudnnFusedGraph::Always && fused.graph_microseconds >= fused.apart_microseconds) return fused;
+
+    std::shared_ptr<const BuiltConvolution> launched = graph.shared || stream == stamping ? graph.built : build(graph.kernels, stream);
+    StageScratch workspace = workspaceOn(stream, *launched);
+    fused.launch = std::make_shared<const FusedConvolutionLaunch>(std::move(launched), std::move(workspace), fusedConvolutionPack(of, *epilogue, of.tensors),
+                                                                  after.has_value() ? std::optional<StitchedKernels::Bound>(after->bind(of.tensors, stream.getGpuNum())) : std::nullopt, of.tensors);
+    return fused;
 }
 
 }  // namespace ThorImplementation

@@ -74,11 +74,17 @@ class Convolution3d : public TrainableLayer {
     // placed, timed there (ThorImplementation::convNdLayerContest; which, is not known before): the other convolutions
     // the kernels cover, groups of up to 16 input channels and 16 output channels (fewer under a large filter), a dense
     // convolution of that few among them. A training layer is then the kernels' both ways, cuDNN's both ways, or
-    // cuDNN's forward with the kernels' backward. Neither this nor usesDirectKernel: cuDNN.
+    // cuDNN's forward with the kernels' backward. Neither this nor usesDirectKernel: cuDNN, but for a training layer
+    // whose input wants no gradient (a network's first), which only the network knows when it places the layer: the kernels
+    // then cover any number of output channels, and the layer times them the same way.
     // THOR_DIRECT_CONVND_LAYERS=direct runs every layer the kernels cover on them, =cudnn sends every layer to cuDNN,
     // and =mixed runs every training layer the kernels cover on cuDNN's forward and their backward, for measuring
     // (ThorImplementation::convNdLayerKernels).
     bool contestsDirectKernel() const;
+
+    // Whether a placement for inference only folds `next`, a batch normalization, into this convolution: as
+    // Convolution2d::foldsNextLayerAtInference.
+    [[nodiscard]] bool foldsNextLayerAtInference(const Layer &next) const override;
 
     std::string getLayerType() const override { return "Convolution3d"; }
 
@@ -201,6 +207,13 @@ class Convolution3d : public TrainableLayer {
     // set to what the layer runs on (ThorImplementation::directConvNdLayerChoice): cuDNN, the kernels, the faster of
     // the two a direction when the layer is placed, or cuDNN's forward with the kernels' backward.
     std::optional<ThorImplementation::Expression> directKernelEpilogue(ThorImplementation::ConvNdLayerChoice* choice = nullptr) const;
+    // The same for a layer of this configuration with `ofActivation` and, `withBias`, a bias: an inference stamp with a
+    // batch normalization folded in (ConvolutionEnd.h).
+    // inputGradient: whether the layer's input wants a gradient (ConvolutionDirectKernels).
+    std::optional<ThorImplementation::Expression> directKernelEpilogue(ThorImplementation::ConvNdLayerChoice* choice,
+                                                                       const std::shared_ptr<Activation>& ofActivation,
+                                                                       bool withBias,
+                                                                       bool inputGradient) const;
     std::vector<uint32_t> inputPortIndicesForTensor(Tensor tensor) const;
 
     std::set<uint32_t> connectedInputPortIndices;

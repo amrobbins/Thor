@@ -74,7 +74,9 @@ class Convolution2d : public TrainableLayer {
     // placed, timed there (ThorImplementation::convNdLayerContest; which, is not known before): the other convolutions
     // the kernels cover, groups of up to 16 input channels and 16 output channels (fewer under a large filter), a dense
     // convolution of that few among them. A training layer is then the kernels' both ways, cuDNN's both ways, or
-    // cuDNN's forward with the kernels' backward. Neither this nor usesDirectKernel: cuDNN.
+    // cuDNN's forward with the kernels' backward. Neither this nor usesDirectKernel: cuDNN, but for a training layer
+    // whose input wants no gradient (a network's first), which only the network knows when it places the layer: the kernels
+    // then cover any number of output channels, and the layer times them the same way.
     // THOR_DIRECT_CONVND_LAYERS=direct runs every layer the kernels cover on them, =cudnn sends every layer to cuDNN,
     // and =mixed runs every training layer the kernels cover on cuDNN's forward and their backward, for measuring
     // (ThorImplementation::convNdLayerKernels).
@@ -83,13 +85,9 @@ class Convolution2d : public TrainableLayer {
     // Whether a placement for inference only folds `next` into this convolution: a BatchNormalization of one input, this
     // layer's output, where this layer has one input and neither an activation nor an epilogue of its own (they would
     // run before the normalization). The network adds that nothing else reads this layer's output, and
-    // THOR_BATCHNORM_FOLD=0 turns it off. The convolution's kernels then give the normalization's output: its
-    // expression reads a filter and a bias with the normalization folded in,
-    //     W'[k] = s[k] W[k],  b'[k] = s[k] (b[k] - mean[k]) + shift[k],  s = scale / sqrt(variance + epsilon),
-    // and takes the normalization's activation, and the normalization's layer launches nothing
-    // (ThorImplementation::BatchNormFold). The layers' parameters are untouched: W' and b' are the placement's own,
-    // computed in FP32 from the parameters when it is placed and again whenever one of them is loaded or copied in.
-    // A training placement never folds.
+    // THOR_BATCHNORM_FOLD=0 turns it off. The convolution's kernels then give the normalization's output, from a filter
+    // and a bias with the normalization folded in and with its activation (ConvolutionEnd.h). A training placement never
+    // folds.
     [[nodiscard]] bool foldsNextLayerAtInference(const Layer &next) const override;
 
     std::string getLayerType() const override { return "Convolution2d"; }
@@ -239,9 +237,11 @@ class Convolution2d : public TrainableLayer {
     std::optional<ThorImplementation::Expression> directKernelEpilogue(ThorImplementation::ConvNdLayerChoice* choice = nullptr) const;
     // The same for a layer of this configuration with `ofActivation` and, `withBias`, a bias: what an inference stamp
     // with a batch normalization folded in runs (the normalization's activation, and always a bias).
+    // inputGradient: whether the layer's input wants a gradient (ConvolutionDirectKernels).
     std::optional<ThorImplementation::Expression> directKernelEpilogue(ThorImplementation::ConvNdLayerChoice* choice,
                                                                        const std::shared_ptr<Activation>& ofActivation,
-                                                                       bool withBias) const;
+                                                                       bool withBias,
+                                                                       bool inputGradient) const;
     std::vector<uint32_t> inputPortIndicesForTensor(Tensor tensor) const;
 
     std::set<uint32_t> connectedInputPortIndices;

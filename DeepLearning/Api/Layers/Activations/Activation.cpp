@@ -18,6 +18,7 @@
 #include "DeepLearning/Api/Layers/Activations/HardSigmoid.h"
 #include "DeepLearning/Api/Layers/Activations/HardSwish.h"
 #include "DeepLearning/Api/Layers/Activations/HardTanh.h"
+#include "DeepLearning/Api/Layers/Activations/LeakyRelu.h"
 #include "DeepLearning/Api/Layers/Activations/Mish.h"
 #include "DeepLearning/Api/Layers/Activations/Relu.h"
 #include "DeepLearning/Api/Layers/Activations/Relu6.h"
@@ -443,6 +444,8 @@ std::shared_ptr<Activation> Activation::deserializeTemplate(const json& j) {
         activation = std::make_shared<Exponential>();
     } else if (type == "gelu") {
         activation = std::make_shared<Gelu>();
+    } else if (type == "leaky_relu") {
+        activation = std::make_shared<LeakyRelu>(j.at("negative_slope").get<double>());
     } else if (type == "hard_sigmoid") {
         activation = std::make_shared<HardSigmoid>();
     } else if (type == "hard_swish") {

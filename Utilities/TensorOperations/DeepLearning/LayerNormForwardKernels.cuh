@@ -179,7 +179,167 @@ __global__ void __launch_bounds__(256) normRowPackets(const uint4* __restrict__ 
             invStdOut[row] = invStd;
     }
 }
+// normRowPackets with a warp a row, whose rows go to the GEMM that reads them as its FP8 operand along rows (the K of
+// its forward is the row): the FP8 copy and its block scales (thor/Rounding.h, "Block scales"), and the values too where
+// y is not null. A block of 32 of a row's values is LANES_A_BLOCK neighbouring lanes' packet of one load: its amax by
+// shuffles, its scale, and each lane's bytes under it. The values are rounded to T first, so the bytes are the FP8 block
+// store's of the same rows (Fp8BlockStoreSource.h) to the bit. The scales of one tile of the GEMM's layout hold 128 rows
+// by 4 blocks, and a 32-byte piece of it is the 4 blocks of rows r, r + 32, r + 64, r + 96 and r + 1, ..., r + 97: so a
+// block takes those 8 rows of a tile (warp w row w / 2 * 32 + w % 2 past the pair's first), and its threads store the
+// pieces whole, after a barrier. Every scale of the rows' tiles is written, those past the rows and past the row's
+// blocks as 0 (the launch covers the rows to a multiple of 128). Rows of whole packets up to MAXV a lane, features a
+// multiple of 16.
+template <typename T, int MAXV, bool E5M2>
+__global__ void __launch_bounds__(256) normRowPacketsFp8Rows(const uint4* __restrict__ x,
+                                                             uint4* __restrict__ y,
+                                                             unsigned char* __restrict__ yr,
+                                                             unsigned char* __restrict__ yrScales,
+                                                             const float* __restrict__ scale,
+                                                             const float* __restrict__ bias,
+                                                             float* __restrict__ meanOut,
+                                                             float* __restrict__ invStdOut,
+                                                             uint32_t rows,
+                                                             uint32_t packets,
+                                                             float invFeatures,
+                                                             float epsilon,
+                                                             uint32_t rowsPerScale,
+                                                             bool centered) {
+    constexpr int E = 16 / static_cast<int>(sizeof(T));
+    constexpr int LANES_A_BLOCK = thor::rounding::kUe8m0BlockElements / E;
+    constexpr int MAX_BLOCKS = MAXV * 32 / LANES_A_BLOCK + 4;
+    const float largest = E5M2 ? thor::rounding::kE5m2Largest : thor::rounding::kE4m3Largest;
+    const uint32_t lane = threadIdx.x % 32;
+    const uint32_t warp = threadIdx.x / 32;
+    const uint64_t tile = blockIdx.x / 16;
+    const uint32_t pair = blockIdx.x % 16;
+    const uint64_t row = tile * 128 + warp / 2 * 32 + pair * 2 + warp % 2;
+    const uint64_t features = static_cast<uint64_t>(packets) * E;
+    const uint32_t blocks = static_cast<uint32_t>((features + thor::rounding::kUe8m0BlockElements - 1) / thor::rounding::kUe8m0BlockElements);
+    const uint32_t paddedBlocks = static_cast<uint32_t>(thor::rounding::ue8m0PaddedBlocks(features));
+    __shared__ unsigned char rowScales[kThreadsPerBlock / 32][MAX_BLOCKS];
 
+    if (row < rows) {  // a warp's row: the warp takes the branch together
+        const uint4* xRow = x + row * packets;
+        uint4 v[MAXV];
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < MAXV; ++i) {
+            const uint32_t p = lane + static_cast<uint32_t>(i) * 32;
+            if (p < packets) {
+                v[i] = xRow[p];
+                const T* values = reinterpret_cast<const T*>(&v[i]);
+#pragma unroll
+                for (int e = 0; e < E; e += 2)
+                    sum += toFloat(values[e]) + toFloat(values[e + 1]);
+            }
+        }
+        const float rowTotal = rowSum<32>(sum, 0xffffffffu);
+        const float mean = centered ? rowTotal * invFeatures : 0.0f;
+
+        float squares = 0.0f;
+#pragma unroll
+        for (int i = 0; i < MAXV; ++i) {
+            const uint32_t p = lane + static_cast<uint32_t>(i) * 32;
+            if (p < packets) {
+                const T* values = reinterpret_cast<const T*>(&v[i]);
+#pragma unroll
+                for (int e = 0; e < E; e += 2) {
+                    const float a = toFloat(values[e]) - mean;
+                    const float b = toFloat(values[e + 1]) - mean;
+                    squares += a * a + b * b;
+                }
+            }
+        }
+        const float invStd = rsqrtf(rowSum<32>(squares, 0xffffffffu) * invFeatures + epsilon);
+
+        uint4* yRow = y != nullptr ? y + row * packets : nullptr;
+        unsigned char* yrRow = yr + row * features;
+        const uint64_t affineOffset = static_cast<uint64_t>(static_cast<uint32_t>(row) / rowsPerScale) * packets * E;
+        const float* rowScale = scale + affineOffset;
+        const float* rowBias = bias != nullptr ? bias + affineOffset : nullptr;
+#pragma unroll
+        for (int i = 0; i < MAXV; ++i) {
+            const uint32_t p = lane + static_cast<uint32_t>(i) * 32;
+            float rounded[E];
+            float part = 0.0f;
+            if (p < packets) {
+                const T* values = reinterpret_cast<const T*>(&v[i]);
+                alignas(16) float packetScale[E];
+                alignas(16) float packetBias[E];
+#pragma unroll
+                for (int e = 0; e < E; e += 4) {
+                    *reinterpret_cast<float4*>(packetScale + e) = *reinterpret_cast<const float4*>(rowScale + static_cast<uint64_t>(p) * E + e);
+                    *reinterpret_cast<float4*>(packetBias + e) = rowBias != nullptr
+                                                                    ? *reinterpret_cast<const float4*>(rowBias + static_cast<uint64_t>(p) * E + e)
+                                                                    : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+                alignas(16) float normalized[E];
+#pragma unroll
+                for (int e = 0; e < E; ++e)
+                    normalized[e] = (toFloat(values[e]) - mean) * invStd * packetScale[e] + packetBias[e];
+                // The values as T, as the store would read them.
+                const uint4 packet = toPacket<T>(normalized);
+                if (yRow != nullptr)
+                    yRow[p] = packet;
+                const T* stored = reinterpret_cast<const T*>(&packet);
+#pragma unroll
+                for (int e = 0; e < E; ++e) {
+                    rounded[e] = toFloat(stored[e]);
+                    part = thor::rounding::amaxWith(part, rounded[e]);
+                }
+            }
+            // The block's amax over its lanes: every lane of the warp, in or out of the row.
+#pragma unroll
+            for (int offset = 1; offset < LANES_A_BLOCK; offset *= 2)
+                part = fmaxf(part, __shfl_xor_sync(0xffffffffu, part, offset));
+            if (p < packets) {
+                const unsigned char blockScale = thor::rounding::ue8m0ScaleOf(part, largest);
+                const float reciprocal = thor::rounding::ue8m0Reciprocal(blockScale);
+                if (p % LANES_A_BLOCK == 0)
+                    rowScales[warp][p / LANES_A_BLOCK] = blockScale;
+                unsigned int quads[E / 4];
+#pragma unroll
+                for (int q = 0; q < E / 4; ++q)
+                    quads[q] = E5M2 ? thor::rounding::toE5m2x4(rounded[4 * q] * reciprocal, rounded[4 * q + 1] * reciprocal,
+                                                               rounded[4 * q + 2] * reciprocal, rounded[4 * q + 3] * reciprocal).__x
+                                    : thor::rounding::toE4m3x4(rounded[4 * q] * reciprocal, rounded[4 * q + 1] * reciprocal,
+                                                               rounded[4 * q + 2] * reciprocal, rounded[4 * q + 3] * reciprocal).__x;
+                if (E == 8)
+                    *reinterpret_cast<unsigned long long*>(yrRow + static_cast<uint64_t>(p) * E) =
+                        static_cast<unsigned long long>(quads[0]) | static_cast<unsigned long long>(quads[E / 4 - 1]) << 32;
+                else
+                    *reinterpret_cast<unsigned int*>(yrRow + static_cast<uint64_t>(p) * E) = quads[0];
+            }
+        }
+        for (uint32_t b = blocks + lane; b < paddedBlocks; b += 32)
+            rowScales[warp][b] = 0;
+        if (lane == 0) {
+            if (meanOut != nullptr)
+                meanOut[row] = mean;
+            if (invStdOut != nullptr)
+                invStdOut[row] = invStd;
+        }
+    } else {
+        for (uint32_t b = lane; b < paddedBlocks; b += 32)
+            rowScales[warp][b] = 0;
+    }
+    __syncthreads();
+
+    // The block's 32-byte pieces of the tile's scales: piece g is blocks 4g to 4g + 3 of its 8 rows, its first 16 bytes
+    // of rows w = 0, 2, 4, 6 (warps), the second of 1, 3, 5, 7; within 16 bytes 4 a row, the row's 4 blocks.
+    for (uint32_t q = threadIdx.x; q < paddedBlocks / 4 * 2; q += kThreadsPerBlock) {
+        const uint32_t g = q / 2, half = q % 2;
+        uint4 bytes;
+        unsigned int* words = reinterpret_cast<unsigned int*>(&bytes);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned char* s = rowScales[2 * j + half] + 4 * g;
+            words[j] = static_cast<unsigned int>(s[0]) | static_cast<unsigned int>(s[1]) << 8 | static_cast<unsigned int>(s[2]) << 16 |
+                       static_cast<unsigned int>(s[3]) << 24;
+        }
+        *reinterpret_cast<uint4*>(yrScales + (static_cast<uint64_t>(4 * g) + tile * paddedBlocks) * 128 + pair * 32 + half * 16) = bytes;
+    }
+}
 // The sum of `value` over the block's 256 threads, in every thread: each warp's sum by shuffles, then the eight warp
 // sums through `partial`. The first barrier keeps a call from overwriting what the previous call's threads still read.
 __device__ __forceinline__ float blockSum(float value, float* partial) {

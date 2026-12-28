@@ -1,6 +1,5 @@
 #include "DeepLearning/Implementation/Layers/Optimizers/Adafactor.h"
 
-#include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Implementation/Layers/Optimizers/CustomOptimizer.h"
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Expression/Expression.h"
@@ -61,13 +60,11 @@ vector<CustomOptimizerStateSpec> factoredStateSpecs(const vector<uint64_t>& weig
 CustomOptimizer::RuntimeScalarBuilder makeRuntimeScalarBuilder(shared_ptr<Adafactor::RuntimeState> state) {
     return [state](uint32_t batchSize, const string& namePrefix) {
         THOR_THROW_IF_FALSE(batchSize > 0);
-        const float lossScalingFactor = Loss::getLossScalingFactor();
-        THOR_THROW_IF_FALSE(lossScalingFactor > 0.0f);
 
-        const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * lossScalingFactor);
+        const float invBatchSize = 1.0f / static_cast<float>(batchSize);
         return unordered_map<string, float>{{namePrefix + "alpha", state->alpha},
                                             {namePrefix + "alphaWeightDecay", state->alpha * state->weightDecay},
-                                            {namePrefix + "invBatchLossScale", invBatchLossScale}};
+                                            {namePrefix + "invBatchSize", invBatchSize}};
     };
 }
 
@@ -94,10 +91,10 @@ CustomOptimizer::UpdateExpressionBuilder makeUnfactoredUpdateExpressionBuilder(s
         // fusion intentionally supports pointwise update math only.
         auto alpha = context.runtimeScalar("alpha", DataType::FP32, DataType::FP32);
         auto alphaWeightDecay = context.runtimeScalar("alphaWeightDecay", DataType::FP32, DataType::FP32);
-        auto invBatchLossScale = context.runtimeScalar("invBatchLossScale", DataType::FP32, DataType::FP32);
+        auto invBatchSize = context.runtimeScalar("invBatchSize", DataType::FP32, DataType::FP32);
 
         auto w = context.weights(DataType::FP32, DataType::FP32);
-        auto g = context.gradient() * invBatchLossScale;
+        auto g = context.gradient() * invBatchSize;
         auto secondMoment = context.state("second_moment", DataType::FP32, DataType::FP32);
 
         Expression beta2 = Expression::constantScalar(state->beta2);
@@ -136,10 +133,10 @@ CustomOptimizer::UpdateExpressionBuilder makeFactoredUpdateExpressionBuilder(sha
         // rather than letting the staged reduction planner materialize it only as an intermediate for the second reduction.
         auto alpha = context.runtimeScalar("alpha", DataType::FP32, DataType::FP32);
         auto alphaWeightDecay = context.runtimeScalar("alphaWeightDecay", DataType::FP32, DataType::FP32);
-        auto invBatchLossScale = context.runtimeScalar("invBatchLossScale", DataType::FP32, DataType::FP32);
+        auto invBatchSize = context.runtimeScalar("invBatchSize", DataType::FP32, DataType::FP32);
 
         auto w = context.weights(DataType::FP32, DataType::FP32);
-        auto g = context.gradient() * invBatchLossScale;
+        auto g = context.gradient() * invBatchSize;
         auto rowSecondMoment = context.state("row_second_moment", DataType::FP32, DataType::FP32);
         auto columnSecondMoment = context.state("column_second_moment", DataType::FP32, DataType::FP32);
 

@@ -224,7 +224,7 @@ vector<float> rmsNormWeightGradientReference(const vector<float>& input,
 }
 
 vector<float> rmsSgdUpdatedReference(const vector<float>& initial, const vector<float>& rawGradient, uint64_t batchSize, float lr) {
-    const float step = lr / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+    const float step = lr / static_cast<float>(batchSize);
     vector<float> updated(initial.size());
     for (uint64_t i = 0; i < initial.size(); ++i) {
         updated[i] = initial[i] - step * rawGradient[i];

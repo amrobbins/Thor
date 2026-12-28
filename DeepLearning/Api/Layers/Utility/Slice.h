@@ -18,7 +18,7 @@ namespace Thor {
  * Slice keeps the entries [start, start + length) of one axis (a negative start counts from the end). The axis counts
  * the per-example dimensions (the batch is not one of them); a RaggedTensor input slices a trailing value axis and the
  * output shares its row partition. The output is a dense tensor of its own: forward is one dense copy of the window
- * of the valid examples (ragged: the active packed values), backward one launch that writes the window's gradient
+ * (ragged: of the active packed values), backward one launch that writes the window's gradient
  * into the input's and zeros around it.
  *
  * The output keeps the input's data type unless outputDataType is set; then the window is converted as it moves (one

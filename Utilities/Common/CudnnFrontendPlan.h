@@ -31,6 +31,8 @@ class Graph;
 
 namespace ThorImplementation {
 
+struct CudnnFrontendPlanConfigIdentity;
+
 /**
  * Immutable, process-global-safe identity of a selected cuDNN Frontend plan.
  *
@@ -51,17 +53,23 @@ struct CudnnFrontendPlanSelection final : AcceleratorBackendSelectionRecipeTag {
     // payload instead.  It is a replay token, never a live descriptor/plan.
     std::vector<uint8_t> serialized_plan;
 
+    // Which of its caller's graphs the plan is of, where several graphs do the same (a convolution's forms): the
+    // caller's own index, kept with the recipe and given back with it. Nothing here reads it.
+    uint32_t graph = 0;
+
     CudnnFrontendPlanSelection() = default;
     CudnnFrontendPlanSelection(int64_t engineId,
                                std::vector<std::pair<int64_t, int64_t>> knobValues,
                                uint64_t expectedWorkspaceBytes,
-                               std::vector<uint8_t> serializedPlan = {});
+                               std::vector<uint8_t> serializedPlan = {},
+                               uint32_t graph = 0);
 
     [[nodiscard]] bool usesSerializedReplay() const noexcept { return !serialized_plan.empty(); }
 
     bool operator==(const CudnnFrontendPlanSelection& other) const {
         return engine_id == other.engine_id && knobs == other.knobs &&
-               expected_workspace_bytes == other.expected_workspace_bytes && serialized_plan == other.serialized_plan;
+               expected_workspace_bytes == other.expected_workspace_bytes && serialized_plan == other.serialized_plan &&
+               graph == other.graph;
     }
 };
 
@@ -105,6 +113,13 @@ class CudnnFrontendExecutablePlan final : public AcceleratorBackendLocalExecutio
         const std::function<std::shared_ptr<cudnn_frontend::graph::Graph>()>& graphFactory,
         const CudnnFrontendPlanSelection& selection,
         cudnnHandle_t handle,
+        std::string_view operationName,
+        bool with_kernel_cache);
+    friend CudnnFrontendExecutablePlan buildCudnnFrontendExecutablePlan(
+        const std::function<std::shared_ptr<cudnn_frontend::graph::Graph>()>& graphFactory,
+        const CudnnFrontendPlanConfigIdentity& config,
+        const std::function<void(cudnn_frontend::graph::Graph&)>& barPlans,
+        cudnnHandle_t handle,
         std::string_view operationName);
 };
 
@@ -147,11 +162,30 @@ struct CudnnFrontendPlanConfigIdentity {
  * recipes deserialize into a fresh blank Frontend graph during preparation only.
  * The replayed workspace requirement must exactly match the recipe before the
  * executable is returned.
+ *
+ * with_kernel_cache: graphFactory gives its graphs a kernel cache (Graph::set_kernel_cache), and
+ * the plan is to find its kernels there. Frontend hands a graph's cache to its plans only where
+ * the heuristics list them, so they are asked first (mode A, else B, else FALLBACK) and the
+ * recipe's plan is added behind theirs.
  */
 [[nodiscard]] CudnnFrontendExecutablePlan replayCudnnFrontendExecutablePlan(const CudnnFrontendGraphFactory& graphFactory,
                                                                              const CudnnFrontendPlanSelection& selection,
                                                                              cudnnHandle_t handle,
-                                                                             std::string_view operationName);
+                                                                             std::string_view operationName,
+                                                                             bool with_kernel_cache = false);
+
+/**
+ * The plan of an engine and its knobs on a fresh graph from graphFactory, as an executable whose
+ * selection() is its recipe: for a caller that knows which plan it wants and has timed none.
+ * barPlans, called before the plan is built, bars those that the caller does not take (by their
+ * notes). Throws std::runtime_error where cuDNN does not have the plan, or it is barred.
+ */
+[[nodiscard]] CudnnFrontendExecutablePlan buildCudnnFrontendExecutablePlan(
+    const CudnnFrontendGraphFactory& graphFactory,
+    const CudnnFrontendPlanConfigIdentity& config,
+    const std::function<void(cudnn_frontend::graph::Graph&)>& barPlans,
+    cudnnHandle_t handle,
+    std::string_view operationName);
 
 // Placement-time replay diagnostics.  execute() never increments this counter.
 [[nodiscard]] uint64_t cudnnFrontendExecutablePreparationCountForTests() noexcept;
@@ -233,7 +267,8 @@ class CudnnFrontendPlanSelectionCache {
             selected.emplace(candidate.engine_id,
                              std::move(candidate.knobs),
                              candidate.expected_workspace_bytes,
-                             std::move(candidate.serialized_plan));
+                             std::move(candidate.serialized_plan),
+                             candidate.graph);
         } catch (...) {
             selection_error = std::current_exception();
         }

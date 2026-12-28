@@ -4,7 +4,6 @@
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
-#include "test/DeepLearning/Api/Layers/Loss/LossNumericalTestTolerance.h"
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
 #include "DeepLearning/Implementation/Layers/Loss/CustomLoss.h"
 #include "DeepLearning/Implementation/Layers/Loss/MultiInputCustomLoss.h"
@@ -490,13 +489,11 @@ TEST(ListNetLossApi, NumericalRawLossAndBackwardGradientMatchReference) {
 
     vector<float> referenceLoss = referenceListNetRawLoss(predictions, labels, batchSize, listSize, scoreTemperature, labelTemperature);
     vector<float> referenceGradient = numericalListNetGradient(predictions, labels, batchSize, listSize, scoreTemperature, labelTemperature);
-    for (float& value : referenceGradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     ListNetRunResult actual = runRawListNetLossNetwork(predictions, labels, scoreTemperature, labelTemperature);
 
     expectClose(actual.loss, referenceLoss, 2.0e-5f);
-    expectClose(actual.gradient, referenceGradient, ThorTest::lossScaleAwareGradientTolerance(3.0e-3f));
+    expectClose(actual.gradient, referenceGradient, 3.0e-3f);
 }
 
 
@@ -519,11 +516,9 @@ TEST(ListNetLossApi, MaskedNumericalRawLossAndBackwardGradientMatchReference) {
         referenceMaskedListNetRawLoss(predictions, labels, mask, batchSize, listSize, scoreTemperature, labelTemperature);
     vector<float> referenceGradient =
         numericalMaskedListNetGradient(predictions, labels, mask, batchSize, listSize, scoreTemperature, labelTemperature);
-    for (float& value : referenceGradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     ListNetRunResult actual = runRawMaskedListNetLossNetwork(predictions, labels, mask, scoreTemperature, labelTemperature);
 
     expectClose(actual.loss, referenceLoss, 2.0e-5f);
-    expectClose(actual.gradient, referenceGradient, ThorTest::lossScaleAwareGradientTolerance(3.0e-3f));
+    expectClose(actual.gradient, referenceGradient, 3.0e-3f);
 }

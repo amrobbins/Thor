@@ -160,8 +160,10 @@ void applyPythonEpilogue(FullyConnected::Builder &builder, const nb::object &epi
 }
 
 // fp8_block_scaling: None or False, no FP8 GEMMs; True, all three; or a thor.physical.Fp8MatmulRecipe. A recipe naming
-// no GEMM is the same as None.
-std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8RecipeFromPython(const nb::object &setting) {
+// no GEMM is the same as None. fp16_tensor_scaling (`argument`) takes the same: the recipe is one class
+// (thor.physical.Fp16MatmulRecipe is thor.physical.Fp8MatmulRecipe).
+std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8RecipeFromPython(const nb::object &setting,
+                                                                                   const char *argument = "fp8_block_scaling") {
     using Recipe = ThorImplementation::Expression::Fp8MatmulRecipe;
     if (setting.is_none()) {
         return std::nullopt;
@@ -176,7 +178,10 @@ std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8RecipeFromPyth
         }
         return recipe;
     }
-    throw nb::type_error("FullyConnected fp8_block_scaling must be a bool, a thor.physical.Fp8MatmulRecipe, or None.");
+    const std::string name = argument;
+    const std::string message = "FullyConnected " + name + " must be a bool, a thor.physical." +
+                                (name == "fp16_tensor_scaling" ? "Fp16MatmulRecipe" : "Fp8MatmulRecipe") + ", or None.";
+    throw nb::type_error(message.c_str());
 }
 }  // namespace
 
@@ -207,11 +212,14 @@ void bind_fully_connected(nb::module_ &m) {
            float output_dropout_probability,
            std::optional<int64_t> output_dropout_seed,
            nb::object residual_input,
-           nb::object fp8_block_scaling) {
+           nb::object fp8_block_scaling,
+           nb::object fp16_tensor_scaling) {
             if (numOutputFeatures == 0) {
                 throw nb::value_error("FullyConnected instance: num_output_features must be > 0.");
             }
             const std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8Recipe = fp8RecipeFromPython(fp8_block_scaling);
+            const std::optional<ThorImplementation::Expression::Fp16MatmulRecipe> fp16Recipe =
+                fp8RecipeFromPython(fp16_tensor_scaling, "fp16_tensor_scaling");
 
             FullyConnected::Builder builder;
             builder.network(network);
@@ -263,6 +271,8 @@ void bind_fully_connected(nb::module_ &m) {
             applyConstraints(builder, weights_constraints, biases_constraints);
             if (fp8Recipe.has_value())
                 builder.fp8BlockScaling(fp8Recipe.value());
+            if (fp16Recipe.has_value())
+                builder.fp16TensorScaling(fp16Recipe.value());
 
             FullyConnected built = builder.build();
 
@@ -288,7 +298,8 @@ void bind_fully_connected(nb::module_ &m) {
         "output_dropout_probability"_a = 0.0f,
         "output_dropout_seed"_a.none() = nb::none(),
         "residual_input"_a.none() = nb::none(),
-        "fp8_block_scaling"_a.none() = nb::none());
+        "fp8_block_scaling"_a.none() = nb::none(),
+        "fp16_tensor_scaling"_a.none() = nb::none());
 
     fully_connected.def_static(
         "epilogue_input",
@@ -320,6 +331,12 @@ void bind_fully_connected(nb::module_ &m) {
                         R"nbdoc(
             Return which of the layer's GEMMs run block-scaled FP8, as a
             ``thor.physical.Fp8MatmulRecipe``, or None when none do.
+            )nbdoc");
+    fully_connected.def("get_fp16_tensor_scaling",
+                        &FullyConnected::getFp16TensorScaling,
+                        R"nbdoc(
+            Return which of the layer's GEMMs run on tensor-scaled FP16 copies, as a
+            ``thor.physical.Fp16MatmulRecipe``, or None when none do.
             )nbdoc");
 
     fully_connected.def(
@@ -396,12 +413,17 @@ void bind_fully_connected(nb::module_ &m) {
         biases_initializer : thor.initializers.Initializer, default thor.initializers.UniformRandom(0.0, 0.0)
             Initializer for the bias vector. The default is zeros.
         weights_data_type : thor.DataType or None, default None
-            Storage type for the weight matrix. When omitted, uses the feature input type.
+            Storage type for the weight matrix. When omitted, uses the feature input type, except in a
+            layer whose GEMMs run FP8 (``fp8_block_scaling``, or an FP8 input): there BF16, or, where a
+            GEMM the layer leaves plain reads the weights beside a tensor of another dtype (an FP8
+            forward with an FP32 input gradient, say), that tensor's dtype. FP32 and FP16 weights (and
+            FP8 ones, read as they are) can be chosen for an FP8 layer beside any input.
         compute_data_type : thor.DataType or None, default None
             Arithmetic type for the matrix multiply. When omitted, uses the feature input type, so
             FP32 inputs default to strict FP32 compute. Pass ``thor.DataType.tf32`` to opt into TF32.
         output_data_type : thor.DataType or None, default None
-            Storage type for the layer output. When omitted, uses the feature input type.
+            Storage type for the layer output: FP16, BF16 or FP32 (Thor's GEMMs write no FP8). When
+            omitted, uses the feature input type (BF16 for an FP8 input).
         output_dropout_probability : float, default 0.0
             Dropout probability on the final FullyConnected branch after bias and activation.
         output_dropout_seed : int or None, default None
@@ -427,9 +449,32 @@ void bind_fully_connected(nb::module_ &m) {
             Each FP8 GEMM computes in FP32; its output is the layer's dtype, and the weight gradient
             of 16-bit weights is FP32. Where the layer computing ``feature_input`` is an expression
             layer, it stores the input's FP8 copies beside it, and the input itself is not written
-            when every layer that reads it reads only those copies. In an inference-only placement the
-            weights are quantized once, and again only after they change (a load or copy of training
-            state), not every batch. Input and weights FP32, BF16 or FP16; the input's and output's
-            feature counts multiples of 16; not with ragged inputs.
+            when every layer that reads it reads only those copies. The weights are quantized once,
+            both ways the GEMMs read them, and again only after they change: once a training step
+            (after the optimizer's update), and never again for frozen weights or in inference until
+            a load or copy of training state. An input or weights stored as FP8 are read as they are, not
+            quantized. The input's and output's feature counts multiples of 16. A ragged input's GEMMs run
+            FP8 over the rows of the bucket its active rows select, its FP8 copies stored over those rows.
+            Without it, a layer whose input or weights are stored as FP8 runs FP8 GEMMs too: the FP8
+            operand as it is, the wider one (FP16, BF16, FP32) block-scaled and quantized, in the forward
+            and in each gradient GEMM reading it; FP8 weights' gradient is FP32.
+        fp16_tensor_scaling : bool, thor.physical.Fp16MatmulRecipe, or None, default None
+            Which of the layer's GEMMs run on FP16 tensor cores, each reading FP16 copies of its two
+            FP32 operands. A copy is its tensor times one power of 2, chosen so that the tensor's
+            largest magnitude sits well inside FP16's range, and the GEMM takes the two powers back
+            out; so values FP16 itself cannot hold (gradients near 1e-9, say) keep 11 bits. The result
+            has TF32's accuracy at close to BF16's speed. Any GPU. ``True`` runs all three: the forward
+            Y = X W, the input gradient dX = dY W^T (the recipe's ``lhs_gradient``) and the weight
+            gradient dW = X^T dY (``rhs_gradient``). A recipe chooses, as for ``fp8_block_scaling``
+            (``thor.physical.Fp16MatmulRecipe`` is the same class as ``thor.physical.Fp8MatmulRecipe``).
+            None or False: none.
+            The layer is FP32: its input and its output must be, and its weights are by default (BF16
+            or FP16 weights can be chosen where the recipe runs the forward and the input gradient).
+            A tensor's power of 2 is the one its previous write's largest magnitude gave (its first
+            write is made twice, to use its own); a value that outgrows FP16 within one step is stored
+            as the largest FP16 value. Where the layer computing ``feature_input`` is an expression
+            layer, it stores the input's copy beside it; the weights' copy is stored once a training
+            step, and once for frozen weights or in inference. Not with ``fp8_block_scaling``, and
+            not with a ragged input.
         )nbdoc";
 }

@@ -8,12 +8,15 @@
 
 #include <algorithm>
 #include <memory>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/ExprOp.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/ExpressionTestHooks.h"
+#include "Utilities/Expression/GeneralFormLowering.h"
 
 namespace ThorImplementation {
 
@@ -53,6 +56,21 @@ inline PhysicalOutputs resolvedForPlanningTest(const PhysicalOutputs& outputs) {
 
 inline std::vector<PhysicalExecutionStage> planStagesForTest(const PhysicalOutputs& outputs) {
     return EquationCompiler::splitAtReductionBoundaries(resolvedForPlanningTest(outputs));
+}
+
+// The outputs as a compile that knows its inputs' dims has them: each op that is a broadcast or a reduction at these dims
+// lowered to it (GeneralFormLowering.h). Inputs' dtypes as above. True when any was.
+inline bool lowerToGeneralFormsForTest(PhysicalOutputs& outputs,
+                                       const std::unordered_map<std::string, std::vector<uint64_t>>& input_dims,
+                                       bool operands_are_dense = true) {
+    const PhysicalOutputs resolved = resolvedForPlanningTest(outputs);
+    std::vector<DataType> node_dtypes;
+    for (const ExprNode& node : resolved.expr->nodes) {
+        node_dtypes.push_back(node.output_dtype.value());
+    }
+    outputs.expr = std::make_shared<PhysicalExpression>(*outputs.expr);
+    const std::vector<std::vector<uint64_t>> node_dims = detail::autodiffForwardNodeDimsForTests(outputs, input_dims);
+    return lowerToGeneralForms(*outputs.expr, outputs.outputs, node_dims, node_dtypes, [&](uint32_t) { return !operands_are_dense; });
 }
 
 inline detail::EquationCompilerPlanForTests planForTest(const PhysicalOutputs& outputs) {

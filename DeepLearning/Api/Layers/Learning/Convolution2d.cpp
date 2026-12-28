@@ -1,6 +1,6 @@
 #include "DeepLearning/Api/Layers/Learning/Convolution2d.h"
+#include "DeepLearning/Api/Layers/Learning/ConvolutionEnd.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
-#include "DeepLearning/Implementation/Layers/NeuralNetwork/BatchNormFold.h"
 #include <optional>
 #include <set>
 #include "DeepLearning/Implementation/ThorError.h"
@@ -47,8 +47,7 @@ ThorImplementation::DynamicExpression buildConvolution2dExpression(bool hasBias,
                                                                    std::shared_ptr<Thor::Activation> activation,
                                                                    std::optional<ThorImplementation::Expression> epilogue,
                                                                    std::vector<std::string> epilogueAuxInputNames,
-                                                                   std::optional<ThorImplementation::Expression> directEpilogue,
-                                                                   ThorImplementation::ConvNdLayerChoice directChoice,
+                                                                   ConvolutionDirectKernels directKernels,
                                                                    bool inferenceOnly) {
     using ImplDataType = ThorImplementation::DataType;
     using ThorImplementation::DynamicExpression;
@@ -74,8 +73,7 @@ ThorImplementation::DynamicExpression buildConvolution2dExpression(bool hasBias,
                               activation = std::move(activation),
                               epilogue,
                               epilogueAuxInputNames = std::move(epilogueAuxInputNames),
-                              directEpilogue = std::move(directEpilogue),
-                              directChoice,
+                              directKernels = std::move(directKernels),
                               inferenceOnly](
                                  const DynamicExpression::TensorMap& inputs,
                                  const DynamicExpression::TensorMap& outputs,
@@ -129,7 +127,7 @@ ThorImplementation::DynamicExpression buildConvolution2dExpression(bool hasBias,
         const ImplDataType weightsDType = wTensor.getDescriptor().getDataType();
 
         auto fin = Expression::input("feature_input");
-        auto w = Expression::input("weights", weightsDType, weightsDType);
+        auto w = Expression::input("weights", weightsDType, weightsDType, convolutionParameterGradientDataType(weightsDType));
 
         std::optional<Expression> b = std::nullopt;
         if (hasBias) {
@@ -141,13 +139,14 @@ ThorImplementation::DynamicExpression buildConvolution2dExpression(bool hasBias,
                 throw std::runtime_error("Convolution2d bias size must match number of output channels.");
             }
             const ImplDataType biasDType = bTensor.getDescriptor().getDataType();
-            b = Expression::input("biases", biasDType, biasDType);
+            b = Expression::input("biases", biasDType, biasDType, convolutionParameterGradientDataType(biasDType));
         }
 
         // The direct kernels' expression, where they are the layer's engine or a candidate for it: one stage a
         // direction, the bias and the epilogue in the forward's launch (no auxiliary inputs here).
         using ThorImplementation::ConvNdLayerChoice;
         using ThorImplementation::ConvNdLayerEngine;
+        const auto& [directEpilogue, directChoice, inputGradient] = directKernels.route();
         std::optional<ThorImplementation::PhysicalOutputs> directOutputs;
         if (directEpilogue.has_value()) {
             const Expression direct = Expression::directConv2d(fin, w, b, spatial, groups, directEpilogue.value(), featureOutputDType);
@@ -218,7 +217,7 @@ ThorImplementation::DynamicExpression buildConvolution2dExpression(bool hasBias,
                 if (inputs.contains("biases")) parameterOrder.push_back("biases");
                 const ThorImplementation::ConvNdLayerContestResult contest = ThorImplementation::convNdLayerContest(
                     directOutputs.value(), expressionOutputs.physicalOutputs(), inputs, "feature_input", parameterOrder, "feature_output",
-                    configuration, !inferenceOnly, stream);
+                    configuration, !inferenceOnly, inputGradient, stream);
                 forwardEngine = contest.forward;
                 backwardEngine = contest.backward;
             }
@@ -268,30 +267,18 @@ bool Convolution2d::contestsDirectKernel() const {
 }
 
 bool Convolution2d::foldsNextLayerAtInference(const Layer& next) const {
-    const auto* const normalization = dynamic_cast<const BatchNormalization*>(&next);
-    if (normalization == nullptr || featureInputs.size() != 1 || featureOutputs.size() != 1) {
-        return false;
-    }
-    // An activation or an epilogue of this layer's would run between the sums and the normalization.
-    if (activation != nullptr || epilogue.has_value() || !epilogueInputBindings.empty()) {
-        return false;
-    }
-    const std::vector<Tensor> normalized = normalization->getFeatureInputs();
-    if (normalized.size() != 1 || normalized.front() != featureOutputs.front()) {
-        return false;
-    }
-    // The normalization's activation becomes this layer's.
-    const std::shared_ptr<Activation> after = normalization->getActivation();
-    return after == nullptr || after->supportsLearningLayerFusion();
+    const bool nothingBetween = activation == nullptr && !epilogue.has_value() && epilogueInputBindings.empty();
+    return convolutionFoldsAtInference(next, featureInputs, featureOutputs, nothingBetween);
 }
 
 std::optional<ThorImplementation::Expression> Convolution2d::directKernelEpilogue(ThorImplementation::ConvNdLayerChoice* choice) const {
-    return directKernelEpilogue(choice, activation, hasBias);
+    return directKernelEpilogue(choice, activation, hasBias, /*inputGradient=*/true);
 }
 
 std::optional<ThorImplementation::Expression> Convolution2d::directKernelEpilogue(ThorImplementation::ConvNdLayerChoice* choice,
                                                                                   const std::shared_ptr<Activation>& ofActivation,
-                                                                                  bool withBias) const {
+                                                                                  bool withBias,
+                                                                                  bool inputGradient) const {
     using ThorImplementation::ConvNdLayerChoice;
     using ThorImplementation::Expression;
     if (choice != nullptr) {
@@ -314,7 +301,8 @@ std::optional<ThorImplementation::Expression> Convolution2d::directKernelEpilogu
     // Where the kernels cover it, by the layers' setting: by the rule a depthwise layer runs on them, and any other
     // on the faster of the two, a direction, when it is placed.
     const ConvNdLayerChoice chosen = ThorImplementation::directConvNdLayerChoice(
-        input.getDimensions(), {filterHeight, filterWidth}, spatial.asRank3(), groups, numOutputChannels, input.getDataType(), withBias, result);
+        input.getDimensions(), {filterHeight, filterWidth}, spatial.asRank3(), groups, numOutputChannels, input.getDataType(), withBias, result,
+        inputGradient);
     if (choice != nullptr) {
         *choice = chosen;
     }
@@ -435,30 +423,26 @@ std::shared_ptr<ThorImplementation::Layer> Convolution2d::stamp(ThorImplementati
         physicalParameters.push_back(parameter->stamp());
     }
 
-    // An inference-only stamp with the batch normalization after it folded in (the network says which:
-    // foldsNextLayerAtInference): the expression reads the fold's filter and bias, a bias whether or not the layer has
-    // one, and the normalization's activation is this layer's.
-    const std::shared_ptr<BatchNormalization> foldedNormalization =
-        inferenceOnly ? std::dynamic_pointer_cast<BatchNormalization>(stampFoldPartner_) : nullptr;
-    THOR_THROW_IF_FALSE(foldedNormalization == nullptr || foldsNextLayerAtInference(*foldedNormalization));
-    const bool stampedBias = hasBias || foldedNormalization != nullptr;
-    const std::shared_ptr<Activation> stampedActivation = foldedNormalization != nullptr ? foldedNormalization->getActivation() : activation;
+    // Its own bias and activation, or those of an inference stamp with the batch normalization after it folded in.
+    const ConvolutionEnd end = ConvolutionEnd::of(hasBias, activation, inferenceOnly ? stampFoldPartner_ : nullptr, physicalParameters);
 
-    ThorImplementation::ConvNdLayerChoice directChoice = ThorImplementation::ConvNdLayerChoice::CUDNN;
-    std::optional<ThorImplementation::Expression> directEpilogue = directKernelEpilogue(&directChoice, stampedActivation, stampedBias);
+    const ConvolutionDirectKernels directKernels(
+        [&](ThorImplementation::ConvNdLayerChoice& choice, bool inputGradient) {
+            return directKernelEpilogue(&choice, end.activation, end.hasBias, inputGradient);
+        },
+        inferenceOnly);
     std::shared_ptr<ThorImplementation::CustomLayer> physicalConvolution2d = std::make_shared<ThorImplementation::CustomLayer>(
-        buildConvolution2dExpression(stampedBias,
+        buildConvolution2dExpression(end.hasBias,
                                      groups,
                                      spatial,
                                      computeDataType,
                                      fp8BlockScaling.value_or(ThorImplementation::Expression::Fp8MatmulRecipe{
                                          .forward = false, .lhs_gradient = false, .rhs_gradient = false}),
                                      placement,
-                                     stampedActivation,
+                                     end.activation,
                                      epilogue,
                                      epilogueAuxInputNames(),
-                                     std::move(directEpilogue),
-                                     directChoice,
+                                     directKernels,
                                      inferenceOnly),
         [&]() {
             std::vector<std::string> inputNames = {"feature_input"};
@@ -471,20 +455,11 @@ std::shared_ptr<ThorImplementation::Layer> Convolution2d::stamp(ThorImplementati
         physicalParameters,
         inferenceOnly,
         getId());
+    directKernels.belongTo(physicalConvolution2d);
     physicalConvolution2d->setLayerName(getLayerType());
 
-    if (foldedNormalization != nullptr) {
-        std::shared_ptr<ThorImplementation::PhysicalParameter> filter;
-        std::shared_ptr<ThorImplementation::PhysicalParameter> bias;
-        for (const std::shared_ptr<ThorImplementation::PhysicalParameter>& parameter : physicalParameters) {
-            if (parameter->getName() == "weights") {
-                filter = parameter;
-            } else if (parameter->getName() == "biases") {
-                bias = parameter;
-            }
-        }
-        // The normalization's layer hands its parameters to the fold when it is stamped (BatchNormalization::stamp).
-        physicalConvolution2d->setDerivedInputs(std::make_shared<ThorImplementation::BatchNormFold>(filter, bias, "biases"));
+    if (end.fold != nullptr) {
+        physicalConvolution2d->setDerivedInputs(end.fold);
     }
 
     return physicalConvolution2d;

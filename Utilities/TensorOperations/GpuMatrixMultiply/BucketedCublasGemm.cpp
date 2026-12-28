@@ -289,6 +289,12 @@ void BucketedCublasGemm::requireOperandAlignment(const Tensor &A, const Tensor &
     }
 }
 
+void BucketedCublasGemm::bindFp8Scales(CublasFp8MatmulScales fp8Scales) {
+    for (Bucket &bucket : buckets) {
+        bucket.kernel.bindFp8Scales(fp8Scales);
+    }
+}
+
 cublasStatus_t BucketedCublasGemm::launchUncheckedPrevalidated(uint64_t activeRows,
                                                                 Tensor A,
                                                                 Tensor B,

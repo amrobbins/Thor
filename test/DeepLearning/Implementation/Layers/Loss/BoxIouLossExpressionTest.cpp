@@ -223,7 +223,6 @@ void expectExpressionMatchesKernel(BoxIouExpressionKind kind, DataType dtype, co
     const Tensor labels = gpuTensor(dtype, dims, labelValues, stream);
 
     // The kernel's values, on the host, from the stored inputs.
-    const float scale = Loss::getLossScalingFactor();
     std::vector<float> kLoss(boxes);
     std::vector<float> kGrad(4 * boxes);
     for (uint64_t b = 0; b < boxes; ++b) {
@@ -235,7 +234,7 @@ void expectExpressionMatchesKernel(BoxIouExpressionKind kind, DataType dtype, co
         }
         const D4 value = kernelReference(kind, p, t, kEps);
         kLoss[b] = value.v;
-        for (int c = 0; c < 4; ++c) kGrad[4 * b + c] = stored(dtype, value.g[c] * scale);
+        for (int c = 0; c < 4; ++c) kGrad[4 * b + c] = stored(dtype, value.g[c]);
     }
 
     // The expression, as CustomLoss runs it in training.
@@ -258,7 +257,7 @@ void expectExpressionMatchesKernel(BoxIouExpressionKind kind, DataType dtype, co
             ADD_FAILURE() << "loss of box " << i << ": expression " << eLoss[i] << ", kernel " << kLoss[i];
     }
     for (uint64_t i = 0; i < 4 * boxes; ++i) {
-        const float tolerance = relative * (scale + std::fabs(kGrad[i]));
+        const float tolerance = relative * (1.0f + std::fabs(kGrad[i]));
         if (!(std::fabs(eGrad[i] - kGrad[i]) <= tolerance) && ++wrong <= 8)
             ADD_FAILURE() << "gradient of box " << i / 4 << " coordinate " << i % 4 << ": expression " << eGrad[i] << ", kernel "
                           << kGrad[i];

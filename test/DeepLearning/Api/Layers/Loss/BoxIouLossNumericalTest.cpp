@@ -2,7 +2,6 @@
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
-#include "test/DeepLearning/Api/Layers/Loss/LossNumericalTestTolerance.h"
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
 #include "DeepLearning/Implementation/Layers/Loss/BoxIouLossExpression.h"
 #include "DeepLearning/Implementation/Layers/Loss/CustomLoss.h"
@@ -253,13 +252,11 @@ void expectForwardAndBackwardMatchReference(Impl::BoxIouExpressionKind kind) {
 
     vector<float> expectedLoss = referenceRawLoss(predictions, labels, batchSize, boxCount, kind, eps);
     vector<float> expectedGradient = numericalPredictionsGradient(predictions, labels, batchSize, boxCount, kind, eps);
-    for (float& value : expectedGradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     BoxLossRunResult actual = runRawBoxLossNetwork<LossT>(predictions, labels, batchSize, boxCount, eps);
 
     expectClose(actual.loss, expectedLoss, 2.5e-5f);
-    expectClose(actual.predictionsGradient, expectedGradient, ThorTest::lossScaleAwareGradientTolerance(3.5e-2f));
+    expectClose(actual.predictionsGradient, expectedGradient, 3.5e-2f);
 }
 
 }  // namespace

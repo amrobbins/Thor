@@ -78,6 +78,16 @@ TEST(CudnnFrontendPlanContest, ScreeningDropsCandidatesOverTwiceTheFastestPlus20
     EXPECT_FALSE(cudnnFrontendContestScreenedOut(5.0f, kInf));
 }
 
+TEST(CudnnFrontendPlanContest, AFirstExecutionOfSecondsIsNotFollowedByAnother) {
+    // cuDNN's reference engine on a large 3-d convolution, against 17 ms.
+    EXPECT_TRUE(cudnnFrontendContestScreenedOutInWarmup(9145.0, 20.0));
+    // The line is ten times the fastest and half a second: what loading a plan's kernels takes is under it.
+    EXPECT_FALSE(cudnnFrontendContestScreenedOutInWarmup(699.0, 20.0));
+    EXPECT_TRUE(cudnnFrontendContestScreenedOutInWarmup(701.0, 20.0));
+    EXPECT_FALSE(cudnnFrontendContestScreenedOutInWarmup(4000.0, 1000.0));
+    EXPECT_FALSE(cudnnFrontendContestScreenedOutInWarmup(std::numeric_limits<double>::infinity(), 20.0));
+}
+
 TEST(CudnnFrontendPlanContest, RotationSlotsCoverAbout512MiBAndAtMostTwelve) {
     const TensorPlacement cpu(TensorPlacement::MemDevices::CPU);
     EXPECT_EQ(cudnnFrontendContestRotationSlots(0, cpu, 0, 4), 1);

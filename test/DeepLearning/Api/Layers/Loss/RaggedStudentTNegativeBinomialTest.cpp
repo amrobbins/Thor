@@ -292,7 +292,7 @@ void runStudentRuntimeCase(DataType offsetsDType) {
         const double rowWeight = i < 2 ? 0.5 : 2.0;
         const StudentReference reference = studentReference(locations[i], targets[i], logScales[i], logDofs[i], minimumDof);
         numerator += rowWeight * reference.loss;
-        const double scale = rowWeight * Impl::Loss::getLossScalingFactor();
+        const double scale = rowWeight;
         expectedLocationGradients.push_back(static_cast<float>(scale * reference.locationGradient));
         expectedScaleGradients.push_back(static_cast<float>(scale * reference.logScaleGradient));
         expectedDofGradients.push_back(static_cast<float>(scale * reference.logDegreesOfFreedomGradient));
@@ -415,7 +415,7 @@ void runNegativeBinomialRuntimeCase(DataType offsetsDType, bool logMean, bool lo
         const NegativeBinomialReference reference = negativeBinomialReference(
             activeMeans[i], activeLabels[i], activeDispersions[i], logMean, logDispersion);
         numerator += rowWeight * reference.loss;
-        const double scale = rowWeight * Impl::Loss::getLossScalingFactor();
+        const double scale = rowWeight;
         expectedMeanGradients.push_back(static_cast<float>(scale * reference.meanGradient));
         expectedDispersionGradients.push_back(static_cast<float>(scale * reference.dispersionGradient));
     }

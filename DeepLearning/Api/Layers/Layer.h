@@ -140,8 +140,8 @@ class Layer {
     virtual std::vector<Tensor> getAllOutputTensors() const { return {getFeatureOutput().value()}; }
 
     // Folding at inference. A layer may take the layer that alone reads its output into its own kernels when the network
-    // is placed for inference only: a convolution the batch normalization after it (Convolution2d). Whether this layer
-    // takes `next`, as the two are built; the network adds that `next` is the only reader of this layer's one output
+    // is placed for inference only: a convolution the batch normalization after it (ConvolutionEnd.h). Whether this
+    // layer takes `next`, as the two are built; the network adds that `next` is the only reader of this layer's one output
     // (Network::layerFoldedInto).
     [[nodiscard]] virtual bool foldsNextLayerAtInference(const Layer &next) const {
         (void)next;

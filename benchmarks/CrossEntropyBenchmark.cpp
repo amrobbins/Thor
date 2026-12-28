@@ -24,7 +24,7 @@
 //
 // Options: --rows a,b (default 256,2048,16384), --classes a,b (default 10,100,1000,4096,32768), --dtypes fp16,bf16,fp32
 // (default fp16,fp32; no cuDNN softmax for bf16), --labels same|fp16|fp32|uint8 (default same: the probability type) (the loss is FP32, as
-// every loss's), --loss-scaling n (default 1: the kernel without scales), --variants
+// every loss's), --gradient-scale n (default 1: the kernel without scales), --variants
 // softmax,copy,fused-train,fused-eval,fused-train-p,fused-eval-p, --vecs 1|2|4, --threads-per-row n, --block-threads n, --grid n,
 // --two-pass, --short-rows n, --samples n, --warmup n, --pool-bytes n, --max-sets n, --max-bytes n (default 20 GiB), --no-verify,
 // --csv path (--csv-append), --label text.
@@ -66,7 +66,7 @@ struct Options {
     std::vector<uint64_t> classes{10, 100, 1000, 4096, 32768};
     std::vector<std::string> dtypes{"fp16", "fp32"};
     std::string labels = "same";
-    uint32_t lossScaling = 1;
+    uint32_t gradientScale = 1;
     std::vector<std::string> variants{"softmax", "copy", "fused-train", "fused-eval", "fused-train-p", "fused-eval-p"};
     CategoricalCrossEntropyWithLogitsTuning tuning;
     int samples = 20;
@@ -117,8 +117,8 @@ Options parse(int argc, char** argv) {
             if (o.labels != "same" && o.labels != "fp16" && o.labels != "fp32" && o.labels != "uint8") {
                 throw std::invalid_argument("--labels takes same, fp16, fp32, uint8");
             }
-        } else if (arg == "--loss-scaling") {
-            o.lossScaling = static_cast<uint32_t>(std::stoul(value()));
+        } else if (arg == "--gradient-scale") {
+            o.gradientScale = static_cast<uint32_t>(std::stoul(value()));
         } else if (arg == "--variants") {
             o.variants = split(value());
             for (const std::string& v : o.variants) {
@@ -161,14 +161,14 @@ Options parse(int argc, char** argv) {
         } else {
             throw std::invalid_argument(
                 "usage: thor_cross_entropy_benchmark [--rows a,b] [--classes a,b] [--dtypes fp16,bf16,fp32] "
-                "[--labels same|fp16|fp32|uint8] [--loss-scaling n] "
+                "[--labels same|fp16|fp32|uint8] [--gradient-scale n] "
                 "[--variants softmax,copy,fused-train,fused-eval,fused-train-p,fused-eval-p] [--vecs 1|2|4] [--threads-per-row n] "
                 "[--block-threads n] [--grid n] [--two-pass] [--short-rows 0|1|2] [--samples n] [--warmup n] [--pool-bytes n] [--max-sets n] "
                 "[--max-bytes n] [--no-verify] [--csv path] [--csv-append] [--label text]");
         }
     }
-    if (o.samples < 1 || o.warmup < 0 || o.maxSets < 1 || o.lossScaling < 1) {
-        throw std::invalid_argument("bad --samples, --warmup, --max-sets or --loss-scaling");
+    if (o.samples < 1 || o.warmup < 0 || o.maxSets < 1 || o.gradientScale < 1) {
+        throw std::invalid_argument("bad --samples, --warmup, --max-sets or --gradient-scale");
     }
     return o;
 }
@@ -405,7 +405,7 @@ void runCase(const Options& o, uint64_t rows, uint64_t classes, Stream& stream, 
     stream.synchronize();
 
     const float lossScale = 1.0f;
-    const float gradientScale = static_cast<float>(o.lossScaling);
+    const float gradientScale = static_cast<float>(o.gradientScale);
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
@@ -545,7 +545,7 @@ void runCase(const Options& o, uint64_t rows, uint64_t classes, Stream& stream, 
     if (csv != nullptr) {
         for (const Result& r : results) {
             *csv << o.label << ',' << r.variant << ',' << Element<P>::name << ',' << Element<L>::name << ',' << Element<Lo>::name << ','
-                 << o.lossScaling << ',' << rows << ',' << classes << ',' << sets << ',' << r.median << ',' << r.p10 << ',' << r.p90 << ','
+                 << o.gradientScale << ',' << rows << ',' << classes << ',' << sets << ',' << r.median << ',' << r.p10 << ',' << r.p90 << ','
                  << static_cast<uint64_t>(r.bytes) << ',' << r.tbps << ',' << r.gradientMismatches << ',' << r.lossMismatches << ','
                  << r.check << ',' << r.kernel << '\n';
         }
@@ -587,7 +587,7 @@ int main(int argc, char** argv) {
             }
             csvFile.open(o.csv, o.csvAppend ? std::ios::app : std::ios::trunc);
             if (header) {
-                csvFile << "label,variant,probabilities,labels,loss,loss_scaling,rows,classes,sets,median_us,p10_us,p90_us,bytes,tbps,"
+                csvFile << "label,variant,probabilities,labels,loss,gradient_scale,rows,classes,sets,median_us,p10_us,p90_us,bytes,tbps,"
                            "gradient_mismatches,loss_mismatches,check,kernel\n";
             }
         }

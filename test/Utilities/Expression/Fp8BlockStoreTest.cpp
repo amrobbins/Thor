@@ -5,6 +5,9 @@
 
 #include "Utilities/Expression/Fp8BlockStore.h"
 #include "Utilities/Expression/Fp8BlockStoreSource.h"
+#include "Utilities/Expression/FusableKernels.h"
+#include "Utilities/Expression/KernelStitcher.h"
+#include "Utilities/Expression/StitchedKernels.h"
 
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Rounding.h"
@@ -22,6 +25,9 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <set>
+#include <unordered_map>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -584,6 +590,138 @@ TEST(Fp8BlockStore, AGatedUnitsGradientIsComputedInItsColumnWindows) {
                 const char* names[] = {"the values", "along rows", "the scales along rows", "down the columns", "the scales down the columns"};
                 for (size_t i = 0; i < want.size(); ++i) expectSameBytes(got[i], want[i], names[i], i == 0 ? 4 * columns : i % 2 == 0 ? 1 : columns);
             }
+        }
+    }
+}
+
+namespace {
+
+// z = relu(a + bias) over [rows, columns]: a pointwise kernel in any loop, as a layer's emitted expression is given.
+FusableKernel reluOfSum(DataType dtype, uint64_t rows, uint64_t columns) {
+    const Expression sum = Expression::input("a") + Expression::input("b");
+    return fusablePointwise("relu_add", Expression::outputs({{"y", sum.relu()}}).physicalOutputs(),
+                            {{"a", {"a", dtype, rows * columns}}, {"b", {"bias", dtype, columns}}}, {{"y", {"z", dtype, rows * columns}}}, columns);
+}
+
+const std::map<std::string, std::string> kStoreTensors = {{"z", "z"}, {"yr", "yr"}, {"yr_scales", "yr_scales"}, {"yc", "yc"}, {"yc_scales", "yc_scales"}};
+
+}  // namespace
+
+// The store as the kernel stitcher takes it (Fp8BlockStore::fusableSource): a loop of its own whose z is loaded at a mark, so
+// that what makes z runs there and z is not written; its channel and value operands, and every output, are its own. Alone it is
+// the store. A kernel before it may make z and nothing else of it; no kernel joins after it.
+TEST(Fp8BlockStore, TheStitcherTakesWhatMakesItsMatrixAndNothingAfter) {
+    for (const DataType dtype : {DataType::BF16, DataType::FP32}) {
+        SCOPED_TRACE(dtype == DataType::BF16 ? "BF16" : "FP32");
+        const uint64_t rows = 70, columns = 96;
+        Spec spec = bothWays(dtype, columns);
+        spec.epilogue = Epilogue{};
+        spec.epilogue.result = "{acc}";
+        const FusableKernel store = Fp8BlockStoreKernel::fusable(spec, rows, kStoreTensors);
+        const KernelStitcher::KernelSource& source = store.source;
+        EXPECT_EQ(source.label, "fp8_block_store");
+        EXPECT_TRUE(source.ownsLoop());
+        EXPECT_TRUE(source.sensitive);
+        EXPECT_EQ(source.elements_per_slot, dtype == DataType::BF16 ? 8u : 4u);  // 16 bytes of z
+        EXPECT_EQ(source.channels, columns);
+        EXPECT_EQ(count(source.body, "@stitch load ;; z"), 32u / source.elements_per_slot);  // a step's slot
+        EXPECT_EQ(count(source.body, "@stitch setup"), 1u);
+        for (const KernelStitcher::KernelPort& port : source.outputs) EXPECT_EQ(port.access, KernelStitcher::PortAccess::Other) << port.name;
+
+        const FusableKernel producer = reluOfSum(dtype, rows, columns);
+        EXPECT_EQ(KernelStitcher::whyNotFused({producer.source}, store.source), "");
+        const KernelStitcher::StitchedKernel fused = KernelStitcher::stitch({producer.source, store.source}, {});
+        for (const KernelStitcher::StitchedKernel::Argument& argument : fused.arguments) EXPECT_NE(argument.name, "z");
+        EXPECT_EQ(fused.owner, 1);
+        EXPECT_EQ(count(fused.source, "(z + ("), 0u);  // z's loads (a packet of a slot: z + (index + first))
+        const KernelStitcher::StitchedKernel kept = KernelStitcher::stitch({producer.source, store.source}, {"z"});
+        EXPECT_TRUE(std::any_of(kept.arguments.begin(), kept.arguments.end(), [](const auto& argument) { return argument.name == "z" && argument.written; }));
+        const KernelStitcher::StitchedKernel alone = KernelStitcher::stitch({store.source}, {});
+        EXPECT_EQ(count(alone.source, "(z + ("), 32u / source.elements_per_slot);  // a packet a step's slot
+
+        // What makes a value operand, and what reads a copy, are not one kernel with it.
+        Spec with_operand = spec;
+        with_operand.epilogue.value_operands = {DataType::FP32};
+        with_operand.epilogue.result = "{acc} * {v0}";
+        std::map<std::string, std::string> tensors = kStoreTensors;
+        tensors.emplace("v0", "z");
+        tensors["z"] = "w";
+        EXPECT_NE(KernelStitcher::whyNotFused({reluOfSum(DataType::FP32, rows, columns).source}, Fp8BlockStoreKernel::fusable(with_operand, rows, tensors).source), "");
+        KernelStitcher::KernelSource reader = producer.source;
+        reader.inputs[0].tensor = "yr";
+        reader.inputs[0].dtype = DataType::FP8_E4M3;
+        reader.outputs[0].tensor = "after";
+        EXPECT_NE(KernelStitcher::whyNotFused({store.source}, reader), "");
+    }
+    // Windows, or rows at a pitch, are not stitched.
+    Spec pitched = bothWays(DataType::BF16, 64);
+    pitched.z_pitch = 128;
+    EXPECT_THROW((void)Fp8BlockStore::fusableSource(pitched, 8), std::invalid_argument);
+}
+
+// Stitched after the kernel that makes its matrix, the store stores what it stores of that matrix as computed, in FP32: every
+// byte of both copies and their scales is the store's of an FP32 z holding relu(a + bias), for BF16 tensors too (z is not
+// rounded to BF16 where the kernel makes it). Apart, the kernels store the same of an FP32 z.
+TEST(Fp8BlockStore, StitchedAfterWhatMakesItsMatrixItStoresThatMatrixAsComputed) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    const uint64_t rows = 150, columns = 96;  // rows past a tile of 128, columns past one of 32
+    for (const DataType dtype : {DataType::FP32, DataType::BF16}) {
+        SCOPED_TRACE(dtype == DataType::BF16 ? "BF16" : "FP32");
+        std::vector<uint8_t> a_bytes, bias_bytes, z_bytes;
+        std::vector<float> a(rows * columns), bias(columns);
+        for (uint64_t i = 0; i < a.size(); ++i)
+            a[i] = append(a_bytes, dtype, 3.0f * std::sin(0.37f * static_cast<float>(i) + 0.1f) * (1.0f + static_cast<float>(i / columns % 9)));
+        for (uint64_t c = 0; c < columns; ++c) bias[c] = append(bias_bytes, dtype, 0.25f * std::cos(1.3f * static_cast<float>(c)));
+        for (uint64_t i = 0; i < a.size(); ++i) {
+            const float sum = a[i] + bias[i % columns];
+            (void)append(z_bytes, DataType::FP32, sum > 0.0f ? sum : 0.0f);
+        }
+
+        // Want: the store of an FP32 z.
+        Spec reference = bothWays(DataType::FP32, columns);
+        reference.epilogue = Epilogue{};
+        reference.epilogue.result = "{acc}";
+        const Fp8BlockStoreKernel kernel(reference, 0);
+        const Tensor z = gpuOfBytes(DataType::FP32, rows * columns, z_bytes, stream);
+        Tensor yr(gpuPlacement, TensorDescriptor(DataType::FP8_E4M3, {rows * columns}));
+        Tensor yc(gpuPlacement, TensorDescriptor(DataType::FP8_E4M3, {rows * columns}));
+        Tensor yr_scales(gpuPlacement, TensorDescriptor(DataType::UINT8, {Fp8BlockStore::alongRowsScaleBytes(reference, rows)}));
+        Tensor yc_scales(gpuPlacement, TensorDescriptor(DataType::UINT8, {Fp8BlockStore::alongColumnsScaleBytes(reference, rows)}));
+        Fp8BlockStoreKernel::Outputs outputs;
+        outputs.along_rows = &yr;
+        outputs.along_rows_scales = &yr_scales;
+        outputs.along_columns = &yc;
+        outputs.along_columns_scales = &yc_scales;
+        kernel.run(z, {}, {}, outputs, rows, stream);
+        const std::map<std::string, std::vector<uint8_t>> want = {{"yr", bytesFromGpu(yr, stream)},
+                                                                  {"yc", bytesFromGpu(yc, stream)},
+                                                                  {"yr_scales", bytesFromGpu(yr_scales, stream)},
+                                                                  {"yc_scales", bytesFromGpu(yc_scales, stream)}};
+
+        Spec spec = reference;
+        spec.input_dtype = dtype;
+        const std::vector<FusableKernel> sequence = {reluOfSum(dtype, rows, columns), Fp8BlockStoreKernel::fusable(spec, rows, kStoreTensors)};
+        for (const KernelStitcher::Grouping grouping : {KernelStitcher::Grouping::Fused, KernelStitcher::Grouping::Separate}) {
+            // Apart, z is written in its dtype: compared only where that is FP32.
+            if (grouping == KernelStitcher::Grouping::Separate && dtype != DataType::FP32) continue;
+            const StitchedKernels stitched(sequence, {}, grouping, /*at_limit=*/false, stream);
+            EXPECT_EQ(stitched.kernels().size(), grouping == KernelStitcher::Grouping::Fused ? 1u : 2u);
+            EXPECT_EQ(stitched.tensors().contains("z"), grouping == KernelStitcher::Grouping::Separate);
+            std::unordered_map<std::string, Tensor> tensors;
+            for (const auto& [name, need] : stitched.tensors()) {
+                if (name == "a") {
+                    tensors.emplace(name, gpuOfBytes(dtype, rows * columns, a_bytes, stream));
+                } else if (name == "bias") {
+                    tensors.emplace(name, gpuOfBytes(dtype, columns, bias_bytes, stream));
+                } else {
+                    Tensor written(gpuPlacement, TensorDescriptor(need.dtype, {need.elements}));
+                    written.memsetAsync(stream, 0xA5);  // every byte is written
+                    tensors.emplace(name, written);
+                }
+            }
+            stitched.run(tensors, stream);
+            for (const auto& [name, bytes] : want) expectSameBytes(bytesFromGpu(tensors.at(name), stream), bytes, name, name == "yr" || name == "yc" ? columns : 1);
         }
     }
 }

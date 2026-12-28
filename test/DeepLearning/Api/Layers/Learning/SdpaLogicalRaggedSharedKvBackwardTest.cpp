@@ -201,12 +201,11 @@ Impl::DynamicExpression mse() {
 void compareGrad(const std::vector<float>& gpu, const std::vector<double>& expected,
                    uint64_t activeElements, const char* component) {
     ASSERT_GE(gpu.size(),activeElements);
-    const float scale=Impl::Loss::getLossScalingFactor();
     bool nonzero=false;
     for (uint64_t i=0;i<activeElements;++i) {
         SCOPED_TRACE(::testing::Message()<<component<<" index="<<i);
         ASSERT_TRUE(std::isfinite(gpu[i]));
-        const double got=gpu[i]/scale;
+        const double got=gpu[i];
         const double reference=expected[i];
         const double tolerance=.009+std::abs(reference)*.20;
         EXPECT_NEAR(got,reference,tolerance);
@@ -319,12 +318,11 @@ TEST(SdpaLogicalRaggedSharedKvBackward, SavedSharedKvB2B7AccumulatesUpstreamKeyA
         ASSERT_GE(upstream.size(),active);
         ASSERT_GE(dk.size(),active);
         ASSERT_GE(dv.size(),active);
-        const double lossScale=Impl::Loss::getLossScalingFactor();
         bool distinctFromSingleBranch=false;
         for (uint64_t i=0;i<active;++i) {
             SCOPED_TRACE(::testing::Message()<<"K/V shared upstream element="<<i);
-            const double fromPorts=(static_cast<double>(dk[i])+dv[i])/lossScale;
-            EXPECT_NEAR(static_cast<double>(upstream[i])/lossScale,fromPorts,
+            const double fromPorts=static_cast<double>(dk[i])+dv[i];
+            EXPECT_NEAR(static_cast<double>(upstream[i]),fromPorts,
                         .015+.05*std::abs(fromPorts));
             if (std::abs(expectedUpstream[i]-ref.dk[i]) > 1.e-4 &&
                 std::abs(expectedUpstream[i]-ref.dv[i]) > 1.e-4)

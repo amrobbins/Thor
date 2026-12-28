@@ -1,6 +1,5 @@
 #include "DeepLearning/Implementation/Layers/Optimizers/Adam.h"
 
-#include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Expression/Expression.h"
 
@@ -59,10 +58,10 @@ CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<
         // The states are returned in FP32; CustomOptimizer rounds each into its storage's dtype (state specs above),
         // and the weights' update uses the FP32 values.
         auto alphaT = context.runtimeScalar("alphaT", DataType::FP32, DataType::FP32);
-        auto invBatchLossScale = context.runtimeScalar("invBatchLossScale", DataType::FP32, DataType::FP32);
+        auto invBatchSize = context.runtimeScalar("invBatchSize", DataType::FP32, DataType::FP32);
 
         auto w = context.weights(DataType::FP32, DataType::FP32);
-        auto g = context.gradient() * invBatchLossScale;
+        auto g = context.gradient() * invBatchSize;
         auto m = context.state("m", DataType::FP32, DataType::FP32);
         auto v = context.state("v", DataType::FP32, DataType::FP32);
 
@@ -99,17 +98,15 @@ CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<
 CustomOptimizer::RuntimeScalarBuilder makeRuntimeScalarBuilder(shared_ptr<Adam::RuntimeState> state) {
     return [state](uint32_t batchSize, const string& namePrefix) {
         THOR_THROW_IF_FALSE(batchSize > 0);
-        const float lossScalingFactor = Loss::getLossScalingFactor();
-        THOR_THROW_IF_FALSE(lossScalingFactor > 0.0f);
 
         state->t += 1.0f;
         const double alphaT64 = static_cast<double>(state->alpha) *
                                 std::sqrt(1.0 - std::pow(static_cast<double>(state->beta2), state->t)) /
                                 (1.0 - std::pow(static_cast<double>(state->beta1), state->t));
         const float alphaT = static_cast<float>(alphaT64);
-        const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * lossScalingFactor);
+        const float invBatchSize = 1.0f / static_cast<float>(batchSize);
 
-        return unordered_map<string, float>{{namePrefix + "alphaT", alphaT}, {namePrefix + "invBatchLossScale", invBatchLossScale}};
+        return unordered_map<string, float>{{namePrefix + "alphaT", alphaT}, {namePrefix + "invBatchSize", invBatchSize}};
     };
 }
 

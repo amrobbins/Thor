@@ -378,7 +378,6 @@ TEST(AdaptiveLayerNormLogicalRagged, SavedBackwardToValuesScaleAndBias) {
         const auto dx = downloadFloats(errors[0].value(),b*kMaxValuesPerRow*kChannels);
         const auto dscale = downloadFloats(errors[2].value(),b*kChannels);
         const auto dbias = downloadFloats(errors[3].value(),b*kChannels);
-        const float factor = Impl::Loss::getLossScalingFactor();
         constexpr float h = 0.001f;
         for (uint32_t r = 0; r < b; ++r) {
             array<float,kChannels> scale, bias;
@@ -394,7 +393,7 @@ TEST(AdaptiveLayerNormLogicalRagged, SavedBackwardToValuesScaleAndBias) {
                     upper[c]+=h; lower[c]-=h;
                     const float numerical = (tokenLoss(upper,scale,bias,t)-
                                              tokenLoss(lower,scale,bias,t))/(2*h);
-                    EXPECT_NEAR(dx[t*kChannels+c]/factor,numerical,3e-2f)
+                    EXPECT_NEAR(dx[t*kChannels+c],numerical,3e-2f)
                         << "B=" << b << " row=" << r << " token=" << t << " channel=" << c;
                 }
             }
@@ -411,8 +410,8 @@ TEST(AdaptiveLayerNormLogicalRagged, SavedBackwardToValuesScaleAndBias) {
                     numericalBias += (tokenLoss(x,scale,biasPlus,t)-
                                       tokenLoss(x,scale,biasMinus,t))/(2*h);
                 }
-                EXPECT_NEAR(dscale[r*kChannels+c]/factor,numericalScale,3e-2f);
-                EXPECT_NEAR(dbias[r*kChannels+c]/factor,numericalBias,3e-2f);
+                EXPECT_NEAR(dscale[r*kChannels+c],numericalScale,3e-2f);
+                EXPECT_NEAR(dbias[r*kChannels+c],numericalBias,3e-2f);
             }
         }
     }

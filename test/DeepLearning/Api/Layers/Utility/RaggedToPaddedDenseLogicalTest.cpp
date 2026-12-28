@@ -312,7 +312,7 @@ TEST(RaggedToPaddedDenseLogical, SavedForwardAndBackwardAtTwoAndSeven) {
                     EXPECT_NEAR(losses[index], delta * delta, 4e-4f);
                     if (exists) {
                         const uint64_t packed = (offsets[row] + column) * 2 + f;
-                        EXPECT_NEAR(activeGrad[packed], 2.0f * delta * Impl::Loss::getLossScalingFactor(), 6e-3f)
+                        EXPECT_NEAR(activeGrad[packed], 2.0f * delta, 6e-3f)
                             << "active gradient row " << row << " column " << column;
                     }
                 }

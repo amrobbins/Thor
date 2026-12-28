@@ -154,12 +154,12 @@ void applyAdamaxReferenceStep(AdamaxReferenceState& state,
     ASSERT_GT(batchSize, 0u);
 
     state.t += 1.0f;
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     const double alphaT64 = static_cast<double>(alpha) / (1.0 - std::pow(static_cast<double>(beta1), state.t));
     const float alphaT = static_cast<float>(alphaT64);
 
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
-        const float g = rawGradient[i] * invBatchLossScale;
+        const float g = rawGradient[i] * invBatchSize;
         state.m[i] = beta1 * state.m[i] + (1.0f - beta1) * g;
         state.u[i] = std::max(beta2 * state.u[i], std::fabs(g));
         state.weights[i] -= alphaT * state.m[i] / (state.u[i] + epsilon);
@@ -183,7 +183,7 @@ void applySparseAdamaxReferenceStep(AdamaxReferenceState& state,
     ASSERT_GT(batchSize, 0u);
 
     state.t += 1.0f;
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     const double alphaT64 = static_cast<double>(alpha) / (1.0 - std::pow(static_cast<double>(beta1), state.t));
     const float alphaT = static_cast<float>(alphaT64);
 
@@ -192,7 +192,7 @@ void applySparseAdamaxReferenceStep(AdamaxReferenceState& state,
         for (uint64_t d = 0; d < embeddingDim; ++d) {
             const uint64_t denseIndex = row * embeddingDim + d;
             ASSERT_LT(denseIndex, state.weights.size());
-            const float g = sparseGradientValues[r * embeddingDim + d] * invBatchLossScale;
+            const float g = sparseGradientValues[r * embeddingDim + d] * invBatchSize;
             state.m[denseIndex] = beta1 * state.m[denseIndex] + (1.0f - beta1) * g;
             state.u[denseIndex] = std::max(beta2 * state.u[denseIndex], std::fabs(g));
             state.weights[denseIndex] -= alphaT * state.m[denseIndex] / (state.u[denseIndex] + epsilon);
@@ -428,18 +428,18 @@ TEST(AdamaxTest, SparseRowUpdatesOnlyTouchedRowsAndMatchCpuReference) {
     EXPECT_FLOAT_EQ(adamax.getT(), 2.0f);
 }
 
-TEST(AdamaxTest, DenseAndSparseRuntimeScalarsIncludeBiasCorrectionAndLossScaling) {
+TEST(AdamaxTest, DenseAndSparseRuntimeScalarsIncludeBiasCorrectionAndTheBatchSize) {
     Adamax adamax(5, 0.03f, 0.8f, 0.95f, 1e-7f);
 
     std::unordered_map<std::string, float> dense = adamax.denseUpdateRuntimeScalars(/*batchSize=*/5, "__test__");
     ASSERT_EQ(dense.size(), 2u);
     expectMapHasValue(dense, "__test__alphaT", 0.03f / (1.0f - 0.8f));
-    expectMapHasValue(dense, "__test__invBatchLossScale", 1.0f / (5.0f * Loss::getLossScalingFactor()));
+    expectMapHasValue(dense, "__test__invBatchSize", 1.0f / 5.0f);
     EXPECT_FLOAT_EQ(adamax.getT(), 1.0f);
 
     std::unordered_map<std::string, float> sparse = adamax.sparseRowUpdateRuntimeScalars(/*batchSize=*/7);
     ASSERT_EQ(sparse.size(), 2u);
     expectMapHasValue(sparse, "alphaT", 0.03f / (1.0f - 0.8f * 0.8f));
-    expectMapHasValue(sparse, "invBatchLossScale", 1.0f / (7.0f * Loss::getLossScalingFactor()));
+    expectMapHasValue(sparse, "invBatchSize", 1.0f / 7.0f);
     EXPECT_FLOAT_EQ(adamax.getT(), 2.0f);
 }

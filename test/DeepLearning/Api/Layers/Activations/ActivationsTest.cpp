@@ -4,6 +4,7 @@
 #include "DeepLearning/Api/Layers/Activations/HardSigmoid.h"
 #include "DeepLearning/Api/Layers/Activations/HardSwish.h"
 #include "DeepLearning/Api/Layers/Activations/HardTanh.h"
+#include "DeepLearning/Api/Layers/Activations/LeakyRelu.h"
 #include "DeepLearning/Api/Layers/Activations/Mish.h"
 #include "DeepLearning/Api/Layers/Activations/Relu.h"
 #include "DeepLearning/Api/Layers/Activations/Relu6.h"
@@ -102,6 +103,9 @@ TEST(Activations, ToExpressionDispatchesThroughConcreteActivationOverrides) {
 
     Elu elu(0.25f);
     expectActivationExpression(elu, input, input.elu(0.25f));
+
+    LeakyRelu leakyRelu(0.2);
+    expectActivationExpression(leakyRelu, input, input.leakyRelu(0.2));
 }
 
 

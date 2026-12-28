@@ -62,6 +62,10 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
 
         cublasLtMatmulDesc_t operationDescHost = nullptr;
         cublasLtMatmulDesc_t operationDescDevice = nullptr;
+        // The block-scale pointers each operation descriptor holds, in Thor's operand order: a launch with the same scales
+        // sets nothing (bindFp8Scales), so a stamp's FP8 launches are submit-only.
+        CublasFp8MatmulScales operationDescHostScales = CublasFp8MatmulScales::none();
+        CublasFp8MatmulScales operationDescDeviceScales = CublasFp8MatmulScales::none();
         cublasLtMatrixLayout_t ADesc = nullptr;
         cublasLtMatrixLayout_t BDesc = nullptr;
         cublasLtMatrixLayout_t CDesc = nullptr;
@@ -125,6 +129,16 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
     void stashRunStats() { state->cublasKernelOptions.runStats.stashRunStats(); }
 
     void unstashRunStats() { state->cublasKernelOptions.runStats.unstashRunStats(); }
+
+    // A stamp's scales, checked and set on both operation descriptors once, so its launches
+    // (launchUncheckedPrevalidated) with them set nothing: a block-scaled FP8 GEMM's A and B block scales, and none for
+    // any other GEMM.
+    void bindFp8Scales(CublasFp8MatmulScales fp8Scales) {
+        THOR_THROW_IF_FALSE(!uninitialized());
+        requireTheScalesOfItsFp8Scaling(fp8Scales);
+        holdFp8Scales(CublasScalarPointerMode::Host, fp8Scales);
+        holdFp8Scales(CublasScalarPointerMode::Device, fp8Scales);
+    }
 
     cublasLtMatmulDesc_t getOperationDesc(CublasScalarPointerMode pointerMode = CublasScalarPointerMode::Host) {
         THOR_THROW_IF_FALSE(!uninitialized());
@@ -287,22 +301,29 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
         THOR_THROW_IF_FALSE(!uninitialized());
         ScopedGpu scopedGpu(stream.getGpuNum());
 
-        // The stamped expression path has already validated tensor shape/dtype and workspace capacity in the
-        // build/stamp phase.  Keep the common FP16/FP32/BF16 launch path as close to submit-only as possible:
-        // no descriptor/dimension validation, no workspace-size recomputation, and no descriptor mutation.
-        // FP8 still needs the older path for per-launch scale pointers.
-        if (usesFp8ColumnMajorLtPath() || fp8Scales.hasAnyBlockScales()) {
-            return runWithoutChecks(A, B, C, D, workspace, alpha, beta, stream, pointerMode, fp8Scales);
+        // The stamped expression path has already validated tensor shape/dtype, workspace capacity and an FP8 GEMM's
+        // scales in the build/stamp phase (bindFp8Scales). Keep every launch, FP8 included, as close to submit-only as
+        // possible: no descriptor/dimension validation, no workspace-size recomputation, and no descriptor mutation
+        // where the scales are the ones its descriptor holds (a stamp's always are).
+        cublasLtMatmulDesc_t operationDesc = getOperationDesc(pointerMode);
+        const void *ltA = A.address();
+        const void *ltB = B.address();
+        if (usesFp8ColumnMajorLtPath()) {
+            if (fp8Scales.hasAnyBlockScales())
+                holdFp8Scales(pointerMode, fp8Scales);
+            // FP8 runs column-major, D^T = op(B)^T * op(A)^T: cuBLASLt's first operand is external B, its second A.
+            ltA = B.address();
+            ltB = A.address();
         }
 
         void *ltWorkspace = state->cublasKernelOptions.workspaceSizeInBytes > 0 ? workspace.value().getMemPtr() : nullptr;
 
         return cublasLtMatmul(stream.getCublasLtHandleUnchecked(),
-                              getOperationDesc(pointerMode),
+                              operationDesc,
                               alpha,
-                              A.address(),
+                              ltA,
                               state->ADesc,
-                              B.address(),
+                              ltB,
                               state->BDesc,
                               beta,
                               C.address(),
@@ -338,7 +359,7 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
         }
 
         cublasLtMatmulDesc_t operationDesc = getOperationDesc(pointerMode);
-        configureFp8Scales(operationDesc, fp8Scales);
+        holdFp8Scales(pointerMode, fp8Scales);
 
         const void *ltA = A.address();
         const void *ltB = B.address();
@@ -453,7 +474,7 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
 
         cublasLtMatmulHeuristicResult_t result;
         cublasLtMatmulDesc_t operationDesc = getOperationDesc(CublasScalarPointerMode::Host);
-        configureFp8Scales(operationDesc, fp8Scales);
+        holdFp8Scales(CublasScalarPointerMode::Host, fp8Scales);
 
         cublasStatus_t cublasStatus = cublasLtMatmulAlgoCheck(ltHandle,
                                                               operationDesc,
@@ -581,6 +602,25 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
         configureCublasLtFp8Scales(desc, state->cublasKernelRequirement.operationType, getLtFp8Scales(fp8Scales));
     }
 
+    // Sets a block scale pointer on the pointer mode's operation descriptor only where it is not the one the descriptor
+    // holds. The scale modes are the descriptor's from its creation; a null pointer leaves the held one, as
+    // configureCublasLtFp8Scales does.
+    void holdFp8Scales(CublasScalarPointerMode pointerMode, CublasFp8MatmulScales fp8Scales) {
+        if (!state->cublasKernelRequirement.operationType.isFp8BlockScaled() || !fp8Scales.hasAnyBlockScales())
+            return;
+        CublasFp8MatmulScales &held =
+            pointerMode == CublasScalarPointerMode::Device ? state->operationDescDeviceScales : state->operationDescHostScales;
+        const bool sameA = !fp8Scales.hasABlockScales() || fp8Scales.ABlockScaleDevicePointer == held.ABlockScaleDevicePointer;
+        const bool sameB = !fp8Scales.hasBBlockScales() || fp8Scales.BBlockScaleDevicePointer == held.BBlockScaleDevicePointer;
+        if (sameA && sameB)
+            return;
+        configureFp8Scales(getOperationDesc(pointerMode), fp8Scales);
+        if (fp8Scales.hasABlockScales())
+            held.ABlockScaleDevicePointer = fp8Scales.ABlockScaleDevicePointer;
+        if (fp8Scales.hasBBlockScales())
+            held.BBlockScaleDevicePointer = fp8Scales.BBlockScaleDevicePointer;
+    }
+
     void allocateCublasResources() {
         THOR_THROW_IF_FALSE(!uninitialized());
 
@@ -604,6 +644,8 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
                 THOR_THROW_IF_FALSE(cublasStatus == CUBLAS_STATUS_SUCCESS);
                 cublasStatus = cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_TRANSB, &second, sizeof(second));
                 THOR_THROW_IF_FALSE(cublasStatus == CUBLAS_STATUS_SUCCESS);
+                // A block-scaled GEMM's scale modes, once: its launches set at most the scale pointers (holdFp8Scales).
+                configureFp8Scales(*desc, CublasFp8MatmulScales::none());
                 return;
             }
 

@@ -155,9 +155,10 @@ struct Case {
     uint32_t min_values_per_lane;  // 0: the launch's own rule
     double grid_multiple = 1.0;
     uint32_t max_packet_elements = 8;
-    uint32_t values_per_step = 1;  // window taps, and a wide filter at dilation 1
-    bool filter_by_tap = false;    // the wide form at 8 to 64 taps
+    uint32_t values_per_step = 1;  // window and walk taps, and a wide filter at dilation 1
 };
+
+std::string formOf(Taps taps) { return taps == Taps::WINDOW ? " [window taps]" : taps == Taps::WALK ? " [walk taps]" : " [gather taps]"; }
 
 uint32_t causal(uint32_t kernel_width, uint32_t dilation) { return dilation * (kernel_width - 1); }
 uint32_t same(uint32_t kernel_width, uint32_t dilation) { return dilation * (kernel_width - 1) / 2; }
@@ -165,7 +166,7 @@ uint32_t same(uint32_t kernel_width, uint32_t dilation) { return dilation * (ker
 // Runs one case with one tap form on the GPU and compares every active element with a direct CPU evaluation.
 // Returns y as the kernel left it (every element of the capacity).
 std::vector<float> runCaseWith(const Case& c, uint32_t seed, Taps taps) {
-    SCOPED_TRACE(c.name + (taps == Taps::WINDOW ? " [window taps]" : " [gather taps]") +
+    SCOPED_TRACE(c.name + formOf(taps) +
                  (c.values_per_step > 1 ? " [" + std::to_string(c.values_per_step) + " values per pass]" : ""));
     Stream stream(0);
     std::mt19937 rng(seed);
@@ -200,8 +201,7 @@ std::vector<float> runCaseWith(const Case& c, uint32_t seed, Taps taps) {
                                       : Epilogue::biasRelu(c.input_dtype);
     spec.taps = taps;
     spec.max_packet_elements = c.max_packet_elements;
-    spec.values_per_step = taps == Taps::WINDOW ? c.values_per_step : 1;
-    spec.filter_by_tap = c.filter_by_tap;
+    spec.values_per_step = taps == Taps::GATHER ? 1 : c.values_per_step;
     // A wide filter takes several values a pass with gather taps, at dilation 1.
     if (DirectConv1d::isWide(spec) && c.dilation == 1) spec.values_per_step = c.values_per_step;
 
@@ -267,10 +267,15 @@ std::vector<float> runCaseWith(const Case& c, uint32_t seed, Taps taps) {
     return y;
 }
 
-// Runs one case with gather taps and, where they apply, with window taps: both against the reference, and against
-// each other bit for bit (they sum the same products in the same order).
+// Runs one case with gather taps, with walk taps and, where they apply, with window taps: each against the reference, and
+// against each other bit for bit (they sum the same products in the same order).
 void runCase(const Case& c, uint32_t seed) {
     const std::vector<float> gather = runCaseWith(c, seed, Taps::GATHER);
+    for (const uint32_t values_per_step : {1U, 8U}) {
+        Case walked = c;
+        walked.values_per_step = values_per_step;
+        EXPECT_TRUE(runCaseWith(walked, seed, Taps::WALK) == gather) << c.name << ": walk taps, " << values_per_step << " values per pass, differ";
+    }
     if (c.dilation != 1 || c.kernel_width < 2) return;
     const std::vector<float> window = runCaseWith(c, seed, Taps::WINDOW);
     ASSERT_EQ(gather.size(), window.size());
@@ -880,12 +885,57 @@ TEST(DirectConv1dSource, PreferredTapsFollowTheMeasuredRule) {
         spec.kernel_width = r;
         EXPECT_EQ(DirectConv1d::preferredTaps(spec), Taps::GATHER) << r;
     }
-    for (uint32_t r : {4U, 5U, 7U, 8U, 9U, 31U, 64U}) {
+    for (uint32_t r : {4U, 5U, 7U, 8U, 9U, 22U}) {
         spec.kernel_width = r;
         EXPECT_EQ(DirectConv1d::preferredTaps(spec), Taps::WINDOW) << r;
     }
+    for (uint32_t r : {23U, 64U, 96U}) {
+        spec.kernel_width = r;
+        EXPECT_EQ(DirectConv1d::preferredTaps(spec), Taps::WALK) << r;
+    }
+    spec.kernel_width = 97;
+    EXPECT_EQ(DirectConv1d::preferredTaps(spec), Taps::GATHER) << "past the widest filter walk taps take";
+    // Window taps do not cover a dilation.
     spec.dilation = 2;
-    EXPECT_EQ(DirectConv1d::preferredTaps(spec), Taps::GATHER) << "window taps do not cover dilation";
+    spec.kernel_width = 6;
+    EXPECT_EQ(DirectConv1d::preferredTaps(spec), Taps::GATHER);
+    spec.kernel_width = 7;
+    EXPECT_EQ(DirectConv1d::preferredTaps(spec), Taps::WALK);
+    // A large one leaves walk taps few lanes: from more taps.
+    spec.dilation = DirectConv1d::kWalkSmallDilation + 1;
+    spec.kernel_width = 14;
+    EXPECT_EQ(DirectConv1d::preferredTaps(spec), Taps::GATHER);
+    spec.kernel_width = 15;
+    EXPECT_EQ(DirectConv1d::preferredTaps(spec), Taps::WALK);
+    spec.dilation = 2;
+    spec.kernel_width = 7;
+    // The backward holds its taps, two windows and the sums to 31 taps, and in FP32 with a derivative to 39.
+    DirectConv1d::RaggedBackwardSpec backward;
+    backward.forward = spec;
+    EXPECT_EQ(DirectConv1d::preferredTaps(backward), Taps::WALK);
+    backward.forward.kernel_width = 6;
+    EXPECT_EQ(DirectConv1d::preferredTaps(backward), Taps::GATHER);
+    backward.forward.dilation = 1;
+    backward.forward.kernel_width = 31;
+    EXPECT_EQ(DirectConv1d::preferredTaps(backward), Taps::WINDOW);
+    backward.forward.kernel_width = 32;
+    EXPECT_EQ(DirectConv1d::preferredTaps(backward), Taps::WALK);
+    backward.forward.epilogue = Epilogue::biasRelu(DataType::FP32);
+    EXPECT_EQ(DirectConv1d::preferredTaps(backward), Taps::WINDOW);
+    backward.forward.kernel_width = 40;
+    EXPECT_EQ(DirectConv1d::preferredTaps(backward), Taps::WALK);
+    backward.forward.kernel_width = 32;
+    backward.forward.output_dtype = DataType::BF16;
+    EXPECT_EQ(DirectConv1d::preferredTaps(backward), Taps::WALK);
+    backward.forward.kernel_width = 31;
+    EXPECT_EQ(DirectConv1d::preferredTaps(backward), Taps::WINDOW);
+    // Without a derivative it has no dZ to store, and in 16 bits walks from fewer taps.
+    backward.forward.epilogue = {};
+    EXPECT_EQ(DirectConv1d::preferredTaps(backward), Taps::WALK);
+    backward.forward.kernel_width = 15;
+    EXPECT_EQ(DirectConv1d::preferredTaps(backward), Taps::WALK);
+    backward.forward.kernel_width = 14;
+    EXPECT_EQ(DirectConv1d::preferredTaps(backward), Taps::WINDOW);
 
     // Few channels: whole warps per lane would leave more than a quarter of the threads idle.
     spec.dilation = 1;
@@ -952,7 +1002,24 @@ TEST(DirectConv1dSource, RejectsSpecsTheKernelDoesNotCover) {
     EXPECT_TRUE(DirectConv1d::isWide(wide));
     EXPECT_FALSE(DirectConv1d::isWide(spec));
     EXPECT_FALSE(DirectConv1d::windowTapsApply(wide));
-    EXPECT_EQ(DirectConv1d::preferredTaps(wide), Taps::GATHER);
+    // Walk taps to the widest filter they take, the wide form past it.
+    EXPECT_EQ(DirectConv1d::preferredTaps(wide), Taps::WALK);
+    RaggedForwardSpec walk = wide;
+    walk.taps = Taps::WALK;
+    walk.kernel_width = DirectConv1d::kMaxChannelsLastKernelWidth;
+    walk.reversed_filter = true;
+    walk.epilogue.value_operands = {DataType::BF16};
+    walk.values_per_step = 16;
+    walk.dilation = 3;
+    EXPECT_NO_THROW(DirectConv1d::validate(walk));
+    EXPECT_FALSE(DirectConv1d::isWide(walk));
+    EXPECT_EQ(DirectConv1d::preferredTaps(walk), Taps::WALK);
+    walk.kernel_width = DirectConv1d::kMaxChannelsLastKernelWidth + 1;
+    EXPECT_EQ(DirectConv1d::preferredTaps(walk), Taps::GATHER);
+    EXPECT_THROW(DirectConv1d::validate(walk), std::invalid_argument);
+    walk.kernel_width = 16;
+    walk.fold = true;
+    EXPECT_THROW(DirectConv1d::validate(walk), std::invalid_argument);
     wide.reversed_filter = true;
     wide.epilogue.value_operands = {DataType::BF16};
     EXPECT_NO_THROW(DirectConv1d::validate(wide));
@@ -964,35 +1031,6 @@ TEST(DirectConv1dSource, RejectsSpecsTheKernelDoesNotCover) {
     bad = spec;
     bad.reversed_filter = true;
     EXPECT_THROW(DirectConv1d::validate(bad), std::invalid_argument);
-    // A filter of 8 to 64 taps may ask for the wide form (its backward is that form's from kWideBackwardMinTaps taps).
-    RaggedForwardSpec by_tap = spec;
-    by_tap.kernel_width = DirectConv1d::kWideTapChunk;
-    by_tap.pre_padding = 3;
-    by_tap.filter_by_tap = true;
-    EXPECT_NO_THROW(DirectConv1d::validate(by_tap));
-    EXPECT_TRUE(DirectConv1d::isWide(by_tap));
-    EXPECT_FALSE(DirectConv1d::windowTapsApply(by_tap));
-    EXPECT_EQ(DirectConv1d::emitRaggedForward(by_tap).source.find("const float w0_0"), std::string::npos);
-    by_tap.kernel_width = DirectConv1d::kWideTapChunk - 1;
-    EXPECT_THROW(DirectConv1d::validate(by_tap), std::invalid_argument);
-    by_tap.kernel_width = 16;
-    by_tap.fold = true;
-    EXPECT_THROW(DirectConv1d::validate(by_tap), std::invalid_argument);
-    // The backward's rule: the wide form from 32 taps at dilation 1, and wherever the taps do not fit.
-    ASSERT_EQ(DirectConv1d::kWideBackwardMinTaps, 32U);
-    RaggedForwardSpec rule = spec;
-    rule.kernel_width = 32;
-    EXPECT_TRUE(DirectConv1d::wideBackwardPreferred(rule));
-    rule.kernel_width = 31;
-    EXPECT_FALSE(DirectConv1d::wideBackwardPreferred(rule));
-    EXPECT_TRUE(DirectConv1d::wideBackwardPreferred(rule, 16));
-    rule.kernel_width = 7;
-    EXPECT_FALSE(DirectConv1d::wideBackwardPreferred(rule, 1));  // under a chunk of taps
-    rule.kernel_width = 60;
-    rule.dilation = 2;
-    EXPECT_FALSE(DirectConv1d::wideBackwardPreferred(rule));
-    rule.kernel_width = 65;
-    EXPECT_TRUE(DirectConv1d::wideBackwardPreferred(rule));
     bad = spec;
     bad.epilogue.value_operands = {DataType::FP32};
     EXPECT_THROW(DirectConv1d::validate(bad), std::invalid_argument);
@@ -1674,10 +1712,6 @@ TEST(DirectConv1d, AWideRaggedDepthwiseMatchesReference) {
         {"bf16 values, fp16 filter, fp32 output, one long lane", B16, F16, F32, U32, 8, 129, 1, causal(129, 1), 2, Lengths::UNIFORM, 4, 300, 4, 100000},
         {"bf16 C 256 r72, the launch's own lanes", B16, B16, B16, U32, 256, 72, 1, same(72, 1), 2, Lengths::UNIFORM, 6, 256, 6, 0},
         {"mostly empty rows", F32, F32, F32, U64, 8, 67, 1, causal(67, 1), 2, Lengths::MOSTLY_EMPTY, 30, 90, 30, 4},
-        // The wide form where the taps would fit in registers.
-        {"bf16 by tap at 50 taps", B16, B16, B16, U32, 16, 50, 1, causal(50, 1), 2, Lengths::UNIFORM, 6, 200, 6, 16, 1.0, 8, 1, true},
-        {"fp32 by tap at 8 taps, same", F32, F32, F32, U32, 12, 8, 1, same(8, 1), 1, Lengths::UNIFORM, 6, 60, 6, 4, 1.0, 8, 1, true},
-        {"fp16 by tap at 17 taps, dilation 3", F16, F16, F16, U64, 6, 17, 3, causal(17, 3), 2, Lengths::UNIFORM, 5, 120, 5, 8, 1.0, 8, 1, true},
     };
     uint32_t seed = 1914;
     for (const Case& c : cases) {
@@ -1689,6 +1723,14 @@ TEST(DirectConv1d, AWideRaggedDepthwiseMatchesReference) {
             Case stepped = c;
             stepped.values_per_step = values_per_step;
             EXPECT_EQ(runCaseWith(stepped, seed, Taps::GATHER), first) << c.name << ": " << values_per_step << " values a pass differ from one";
+        }
+        // Walk taps to the widest filter they take: the same sums again.
+        if (c.kernel_width <= DirectConv1d::kMaxChannelsLastKernelWidth) {
+            for (const uint32_t values_per_step : {1U, 16U}) {
+                Case walked = c;
+                walked.values_per_step = values_per_step;
+                EXPECT_TRUE(runCaseWith(walked, seed, Taps::WALK) == first) << c.name << ": walk taps, " << values_per_step << " values a pass, differ";
+            }
         }
         ++seed;
     }
@@ -2241,8 +2283,7 @@ RaggedForwardSpec forwardSpecOf(const Case& c, Taps taps) {
                                       : Epilogue::biasRelu(c.input_dtype);
     spec.taps = taps;
     spec.max_packet_elements = c.max_packet_elements;
-    spec.values_per_step = taps == Taps::WINDOW ? c.values_per_step : 1;
-    spec.filter_by_tap = c.filter_by_tap;
+    spec.values_per_step = taps == Taps::GATHER ? 1 : c.values_per_step;
     return spec;
 }
 
@@ -2258,7 +2299,7 @@ BackwardResult runBackwardCase(const Case& c,
                                bool input_gradient,
                                bool filter_gradient,
                                DataType gradient_dtype = DataType::FP32) {
-    SCOPED_TRACE(c.name + (taps == Taps::WINDOW ? " [window taps]" : " [gather taps]") + (input_gradient ? "" : " [no dX]") +
+    SCOPED_TRACE(c.name + formOf(taps) + (input_gradient ? "" : " [no dX]") +
                  (filter_gradient ? "" : " [no dW]") +
                  (c.values_per_step > 1 ? " [" + std::to_string(c.values_per_step) + " outputs per pass]" : ""));
     Stream stream(0);
@@ -2590,6 +2631,7 @@ TEST(DirectConv1dRaggedBackward, GradientsMatchReferenceAcrossDtypesAndGeometrie
         std::vector<Taps> forms;
         if (c.dilation == 1 && c.kernel_width >= 2) forms.push_back(Taps::WINDOW);
         if (c.kernel_width <= 5) forms.push_back(Taps::GATHER);
+        forms.push_back(Taps::WALK);
         for (Taps taps : forms) {
             const BackwardResult both = runBackwardCase(c, seed, taps, true, true);
             const BackwardResult one = runBackwardCase(c, seed, taps, seed % 2 == 1, seed % 2 == 0);
@@ -2615,6 +2657,8 @@ TEST(DirectConv1dRaggedBackward, GradientsMatchReferenceAcrossDtypesAndGeometrie
     // Gradients stored in 16 bits: by the finish, and by the main kernel of a one-lane launch.
     runBackwardCase(cases[1], 99, Taps::WINDOW, true, true, DataType::BF16);
     runBackwardCase(cases[13], 98, Taps::WINDOW, true, true, DataType::FP16);
+    runBackwardCase(cases[1], 99, Taps::WALK, true, true, DataType::BF16);
+    runBackwardCase(cases[13], 98, Taps::WALK, true, true, DataType::FP16);
 }
 
 TEST(DirectConv1dRaggedBackward, GradientsMatchReferenceOnLargeLaunchesAndRepeatBitwise) {
@@ -3036,11 +3080,6 @@ TEST(DirectConv1dRaggedBackward, AWideFiltersGradientsMatchReferenceAndRepeatBit
         {"bf16 values, fp16 filter, fp32 output, one lane", B16, F16, F32, U32, 8, 129, 1, causal(129, 1), 2, Lengths::UNIFORM, 4, 300, 4, 100000},
         {"bf16 C 256 r72 relu, the launch's own lanes", B16, B16, B16, U32, 256, 72, 1, same(72, 1), 2, Lengths::UNIFORM, 6, 256, 6, 0},
         {"mostly empty rows", F32, F32, F32, U64, 8, 67, 1, causal(67, 1), 2, Lengths::MOSTLY_EMPTY, 30, 90, 30, 4},
-        // The wide form's backward where the one kernel exists too (the layer's from kWideBackwardMinTaps taps).
-        {"bf16 by tap at 50 taps relu", B16, B16, B16, U32, 16, 50, 1, causal(50, 1), 2, Lengths::UNIFORM, 6, 200, 6, 16, 1.0, 8, 1, true},
-        {"fp32 by tap at 48 taps same relu", F32, F32, F32, U32, 12, 48, 1, same(48, 1), 2, Lengths::UNIFORM, 6, 160, 6, 0, 1.0, 8, 1, true},
-        {"fp32 by tap at 9 taps bias", F32, F32, F32, U32, 10, 9, 1, causal(9, 1), 1, Lengths::UNIFORM, 6, 60, 6, 4, 1.0, 8, 1, true},
-        {"fp16 by tap at 17 taps, dilation 3", F16, F16, F16, U64, 6, 17, 3, causal(17, 3), 2, Lengths::UNIFORM, 5, 120, 5, 8, 1.0, 8, 1, true},
     };
     uint32_t seed = 3914;
     for (const Case& c : cases) {
@@ -3056,11 +3095,76 @@ TEST(DirectConv1dRaggedBackward, AWideFiltersGradientsMatchReferenceAndRepeatBit
         EXPECT_EQ(both.dx, input_only.dx) << c.name << ": dX alone";
         EXPECT_EQ(both.dw, filter_only.dw) << c.name << ": dW alone";
         EXPECT_EQ(both.dbias, filter_only.dbias) << c.name << ": dBias alone";
+        // Walk taps to the widest filter they take: dX is the same sums, dW and dBias another order's.
+        if (c.kernel_width <= DirectConv1d::kMaxChannelsLastKernelWidth) {
+            Case walked = c;
+            const BackwardResult walk = runBackwardCase(walked, seed, Taps::WALK, true, true);
+            const BackwardResult walk_again = runBackwardCase(walked, seed, Taps::WALK, true, true);
+            EXPECT_EQ(both.dx, walk.dx) << c.name << ": dX with walk taps";
+            EXPECT_EQ(walk.dw, walk_again.dw) << c.name << ": dW with walk taps is not bitwise reproducible";
+            EXPECT_EQ(walk.dbias, walk_again.dbias) << c.name << ": dBias with walk taps is not bitwise reproducible";
+            EXPECT_EQ(walk.dw, runBackwardCase(walked, seed, Taps::WALK, false, true).dw) << c.name << ": dW alone with walk taps";
+        }
         ++seed;
     }
     // Gradients stored in 16 bits.
     runBackwardCase(cases[0], 99, Taps::GATHER, true, true, DataType::BF16);
     runBackwardCase(cases[7], 98, Taps::GATHER, true, true, DataType::FP16);
+}
+
+// Walk taps' backward: no filter by tap, dZ and then a set of sums a lane in scratch, and a finish that can be run alone.
+TEST(DirectConv1dRaggedBackward, AWalkingBackwardStoresASetOfSumsALane) {
+    RaggedBackwardSpec spec;
+    spec.forward.input_dtype = spec.forward.filter_dtype = spec.forward.output_dtype = DataType::FP32;
+    spec.forward.channels = 6;
+    spec.forward.kernel_width = 70;
+    spec.forward.pre_padding = 69;
+    spec.forward.epilogue = Epilogue::biasRelu(DataType::FP32);
+    spec.forward.taps = DirectConv1d::preferredTaps(spec);
+    ASSERT_EQ(spec.forward.taps, Taps::WALK);
+    RaggedDirectConv1dBackward relu(spec, 0);
+    EXPECT_TRUE(relu.wide());
+    EXPECT_EQ(relu.wideGradientLanes(1000), 0U);
+    relu.setMinValuesPerLane(4);
+    EXPECT_EQ(relu.sumSets(10), 3U);
+    EXPECT_TRUE(relu.needsFinish(10));
+    EXPECT_FALSE(relu.needsFinish(4));
+    EXPECT_EQ(relu.scratchElements(0), 0U);
+    EXPECT_EQ(relu.scratchElements(4), 24U);
+    EXPECT_EQ(relu.scratchElements(10), 60U + 3U * 6U * 71U);
+    for (const uint64_t values : {1ULL, 40ULL, 5000ULL, 1000000ULL}) EXPECT_LE(relu.scratchElements(values), relu.maxScratchElements(values)) << values;
+    EXPECT_THROW((void)relu.maxScratchElements(), std::invalid_argument);
+    // Without a derivative there is no dZ, and the most scratch is the most lanes' sets.
+    spec.forward.epilogue = Epilogue::bias(DataType::FP32);
+    spec.input_gradient = false;
+    RaggedDirectConv1dBackward filter_only(spec, 0);
+    filter_only.setMinValuesPerLane(4);
+    EXPECT_EQ(filter_only.launchFor(4000).lanes, filter_only.sumSets(4000));
+    EXPECT_EQ(filter_only.scratchElements(10), 3U * 6U * 71U);
+    EXPECT_GE(filter_only.maxScratchElements(), filter_only.scratchElements(1000000));
+
+    // On ones, rows of 4 and 6, causal: dBias the 10 outputs, dW of tap 69 - j those with a value j before them in the row.
+    Stream stream(0);
+    const uint64_t C = 6;
+    Tensor x = toGpu(DataType::FP32, {10, C}, std::vector<float>(10 * C, 1.0F), stream);
+    Tensor dy = toGpu(DataType::FP32, {10, C}, std::vector<float>(10 * C, 1.0F), stream);
+    Tensor offsets = offsetsToGpu(DataType::UINT32, {0, 4, 10}, 2, stream);
+    Tensor filter = toGpu(DataType::FP32, {C, 1, 70}, std::vector<float>(C * 70, 1.0F), stream);
+    Tensor bias = toGpu(DataType::FP32, {C}, std::vector<float>(C, 0.5F), stream);
+    Tensor dx = toGpu(DataType::FP32, {10, C}, std::vector<float>(10 * C, kUntouched), stream);
+    Tensor dw = toGpu(DataType::FP32, {C, 1, 70}, std::vector<float>(C * 70, kUntouched), stream);
+    Tensor dbias = toGpu(DataType::FP32, {C}, std::vector<float>(C, kUntouched), stream);
+    Tensor scratch = toGpu(DataType::FP32, {relu.scratchElements(10)}, std::vector<float>(relu.scratchElements(10), 0.0F), stream);
+    relu.run(x, dy, offsets, filter, {bias}, dx, dw, dbias, scratch, 10, 2, stream);
+    for (int again = 0; again < 2; ++again) {
+        stream.synchronize();
+        const std::vector<float> got_dw = fromGpu(dw, stream), got_dbias = fromGpu(dbias, stream);
+        for (uint64_t c = 0; c < C; ++c) {
+            EXPECT_EQ(got_dbias[c], 10.0F);
+            for (int k = 0; k < 70; ++k) EXPECT_EQ(got_dw[c * 70 + static_cast<uint64_t>(k)], static_cast<float>(std::max(k - 65, 0) + std::max(k - 63, 0)));
+        }
+        if (again == 0) relu.finish(scratch, dw, dbias, 10, stream);  // the second launch alone, on the sets the run left
+    }
 }
 
 // A wide backward's scratch is its filter by tap and dZ, its launch has no finish, and its arguments are checked.

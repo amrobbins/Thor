@@ -99,6 +99,15 @@ TEST(CudnnFrontendPlanSelectionCache, OneMissThenRepeatedHits) {
     EXPECT_EQ(cache.hitCount(), 2U);
 }
 
+TEST(CudnnFrontendPlanSelectionCache, ARecipeKeepsWhichOfItsCallersGraphsItIsOf) {
+    CudnnFrontendPlanSelectionCache<int> cache(4);
+    const auto selector = [] { return CudnnFrontendPlanSelection(5, {{3, 11}}, 256, {}, 2); };
+    EXPECT_EQ(cache.getOrSelect(42, selector).graph, 2U);
+    EXPECT_EQ(cache.getOrSelect(42, selector).graph, 2U);
+    // The same plan of another graph is another choice.
+    EXPECT_NE(selector(), CudnnFrontendPlanSelection(5, {{3, 11}}, 256));
+}
+
 TEST(CudnnFrontendPlanSelectionCache, ConcurrentEquivalentLookupsSingleFlight) {
     constexpr size_t num_callers = 8;
     CudnnFrontendPlanSelectionCache<int> cache(4);

@@ -1,5 +1,6 @@
 #include "DeepLearning/Api/Layers/Utility/Transpose.h"
 
+#include "DeepLearning/Api/Layers/Utility/FeatureExpression.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitivePlacement.h"
 #include "DeepLearning/Api/Network/Network.h"
@@ -168,22 +169,11 @@ shared_ptr<ThorImplementation::Layer> Transpose::stamp(ThorImplementation::Tenso
         return physical;
     }
 
-    Expression input = Expression::input("feature_input");
-    Expression output = input.transpose().withOutputDType(outputDataType);
+    Expression output = Expression::input(kFeatureInputName).transpose().withOutputDType(outputDataType);
     if (epilogue.has_value()) {
         output = Transpose::applyEpilogue(output, epilogue.value()).withOutputDType(outputDataType);
     }
-    ExpressionDefinition definition = ExpressionDefinition::fromOutputs(Expression::outputs({{"feature_output", output}}));
-
-    auto physical = make_shared<ThorImplementation::CustomLayer>(
-        DynamicExpression::fromExpressionDefinition(definition),
-        vector<string>{"feature_input"},
-        vector<string>{"feature_output"},
-        placement,
-        vector<shared_ptr<ThorImplementation::PhysicalParameter>>{},
-        inferenceOnly);
-    physical->setLayerName("Transpose");
-    return physical;
+    return stampFeatureExpression(*this, output, placement, inferenceOnly);
 }
 
 json Transpose::architectureJson() const {

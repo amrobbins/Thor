@@ -24,11 +24,19 @@
 // train_us: the GPU's time a batch, the host out of it (ConvBlockBenchmark's and SmallNetworkStepBenchmark's gate): a
 // gate kernel holds the input streams while the host queues --batches batches (the inputs in place, queue depth 4),
 // then the GPU runs them back to back, from the gate's release to the last batch's end. TB/s: the bytes a fused loss step needs
-// at the least (predictions and labels read, the gradient written in the predictions' dtype) over train_us.
+// at the least (predictions and labels read, the gradient written in the predictions' dtype) over train_us. The end is
+// timed on the streams the last batch ends on (GatedBatchEnd.h): from patch 2497 on, no longer some 150 us late in about
+// half the runs, which showed as 8 us a batch in reported losses at small sizes. The gate keeps the whole GPU at work
+// through its hold (SmallNetworkStepBenchmarkKernels.cu): from patch 2520 on, a measurement that lasts past 250 us no
+// longer holds, one time in three, a pause of 130 to 600 us (8 to 40 us a batch in such a repeat, and in the median
+// where three of five had one). Numbers from before are comparable where no repeat was hit; samples_us shows them.
 //
 // Options: --losses mse,huber,bce,cce,scce  --dtypes fp32,bf16,fp16 (also fp8_e4m3, fp8_e5m2)  --shapes batch,per_example,none
 //          --sizes BxF,... (default 1024x1024,4096x4096,8192x8192)  --batches n (16)  --warmup n (8)  --repeats n (5,
-//          median)  --csv path.
+//          median)  --fresh-predictions (each batch writes the predictions first, as the layer before a loss does; train_us
+//          then holds that copy, copy_us is it alone)
+//          --csv path (samples_us holds every repeat's time in the order they ran; batch_ends_us each repeat's
+//          batches' ends in whole microseconds from its gate's end, repeats apart by " | ").
 
 #include "DeepLearning/Api/Data/Batch.h"
 #include "DeepLearning/Api/Data/BatchFieldSource.h"
@@ -44,6 +52,7 @@
 #include "DeepLearning/Api/Network/StampedNetwork.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
+#include "GatedBatchEnd.h"
 #include "Utilities/Common/Event.h"
 #include "Utilities/Common/Stream.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
@@ -57,11 +66,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -110,6 +121,7 @@ struct Options {
     uint32_t batches = 16;
     uint32_t warmup = 8;
     uint32_t repeats = 5;
+    bool freshPredictions = false;
     std::string csv;
 };
 
@@ -142,12 +154,14 @@ Options parseOptions(int argc, char** argv) {
             o.warmup = static_cast<uint32_t>(std::stoul(value()));
         } else if (arg == "--repeats") {
             o.repeats = static_cast<uint32_t>(std::stoul(value()));
+        } else if (arg == "--fresh-predictions") {
+            o.freshPredictions = true;
         } else if (arg == "--csv") {
             o.csv = value();
         } else {
             std::fprintf(stderr,
                          "usage: %s [--losses mse,huber,bce,cce,scce] [--dtypes fp32,bf16,fp16,fp8_e4m3,fp8_e5m2] [--shapes batch,per_example,none]"
-                         " [--sizes BxF,...] [--batches N] [--warmup N] [--repeats N] [--csv path]\n",
+                         " [--sizes BxF,...] [--batches N] [--warmup N] [--repeats N] [--fresh-predictions] [--csv path]\n",
                          argv[0]);
             throw std::invalid_argument("unknown option " + arg);
         }
@@ -235,12 +249,34 @@ class InPlaceInputMaterializer final : public Thor::DeviceBatchMaterializer {
     Impl::Tensor destination;
 };
 
+// The same, and each batch writes the values into it first, from a copy of its own, on the input's stream: as a layer in front
+// of the loss writes its predictions just before the loss reads them (as far as they fit, from the L2).
+class FreshInputMaterializer final : public Thor::DeviceBatchMaterializer {
+   public:
+    FreshInputMaterializer(Impl::Tensor destination, Impl::Tensor source) : destination(std::move(destination)), source(std::move(source)) {}
+
+    Impl::TensorDescriptor getOutputDescriptor() const override { return destination.getDescriptor(); }
+    Impl::TensorPlacement getOutputPlacement() const override { return destination.getPlacement(); }
+
+    void enqueueMaterialization(Impl::Tensor& to, Stream& stream) const override {
+        if (to != destination)
+            throw std::logic_error("FreshInputMaterializer: the values were placed in another input tensor");
+        to.copyFromAsync(source, stream);
+    }
+
+   private:
+    Impl::Tensor destination;
+    Impl::Tensor source;
+};
+
 // A placed network driven as the native queued runner drives it, and its GPU time a batch behind a gate
 // (ConvBlockBenchmark's Runner). Each input's values are copied once into its NetworkInput's tensor; batches hand it an
 // InPlaceInputMaterializer reference, so no batch copies an input.
 class Runner {
    public:
-    Runner(std::shared_ptr<Thor::PlacedNetwork> placed, const std::map<std::string, Impl::Tensor>& values) : placed(std::move(placed)) {
+    // `fresh`: the inputs each batch writes anew (FreshInputMaterializer); the others are copied in once.
+    Runner(std::shared_ptr<Thor::PlacedNetwork> placed, const std::map<std::string, Impl::Tensor>& values, const std::set<std::string>& fresh = {})
+        : placed(std::move(placed)) {
         const Impl::TensorPlacement gpu(Impl::TensorPlacement::MemDevices::GPU, 0);
         this->placed->preallocateOutputSlots(kQueueDepth);
         std::map<std::string, Thor::BatchFieldSourceDescription> sources;
@@ -261,9 +297,14 @@ class Runner {
             if (destination.getDescriptor() != tensor.getDescriptor())
                 throw std::runtime_error("input '" + name + "' has another descriptor than its values");
             destination.copyFromAsync(tensor, setup);
-            references.emplace(name,
-                               Thor::DeviceBatchReference(std::make_shared<InPlaceInputMaterializer>(destination),
-                                                          static_cast<uint32_t>(destination.getDimensions().front())));
+            std::shared_ptr<Thor::DeviceBatchMaterializer> materializer;
+            if (fresh.count(name) != 0) {
+                materializer = std::make_shared<FreshInputMaterializer>(destination, tensor);
+                freshCopies.emplace_back(destination, tensor);
+            } else {
+                materializer = std::make_shared<InPlaceInputMaterializer>(destination);
+            }
+            references.emplace(name, Thor::DeviceBatchReference(materializer, static_cast<uint32_t>(destination.getDimensions().front())));
         }
         setup.synchronize();
         processingFinished.resize(kQueueDepth);
@@ -287,6 +328,30 @@ class Runner {
         drain();
     }
 
+    // The fresh inputs' copies alone, as a batch makes them, behind a gate on a stream of their own: microseconds a batch, the
+    // median of `repeats`. Zero where there are none. A batch's time less this is its loss step's.
+    double freshCopiesUs(uint32_t batches, uint32_t repeats) {
+        if (freshCopies.empty()) return 0.0;
+        drain();
+        std::vector<double> samples;
+        for (uint32_t r = 0; r < repeats; ++r) {
+            Stream stream(0);
+            Event start(0, /*enableTiming=*/true), end(0, /*enableTiming=*/true);
+            checkCuda(launchSmallNetworkGateKernel(stream, static_cast<uint64_t>((20000.0 + 400.0 * batches) * 1000.0)), "gate");
+            start.record(stream);
+            for (uint32_t i = 0; i < batches; ++i)
+                for (auto& [destination, source] : freshCopies) destination.copyFromAsync(source, stream);
+            const bool held = cudaEventQuery(static_cast<cudaEvent_t>(start)) == cudaErrorNotReady;
+            end.record(stream);
+            const float ms = end.synchronizeAndReportElapsedTimeInMilliseconds(start);
+            if (held) samples.push_back(1000.0 * ms / batches);
+        }
+        return samples.empty() ? 0.0 : median(samples);
+    }
+
+    // Of the last gated run that returned a time: microseconds from the gate's end event to each batch's end.
+    std::vector<double> lastBatchEndsUs;
+
     std::optional<double> gated(uint32_t batches) {
         double holdUs = 20000.0 + 400.0 * batches;
         for (int attempt = 0; attempt < 4; ++attempt) {
@@ -297,26 +362,27 @@ class Runner {
                 throw std::runtime_error("the stamp has no inputs");
             Stream gateStream(0);
             Event start(0, /*enableTiming=*/true);
-            Event end(0, /*enableTiming=*/true);
             checkCuda(launchSmallNetworkGateKernel(gateStream, static_cast<uint64_t>(holdUs * 1000.0)), "gate");
             start.record(gateStream);
             for (const std::shared_ptr<Impl::NetworkInput>& input : networkInputs) input->getStream().waitEvent(start);
-            uint32_t lastSlot = 0;
+            // Each batch's end too: a timed event behind it on the first input's stream, where its processing's finish is
+            // recorded (GatedBatchEnd.h). A measurement that takes longer than the others shows where in it the time went.
+            std::vector<Event> batchEnds;
             for (uint32_t i = 0; i < batches; ++i) {
-                lastSlot = static_cast<uint32_t>(next % kQueueDepth);
-                submit(lastSlot);
+                submit(static_cast<uint32_t>(next % kQueueDepth));
+                batchEnds.emplace_back(0, /*enableTiming=*/true);
+                batchEnds.back().record(networkInputs.front()->getStream());
             }
             const bool gateStillHeld = cudaEventQuery(static_cast<cudaEvent_t>(start)) == cudaErrorNotReady;
-            gateStream.waitEvent(processingFinished[lastSlot]);
-            for (auto& [name, event] : outputReady[lastSlot]) {
-                (void)name;
-                gateStream.waitEvent(event);
-            }
-            end.record(gateStream);
-            const float ms = end.synchronizeAndReportElapsedTimeInMilliseconds(start);
+            // The last batch's end: its processing and its outputs, on their own streams (GatedBatchEnd.h).
+            std::vector<Event> ends = GatedBatchEnd::record(stamp);
+            const float ms = GatedBatchEnd::elapsedToLast(start, ends);
             drain();
-            if (gateStillHeld)
+            if (gateStillHeld) {
+                lastBatchEndsUs.clear();
+                for (Event& end : batchEnds) lastBatchEndsUs.push_back(1000.0 * end.synchronizeAndReportElapsedTimeInMilliseconds(start));
                 return 1000.0 * ms / batches;
+            }
             holdUs = std::min(holdUs * 4.0, 4.0e6);
             batches = std::max<uint32_t>(4, batches / 2);
         }
@@ -359,6 +425,7 @@ class Runner {
 
     std::shared_ptr<Thor::PlacedNetwork> placed;
     std::map<std::string, Thor::DeviceBatchReference> references;
+    std::vector<std::pair<Impl::Tensor, Impl::Tensor>> freshCopies;  // destination, source
     std::vector<Event> processingFinished;
     std::vector<std::map<std::string, Event>> outputReady;
     std::vector<bool> busy;
@@ -387,12 +454,17 @@ void setShape(Builder& builder, const std::string& shape) {
 
 struct CaseResult {
     std::optional<double> trainUs;
+    std::vector<double> samplesUs;  // each repeat's, in the order they ran; trainUs is their median
+    std::vector<std::vector<double>> batchEndsUs;  // each repeat's batches' ends, from its gate's end
+    double copyUs = 0.0;  // --fresh-predictions: the predictions' copy a batch, which train_us holds (Runner::freshCopiesUs)
     double minBytes = 0.0;
     std::string error;
 };
 
 CaseResult runCase(const Options& opts, const CaseConfig& c) {
     CaseResult result;
+    // A plan's audit (THOR_EXPRESSION_PLAN_AUDIT) names the case each of its notes is of.
+    setenv("THOR_CURRENT_TEST", (c.loss + " " + c.dtype + " " + c.shape + " " + std::to_string(c.size.batch) + "x" + std::to_string(c.size.features)).c_str(), 1);
     const DataType dtype = dtypeOf(c.dtype);
     const bool sparse = c.loss == "scce";
     const DataType labelsDType = sparse ? DataType::UINT32 : dtype;
@@ -469,18 +541,22 @@ CaseResult runCase(const Options& opts, const CaseConfig& c) {
         inputs.emplace("labels", deviceTensor(DataType::UINT32, {c.size.batch, 1}, [f](uint64_t i) { return static_cast<float>((i * 7919) % f); }));
     }
 
-    Runner runner(placed, inputs);
+    Runner runner(placed, inputs, opts.freshPredictions ? std::set<std::string>{"predictions"} : std::set<std::string>{});
     runner.warm(opts.warmup);
     std::vector<double> samples;
     for (uint32_t r = 0; r < opts.repeats; ++r) {
         const std::optional<double> us = runner.gated(opts.batches);
-        if (us.has_value())
+        if (us.has_value()) {
             samples.push_back(us.value());
+            result.batchEndsUs.push_back(runner.lastBatchEndsUs);
+        }
     }
     if (samples.empty())
         result.error = "the gate opened early every time";
     else
         result.trainUs = median(samples);
+    result.samplesUs = samples;
+    result.copyUs = runner.freshCopiesUs(opts.batches, opts.repeats);
     return result;
 }
 
@@ -492,7 +568,7 @@ int main(int argc, char** argv) {
         std::ofstream csv;
         if (!opts.csv.empty()) {
             csv.open(opts.csv);
-            csv << "loss,dtype,shape,batch,features,train_us,min_TBps,error\n";
+            csv << "loss,dtype,shape,batch,features,train_us,min_TBps,error,samples_us,batch_ends_us,copy_us\n";
         }
         std::printf("%-6s %-5s %-12s %7s %7s %10s %8s\n", "loss", "dtype", "shape", "batch", "feat", "train_us", "TB/s");
         for (const Size& size : opts.sizes) {
@@ -523,7 +599,14 @@ int main(int argc, char** argv) {
                                 csv << r.trainUs.value() << ',' << r.minBytes / (r.trainUs.value() * 1.0e6);
                             else
                                 csv << ',';
-                            csv << ",\"" << r.error << "\"\n";
+                            csv << ",\"" << r.error << "\",\"";
+                            for (size_t i = 0; i < r.samplesUs.size(); ++i) csv << (i == 0 ? "" : " ") << r.samplesUs[i];
+                            csv << "\",\"";
+                            for (size_t i = 0; i < r.batchEndsUs.size(); ++i) {
+                                csv << (i == 0 ? "" : " | ");
+                                for (size_t b = 0; b < r.batchEndsUs[i].size(); ++b) csv << (b == 0 ? "" : " ") << std::lround(r.batchEndsUs[i][b]);
+                            }
+                            csv << "\"," << r.copyUs << "\n";
                         }
                     }
                 }

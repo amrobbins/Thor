@@ -5,7 +5,6 @@
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
 #include "DeepLearning/Api/Network/StampedNetwork.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
-#include "test/DeepLearning/Api/Layers/Loss/LossNumericalTestTolerance.h"
 
 #include <gtest/gtest.h>
 
@@ -234,14 +233,10 @@ TEST(CosineEmbeddingLossApi, NumericalRawLossAndBackwardGradientsMatchReference)
         numericalCosineEmbeddingGradient(input1, input2, target, batchSize, embeddingSize, margin, eps, '1');
     vector<float> referenceInput2Gradient =
         numericalCosineEmbeddingGradient(input1, input2, target, batchSize, embeddingSize, margin, eps, '2');
-    for (float& value : referenceInput1Gradient)
-        value *= Impl::Loss::getLossScalingFactor();
-    for (float& value : referenceInput2Gradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     CosineEmbeddingRunResult actual = runRawCosineEmbeddingLossNetwork(input1, input2, target, margin, eps);
 
     expectClose(actual.loss, referenceLoss, 2.0e-5f);
-    expectClose(actual.input1Gradient, referenceInput1Gradient, ThorTest::lossScaleAwareGradientTolerance(4.0e-3f));
-    expectClose(actual.input2Gradient, referenceInput2Gradient, ThorTest::lossScaleAwareGradientTolerance(4.0e-3f));
+    expectClose(actual.input1Gradient, referenceInput1Gradient, 4.0e-3f);
+    expectClose(actual.input2Gradient, referenceInput2Gradient, 4.0e-3f);
 }

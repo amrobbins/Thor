@@ -21,6 +21,7 @@ ranker for a GPU is in `benchmarks/FP8_RANKER_RETRAINING.md`.
 | `Arg/` | The ordered ARG keys (`Fp8ArgKey.h`, `F16ArgKey.h`, `Fp32ArgKey.cuh`), the FP8 and FP32 ARG pass plans, the carried-index contest input |
 | `KR/` | R / KR (contiguous rows): the shape vocabulary, pools and features (`KRSegments`), the pass plan; the selectors per dtype in `Fp8/`, `Fp32/`, `F16/`; a sum as the kernel stitcher takes it (`FusableKRSum`, section 3.12) |
 | `RK/` | RK (strided rows `[outer, R, K]`): physical identities, launch limits, per-family adapters, the RK pass plan, the FP8 cache-miss measurement (`RKSelectedContinuation`, `RKIsolatedSite`); the FP8 policies and selector in `Fp8/`, the FP32 and FP16 / BF16 candidates and selectors in `Fp32/`, `F16/` |
+| `Joined/` | Several separate runs of reduced axes in one pass, by a JIT kernel (`JoinedReduction`, text in `Kernels/JoinedReductionKernels.cuh`), and where the planner takes it (`JoinedPass`; 3.2) |
 | `Kernels/` | The dense CUDA kernels by family (`KR.cu` with `KRValueKernels.cuh`, `RKOneWindow.cu`, `RKDeepRSmallK.cu`, `RKAlignedK.cu`, `RKRuntimeK.cu`), `StridedR.cu`, what they share (`KernelCommon.cuh`, `ReductionOperation.cuh`, `ScalarOps.cuh`, `StageSemantics.h`) and the launcher declarations (`KernelLaunchers.h`) |
 | `Ragged/` | The ragged kernels (one object per family and dtype), their launchers, finishers, host / device walks and the ragged selector (`RaggedStampAutotuner`) |
 | `Rankers/` | The generated ranker models (do not edit by hand) |
@@ -79,6 +80,17 @@ selected (autotuned) only while the bound can still beat the best candidate so f
 ends the step after one selection; a staged pass leaves more bytes and lets the next site be tried. The result equals
 selecting every site, with fewer contests (`DenseReductionLazyPlannerTest`). The finished plan is a flat
 `DenseExecutablePlan`, stamped as a whole.
+
+Before any site is visited, the planner asks whether one **joined** pass over every reduced run is the faster way
+(`Joined/JoinedPass.h`). A pass a run writes an FP32 tensor for the next one, so over the interleaved 2s of
+`[N, H, 2, W, 2, C]` it moves 1.3 to 3.9 times the bytes of the input and the output; a joined pass moves those alone.
+It covers VALUE reductions of two or three separate runs whose factors multiply to 4096 or less and whose last axis is
+kept, and it is taken by a rule, without a contest: the tensor between would be 1/20 of the moved bytes or more; it moves
+128 KiB or more in all; and of three steps or more (8 loads are in flight; a larger factor takes more steps) each after the
+first moves 2 MiB or more. On an RTX 5090 (`thor_joined_reduction_benchmark`) that takes every case it wins by 5% or more,
+1.03 to 6.6 times as fast, and none that it loses by more than 1%. The 2 MiB are that GPU's latency times its bandwidth,
+roughly: a GPU with much more bandwidth wants more. Its kernel is a JIT kernel, compiled when the plan is stamped; planning and workspace queries
+compile nothing. Where the first step's problem is not one for it, a later step's may be.
 
 ### 3.3 Routing
 
@@ -280,14 +292,43 @@ Where an expression makes a sum's input and nothing else reads it, the two can b
 written: a batch metric's, two stages of one plan (`StampedExecutionPlan::fuseReductions`), and a loss's batch or
 per-example sum, which its `LossShaper` reports (`StampedExecutionPlan::fusionWithSumOf`, `Loss::fuseSum`; in training
 the kernel also writes the gradient). Both only where the network fuses kernels. A partial batch's loss runs apart, for
-its raw values are zeroed past the valid examples before they are added up. Selection does not change: the reducer is stamped as always, and if its plan is one FP32, FP16 or BF16 R / KR sum to FP32 by Group,
-Block or Split, `StampedReducer::fusableSum` gives that shape to the kernel stitcher. The kernel is the same text
-(`KRValueKernels.cuh`) compiled by NVRTC with the expression in place of its loads, taking slots of 4 bytes of the
-narrowest operand. A Split's finishing kernel is `KR.cu`'s. The values are added in FP32, not rounded to the input's
-dtype. A reduction by itself always runs the kernel nvcc compiled.
+its raw values are zeroed past the valid examples before they are added up. Selection does not change: the reducer is
+stamped as always, and if its plan is one R / KR sum to FP32 by Group, Block or Split, `StampedReducer::fusableSum` gives
+that shape to the kernel stitcher. The kernel is the same text (`KRValueKernels.cuh`) compiled by NVRTC with the
+expression in place of its loads, taking slots of 4 bytes of the narrowest operand: 4 elements of FP8, which are converted
+two at a time. A Split's finishing kernel is `KR.cu`'s. The values are added in FP32, not rounded to the input's dtype. A
+reduction by itself always runs the kernel nvcc compiled.
+
+In a plan the expression that alone reads the rows' sums, an element for each (a mean's division), joins them: the
+stitcher runs it where a row's sum is stored, by the thread that stores it, and the sums are not written either
+(`readerOfSums`). The sum's input and output differ in elements, channels and slot, so each side has its own
+(`KernelSource::output_slot`). Of a Split it joins the finishing kernel, which is then a JIT kernel too
+(`fusableKRFinish`), and the values and their sum stay at the sum's turn. It saves a launch, and a row's 4 bytes twice.
+A mean also divides by the sum of the valid values, which the plan runs on a second stream beside its own. A sum of one
+kernel is then not joined by the division: at the division's turn it would start only after the other sum
+(`detail::readerWaitsForWorkBeside`).
+
+A **joined** pass (3.2) is a JIT kernel already and elementwise on both sides, whatever its operation and dtypes, so it
+fuses as an activation does (`Joined::fusableJoinedReduction`): with what makes its input and what reads its output, in a
+plan and across a network's layers (`NetworkKernelFusion`; `StampedReduction::isFusableAcrossPlans`). That is not timed: it
+was the faster way in all 54 cases measured (`thor_joined_reduction_benchmark --fused-only`). In a backward the pool of
+gradients keeps what such a kernel reads apart from what it writes, for an upsampling's or a pooling's
+(`StampedNetwork::poolBackwardTensors`); of a user's own reduction it can put the two in one memory, and the kernels then
+stay apart.
+
+A **sum over a middle run**, `[outer, R, K]` to `[outer, K]`, is what the gradient of a bias is, over every axis but the
+channels. Fused, it is a joined pass over some rows at once, which leaves FP32 partials `[outer, shards, K]`, and a reducer
+stamped for those adds up the shards at the reduction's own turn (`StampedReducer::fusableRows`, `Joined::rowsInShards`;
+`StampedReduction::runRestOn`). So it needs no JIT form of the RK kernels: the joined text is the one there is, and the shards
+are the precompiled kernels' as any reduction is. It is fused across a network's layers only, with what makes its input, which is
+stored where others read it (a convolution's own gradients do). Then the read is all it saves, so it is fused only where that
+input is larger than the device's L2 (`whyNotSummed` in `NetworkKernelFusion.cpp`): from the cache the precompiled passes are
+as fast or faster. By itself the sum runs its selected precompiled passes, as before. The most rows at once that leave a block of threads a multiprocessor and 2 MiB a step are taken;
+`thor_joined_reduction_benchmark --rows-only` measures that rule against every power of two and against the passes apart.
 
 An edit of `KRValueKernels.cuh` changes both. Compare the SASS of `KR.cu` before and after on sm_89 and sm_120: patch 2482
-moved the FP32 loop into the kernels and all 251 kernels came out identical on both; an array of one value in place of a
+moved the FP32 loop into the kernels and all 251 kernels came out identical on both, as did patch 2537's annotations of the
+stores and the finishing kernel's move into the file; an array of one value in place of a
 plain float added 150 instructions to Split and Block on sm_89 only.
 
 ## 4. Views

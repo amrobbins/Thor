@@ -20,7 +20,7 @@ namespace ThorImplementation {
 
 // outputs with the reshapes moved, or outputs itself when nothing moves. input_dims names every tensor input's dims
 // (scalars need none). Unchanged too when they can't be inferred (an input missing from input_dims), for a conditional
-// expression, or for one that names a retained forward node (direct_conv1d_fold_preactivation_node).
+// expression, or for one that names a retained forward node (direct_conv1d_fold_preactivation_node, pool_places_node).
 [[nodiscard]] PhysicalOutputs sinkReshapesBelowPointwiseOps(
     const PhysicalOutputs& outputs, const std::unordered_map<std::string, std::vector<uint64_t>>& input_dims);
 

@@ -1030,7 +1030,8 @@ class FullyConnected(TrainableLayer):
         Arithmetic type for the matrix multiply. When omitted, uses the feature input type, so
         FP32 inputs default to strict FP32 compute. Pass ``thor.DataType.tf32`` to opt into TF32.
     output_data_type : thor.DataType or None, default None
-        Storage type for the layer output. When omitted, uses the feature input type.
+        Storage type for the layer output: FP16, BF16 or FP32 (Thor's GEMMs write no FP8). When
+        omitted, uses the feature input type (BF16 for an FP8 input).
     output_dropout_probability : float, default 0.0
         Dropout probability on the final FullyConnected branch after bias and activation.
     output_dropout_seed : int or None, default None
@@ -1058,8 +1059,11 @@ class FullyConnected(TrainableLayer):
         layer, it stores the input's FP8 copies beside it, and the input itself is not written
         when every layer that reads it reads only those copies. In an inference-only placement the
         weights are quantized once, and again only after they change (a load or copy of training
-        state), not every batch. Input and weights FP32, BF16 or FP16; the input's and output's
-        feature counts multiples of 16; not with ragged inputs.
+        state), not every batch. An input or weights stored as FP8 are read as they are, not
+        quantized. The input's and output's feature counts multiples of 16; not with ragged inputs.
+        Without it, a layer whose input or weights are stored as FP8 runs FP8 GEMMs too: the FP8
+        operand as it is, the wider one (FP16, BF16, FP32) block-scaled and quantized, in the forward
+        and in each gradient GEMM reading it; FP8 weights' gradient is FP32.
     """
 
     def __init__(self, network: thor.Network, feature_input: object, num_output_features: int, has_bias: bool = True, activation: object | None = '__thor_default_activation__', weights_initializer: thor.initializers.Initializer | None = None, biases_initializer: thor.initializers.Initializer | None = None, weights_optimizer: thor.optimizers.Optimizer | None = None, biases_optimizer: thor.optimizers.Optimizer | None = None, epilogue: object | None = None, epilogue_inputs: object | None = None, preserve_prefix_dimensions: bool | None = None, weights_constraints: object | None = None, biases_constraints: object | None = None, weights_data_type: object | None = None, compute_data_type: object | None = None, output_data_type: object | None = None, output_dropout_probability: float = 0.0, output_dropout_seed: int | None = None, residual_input: object | None = None, fp8_block_scaling: object | None = None) -> None: ...

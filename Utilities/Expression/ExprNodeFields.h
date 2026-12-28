@@ -67,6 +67,10 @@ enum class ExprNodeFieldOwner : uint8_t {
     TargetDims,
     BroadcastTo,
     TakeAlongAxisBackward,
+    // POOL and POOL_BACKWARD.
+    Pooling,
+    // UPSAMPLE and UPSAMPLE_BACKWARD.
+    Upsampling,
     CudaKernel,
     // EINSUM and EINSUM_BACKWARD.
     Einsum,

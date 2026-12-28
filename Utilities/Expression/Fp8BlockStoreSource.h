@@ -60,6 +60,7 @@
 
 #include "DeepLearning/Implementation/Tensor/DataType.h"
 #include "Utilities/Expression/DirectConv1dSource.h"
+#include "Utilities/Expression/KernelStitcher.h"
 
 #include <cstdint>
 #include <optional>
@@ -116,6 +117,15 @@ struct Source {
 // Throws std::invalid_argument for a spec the kernel does not run.
 void validate(const Spec& spec);
 [[nodiscard]] Source emit(const Spec& spec);
+
+// The kernel as the kernel stitcher joins it (KernelStitcher.h), for `rows` rows: a loop of its own, whose z is loaded at a
+// load mark, a step's slot of P columns of one row (P: 16 bytes of z), so that a kernel that runs in any loop and makes z
+// (a pointwise JIT kernel) runs there, in FP32, and z is not written for it. The channels are the columns, set up once a
+// lane. Alone, it is this kernel. Its ports are named as its parameters (z, e0.., v0.., y, yr, yr_scales, yc, yc_scales) and
+// their tensors are the caller's to name; z is elementwise, every other one Other, so nothing joins after it (its copies are
+// GEMM operands) and what a kernel before it makes is z alone. Sensitive: a group with it is timed.
+// Throws std::invalid_argument for windows, rows at a pitch, or no rows.
+[[nodiscard]] KernelStitcher::KernelSource fusableSource(const Spec& spec, uint64_t rows);
 
 // The tiles of a launch on `rows` rows, and the blocks they are launched in.
 [[nodiscard]] uint64_t tiles(const Spec& spec, uint64_t rows);

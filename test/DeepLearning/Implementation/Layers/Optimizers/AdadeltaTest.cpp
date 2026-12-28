@@ -151,9 +151,9 @@ void applyAdadeltaReferenceStep(AdadeltaReferenceState& state,
     ASSERT_EQ(state.update_square_average.size(), rawGradient.size());
     ASSERT_GT(batchSize, 0u);
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
-        const float g = rawGradient[i] * invBatchLossScale;
+        const float g = rawGradient[i] * invBatchSize;
         state.gradient_square_average[i] = rho * state.gradient_square_average[i] + (1.0f - rho) * g * g;
         const float update = std::sqrt(state.update_square_average[i] + epsilon) /
                              std::sqrt(state.gradient_square_average[i] + epsilon) * g;
@@ -177,13 +177,13 @@ void applySparseAdadeltaReferenceStep(AdadeltaReferenceState& state,
     ASSERT_EQ(state.weights.size(), state.update_square_average.size());
     ASSERT_GT(batchSize, 0u);
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     for (uint64_t u = 0; u < numRows; ++u) {
         const uint64_t row = rows[u];
         for (uint64_t d = 0; d < embeddingDim; ++d) {
             const uint64_t denseIndex = row * embeddingDim + d;
             ASSERT_LT(denseIndex, state.weights.size());
-            const float g = sparseGradientValues[u * embeddingDim + d] * invBatchLossScale;
+            const float g = sparseGradientValues[u * embeddingDim + d] * invBatchSize;
             state.gradient_square_average[denseIndex] =
                 rho * state.gradient_square_average[denseIndex] + (1.0f - rho) * g * g;
             const float update = std::sqrt(state.update_square_average[denseIndex] + epsilon) /
@@ -410,16 +410,16 @@ TEST(AdadeltaTest, SparseRowUpdatesOnlyTouchedRowsAndMatchCpuReference) {
     expectAllClose(copyGpuFp32TensorToValues(updateSquareAverage, stream), expected.update_square_average, 5e-5f, 5e-5f);
 }
 
-TEST(AdadeltaTest, DenseAndSparseRuntimeScalarsIncludeLossScaling) {
+TEST(AdadeltaTest, DenseAndSparseRuntimeScalarsIncludeTheBatchSize) {
     Adadelta adadelta(5, 0.5f, 0.95f, 1e-7f);
 
     std::unordered_map<std::string, float> dense = adadelta.denseUpdateRuntimeScalars(/*batchSize=*/5, "__test__");
     ASSERT_EQ(dense.size(), 2u);
     expectMapHasValue(dense, "__test__alpha", 0.5f);
-    expectMapHasValue(dense, "__test__invBatchLossScale", 1.0f / (5.0f * Loss::getLossScalingFactor()));
+    expectMapHasValue(dense, "__test__invBatchSize", 1.0f / 5.0f);
 
     std::unordered_map<std::string, float> sparse = adadelta.sparseRowUpdateRuntimeScalars(/*batchSize=*/7);
     ASSERT_EQ(sparse.size(), 2u);
     expectMapHasValue(sparse, "alpha", 0.5f);
-    expectMapHasValue(sparse, "invBatchLossScale", 1.0f / (7.0f * Loss::getLossScalingFactor()));
+    expectMapHasValue(sparse, "invBatchSize", 1.0f / 7.0f);
 }

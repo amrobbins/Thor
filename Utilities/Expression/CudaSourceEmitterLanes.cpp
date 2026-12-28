@@ -567,6 +567,10 @@ std::optional<std::string> emitVector2ElementwiseExpr(ExprOp op,
         case ExprOp::DROPOUT:
         case ExprOp::SCALE_GRADIENT:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::POOL:
+        case ExprOp::POOL_BACKWARD:
+        case ExprOp::UPSAMPLE:
+        case ExprOp::UPSAMPLE_BACKWARD:
         case ExprOp::DIRECT_CONVND:
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
@@ -1138,6 +1142,10 @@ std::optional<std::string> emitFloat2ElementwiseExpr(ExprOp op, const std::strin
         case ExprOp::DROPOUT:
         case ExprOp::SCALE_GRADIENT:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::POOL:
+        case ExprOp::POOL_BACKWARD:
+        case ExprOp::UPSAMPLE:
+        case ExprOp::UPSAMPLE_BACKWARD:
         case ExprOp::DIRECT_CONVND:
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:

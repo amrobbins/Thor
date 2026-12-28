@@ -180,11 +180,11 @@ void applyRAdamReferenceStep(RAdamReferenceState& state,
     ASSERT_GT(batchSize, 0u);
 
     state.t += 1.0f;
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     const RAdamStepScalars scalars = computeRAdamStepScalars(state.t, alpha, beta1, beta2);
 
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
-        const float g = rawGradient[i] * invBatchLossScale;
+        const float g = rawGradient[i] * invBatchSize;
         state.m[i] = beta1 * state.m[i] + (1.0f - beta1) * g;
         state.v[i] = beta2 * state.v[i] + (1.0f - beta2) * g * g;
         const float step = scalars.useRectified > 0.5f
@@ -211,7 +211,7 @@ void applySparseRAdamReferenceStep(RAdamReferenceState& state,
     ASSERT_GT(batchSize, 0u);
 
     state.t += 1.0f;
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     const RAdamStepScalars scalars = computeRAdamStepScalars(state.t, alpha, beta1, beta2);
 
     for (uint64_t r = 0; r < numRows; ++r) {
@@ -219,7 +219,7 @@ void applySparseRAdamReferenceStep(RAdamReferenceState& state,
         for (uint64_t d = 0; d < embeddingDim; ++d) {
             const uint64_t denseIndex = row * embeddingDim + d;
             ASSERT_LT(denseIndex, state.weights.size());
-            const float g = sparseGradientValues[r * embeddingDim + d] * invBatchLossScale;
+            const float g = sparseGradientValues[r * embeddingDim + d] * invBatchSize;
             state.m[denseIndex] = beta1 * state.m[denseIndex] + (1.0f - beta1) * g;
             state.v[denseIndex] = beta2 * state.v[denseIndex] + (1.0f - beta2) * g * g;
             const float step = scalars.useRectified > 0.5f
@@ -466,7 +466,7 @@ TEST(RAdamTest, SparseRowUpdatesOnlyTouchedRowsAndMatchCpuReference) {
     EXPECT_FLOAT_EQ(radam.getT(), 2.0f);
 }
 
-TEST(RAdamTest, DenseAndSparseRuntimeScalarsIncludeRectificationAndLossScaling) {
+TEST(RAdamTest, DenseAndSparseRuntimeScalarsIncludeRectificationAndTheBatchSize) {
     constexpr float alpha = 0.03f;
     constexpr float beta1 = 0.8f;
     constexpr float beta2 = 0.95f;
@@ -478,7 +478,7 @@ TEST(RAdamTest, DenseAndSparseRuntimeScalarsIncludeRectificationAndLossScaling) 
     expectMapHasValue(dense, "__test__rectifiedAlphaT", denseScalars.rectifiedAlphaT);
     expectMapHasValue(dense, "__test__unrectifiedAlphaT", denseScalars.unrectifiedAlphaT);
     expectMapHasValue(dense, "__test__useRectified", denseScalars.useRectified);
-    expectMapHasValue(dense, "__test__invBatchLossScale", 1.0f / (5.0f * Loss::getLossScalingFactor()));
+    expectMapHasValue(dense, "__test__invBatchSize", 1.0f / 5.0f);
     EXPECT_FLOAT_EQ(radam.getT(), 1.0f);
     EXPECT_FLOAT_EQ(denseScalars.useRectified, 0.0f);
 
@@ -491,7 +491,7 @@ TEST(RAdamTest, DenseAndSparseRuntimeScalarsIncludeRectificationAndLossScaling) 
     expectMapHasValue(sparse, "rectifiedAlphaT", sparseScalars.rectifiedAlphaT);
     expectMapHasValue(sparse, "unrectifiedAlphaT", sparseScalars.unrectifiedAlphaT);
     expectMapHasValue(sparse, "useRectified", sparseScalars.useRectified);
-    expectMapHasValue(sparse, "invBatchLossScale", 1.0f / (7.0f * Loss::getLossScalingFactor()));
+    expectMapHasValue(sparse, "invBatchSize", 1.0f / 7.0f);
     EXPECT_FLOAT_EQ(radam.getT(), 6.0f);
     EXPECT_FLOAT_EQ(sparseScalars.useRectified, 1.0f);
 }

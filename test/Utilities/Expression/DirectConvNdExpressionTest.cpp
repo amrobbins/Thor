@@ -1,6 +1,7 @@
 #include "Utilities/Expression/AutoDiff.h"
 #include "test/Utilities/Expression/PlanningTestSupport.h"
 #include "Utilities/Expression/ConvNdLayerContest.h"
+#include "Utilities/Expression/CudnnFusedConvolution.h"
 #include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/DirectConv1dEpilogue.h"
 #include "Utilities/Expression/DirectConvNdStage.h"
@@ -9,6 +10,7 @@
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/FusedEquation.h"
+#include "Utilities/Expression/PlanFusion.h"
 
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Stream.h"
@@ -27,6 +29,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -423,8 +426,10 @@ TEST(DirectConvNdExpression, PlansOneStageAndRoundTripsThroughSerialization) {
     EXPECT_EQ(plannedKinds(elsewhere), (std::vector<Kind>{Kind::Convolution, Kind::FusedKernel}));
     EXPECT_EQ(plannedKinds(elsewhere), plannedKinds(library));
     EXPECT_EQ(exprOperandRole(ExprOp::DIRECT_CONVND, LogicalDependencyKind::Beta), ExprOperandRole::ForwardValue);
-    // As the library's rank 3 convolution's (Expression::conv3d's `forward`); its rank 2 convolution has none.
+    // As the library's rank 3 convolution's (Expression::conv3d's `forward`) and its transposed ones'; its rank 2 convolution has none.
     EXPECT_EQ(exprOperandRole(ExprOp::CONV3D, LogicalDependencyKind::Beta), ExprOperandRole::ForwardValue);
+    EXPECT_EQ(exprOperandRole(ExprOp::CONV2D_BACKWARD_DATA, LogicalDependencyKind::Beta), ExprOperandRole::ForwardValue);
+    EXPECT_EQ(exprOperandRole(ExprOp::CONV3D_BACKWARD_DATA, LogicalDependencyKind::Beta), ExprOperandRole::ForwardValue);
     EXPECT_EQ(exprOperandRole(ExprOp::CONV2D, LogicalDependencyKind::Beta), ExprOperandRole::None);
     EXPECT_FALSE(isDifferentiableOperandRole(ExprOperandRole::ForwardValue));
     EXPECT_EQ(exprOperandRole(ExprOp::DIRECT_CONV1D, LogicalDependencyKind::Beta), ExprOperandRole::None);
@@ -438,7 +443,9 @@ TEST(DirectConvNdExpression, PlansOneStageAndRoundTripsThroughSerialization) {
     EXPECT_EQ(plannedKinds(plain3), std::vector<Kind>{Kind::Convolution});
     EXPECT_EQ(plannedKinds(by_the_pass), std::vector<Kind>{Kind::ConvolutionBackward});
 
-    for (const Expression& y : {y2, y3, elsewhere, by_the_pass}) {
+    const Expression transposed = Expression::conv2dBackwardData(w, x, spatial2d(2, 2, 0, 0, 0, 0), std::nullopt, std::nullopt, 1, {}, x * Expression(2.0));
+    EXPECT_EQ(plannedKinds(transposed + Expression(1.0)), std::vector<Kind>{Kind::FusedKernel});  // the value's arithmetic with its reader's
+    for (const Expression& y : {y2, y3, elsewhere, by_the_pass, transposed}) {
         const ExpressionDefinition definition = ExpressionDefinition::fromOutputs(Expression::outputs({{"y", y}}));
         const ExpressionDefinition loaded = ExpressionDefinition::deserialize(definition.architectureJson());
         EXPECT_EQ(loaded.architectureJson(), definition.architectureJson());
@@ -548,6 +555,12 @@ TEST(DirectConvNdExpression, OutputDimsAndWhatTheKernelsCover) {
         EXPECT_EQ(directConvNdLayerChoice({40, 16}, {3}, kept, 16, 16, DataType::BF16, true, relu), ConvNdLayerChoice::CONTEST);
         EXPECT_EQ(directConvNdLayerChoice({9, 40, 16}, {3, 3}, ConvolutionSpatial3d{}, 16, 16, DataType::BF16, true, relu), ConvNdLayerChoice::DIRECT);
         EXPECT_EQ(directConvNdLayerChoice({40, 64}, {3}, kept, 2, 64, DataType::BF16, true, relu), ConvNdLayerChoice::CUDNN);  // 32 a group
+        // Three channels to 64: the contest's where the input wants no gradient, and cuDNN's where it does.
+        EXPECT_EQ(directConvNdLayerChoice({40, 40, 3}, {3, 3}, ConvolutionSpatial3d{}, 1, 64, DataType::BF16, true, relu), ConvNdLayerChoice::CUDNN);
+        EXPECT_EQ(directConvNdLayerChoice({40, 40, 3}, {3, 3}, ConvolutionSpatial3d{}, 1, 64, DataType::BF16, true, relu, /*input_gradient=*/false),
+                  ConvNdLayerChoice::CONTEST);
+        EXPECT_EQ(directConvNdLayerChoice({40, 40, 32}, {3, 3}, ConvolutionSpatial3d{}, 1, 64, DataType::BF16, true, relu, /*input_gradient=*/false),
+                  ConvNdLayerChoice::CUDNN);  // 32 inputs a group
     }
     {
         ScopedConvNdLayerKernelsForTests direct(ConvNdLayerKernels::DIRECT);
@@ -1000,6 +1013,14 @@ TEST(DirectConvNdExpression, WhatTheGradientKernelsCover) {
     const Geometry stem = {"3 x 3 at stride 2, 3 channels to 32", {2, 12, 13, 3}, {3, 3}, 2, 1, 1, 1, 3, 32};
     EXPECT_TRUE(directConvNdForwardCovers(stem.input, stem.filterDims(), spatialOf(stem), 1, DataType::BF16, DataType::BF16, DataType::BF16));
     EXPECT_FALSE(covers(stem, DataType::BF16, relu(DataType::BF16), 1));
+    // Of a layer whose input wants no gradient the kernels have the rest.
+    const auto covers_parameters = [&](const Geometry& g, DataType dtype, const DirectConvNd::Epilogue& epilogue, uint64_t groups) {
+        return directConvNdBackwardCovers(g.input, g.filterDims(), spatialOf(g), groups, dtype, dtype, dtype, epilogue, /*input_gradient=*/false);
+    };
+    for (const DataType dtype : {DataType::FP32, DataType::BF16, DataType::FP16}) {
+        EXPECT_TRUE(covers_parameters(stem, dtype, none, 1));
+        EXPECT_TRUE(covers_parameters(stem, dtype, relu(dtype), 1));
+    }
     // No one thread holds these: the forward and its gradients are taken in parts.
     const Geometry eleven = {"11 x 11 kept", {2, 13, 14, 8}, {11, 11}, 1, 1, 5, 5};
     const Geometry eleven_strided = {"11 x 11 at stride 2", {2, 20, 22, 8}, {11, 11}, 2, 1, 5, 5};
@@ -1021,6 +1042,7 @@ TEST(DirectConvNdExpression, WhatTheGradientKernelsCover) {
     EXPECT_TRUE(directConvNdForwardCovers(strided.input, strided.filterDims(), spatialOf(strided), 8, DataType::BF16, DataType::BF16, DataType::BF16));
     EXPECT_FALSE(covers(strided, DataType::BF16, none, 8));
     EXPECT_FALSE(covers(strided, DataType::BF16, relu(DataType::BF16), 8));
+    EXPECT_TRUE(covers_parameters(strided, DataType::BF16, relu(DataType::BF16), 8));
     EXPECT_FALSE(covers(held.front(), DataType::UINT32, none, 16));  // not a value dtype
 }
 
@@ -1612,7 +1634,7 @@ TEST(DirectConvNdExpression, TheLayersContestTimesBothEnginesAndKeepsItsResult) 
         for (const bool training : {false, true}) {
             SCOPED_TRACE(g.name + " " + TensorDescriptor::getElementTypeName(c.dtype) + (training ? " training" : " inference"));
             const uint64_t timed_before = convNdLayerContestsTimed();
-            const ConvNdLayerContestResult result = convNdLayerContest(direct_outputs, library_outputs, inputs, "x", {"w", "b"}, "y", "test", training, stream);
+            const ConvNdLayerContestResult result = convNdLayerContest(direct_outputs, library_outputs, inputs, "x", {"w", "b"}, "y", "test", training, /*input_gradient=*/true, stream);
             EXPECT_FALSE(result.cached);
             EXPECT_EQ(result.training, training);
             EXPECT_EQ(convNdLayerContestsTimed(), timed_before + 1);
@@ -1676,7 +1698,7 @@ TEST(DirectConvNdExpression, TheLayersContestTimesBothEnginesAndKeepsItsResult) 
             }
 
             // Kept: the same key is answered without timing.
-            const ConvNdLayerContestResult again = convNdLayerContest(direct_outputs, library_outputs, inputs, "x", {"w", "b"}, "y", "test", training, stream);
+            const ConvNdLayerContestResult again = convNdLayerContest(direct_outputs, library_outputs, inputs, "x", {"w", "b"}, "y", "test", training, /*input_gradient=*/true, stream);
             EXPECT_TRUE(again.cached);
             EXPECT_EQ(again.forward, result.forward);
             EXPECT_EQ(again.backward, result.backward);
@@ -1687,13 +1709,13 @@ TEST(DirectConvNdExpression, TheLayersContestTimesBothEnginesAndKeepsItsResult) 
             EXPECT_EQ(last->key, result.key);
         }
         // An input that is not among the operands.
-        EXPECT_THROW((void)convNdLayerContest(direct_outputs, library_outputs, inputs, "feature_input", {"w", "b"}, "y", "test", false, stream),
+        EXPECT_THROW((void)convNdLayerContest(direct_outputs, library_outputs, inputs, "feature_input", {"w", "b"}, "y", "test", false, /*input_gradient=*/true, stream),
                      std::invalid_argument);
         // Parameters that are not the other inputs, each once.
-        EXPECT_THROW((void)convNdLayerContest(direct_outputs, library_outputs, inputs, "x", {"w"}, "y", "test", false, stream), std::invalid_argument);
-        EXPECT_THROW((void)convNdLayerContest(direct_outputs, library_outputs, inputs, "x", {"w", "w"}, "y", "test", false, stream),
+        EXPECT_THROW((void)convNdLayerContest(direct_outputs, library_outputs, inputs, "x", {"w"}, "y", "test", false, /*input_gradient=*/true, stream), std::invalid_argument);
+        EXPECT_THROW((void)convNdLayerContest(direct_outputs, library_outputs, inputs, "x", {"w", "w"}, "y", "test", false, /*input_gradient=*/true, stream),
                      std::invalid_argument);
-        EXPECT_THROW((void)convNdLayerContest(direct_outputs, library_outputs, inputs, "x", {"x", "b"}, "y", "test", false, stream),
+        EXPECT_THROW((void)convNdLayerContest(direct_outputs, library_outputs, inputs, "x", {"x", "b"}, "y", "test", false, /*input_gradient=*/true, stream),
                      std::invalid_argument);
         // The library's expression in the direct kernels' place: two forms of the library's convolution (Convolution3d's
         // forward and that forward as a backward-data pass) are timed against each other, an inference contest's by
@@ -1702,7 +1724,7 @@ TEST(DirectConvNdExpression, TheLayersContestTimesBothEnginesAndKeepsItsResult) 
         for (const bool training : {false, true}) {
             SCOPED_TRACE(g.name + (training ? " two forms, training" : " two forms, inference"));
             const ConvNdLayerContestResult forms =
-                convNdLayerContest(library_outputs, library_outputs, inputs, "x", {"w", "b"}, "y", "two forms", training, stream);
+                convNdLayerContest(library_outputs, library_outputs, inputs, "x", {"w", "b"}, "y", "two forms", training, /*input_gradient=*/true, stream);
             EXPECT_EQ(forms.training, training);
             EXPECT_TRUE(forms.direct_failure.empty()) << forms.direct_failure;
             EXPECT_TRUE(forms.cudnn_failure.empty()) << forms.cudnn_failure;
@@ -1713,6 +1735,95 @@ TEST(DirectConvNdExpression, TheLayersContestTimesBothEnginesAndKeepsItsResult) 
     }
     clearConvNdLayerContestsForTests();
     EXPECT_FALSE(lastConvNdLayerContest().has_value());
+}
+
+// cuDNN's convolution and the bias and activation behind it are one graph of cuDNN's in a network that fuses kernels, where that is
+// the faster, and the contest times them so: of plans stamped where the network's are (a ScopedKernelFusion), and of no others.
+// The plan gives the same values that way.
+TEST(DirectConvNdExpression, TheLayersContestTimesCudnnsForwardAsTheNetworkRunsIt) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(2602);
+    const Geometry g = {"3 x 3 kept, dense", {4, 16, 16, 16}, {3, 3}, 1, 1, 1, 1, 16};
+    const Expression relu = Expression::input(kDirectConv1dEpilogueInput).max(Expression(0.0));
+    const Expression x = Expression::input("x"), w = Expression::input("w"), b = Expression::input("b");
+    const Expression library =
+        (Expression::conv2d(x, w, spatial2d(1, 1, 1, 1, 1, 1), std::nullopt, std::nullopt, 1) + b.unsqueeze({0, 1, 2})).max(Expression(0.0));
+    const PhysicalOutputs direct_outputs = Expression::outputs({{"y", g.direct(true, relu)}}).physicalOutputs();
+    const PhysicalOutputs library_outputs = Expression::outputs({{"y", library}}).physicalOutputs();
+    const ScopedCudnnFusedGraph always(CudnnFusedGraph::Always);
+    for (const DataType dtype : {DataType::FP32, DataType::BF16}) {
+        const std::unordered_map<std::string, Tensor> inputs = {
+            {"x", toGpu(dtype, g.input, randomValues(countOf(g.input), rng), stream)},
+            {"w", toGpu(dtype, g.filterDims(), randomValues(countOf(g.filterDims()), rng), stream)},
+            {"b", toGpu(dtype, {g.outputChannels()}, randomValues(g.outputChannels(), rng), stream)},
+        };
+        for (const bool fusing : {true, false}) {
+            SCOPED_TRACE(TensorDescriptor::getElementTypeName(dtype) + (fusing ? " in a network that fuses" : " in none"));
+            const ScopedKernelFusion scope(fusing);
+            clearConvNdLayerContestsForTests();
+            for (const bool training : {false, true}) {
+                const ConvNdLayerContestResult result =
+                    convNdLayerContest(direct_outputs, library_outputs, inputs, "x", {"w", "b"}, "y", "one graph", training, /*input_gradient=*/true, stream);
+                EXPECT_TRUE(result.cudnn_failure.empty()) << result.cudnn_failure;
+                EXPECT_FALSE(result.cached);
+                EXPECT_EQ(result.cudnn_forward_timing.one_graph, fusing);
+                EXPECT_FALSE(result.direct_forward_timing.one_graph);
+            }
+            StampedExecutionPlan plan = FusedEquation::compile(library_outputs, 0).stamp(inputs, stream);
+            plan.run();
+            const std::vector<float> apart = fromGpu(plan.output("y"), stream);
+            const std::shared_ptr<const PlanFusion> graph = plan.fusionWithConvolution({inputs.at("x")});
+            ASSERT_EQ(graph != nullptr, fusing);
+            if (!fusing) continue;
+            plan.output("y").fillRandom(2.0, 3.0, stream);
+            plan.runFused(*graph);
+            const std::vector<float> together = fromGpu(plan.output("y"), stream);
+            ASSERT_EQ(together.size(), apart.size());
+            const float tolerance = dtype == DataType::FP32 ? 2e-3F : 4e-2F;  // cuDNN's fast algorithms round differently
+            for (size_t i = 0; i < apart.size(); ++i) ASSERT_NEAR(together[i], apart[i], tolerance * std::max(1.0F, std::fabs(apart[i]))) << i;
+        }
+    }
+    clearConvNdLayerContestsForTests();
+}
+
+// A plan and its backward stamped together take ReLU's gradient at the forward's output, as a layer's do, so nothing keeps what ReLU
+// reads: cuDNN's convolution hands its sums to one reader, and one graph of the two writes the output alone. (Through patch 2602 the
+// pair kept the values in front of the activation, and the layers' contest timed cuDNN's forward with them written.)
+TEST(DirectConvNdExpression, AForwardStampedWithItsBackwardKeepsNothingInFrontOfARelu) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(2603);
+    const Geometry g = {"3 x 3 kept, dense", {2, 8, 8, 8}, {3, 3}, 1, 1, 1, 1, 8};
+    const Expression x = Expression::input("x"), w = Expression::input("w"), b = Expression::input("b");
+    const Expression z = Expression::conv2d(x, w, spatial2d(1, 1, 1, 1, 1, 1), std::nullopt, std::nullopt, 1) + b.unsqueeze({0, 1, 2});
+    const std::vector<uint64_t> y_dims = {2, 8, 8, g.outputChannels()};
+    const std::unordered_map<std::string, Tensor> inputs = {
+        {"x", toGpu(DataType::FP32, g.input, randomValues(countOf(g.input), rng), stream)},
+        {"w", toGpu(DataType::FP32, g.filterDims(), randomValues(countOf(g.filterDims()), rng), stream)},
+        {"b", toGpu(DataType::FP32, {g.outputChannels()}, randomValues(g.outputChannels(), rng), stream)},
+        {"dy", toGpu(DataType::FP32, y_dims, randomValues(countOf(y_dims), rng), stream)},
+    };
+    const ScopedKernelFusion keeps_offers(true);
+    std::vector<std::vector<float>> filter_gradients;
+    // relu() has its gradient at the result; an explicit max splits a tie, and is taken where it was computed.
+    for (const Expression& y : {z.relu(), z.max(Expression(0.0))}) {
+        const bool at_result = filter_gradients.empty();
+        SCOPED_TRACE(at_result ? "relu" : "max");
+        const FusedEquation backward =
+            FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0).compileBackward({"x", "w", "b"}, std::string("dy"));
+        std::pair<StampedExecutionPlan, StampedExecutionPlan> pair = backward.stampForwardBackwardPair(inputs, stream);
+        pair.first.run();
+        pair.second.run();
+        filter_gradients.push_back(fromGpu(pair.second.output("w_grad"), stream));
+        EXPECT_EQ(pair.second.mayRead(pair.first.output("y")), at_result);
+        ASSERT_NE(pair.first.fusionOffer(0), nullptr);
+        EXPECT_FALSE(at_result && pair.first.fusionOffer(0)->only_reader == nullptr);
+    }
+    for (size_t i = 0; i < filter_gradients[0].size(); ++i) {
+        const float expected = filter_gradients[1][i];  // no sum of these values is exactly 0
+        ASSERT_NEAR(filter_gradients[0][i], expected, 1e-4F * std::max(1.0F, std::fabs(expected))) << i;
+    }
 }
 
 // Rule: the contest stamps each engine on its first slot and runs it there before it stamps the other slots, and an
@@ -1754,7 +1865,7 @@ TEST(DirectConvNdExpression, TheLayersContestScreensAnEngineFarBehindOnItsFirstS
                 SCOPED_TRACE(screens ? "screened" : "not screened");
                 const Screen screen(screens);
                 clearConvNdLayerContestsForTests();
-                const ConvNdLayerContestResult result = convNdLayerContest(first, second, inputs, "x", {"w"}, "y", "the screen", training, stream);
+                const ConvNdLayerContestResult result = convNdLayerContest(first, second, inputs, "x", {"w"}, "y", "the screen", training, /*input_gradient=*/true, stream);
                 ASSERT_GT(result.slots, 1U);
                 // The slow form is stamped on one slot where the contest screens, the other on all of them.
                 EXPECT_EQ(slow_first ? result.direct_slots : result.cudnn_slots, screens ? 1U : result.slots);

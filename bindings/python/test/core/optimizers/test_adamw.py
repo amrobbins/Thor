@@ -7,9 +7,6 @@ import thor
 from thor.physical import DeviceType, Expression as ex, PhysicalTensor, Placement, Stream
 
 
-LOSS_SCALING_FACTOR = 4.0
-
-
 def _net():
     return thor.Network("test_net_adamw")
 
@@ -52,7 +49,7 @@ def _adamw_runtime_scalars(
     return {
         "alphaT": alpha_t,
         "alphaWeightDecay": alpha * weight_decay,
-        "invBatchLossScale": 1.0 / (float(batch_size) * LOSS_SCALING_FACTOR),
+        "invBatchSize": 1.0 / float(batch_size),
     }
 
 
@@ -78,7 +75,7 @@ def _adamw_reference_step(
         beta2=beta2,
         weight_decay=weight_decay,
     )
-    g = gradient.astype(np.float32) * scalars["invBatchLossScale"]
+    g = gradient.astype(np.float32) * scalars["invBatchSize"]
     m_next = beta1 * m.astype(np.float32) + (1.0 - beta1) * g
     v_next = beta2 * v.astype(np.float32) + (1.0 - beta2) * g * g
     weights_next = (
@@ -101,13 +98,13 @@ def _compile_adamw_step_equation(*, beta1: float, beta2: float, epsilon: float):
         output_dtype=thor.DataType.fp32,
         compute_dtype=thor.DataType.fp32,
     )
-    inv_batch_loss_scale = ex.runtime_scalar(
-        "invBatchLossScale",
+    inv_batch_size = ex.runtime_scalar(
+        "invBatchSize",
         output_dtype=thor.DataType.fp32,
         compute_dtype=thor.DataType.fp32,
     )
 
-    g = gradient * inv_batch_loss_scale
+    g = gradient * inv_batch_size
     m_next = beta1 * m + (1.0 - beta1) * g
     v_next = beta2 * v + (1.0 - beta2) * g * g
     weights_next = weights - alpha_weight_decay * weights - alpha_t * m_next / (ex.sqrt(v_next) + epsilon)

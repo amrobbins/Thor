@@ -276,7 +276,6 @@ TEST(FullyConnectedLogicalRagged, SavedTrainingB2AndB7UpdatesWeightsBiasAndInput
                 for (uint32_t i=0; i<kInputFeatures; ++i)
                     gradientWeights[i*kOutputFeatures+o]+=2*y*featureValue(t,i);
             }
-        const float scale=Impl::Loss::getLossScalingFactor();
         for (uint64_t t=0; t<ends.back(); ++t) {
             for (uint32_t i=0; i<kInputFeatures; ++i) {
                 // Derivative of sum((XW+b)^2), computed from pre-update
@@ -290,7 +289,7 @@ TEST(FullyConnectedLogicalRagged, SavedTrainingB2AndB7UpdatesWeightsBiasAndInput
                     expected+=2.f*y*oldWeights[i*kOutputFeatures+o];
                 }
                 ASSERT_GT(dx.size(),t*kInputFeatures+i);
-                EXPECT_NEAR(dx[t*kInputFeatures+i]/scale,expected,2e-2f);
+                EXPECT_NEAR(dx[t*kInputFeatures+i],expected,2e-2f);
             }
         }
         bool weightUpdated=false, biasUpdated=false;
@@ -454,7 +453,6 @@ TEST(FullyConnectedLogicalRaggedActivation, SavedActivatedTrainingB2AndB7Backpro
         float dw[kInputFeatures*kOutputFeatures]={};
         float db[kOutputFeatures]={};
         const auto ends=rowOffsets(b);
-        const float scale=Impl::Loss::getLossScalingFactor();
         for (uint64_t t=0;t<ends.back();++t) {
             for (uint32_t o=0;o<kOutputFeatures;++o) {
                 const float s=projectedActivated(t,o,oldWeights,oldBias);
@@ -469,7 +467,7 @@ TEST(FullyConnectedLogicalRaggedActivation, SavedActivatedTrainingB2AndB7Backpro
                     expected+=2.f*s*s*(1.f-s)*oldWeights[i*kOutputFeatures+o];
                 }
                 ASSERT_GT(dx.size(),t*kInputFeatures+i);
-                EXPECT_NEAR(dx[t*kInputFeatures+i]/scale,expected,2e-2f);
+                EXPECT_NEAR(dx[t*kInputFeatures+i],expected,2e-2f);
             }
         }
         bool weightUpdated=false, biasUpdated=false;
@@ -703,14 +701,13 @@ TEST(FullyConnectedLogicalRaggedResidual, SavedResidualTrainingB2AndB7RoutesBoth
         const auto newWeights=downloadFloats(physical->getParameterStorage("weights"));
         const auto newBias=downloadFloats(physical->getParameterStorage("biases"));
         const auto ends=rowOffsets(b);
-        const float scale=Impl::Loss::getLossScalingFactor();
         float dw[kInputFeatures*kOutputFeatures]={};
         float db[kOutputFeatures]={};
         for (uint64_t t=0;t<ends.back();++t) {
             for (uint32_t o=0;o<kOutputFeatures;++o) {
                 const float delta=2.f*projectedResidual(t,o,weights,bias);
                 ASSERT_GT(dr.size(),t*kOutputFeatures+o);
-                EXPECT_NEAR(dr[t*kOutputFeatures+o]/scale,delta,2e-2f);
+                EXPECT_NEAR(dr[t*kOutputFeatures+o],delta,2e-2f);
                 db[o]+=delta;
                 for (uint32_t i=0;i<kInputFeatures;++i) dw[i*kOutputFeatures+o]+=featureValue(t,i)*delta;
             }
@@ -719,7 +716,7 @@ TEST(FullyConnectedLogicalRaggedResidual, SavedResidualTrainingB2AndB7RoutesBoth
                 for (uint32_t o=0;o<kOutputFeatures;++o)
                     expected+=2.f*projectedResidual(t,o,weights,bias)*weights[i*kOutputFeatures+o];
                 ASSERT_GT(dx.size(),t*kInputFeatures+i);
-                EXPECT_NEAR(dx[t*kInputFeatures+i]/scale,expected,2e-2f);
+                EXPECT_NEAR(dx[t*kInputFeatures+i],expected,2e-2f);
             }
         }
         bool updatedW=false, updatedB=false;
@@ -899,7 +896,6 @@ TEST(FullyConnectedLogicalRaggedDropout, SavedDropoutTrainingB2B7PropagatesActua
         const auto newWeights=downloadFloats(physical->getParameterStorage("weights"));
         const auto newBias=downloadFloats(physical->getParameterStorage("biases"));
         const auto ends=rowOffsets(b);
-        const float lossScale=Impl::Loss::getLossScalingFactor();
         float dw[kInputFeatures*kOutputFeatures]={};
         float db[kOutputFeatures]={};
         uint64_t kept=0, dropped=0;
@@ -926,7 +922,7 @@ TEST(FullyConnectedLogicalRaggedDropout, SavedDropoutTrainingB2B7PropagatesActua
                 }
             }
             for (uint32_t i=0;i<kInputFeatures;++i)
-                EXPECT_NEAR(dx.at(t*kInputFeatures+i)/lossScale,expectedDx[i],3e-2f);
+                EXPECT_NEAR(dx.at(t*kInputFeatures+i),expectedDx[i],3e-2f);
         }
         // The mask is stochastic; require a valid gated result, not a flaky
         // specific count of retained/dropped elements for small B.
@@ -1163,13 +1159,12 @@ TEST(FullyConnectedLogicalRaggedEpilogue, SavedEpilogueTrainingB2B7RoutesAuxilia
         const auto newW=downloadFloats(physical->getParameterStorage("weights"));
         const auto newB=downloadFloats(physical->getParameterStorage("biases"));
         const auto ends=rowOffsets(b);
-        const float scale=Impl::Loss::getLossScalingFactor();
         float dw[kInputFeatures*kOutputFeatures]={};
         float db[kOutputFeatures]={};
         for (uint64_t t=0;t<ends.back();++t) {
             for (uint32_t o=0;o<kOutputFeatures;++o) {
                 const float delta=2.f*projectedEpilogue(t,o,oldW,oldB);
-                EXPECT_NEAR(dAux.at(t*kOutputFeatures+o)/scale,delta,2e-2f);
+                EXPECT_NEAR(dAux.at(t*kOutputFeatures+o),delta,2e-2f);
                 db[o]+=delta;
                 for (uint32_t i=0;i<kInputFeatures;++i) dw[i*kOutputFeatures+o]+=featureValue(t,i)*delta;
             }
@@ -1177,7 +1172,7 @@ TEST(FullyConnectedLogicalRaggedEpilogue, SavedEpilogueTrainingB2B7RoutesAuxilia
                 float expected=0.f;
                 for (uint32_t o=0;o<kOutputFeatures;++o)
                     expected+=2.f*projectedEpilogue(t,o,oldW,oldB)*oldW[i*kOutputFeatures+o];
-                EXPECT_NEAR(dx.at(t*kInputFeatures+i)/scale,expected,2e-2f);
+                EXPECT_NEAR(dx.at(t*kInputFeatures+i),expected,2e-2f);
             }
         }
         bool weightUpdated=false,biasUpdated=false;
@@ -1348,7 +1343,6 @@ TEST(FullyConnectedLogicalRaggedMultiApplication, IndependentPartitionsShareForw
         ASSERT_EQ(inputGradients.size(), 4u);
         vector<float> expectedWeightGradient(inFeatures * outFeatures, 0.0f);
         vector<float> expectedBiasGradient(outFeatures, 0.0f);
-        const float lossScale = Impl::Loss::getLossScalingFactor();
         for (uint32_t app = 0; app < 2; ++app) {
             ASSERT_TRUE(featureOutputs[app].has_value());
             ASSERT_TRUE(inputGradients[app * 2].has_value());
@@ -1375,7 +1369,7 @@ TEST(FullyConnectedLogicalRaggedMultiApplication, IndependentPartitionsShareForw
                             projection += tokenValue(app, t, j) * initialWeights[j * outFeatures + o];
                         expected += 2.f * projection * initialWeights[i * outFeatures + o];
                     }
-                    EXPECT_NEAR(dx[t * inFeatures + i] / lossScale, expected, 3e-2f);
+                    EXPECT_NEAR(dx[t * inFeatures + i], expected, 3e-2f);
                 }
             }
         }
@@ -1950,10 +1944,9 @@ TEST(FullyConnectedLogicalRaggedComposedEpilogue, EpilogueResidualDropoutTrainsA
         // The auxiliary gradient is either masked out or scaled by 1/(1-p);
         // the skip/residual gradient bypasses dropout. Check both branches
         // without depending on a particular Philox mask realization.
-        const float scale = Impl::Loss::getLossScalingFactor();
         for (uint64_t i = 0; i < rowOffsets(b).back()*kOutputFeatures; ++i) {
-            const float dAuxUnscaled = dAux.at(i)/scale;
-            const float dResidualUnscaled = dResidual.at(i)/scale;
+            const float dAuxUnscaled = dAux.at(i);
+            const float dResidualUnscaled = dResidual.at(i);
             EXPECT_TRUE(fabs(dAuxUnscaled) < 1e-2f ||
                         fabs(dAuxUnscaled - dResidualUnscaled/0.75f) < 2e-2f);
         }
@@ -2330,7 +2323,7 @@ TEST(FullyConnectedLogicalRaggedMultiApplicationResidual, IndependentResidualsTr
                         for (uint32_t o = 0; o < outFeatures; ++o) {
                             const uint64_t k = t * outFeatures + o;
                             EXPECT_NEAR(forward.at(k), expectedOutput(app, t, o), 4e-3f);
-                            EXPECT_NEAR(residualGrad.at(k) / Impl::Loss::getLossScalingFactor(),
+                            EXPECT_NEAR(residualGrad.at(k),
                                         2.0f * expectedOutput(app, t, o), 4e-2f);
                         }
                 }
@@ -2515,7 +2508,7 @@ TEST(FullyConnectedLogicalRaggedMultiApplicationEpilogue, IndependentEpilogueAux
                     for (uint64_t t = 0; t < endsByApplication[app].back(); ++t)
                         for (uint32_t c = 0; c < outFeatures; ++c) {
                             const uint64_t k = t * outFeatures + c;
-                            EXPECT_NEAR(gradient[k] / Impl::Loss::getLossScalingFactor(),
+                            EXPECT_NEAR(gradient[k],
                                         2.0f * expectedOutput(app, t, c), 4e-2f);
                         }
                 }

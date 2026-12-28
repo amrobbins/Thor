@@ -252,12 +252,11 @@ Reference cpuReference(uint32_t b, const std::vector<float>& output) {
 void compare(const std::vector<float>& actual,const std::vector<double>& expected,
                uint64_t active,const char* component) {
     ASSERT_GE(actual.size(),active);
-    const double scale=Impl::Loss::getLossScalingFactor();
     bool nonzero=false;
     for (uint64_t i=0; i<active; ++i) {
         SCOPED_TRACE(::testing::Message()<<component<<" i="<<i);
         ASSERT_TRUE(std::isfinite(actual[i]));
-        EXPECT_NEAR(actual[i]/scale,expected[i],.012+std::abs(expected[i])*.20);
+        EXPECT_NEAR(actual[i],expected[i],.012+std::abs(expected[i])*.20);
         nonzero |= std::abs(expected[i])>1e-5;
     }
     EXPECT_TRUE(nonzero)<<component<<" must exercise a nonzero reference gradient";

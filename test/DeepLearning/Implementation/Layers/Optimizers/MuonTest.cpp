@@ -174,12 +174,12 @@ TEST(MuonImplementation, DenseRankTwoUsesMuonMatrixPathAndUpdatesNumerically) {
     muon.updateWeights(/*batchSize=*/2);
     stream.synchronize();
 
-    const float invBatchLossScale = 1.0f / (2.0f * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / 2.0f;
     std::vector<float> g(rawGradient.size());
     std::vector<float> momentumNext(rawGradient.size());
     std::vector<float> updateSource(rawGradient.size());
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
-        g[i] = rawGradient[i] * invBatchLossScale;
+        g[i] = rawGradient[i] * invBatchSize;
         momentumNext[i] = (1.0f - beta) * g[i];
         updateSource[i] = beta * momentumNext[i] + (1.0f - beta) * g[i];
     }
@@ -265,10 +265,9 @@ TEST(MuonImplementation, MatchAdamWRmsScalesTheOrthogonalizedUpdate) {
     muon.updateWeights(/*batchSize=*/1);
     stream.synchronize();
 
-    const float invBatchLossScale = 1.0f / Loss::getLossScalingFactor();
     std::vector<float> momentumNext(rawGradient.size());
     for (uint64_t i = 0; i < rawGradient.size(); ++i)
-        momentumNext[i] = (1.0f - beta) * rawGradient[i] * invBatchLossScale;
+        momentumNext[i] = (1.0f - beta) * rawGradient[i];
     const std::vector<float> orthogonalUpdate = newtonSchulzReference(momentumNext, 2, 3, options);
     const float scale = 0.2f * std::sqrt(3.0f);
 

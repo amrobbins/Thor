@@ -363,7 +363,7 @@ void runActivePrefixCase(DataType predictionDType, DataType labelDType, DataType
     for (size_t i = 0; i < expectedLoss.size(); ++i) {
         const float diff = quantizedPredictions[i] - quantizedLabels[i];
         expectedLoss[i] = diff * diff;
-        expectedGradient[i] = 2.0f * diff * Loss::getLossScalingFactor();
+        expectedGradient[i] = 2.0f * diff;
     }
     expectNearPrefix(actualLoss, expectedLoss, expectedLoss.size(), 1.0e-4f);
     const float gradientTolerance =
@@ -525,7 +525,7 @@ TEST(RaggedCustomLoss, PackedScalarExampleWeightsScaleLossAndGradientWithoutTouc
                 const size_t i = token * width + column;
                 const float expectedLoss = predictionValues[i] * predictionValues[i] * tokenWeights[token];
                 const float expectedGradient =
-                    2.0f * predictionValues[i] * tokenWeights[token] * Loss::getLossScalingFactor();
+                    2.0f * predictionValues[i] * tokenWeights[token];
                 EXPECT_NEAR(actualLoss[i], expectedLoss, 1.0e-5f);
                 EXPECT_NEAR(actualGradient[i], expectedGradient, 1.0e-5f);
             }
@@ -625,7 +625,7 @@ TEST(RaggedCustomLoss, ReusesStampedPlansAcrossShortLongShortRuntimeExtents) {
         for (uint64_t i = 0; i < activeCounts[pass]; ++i) {
             const float diff = predictionValues[i] - labelValues[i];
             EXPECT_NEAR(actualLoss[i], diff * diff, 1.0e-5f);
-            EXPECT_NEAR(actualGradient[i], 2.0f * diff * Loss::getLossScalingFactor(), 1.0e-5f);
+            EXPECT_NEAR(actualGradient[i], 2.0f * diff, 1.0e-5f);
         }
         for (uint64_t i = activeCounts[pass]; i < maxTotalValues; ++i) {
             EXPECT_EQ(actualLoss[i], -77.0f);

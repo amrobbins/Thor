@@ -246,6 +246,7 @@ int main(int argc, char** argv) {
         {"small_k4", DataType::BF16, 128, 128, 4, false, true, 32},
         {"small_k4", DataType::FP16, 128, 128, 4, false, true, 32},
         {"gemm_nn_4096", DataType::BF16, 4096, 4096, 4096, false, false, 1},
+        {"gemm_nn_4096", DataType::FP32, 4096, 4096, 4096, false, false, 1},
         // thor_einsum_benchmark's large projections (heads_in_dhk, heads_out_hkd, bilinear's GEMM): 16384 x 1024 x 1024.
         // BF16 has run 7-15% over FP16 and over the canonical GEMM of the same shape in most runs.
         {"proj_16k", DataType::BF16, 16384, 1024, 1024, false, false, 1},

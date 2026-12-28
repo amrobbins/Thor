@@ -1,5 +1,6 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Api/Layers/Learning/Convolution3d.h"
+#include "DeepLearning/Api/Layers/Learning/ConvolutionEnd.h"
 #include "DeepLearning/Api/Layers/Utility/BatchNormalization.h"
 #include "DeepLearning/Api/Layers/Utility/DropOut.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
@@ -7,7 +8,10 @@
 #include "Utilities/Expression/DirectConv1dEpilogue.h"
 #include "Utilities/Expression/DirectConvNdStage.h"
 #include "Utilities/Expression/ForwardAsBackwardDataFilter.h"
+#include "Utilities/Expression/ForwardAsBackwardDataFilterTensor.h"
 #include <algorithm>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <map>
 #include <set>
@@ -25,6 +29,9 @@ namespace {
 // The index a forward as a backward-data pass gathers its filter by: an input of the layer's expression that the layer
 // makes itself (internal, by its name).
 constexpr const char* kFilterTranspositionInput = "__weights_transposition";
+// The other convolution's filter itself, where the layer keeps it in a tensor of its own (an inference layer:
+// ForwardAsBackwardDataFilterTensor.h): an input the layer makes too, written by its pre-forward hook.
+constexpr const char* kOtherWayFilterInput = "__weights_other_way";
 
 ThorImplementation::DynamicExpression buildConvolution3dExpression(bool hasBias,
                                                                     uint32_t groups,
@@ -34,9 +41,9 @@ ThorImplementation::DynamicExpression buildConvolution3dExpression(bool hasBias,
                                                                     std::shared_ptr<Thor::Activation> activation,
                                                                     std::optional<ThorImplementation::Expression> epilogue,
                                                                     std::vector<std::string> epilogueAuxInputNames,
-                                                                    std::optional<ThorImplementation::Expression> directEpilogue,
-                                                                    ThorImplementation::ConvNdLayerChoice directChoice,
-                                                                    bool inferenceOnly) {
+                                                                    ConvolutionDirectKernels directKernels,
+                                                                    bool inferenceOnly,
+                                                                    std::function<uint64_t()> filterGeneration) {
     using ImplDataType = ThorImplementation::DataType;
     using ThorImplementation::DynamicExpression;
     using ThorImplementation::DynamicExpressionBuild;
@@ -60,9 +67,9 @@ ThorImplementation::DynamicExpression buildConvolution3dExpression(bool hasBias,
                               activation = std::move(activation),
                               epilogue,
                               epilogueAuxInputNames = std::move(epilogueAuxInputNames),
-                              directEpilogue = std::move(directEpilogue),
-                              directChoice,
-                              inferenceOnly](
+                              directKernels = std::move(directKernels),
+                              inferenceOnly,
+                              filterGeneration = std::move(filterGeneration)](
                                  const DynamicExpression::TensorMap& inputs,
                                  const DynamicExpression::TensorMap& outputs,
                                  Stream& stream) -> DynamicExpressionBuild {
@@ -146,7 +153,7 @@ ThorImplementation::DynamicExpression buildConvolution3dExpression(bool hasBias,
         const ImplDataType weightsDType = wTensor.getDescriptor().getDataType();
 
         auto fin = Expression::input("feature_input");
-        auto w = Expression::input("weights", weightsDType, weightsDType);
+        auto w = Expression::input("weights", weightsDType, weightsDType, convolutionParameterGradientDataType(weightsDType));
 
         std::optional<Expression> b = std::nullopt;
         if (hasBias) {
@@ -158,13 +165,14 @@ ThorImplementation::DynamicExpression buildConvolution3dExpression(bool hasBias,
                 throw std::runtime_error("Convolution3d bias size must match number of output channels.");
             }
             const ImplDataType biasDType = bTensor.getDescriptor().getDataType();
-            b = Expression::input("biases", biasDType, biasDType);
+            b = Expression::input("biases", biasDType, biasDType, convolutionParameterGradientDataType(biasDType));
         }
 
         // The direct kernels' expression, where they are the layer's engine or a candidate for it: one stage a
         // direction, the bias and the epilogue in the forward's launch (no auxiliary inputs here).
         using ThorImplementation::ConvNdLayerChoice;
         using ThorImplementation::ConvNdLayerEngine;
+        const auto& [directEpilogue, directChoice, inputGradient] = directKernels.route();
         std::optional<ThorImplementation::PhysicalOutputs> directOutputs;
         if (directEpilogue.has_value()) {
             const Expression direct = Expression::directConv3d(fin, w, b, spatial, groups, directEpilogue.value(), featureOutputDType);
@@ -222,9 +230,11 @@ ThorImplementation::DynamicExpression buildConvolution3dExpression(bool hasBias,
         // (ConvNdLayerContest.h, convForwardAsBackwardData). cuDNN's forward engines are not its backward-data engines:
         // a 3x3x3 of 512 channels in 32 groups at 2x7x7 takes 47 us forward and 6 us this way
         // (plans/Thor_Convolution_Performance_Log238). The other convolution's filter is this one's with its taps
-        // reversed and each group's input and output channels exchanged: gathered from the layer's by a constant index,
-        // one small kernel in front of the convolution, so the layer's parameter stays what it is. A training layer's
-        // gradients stay the convolution's own: the pass is its value (Expression::conv3d's `forward`), no more.
+        // reversed and each group's input and output channels exchanged, and the layer's parameter stays what it is. A
+        // training layer gathers the other filter from it by a constant index, one small kernel in front of the
+        // convolution, every step; an inference layer writes it when its weights change, into a tensor of its own. A
+        // training layer's gradients stay the convolution's own: the pass is its value (Expression::conv3d's `forward`),
+        // no more.
         using ThorImplementation::ConvForwardAsBackwardData;
         const ConvForwardAsBackwardData asBackwardDataSetting = ThorImplementation::convForwardAsBackwardData();
         const std::vector<uint64_t>& filterDims = wTensor.getDimensions();
@@ -239,33 +249,52 @@ ThorImplementation::DynamicExpression buildConvolution3dExpression(bool hasBias,
             sameOnBothSides(spatial.stride_w, spatial.dilation_w, spatial.pre_padding_w, spatial.post_padding_w, filterDims[3]);
         if (asBackwardDataApplies) {
             const uint64_t outputChannels = filterDims[0], taps = filterDims[1] * filterDims[2] * filterDims[3], groupInputs = filterDims[4];
-            const uint64_t elements = outputChannels * taps * groupInputs;
-            // Element e of the other convolution's filter is element index[e] of this one's.
-            std::vector<uint32_t> identity(elements);
-            for (uint64_t e = 0; e < elements; ++e) identity[e] = static_cast<uint32_t>(e);
-            const std::vector<uint32_t> index =
-                ThorImplementation::forwardAsBackwardDataFilter(identity, outputChannels, taps, groupInputs, groups);
-            Tensor indexOnHost(ThorImplementation::TensorPlacement(ThorImplementation::TensorPlacement::MemDevices::CPU),
-                               ThorImplementation::TensorDescriptor(ImplDataType::UINT32, {elements}));
-            std::copy(index.begin(), index.end(), indexOnHost.getMemPtr<uint32_t>());
-            Tensor indexTensor(placement, indexOnHost.getDescriptor());
-            indexTensor.copyFromAsync(indexOnHost, stream);
-            stream.synchronize();
-
-            const Expression transposedFilter =
-                w.reshape({elements})
-                    .takeAlongAxis(Expression::input(kFilterTranspositionInput), 0)
-                    .reshape({groupInputs * groups, filterDims[1], filterDims[2], filterDims[3], outputChannels / groups});
+            // The other convolution's filter as the pass reads it; what the pass's form is stamped on; what the two forms
+            // read between them (the contest's operands); and the input among those that the layer makes itself.
+            std::optional<Expression> otherWayFilter;
+            DynamicExpression::TensorMap passInputs = inputs;
+            DynamicExpression::TensorMap bothFormsInputs = inputs;
+            std::string madeInput;
+            std::shared_ptr<ThorImplementation::ForwardAsBackwardDataFilterTensor> writtenOnce;
+            if (inferenceOnly) {
+                // An inference layer's filter changes when it is initialized, copied or loaded: the other filter is a
+                // tensor of the layer's, written then by its pre-forward hook, and the forward reads it in the filter's
+                // place. No kernel of the forward gathers it (4 to 5 us a forward: Log 244).
+                writtenOnce = std::make_shared<ThorImplementation::ForwardAsBackwardDataFilterTensor>(wTensor, groups, filterGeneration);
+                otherWayFilter = Expression::input(kOtherWayFilterInput, weightsDType, weightsDType);
+                madeInput = kOtherWayFilterInput;
+                passInputs.erase("weights");
+                passInputs.insert_or_assign(madeInput, writtenOnce->tensor());
+                bothFormsInputs.insert_or_assign(madeInput, writtenOnce->tensor());
+            } else {
+                // A training layer's filter changes every step: gathered in the plan, by a constant index. Element e of
+                // the other convolution's filter is element index[e] of this one's.
+                const uint64_t elements = outputChannels * taps * groupInputs;
+                std::vector<uint32_t> identity(elements);
+                for (uint64_t e = 0; e < elements; ++e) identity[e] = static_cast<uint32_t>(e);
+                const std::vector<uint32_t> index =
+                    ThorImplementation::forwardAsBackwardDataFilter(identity, outputChannels, taps, groupInputs, groups);
+                Tensor indexOnHost(ThorImplementation::TensorPlacement(ThorImplementation::TensorPlacement::MemDevices::CPU),
+                                   ThorImplementation::TensorDescriptor(ImplDataType::UINT32, {elements}));
+                std::copy(index.begin(), index.end(), indexOnHost.getMemPtr<uint32_t>());
+                Tensor indexTensor(placement, indexOnHost.getDescriptor());
+                indexTensor.copyFromAsync(indexOnHost, stream);
+                stream.synchronize();
+                otherWayFilter = w.reshape({elements})
+                                     .takeAlongAxis(Expression::input(kFilterTranspositionInput), 0)
+                                     .reshape({groupInputs * groups, filterDims[1], filterDims[2], filterDims[3], outputChannels / groups});
+                madeInput = kFilterTranspositionInput;
+                passInputs.insert_or_assign(madeInput, indexTensor);
+                bothFormsInputs = passInputs;
+            }
             const Expression backwardDataPass =
-                Expression::conv3dBackwardData(transposedFilter, fin, spatial, computeDataType, featureOutputDType, groups);
+                Expression::conv3dBackwardData(otherWayFilter.value(), fin, spatial, computeDataType, featureOutputDType, groups);
             // An inference layer's value is the pass; a training layer's is the convolution's, computed by the pass.
             const Expression asBackwardData = afterTheConvolution(
                 inferenceOnly ? backwardDataPass
                               : Expression::conv3d(fin, w, spatial, computeDataType, featureOutputDType, groups, backwardDataPass));
             const ThorImplementation::PhysicalOutputs asBackwardDataOutputs =
                 Expression::outputs({{"feature_output", asBackwardData}}).physicalOutputs();
-            DynamicExpression::TensorMap inputsWithIndex = inputs;
-            inputsWithIndex.insert_or_assign(kFilterTranspositionInput, indexTensor);
 
             bool takeIt = asBackwardDataSetting == ConvForwardAsBackwardData::ALWAYS;
             if (!takeIt) {
@@ -275,24 +304,32 @@ ThorImplementation::DynamicExpression buildConvolution3dExpression(bool hasBias,
                 configuration << "forward-as-backward-data,groups=" << groups << ",dilation=" << spatial.dilation_d << 'x' << spatial.dilation_h
                               << 'x' << spatial.dilation_w << ",compute=" << static_cast<int>(computeDataType) << ",output="
                               << (featureOutputDType.has_value() ? std::to_string(static_cast<int>(featureOutputDType.value())) : std::string("-"));
-                // The contest takes every input other than x by name: the parameters, what the epilogue reads, the index.
+                // The contest takes every input other than x by name: the parameters, what the epilogue reads, and the
+                // input the layer makes.
                 std::vector<std::string> otherInputs = {"weights"};
                 if (inputs.contains("biases")) otherInputs.push_back("biases");
                 otherInputs.insert(otherInputs.end(), epilogueAuxInputNames.begin(), epilogueAuxInputNames.end());
-                otherInputs.push_back(kFilterTranspositionInput);
+                otherInputs.push_back(madeInput);
                 const ThorImplementation::ConvNdLayerContestResult contest = ThorImplementation::convNdLayerContest(
-                    expressionOutputs.physicalOutputs(), asBackwardDataOutputs, inputsWithIndex, "feature_input", otherInputs,
-                    "feature_output", configuration.str(), /*training=*/!inferenceOnly, stream);
+                    expressionOutputs.physicalOutputs(), asBackwardDataOutputs, bothFormsInputs, "feature_input", otherInputs,
+                    "feature_output", configuration.str(), /*training=*/!inferenceOnly, inputGradient, stream);
                 takeIt = contest.forward == ConvNdLayerEngine::CUDNN;  // the contest's second engine
             }
             if (takeIt) {
-                return DynamicExpressionBuild{
+                DynamicExpressionBuild build{
                     std::make_shared<FusedEquation>(FusedEquation::compile(asBackwardDataOutputs, placement.getDeviceNum())),
-                    inputsWithIndex,
+                    passInputs,
                     {},
                     outputs,
                     {},
                 };
+                if (writtenOnce != nullptr) {
+                    // The layer's filter is read by the hook alone: it is an input of the layer's that the plan does not
+                    // take.
+                    build.pre_forward_hook = [writtenOnce](Stream& forwardStream) { (void)writtenOnce->refresh(forwardStream); };
+                    build.pre_forward_only_inputs.emplace("weights", wTensor);
+                }
+                return build;
             }
         }
 
@@ -316,7 +353,7 @@ ThorImplementation::DynamicExpression buildConvolution3dExpression(bool hasBias,
                 if (inputs.contains("biases")) parameterOrder.push_back("biases");
                 const ThorImplementation::ConvNdLayerContestResult contest = ThorImplementation::convNdLayerContest(
                     directOutputs.value(), expressionOutputs.physicalOutputs(), inputs, "feature_input", parameterOrder, "feature_output",
-                    configuration, !inferenceOnly, stream);
+                    configuration, !inferenceOnly, inputGradient, stream);
                 forwardEngine = contest.forward;
                 backwardEngine = contest.backward;
             }
@@ -387,7 +424,19 @@ bool Convolution3d::contestsDirectKernel() const {
     return directKernelEpilogue(&choice).has_value() && choice == ThorImplementation::ConvNdLayerChoice::CONTEST;
 }
 
+bool Convolution3d::foldsNextLayerAtInference(const Layer& next) const {
+    const bool nothingBetween = activation == nullptr && !epilogue.has_value() && epilogueInputBindings.empty();
+    return convolutionFoldsAtInference(next, featureInputs, featureOutputs, nothingBetween);
+}
+
 std::optional<ThorImplementation::Expression> Convolution3d::directKernelEpilogue(ThorImplementation::ConvNdLayerChoice* choice) const {
+    return directKernelEpilogue(choice, activation, hasBias, /*inputGradient=*/true);
+}
+
+std::optional<ThorImplementation::Expression> Convolution3d::directKernelEpilogue(ThorImplementation::ConvNdLayerChoice* choice,
+                                                                                  const std::shared_ptr<Activation>& ofActivation,
+                                                                                  bool withBias,
+                                                                                  bool inputGradient) const {
     using ThorImplementation::ConvNdLayerChoice;
     using ThorImplementation::Expression;
     if (choice != nullptr) {
@@ -398,19 +447,20 @@ std::optional<ThorImplementation::Expression> Convolution3d::directKernelEpilogu
     if (featureInputs.size() != 1 || !epilogueInputBindings.empty()) {
         return std::nullopt;
     }
-    if (activation != nullptr && !activation->supportsLearningLayerFusion()) {
+    if (ofActivation != nullptr && !ofActivation->supportsLearningLayerFusion()) {
         return std::nullopt;  // the builder refuses it
     }
     const Tensor& input = featureInputs.front();
     const Expression z = Expression::input(ThorImplementation::kDirectConv1dEpilogueInput);
-    Expression result = activation != nullptr ? activation->toExpression(z) : z;
+    Expression result = ofActivation != nullptr ? ofActivation->toExpression(z) : z;
     if (epilogue.has_value()) {
         result = applyEpilogue(result, epilogue.value());
     }
     // Where the kernels cover it, by the layers' setting: by the rule a depthwise layer runs on them, and any other
     // on the faster of the two, a direction, when it is placed.
     const ConvNdLayerChoice chosen = ThorImplementation::directConvNdLayerChoice(
-        input.getDimensions(), {filterDepth, filterHeight, filterWidth}, spatial, groups, numOutputChannels, input.getDataType(), hasBias, result);
+        input.getDimensions(), {filterDepth, filterHeight, filterWidth}, spatial, groups, numOutputChannels, input.getDataType(), withBias, result,
+        inputGradient);
     if (choice != nullptr) {
         *choice = chosen;
     }
@@ -538,20 +588,49 @@ std::shared_ptr<ThorImplementation::Layer> Convolution3d::stamp(ThorImplementati
         physicalParameters.push_back(parameter->stamp());
     }
 
-    ThorImplementation::ConvNdLayerChoice directChoice = ThorImplementation::ConvNdLayerChoice::CUDNN;
-    std::optional<ThorImplementation::Expression> directEpilogue = directKernelEpilogue(&directChoice);
+    // Its own bias and activation, or those of an inference stamp with the batch normalization after it folded in.
+    const ConvolutionEnd end = ConvolutionEnd::of(hasBias, activation, inferenceOnly ? stampFoldPartner_ : nullptr, physicalParameters);
+
+    // The count of the writes of the filter's values, by which an inference layer knows when to write again what it
+    // keeps derived from them (the filter of its forward as a backward-data pass). A folded filter is written when the
+    // layer's forward begins, before the forward's hook asks.
+    std::function<uint64_t()> filterGeneration;
+    if (end.fold != nullptr) {
+        filterGeneration = [fold = std::weak_ptr<ThorImplementation::BatchNormFold>(end.fold)]() {
+            const std::shared_ptr<ThorImplementation::BatchNormFold> held = fold.lock();
+            THOR_THROW_IF_FALSE(held != nullptr);
+            return held->folds();
+        };
+    }
+    for (const std::shared_ptr<ThorImplementation::PhysicalParameter>& parameter : physicalParameters) {
+        if (end.fold == nullptr && parameter->getName() == "weights") {
+            // The layer owns its parameters and its expression: the expression does not own one back.
+            filterGeneration = [weights = std::weak_ptr<ThorImplementation::PhysicalParameter>(parameter)]() {
+                const std::shared_ptr<ThorImplementation::PhysicalParameter> held = weights.lock();
+                THOR_THROW_IF_FALSE(held != nullptr);
+                return held->getValuesGeneration();
+            };
+        }
+    }
+    THOR_THROW_IF_FALSE(static_cast<bool>(filterGeneration));
+
+    const ConvolutionDirectKernels directKernels(
+        [&](ThorImplementation::ConvNdLayerChoice& choice, bool inputGradient) {
+            return directKernelEpilogue(&choice, end.activation, end.hasBias, inputGradient);
+        },
+        inferenceOnly);
     std::shared_ptr<ThorImplementation::CustomLayer> physicalConvolution3d = std::make_shared<ThorImplementation::CustomLayer>(
-        buildConvolution3dExpression(hasBias,
+        buildConvolution3dExpression(end.hasBias,
                                      groups,
                                      spatial,
                                      computeDataType,
                                      placement,
-                                     activation,
+                                     end.activation,
                                      epilogue,
                                      epilogueAuxInputNames(),
-                                     std::move(directEpilogue),
-                                     directChoice,
-                                     inferenceOnly),
+                                     directKernels,
+                                     inferenceOnly,
+                                     filterGeneration),
         [&]() {
             std::vector<std::string> inputNames = {"feature_input"};
             std::vector<std::string> auxNames = epilogueAuxInputNames();
@@ -563,7 +642,11 @@ std::shared_ptr<ThorImplementation::Layer> Convolution3d::stamp(ThorImplementati
         physicalParameters,
         inferenceOnly,
         getId());
+    directKernels.belongTo(physicalConvolution3d);
     physicalConvolution3d->setLayerName(getLayerType());
+    if (end.fold != nullptr) {
+        physicalConvolution3d->setDerivedInputs(end.fold);
+    }
 
     return physicalConvolution3d;
 }

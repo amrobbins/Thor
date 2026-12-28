@@ -274,7 +274,8 @@ TEST(DirectConv1dExpression, DenseMatchesTheReference) {
     Stream stream(0);
     std::mt19937 rng(1834);
 
-    // Depthwise, channels last, stride 1, the width kept; 70 taps run on the kernels that read the filter by tap.
+    // Depthwise, channels last, stride 1, the width kept. The dense kernels go to 96 taps; 100 run on the ones that
+    // read the filter by tap.
     struct Geometry {
         std::string name;
         uint64_t n, c, w, r;
@@ -285,6 +286,7 @@ TEST(DirectConv1dExpression, DenseMatchesTheReference) {
         {"same dilation 2", 2, 16, 40, 3, ConvolutionSpatial1d::explicitPadding(2, 2, 1, 2)},
         {"same 5 taps odd channels", 2, 5, 33, 5, ConvolutionSpatial1d::explicitPadding(2, 2)},
         {"causal 70 taps", 2, 8, 96, 70, ConvolutionSpatial1d::causal(70)},
+        {"causal 100 taps", 2, 8, 130, 100, ConvolutionSpatial1d::causal(100)},
     };
     for (const DataType dtype : {DataType::FP32, DataType::BF16, DataType::FP16}) {
         for (const Geometry& g : geometries) {
@@ -340,28 +342,21 @@ TEST(DirectConv1dExpression, DenseMatchesTheReference) {
     }
 }
 
-// Which kernel a dense forward takes: the measured rule (the dense one up to its taps, and at every width under a
-// dilation), and the two settings that override it where both kernels can.
+// Which kernel a dense forward takes: the dense one at every width it has, and the two settings where both kernels can.
 TEST(DirectConv1dExpression, DenseForwardKernelFollowsTheMeasuredRule) {
-    const uint32_t shared = DirectConv1d::kChannelsLastSharedShapeMaxTaps, widest = DirectConv1d::kMaxKernelWidth;
-    ASSERT_LT(shared, widest);
+    const uint32_t widest = DirectConv1d::kMaxChannelsLastKernelWidth;
     setDenseForwardKernelsForTests(DenseKernels::MEASURED);
-    EXPECT_TRUE(denseForwardTakesTheDenseKernel(1, 1, true));
-    EXPECT_TRUE(denseForwardTakesTheDenseKernel(shared, 1, true));
-    EXPECT_FALSE(denseForwardTakesTheDenseKernel(shared + 1, 1, true));
-    EXPECT_FALSE(denseForwardTakesTheDenseKernel(widest, 1, true));
-    EXPECT_TRUE(denseForwardTakesTheDenseKernel(shared + 1, 2, true));
-    EXPECT_TRUE(denseForwardTakesTheDenseKernel(widest, 8, true));
-    EXPECT_FALSE(denseForwardTakesTheDenseKernel(widest + 1, 8, true));  // the wide kernels
-    EXPECT_TRUE(denseForwardTakesTheDenseKernel(widest, 1, false));      // a stride or a width that changes: only the dense kernel
-    EXPECT_FALSE(denseForwardTakesTheDenseKernel(widest + 1, 1, true));
+    for (const uint32_t taps : {1U, 49U, DirectConv1d::kMaxKernelWidth, DirectConv1d::kMaxKernelWidth + 1, widest}) {
+        EXPECT_TRUE(denseForwardTakesTheDenseKernel(taps, true)) << taps << " taps";
+        EXPECT_TRUE(denseForwardTakesTheDenseKernel(taps, false)) << taps << " taps";  // a stride or a width that changes
+    }
+    EXPECT_FALSE(denseForwardTakesTheDenseKernel(widest + 1, true));  // the ragged kernels' wide form
     setDenseForwardKernelsForTests(DenseKernels::DENSE);
-    EXPECT_TRUE(denseForwardTakesTheDenseKernel(widest, 1, true));
-    EXPECT_FALSE(denseForwardTakesTheDenseKernel(widest + 1, 1, true));
+    EXPECT_TRUE(denseForwardTakesTheDenseKernel(widest, true));
+    EXPECT_FALSE(denseForwardTakesTheDenseKernel(widest + 1, true));
     setDenseForwardKernelsForTests(DenseKernels::RAGGED);
-    EXPECT_FALSE(denseForwardTakesTheDenseKernel(1, 1, true));
-    EXPECT_FALSE(denseForwardTakesTheDenseKernel(3, 2, true));
-    EXPECT_TRUE(denseForwardTakesTheDenseKernel(3, 1, false));
+    EXPECT_FALSE(denseForwardTakesTheDenseKernel(3, true));
+    EXPECT_TRUE(denseForwardTakesTheDenseKernel(3, false));
     setDenseForwardKernelsForTests(std::nullopt);
 }
 
@@ -369,7 +364,7 @@ TEST(DirectConv1dExpression, DenseForwardKernelFollowsTheMeasuredRule) {
 // or what is set; the dense ones alone at a stride or a width that changes, where the stride and the dilation share no
 // factor.
 TEST(DirectConv1dExpression, DenseBackwardKernelFollowsItsRule) {
-    const uint32_t widest = DirectConv1d::kMaxKernelWidth;
+    const uint32_t widest = DirectConv1d::kMaxChannelsLastKernelWidth;
     for (const DenseKernels kernels : {DenseKernels::MEASURED, DenseKernels::DENSE}) {
         setDenseBackwardKernelsForTests(kernels);
         EXPECT_TRUE(denseBackwardTakesTheDenseKernel(1, 1, 1, true));
@@ -1067,7 +1062,7 @@ TEST(DirectConv1dExpression, GradientsAreOneStageWithEveryRoute) {
 }
 
 // Runs body with a dense backward on the ragged kernels and then on the dense ones (where they can: up to
-// DirectConv1d::kMaxKernelWidth taps).
+// DirectConv1d::kMaxChannelsLastKernelWidth taps).
 static void onEitherDenseBackward(const std::function<void()>& body) {
     for (const DenseKernels kernels : {DenseKernels::RAGGED, DenseKernels::DENSE}) {
         SCOPED_TRACE(kernels == DenseKernels::RAGGED ? "ragged backward kernels" : "dense backward kernels");
@@ -1089,6 +1084,7 @@ static void denseGradientsMatchTheReference() {
         {"causal", 3, 8, 37, 4, ConvolutionSpatial1d::causal(4)},
         {"same dilation 2", 2, 16, 40, 3, ConvolutionSpatial1d::explicitPadding(2, 2, 1, 2)},
         {"causal 70 taps", 2, 8, 96, 70, ConvolutionSpatial1d::causal(70)},
+        {"causal 100 taps", 2, 8, 130, 100, ConvolutionSpatial1d::causal(100)},
     };
     for (const DataType dtype : {DataType::FP32, DataType::BF16}) {
         for (const Geometry& g : geometries) {
@@ -1400,6 +1396,7 @@ TEST(DirectConv1dExpression, DenseStridesAndPaddingsMatchTheDefinition) {
         {"stride 5 of 3 taps valid", 2, 12, 43, 3, ConvolutionSpatial1d::valid(5)},  // the stride skips positions
         {"stride 4 same 17 taps", 2, 6, 70, 17, ConvolutionSpatial1d::sameUpper(70, 17, 4)},
         {"valid 32 taps", 2, 8, 96, 32, ConvolutionSpatial1d::valid()},
+        {"stride 2 same 75 taps", 2, 8, 200, 75, ConvolutionSpatial1d::sameUpper(200, 75, 2)},
         {"a value longer", 2, 8, 30, 4, ConvolutionSpatial1d::explicitPadding(3, 1)},
     };
     const std::vector<Activation> all = activations();
@@ -1466,7 +1463,7 @@ TEST(DirectConv1dExpression, DenseTakesDepthwiseWithinItsRule) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);
     std::mt19937 rng(1841);
-    const uint64_t n = 2, c = 8, w = 160;  // wide enough for the widest strided filter under a dilation
+    const uint64_t n = 2, c = 8, w = 200;  // wide enough for the widest strided filter under a dilation
     const Tensor x = toGpu(DataType::FP32, {n, w, c}, randomValues(n * w * c, rng), stream);
     const auto stamp = [&](uint64_t r, const ConvolutionSpatial1d& spatial, uint64_t groups, const std::vector<uint64_t>& filter_dims) {
         uint64_t filter_elements = 1;
@@ -3339,9 +3336,9 @@ TEST(DirectConv1dExpression, MixingReluGradientIsZeroAtATieAndAnEmptyBatchHasZer
     }
 }
 
-// Depthwise filters past the 64 taps a strand holds, through the plan: one stage each way on the wide kernels, the
-// forward's filter by tap in its stage's scratch, the backward's dZ in its own. Rows longer than the filter (the
-// unchecked loads), shorter (every tap checked) and empty.
+// Wide depthwise filters through the plan: one stage each way, on walk taps to 96 taps and on the wide kernels past them,
+// whose filter by tap is in the forward stage's scratch; the backward's dZ and sums are in its own. Rows longer than the
+// filter (the unchecked loads), shorter (every tap checked) and empty.
 TEST(DirectConv1dExpression, WideRaggedDepthwiseAndItsGradientsMatchTheReference) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);
@@ -3352,24 +3349,17 @@ TEST(DirectConv1dExpression, WideRaggedDepthwiseAndItsGradientsMatchTheReference
     struct Geometry {
         std::string name;
         uint64_t r, dilation, pre;
-        uint32_t wide_backward_from = 0;  // 0: the rule's width
     };
-    // Past 64 taps both directions are the wide form's. From 32 taps (and from 8 where a test says so) the backward is,
-    // while the forward holds its taps.
+    // On walk taps both ways, but FP32 at 32 taps with a derivative, whose backward slides windows, and past 96 taps the wide form.
     const std::vector<Geometry> geometries = {{"causal 70 taps", 70, 1, 69},
                                               {"same 66 taps dilation 2", 66, 2, 65},
                                               {"causal 129 taps", 129, 1, 128},
                                               {"causal 50 taps", 50, 1, 49},
                                               {"same 32 taps", 32, 1, 15},
-                                              {"same 16 taps, the wide backward from 8", 16, 1, 7, 8}};
+                                              {"same 15 taps dilation 3", 15, 3, 21}};
     constexpr float kUntouched = 512.0F;
-    struct RestoreRule {
-        ~RestoreRule() { setRaggedWideBackwardMinTapsForTests(std::nullopt); }
-    } restore_rule;
     for (const DataType dtype : {DataType::FP32, DataType::BF16}) {
         for (const Geometry& g : geometries) {
-            setRaggedWideBackwardMinTapsForTests(g.wide_backward_from != 0 ? std::optional<uint32_t>(g.wide_backward_from) : std::nullopt);
-            ASSERT_GE(g.r, raggedWideBackwardMinTaps());
             for (const Activation& activation : activations()) {
                 if (activation.name != "none" && activation.name != "relu" && activation.name != "gelu") continue;
                 SCOPED_TRACE(g.name + " " + TensorDescriptor::getElementTypeName(dtype) + " " + activation.name);

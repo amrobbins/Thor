@@ -531,8 +531,7 @@ std::vector<float> persistentDagSgdUpdatedReference(const std::vector<float>& in
                                              const std::vector<float>& raw_gradient,
                                              uint64_t batch_size,
                                              float learning_rate) {
-    const float step = learning_rate /
-                       (static_cast<float>(batch_size) * Impl::Loss::getLossScalingFactor());
+    const float step = learning_rate / static_cast<float>(batch_size);
     std::vector<float> updated(initial.size());
     for (uint64_t i = 0; i < initial.size(); ++i) {
         updated[i] = initial[i] - step * raw_gradient[i];

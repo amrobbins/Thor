@@ -47,6 +47,7 @@ class StampedEmbeddingLookup final : public StampedStage {
 
     void run() { runOn(stream); }
     void runOn(Stream& run_stream) const override;
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override;
 
     uint32_t gpuNum() const override { return output.getPlacement().getDeviceNum(); }
 

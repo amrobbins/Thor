@@ -457,12 +457,11 @@ std::vector<float> readHalf(const Impl::Tensor& source) {
 
 void compareGradient(const std::vector<float>& gpu, const std::vector<double>& expected, uint64_t active, const char* what) {
     ASSERT_GE(gpu.size(), active);
-    const float lossScale = Impl::Loss::getLossScalingFactor();
     bool nonzero = false;
     for (uint64_t i = 0; i < active; ++i) {
         SCOPED_TRACE(::testing::Message() << what << " index=" << i);
         ASSERT_TRUE(std::isfinite(gpu[i]));
-        EXPECT_NEAR(gpu[i] / lossScale, expected[i], .009 + std::abs(expected[i]) * .20);
+        EXPECT_NEAR(gpu[i], expected[i], .009 + std::abs(expected[i]) * .20);
         nonzero |= std::abs(expected[i]) > 1e-5;
     }
     EXPECT_TRUE(nonzero) << what << " must exercise nonzero gradients";

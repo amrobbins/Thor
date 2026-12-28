@@ -5,6 +5,7 @@
 
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
 #include "Utilities/Common/GpuMemoryDiagnostics.h"
+#include "Utilities/Common/Rounding.h"
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/EquationCompilerInternal.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
@@ -69,6 +70,78 @@ PackedRowNormBuckets::Selection PackedRowNormBuckets::select() const {
 
 // A LayerNorm's scale is [hidden] or [samples, hidden] (inferLayerNormOutputDims).
 static uint64_t samplesOfScale(const std::vector<uint64_t>& scale_dims) { return scale_dims.size() == 2 ? scale_dims[0] : 1; }
+
+// Which of a norm stage's outputs is which, where its outputs are the FP8 copy along rows of its rows and that copy's
+// scales (and the rows themselves or not); none where they are the rows alone. The routes quantize the norm's node.
+static std::optional<NormFp8Rows> normFp8RowsOf(const PhysicalExpression& expr, const std::vector<CompiledStageOutput>& outputs, const char* what) {
+    // A stage of the rows alone is as it always was: its outputs are checked where they are stamped.
+    bool routes = false;
+    for (const CompiledStageOutput& output : outputs)
+        routes = routes || (output.local_node_idx < expr.nodes.size() && isFp8BlockRouteOp(expr.nodes[output.local_node_idx].op));
+    if (!routes) return std::nullopt;
+    std::optional<size_t> copy, scales, values;
+    std::optional<DataType> fp8;
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        const uint32_t local = outputs[i].local_node_idx;
+        if (local >= expr.nodes.size()) throw std::runtime_error(std::string(what) + " stage output node is out of range.");
+        if (local == expr.output_node) {
+            if (values.has_value()) throw std::runtime_error(std::string(what) + " stage writes its rows once.");
+            values = i;
+            continue;
+        }
+        const ExprNode& route = expr.nodes[local];
+        if ((route.op != ExprOp::FP8_BLOCKS_ALONG_ROWS && route.op != ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS) || route.lhs != expr.output_node ||
+            !route.output_dtype.has_value()) {
+            throw std::runtime_error(std::string(what) + " stage writes its rows, and at most their FP8 copy along rows with its scales.");
+        }
+        if (route.op == ExprOp::FP8_BLOCKS_ALONG_ROWS) {
+            if (copy.has_value() || (route.output_dtype != DataType::FP8_E4M3 && route.output_dtype != DataType::FP8_E5M2))
+                throw std::runtime_error(std::string(what) + " stage writes one FP8 copy of its rows, E4M3 or E5M2.");
+            copy = i;
+            fp8 = route.output_dtype;
+        } else {
+            if (scales.has_value() || route.output_dtype != DataType::UINT8)
+                throw std::runtime_error(std::string(what) + " stage writes its copy's UINT8 scales once.");
+            scales = i;
+        }
+    }
+    if (!copy.has_value() || !scales.has_value()) throw std::runtime_error(std::string(what) + " stage writes its FP8 copy with its scales.");
+    return NormFp8Rows{.fp8 = fp8.value(), .values_output = values, .copy_output = copy.value(), .scales_output = scales.value()};
+}
+
+// What the stage's output of that index is: the rows, the copy or the scales.
+static DataType normOutputDType(const std::optional<NormFp8Rows>& fp8_rows, size_t output_idx, DataType rows_dtype) {
+    if (!fp8_rows.has_value()) return rows_dtype;
+    if (output_idx == fp8_rows->copy_output) return fp8_rows->fp8;
+    if (output_idx == fp8_rows->scales_output) return DataType::UINT8;
+    return rows_dtype;
+}
+
+static std::vector<uint64_t> normOutputDims(const std::optional<NormFp8Rows>& fp8_rows, size_t output_idx, std::vector<uint64_t> rows_dims) {
+    if (fp8_rows.has_value() && output_idx == fp8_rows->scales_output) {
+        if (rows_dims.size() != 2) throw std::runtime_error("A norm's FP8 copy is of [rows, hidden] rows.");
+        return {static_cast<uint64_t>(thor::rounding::ue8m0ScaleBytes(rows_dims[0], rows_dims[1]))};
+    }
+    return rows_dims;
+}
+
+// The copy and its scales as stamped: the stage's preallocated ones (a plan output's), or new.
+static NormFp8RowsTensors normFp8RowsTensors(const NormFp8Rows& fp8_rows,
+                                             const Tensor& input,
+                                             const std::optional<Tensor>& copy,
+                                             const std::optional<Tensor>& scales) {
+    const std::vector<uint64_t> dims = input.getDimensions();
+    NormFp8RowsTensors tensors;
+    tensors.copy = copy.has_value() ? copy.value() : Tensor(input.getPlacement(), TensorDescriptor(fp8_rows.fp8, dims));
+    tensors.scales = scales.has_value() ? scales.value()
+                                        : Tensor(input.getPlacement(), TensorDescriptor(DataType::UINT8, normOutputDims(fp8_rows, fp8_rows.scales_output, dims)));
+    if (tensors.copy.getDataType() != fp8_rows.fp8 || tensors.copy.getDimensions() != dims || tensors.copy.getPlacement() != input.getPlacement() ||
+        tensors.scales.getDataType() != DataType::UINT8 || tensors.scales.getPlacement() != input.getPlacement() ||
+        tensors.scales.getTotalNumElements() < thor::rounding::ue8m0ScaleBytes(dims.at(0), dims.at(1))) {
+        throw std::runtime_error("A norm's FP8 copy is [rows, hidden] of its FP8 type and its scales the copy's UINT8 bytes, on the input's GPU.");
+    }
+    return tensors;
+}
 
 // Which of a norm backward stage's outputs is the gradient that `op` makes; none where it is not asked for.
 static std::optional<size_t> gradientOutput(const CompiledExecutionStage& stage, ExprOp op) {
@@ -239,14 +312,16 @@ StampedRmsNorm::StampedRmsNorm(std::shared_ptr<CompiledRmsNorm> compiled,
                                const Tensor& output,
                                const Stream& stream,
                                std::optional<Tensor> row_partition_offsets,
-                               std::shared_ptr<RmsNormForwardState> forward_state)
+                               std::shared_ptr<RmsNormForwardState> forward_state,
+                               std::optional<NormFp8RowsTensors> fp8_rows)
     : compiled_rms_norm(std::move(compiled)),
       input(input),
       scale(scale),
       row_partition_offsets(std::move(row_partition_offsets)),
       output(output),
       stream(stream),
-      forward_state(forward_state ? std::move(forward_state) : std::make_shared<RmsNormForwardState>()) {
+      forward_state(forward_state ? std::move(forward_state) : std::make_shared<RmsNormForwardState>()),
+      fp8_rows(std::move(fp8_rows)) {
     if (!compiled_rms_norm) {
         throw std::runtime_error("StampedRmsNorm requires a compiled RMSNorm payload.");
     }
@@ -257,11 +332,26 @@ StampedRmsNorm::StampedRmsNorm(std::shared_ptr<CompiledRmsNorm> compiled,
                                               this->input,
                                               this->row_partition_offsets);
     }
-    compiled_rms_norm->checkTensors(this->input, this->scale, this->output);
-    if (!layerNormForwardKernelCovers(this->input, this->output, compiled_rms_norm->normalized_feature_count)) {
-        throw std::runtime_error("Thor RMSNorm expression stage: the forward kernel does not take these tensors.");
+    if (compiled_rms_norm->fp8_rows.has_value() != this->fp8_rows.has_value() ||
+        (this->fp8_rows.has_value() && compiled_rms_norm->fp8_rows->values_output.has_value() != this->output.isInitialized())) {
+        throw std::runtime_error("Thor RMSNorm expression stage: its tensors are not the outputs it was compiled for.");
     }
-    kernel.emplace(this->input, this->output, this->scale, std::nullopt, compiled_rms_norm->normalized_feature_count);
+    if (this->fp8_rows.has_value()) {
+        // Dense rows only, of the input's type (ExecutionPlanner joins no other norm with its store).
+        compiled_rms_norm->checkTensors(this->input, this->scale, this->output.isInitialized() ? this->output : this->input);
+        if (compiled_rms_norm->packed_row_capacity != 0 || compiled_rms_norm->output_dtype != compiled_rms_norm->input_dtype ||
+            !normForwardFp8RowsCovers(compiled_rms_norm->input_dtype, compiled_rms_norm->normalized_feature_count)) {
+            throw std::runtime_error("Thor RMSNorm expression stage: no kernel writes these rows as an FP8 copy.");
+        }
+        fp8_kernel.emplace(compiled_rms_norm->input_dtype, compiled_rms_norm->fp8_rows->fp8, compiled_rms_norm->normalized_feature_count,
+                           this->input.getPlacement().getDeviceNum());
+    } else {
+        compiled_rms_norm->checkTensors(this->input, this->scale, this->output);
+        if (!layerNormForwardKernelCovers(this->input, this->output, compiled_rms_norm->normalized_feature_count)) {
+            throw std::runtime_error("Thor RMSNorm expression stage: the forward kernel does not take these tensors.");
+        }
+        kernel.emplace(this->input, this->output, this->scale, std::nullopt, compiled_rms_norm->normalized_feature_count);
+    }
 
     if (this->forward_state->retain_for_backward && !this->forward_state->inv_variance.isInitialized()) {
         ScopedGpuAllocationContext allocation_context("rmsnorm_forward_inv_variance");
@@ -339,7 +429,21 @@ void StampedRmsNorm::runOn(Stream& run_stream) const {
     }
     if (training)
         forward_state->has_valid_state = false;
-    if (rows != 0) {
+    if (rows != 0 && fp8_kernel.has_value()) {
+        fp8_kernel->launch(input,
+                           output.isInitialized() ? std::optional<Tensor>(output) : std::nullopt,
+                           fp8_rows->copy,
+                           fp8_rows->scales,
+                           scale,
+                           std::nullopt,
+                           std::nullopt,
+                           training ? std::optional<Tensor>(forward_state->inv_variance) : std::nullopt,
+                           rows,
+                           rows,
+                           false,
+                           compiled_rms_norm->epsilon,
+                           run_stream);
+    } else if (rows != 0) {
         kernel->launch(input,
                        output,
                        scale,
@@ -377,6 +481,7 @@ StageFusion CompiledRmsNorm::stageFusion(const CompiledExecutionStage& stage,
                                          const std::vector<StageFusionTensor>& outputs) const {
     checkStageArity(stage);
     if (packed_row_capacity != 0) return StageFusion::no("its rows are the batch's (ragged rows)");
+    if (fp8_rows.has_value()) return StageFusion::no("it stores its rows as an FP8 copy along rows");
     if (inputs.size() != 2 || (outputs.size() != 1 && outputs.size() != 2)) {
         throw std::invalid_argument("An RMSNorm stage's fusion takes x, scale and y, and the inverse RMS or not.");
     }
@@ -647,7 +752,8 @@ StampedLayerNorm::StampedLayerNorm(std::shared_ptr<CompiledLayerNorm> compiled,
                                    Tensor output,
                                    const Stream& stream,
                                    std::optional<Tensor> row_partition_offsets,
-                                   std::shared_ptr<LayerNormForwardState> forward_state)
+                                   std::shared_ptr<LayerNormForwardState> forward_state,
+                                   std::optional<NormFp8RowsTensors> fp8_rows)
     : compiled_layer_norm(std::move(compiled)),
       input(std::move(input)),
       scale(std::move(scale)),
@@ -655,7 +761,8 @@ StampedLayerNorm::StampedLayerNorm(std::shared_ptr<CompiledLayerNorm> compiled,
       row_partition_offsets(std::move(row_partition_offsets)),
       output(std::move(output)),
       stream(stream),
-      forward_state(forward_state ? std::move(forward_state) : std::make_shared<LayerNormForwardState>()) {
+      forward_state(forward_state ? std::move(forward_state) : std::make_shared<LayerNormForwardState>()),
+      fp8_rows(std::move(fp8_rows)) {
     if (!compiled_layer_norm) throw std::invalid_argument("StampedLayerNorm requires a compiled stage.");
     // Even if a caller supplies a retained state object, statistics from a
     // different stamped executable may never authorize backward here.
@@ -672,11 +779,26 @@ StampedLayerNorm::StampedLayerNorm(std::shared_ptr<CompiledLayerNorm> compiled,
                                               this->row_partition_offsets);
     }
     // Checked as compileLayerNorm checks them (shapes, types, FP32 parameters and compute).
-    compiled_layer_norm->checkTensors(this->input, this->scale, this->bias, this->output);
-    if (!layerNormForwardKernelCovers(this->input, this->output, compiled_layer_norm->normalized_feature_count)) {
-        throw std::runtime_error("Thor LayerNorm expression stage: the forward kernel does not take these tensors.");
+    if (compiled_layer_norm->fp8_rows.has_value() != this->fp8_rows.has_value() ||
+        (this->fp8_rows.has_value() && compiled_layer_norm->fp8_rows->values_output.has_value() != this->output.isInitialized())) {
+        throw std::runtime_error("Thor LayerNorm expression stage: its tensors are not the outputs it was compiled for.");
     }
-    kernel.emplace(this->input, this->output, this->scale, this->bias, compiled_layer_norm->normalized_feature_count);
+    if (this->fp8_rows.has_value()) {
+        // Dense rows only, of the input's type (ExecutionPlanner joins no other norm with its store).
+        compiled_layer_norm->checkTensors(this->input, this->scale, this->bias, this->output.isInitialized() ? this->output : this->input);
+        if (packed || compiled_layer_norm->output_dtype != compiled_layer_norm->input_dtype ||
+            !normForwardFp8RowsCovers(compiled_layer_norm->input_dtype, compiled_layer_norm->normalized_feature_count)) {
+            throw std::runtime_error("Thor LayerNorm expression stage: no kernel writes these rows as an FP8 copy.");
+        }
+        fp8_kernel.emplace(compiled_layer_norm->input_dtype, compiled_layer_norm->fp8_rows->fp8, compiled_layer_norm->normalized_feature_count,
+                           this->input.getPlacement().getDeviceNum());
+    } else {
+        compiled_layer_norm->checkTensors(this->input, this->scale, this->bias, this->output);
+        if (!layerNormForwardKernelCovers(this->input, this->output, compiled_layer_norm->normalized_feature_count)) {
+            throw std::runtime_error("Thor LayerNorm expression stage: the forward kernel does not take these tensors.");
+        }
+        kernel.emplace(this->input, this->output, this->scale, this->bias, compiled_layer_norm->normalized_feature_count);
+    }
     if (this->forward_state->retain_for_backward) {
         retainForwardStateForBackward();
     }
@@ -803,7 +925,21 @@ void StampedLayerNorm::runOn(Stream& run_stream) const {
     }
     if (training)
         forward_state->has_valid_state = false;
-    if (rows != 0) {
+    if (rows != 0 && fp8_kernel.has_value()) {
+        fp8_kernel->launch(input,
+                           output.isInitialized() ? std::optional<Tensor>(output) : std::nullopt,
+                           fp8_rows->copy,
+                           fp8_rows->scales,
+                           scale,
+                           bias,
+                           training ? std::optional<Tensor>(forward_state->mean) : std::nullopt,
+                           training ? std::optional<Tensor>(forward_state->inv_variance) : std::nullopt,
+                           rows,
+                           rows_per_scale,
+                           true,
+                           compiled_layer_norm->epsilon,
+                           run_stream);
+    } else if (rows != 0) {
         kernel->launch(input,
                        output,
                        scale,
@@ -846,6 +982,7 @@ StageFusion CompiledLayerNorm::stageFusion(const CompiledExecutionStage& stage,
                                            const std::vector<StageFusionTensor>& outputs) const {
     checkStageArity(stage);
     if (packed_row_capacity != 0) return StageFusion::no("its rows are the batch's (ragged rows)");
+    if (fp8_rows.has_value()) return StageFusion::no("it stores its rows as an FP8 copy along rows");
     if (inputs.size() != 3 || (outputs.size() != 1 && outputs.size() != 3)) {
         throw std::invalid_argument("A LayerNorm stage's fusion takes x, scale, bias and y, and the mean and inverse variance or neither.");
     }
@@ -1031,8 +1168,7 @@ void StampedLayerNormBackward::runOn(Stream& run_stream) const {
 
 DataType CompiledRmsNorm::stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const {
     (void)stage;
-    (void)output_idx;
-    return output_dtype;
+    return normOutputDType(fp8_rows, output_idx, output_dtype);
 }
 
 uint64_t CompiledRmsNorm::stageFlops(const CompiledExecutionStage& stage,
@@ -1057,17 +1193,16 @@ std::vector<uint64_t> CompiledRmsNorm::stageOutputDims(const CompiledExecutionSt
                                                        size_t output_idx,
                                                        const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
     (void)stage;
-    (void)output_idx;
     const size_t expected_rms_norm_inputs = ragged_offsets_input_slot == UINT32_MAX ? 2u : 3u;
     if (stage_input_dims.size() != expected_rms_norm_inputs) {
         throw std::runtime_error("resolveOutputDimsForStageOutput RMSNorm stage input count does not match its compiled row-partition binding.");
     }
-    return inferRmsNormOutputDims(*this, stage_input_dims[0], stage_input_dims[1]);
+    return normOutputDims(fp8_rows, output_idx, inferRmsNormOutputDims(*this, stage_input_dims[0], stage_input_dims[1]));
 }
 
 void CompiledRmsNorm::checkStageArity(const CompiledExecutionStage& stage) const {
     const size_t expected_rms_norm_inputs = ragged_offsets_input_slot == UINT32_MAX ? 2u : 3u;
-    if (stage.input_value_ids.size() != expected_rms_norm_inputs || stage.outputs.size() != 1) {
+    if (stage.input_value_ids.size() != expected_rms_norm_inputs || stage.outputs.size() != (fp8_rows.has_value() ? fp8_rows->outputs() : 1u)) {
         throw std::runtime_error("RMSNorm stage input count does not match its compiled row-partition binding.");
     }
 }
@@ -1118,8 +1253,7 @@ void CompiledRmsNormBackward::checkStageArity(const CompiledExecutionStage& stag
 
 DataType CompiledLayerNorm::stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const {
     (void)stage;
-    (void)output_idx;
-    return output_dtype;
+    return normOutputDType(fp8_rows, output_idx, output_dtype);
 }
 
 uint64_t CompiledLayerNorm::stageFlops(const CompiledExecutionStage& stage,
@@ -1148,18 +1282,17 @@ std::vector<uint64_t> CompiledLayerNorm::stageOutputDims(const CompiledExecution
                                                          size_t output_idx,
                                                          const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
     (void)stage;
-    (void)output_idx;
     const size_t expected_layer_norm_inputs = ragged_offsets_input_slot == UINT32_MAX ? 3u : 4u;
     if (stage_input_dims.size() != expected_layer_norm_inputs) {
         throw std::runtime_error(
             "resolveOutputDimsForStageOutput LayerNorm stage input count does not match its compiled row-partition binding.");
     }
-    return inferLayerNormOutputDims(*this, stage_input_dims[0], stage_input_dims[1], stage_input_dims[2]);
+    return normOutputDims(fp8_rows, output_idx, inferLayerNormOutputDims(*this, stage_input_dims[0], stage_input_dims[1], stage_input_dims[2]));
 }
 
 void CompiledLayerNorm::checkStageArity(const CompiledExecutionStage& stage) const {
     const size_t expected_layer_norm_inputs = ragged_offsets_input_slot == UINT32_MAX ? 3u : 4u;
-    if (stage.input_value_ids.size() != expected_layer_norm_inputs || stage.outputs.size() != 1) {
+    if (stage.input_value_ids.size() != expected_layer_norm_inputs || stage.outputs.size() != (fp8_rows.has_value() ? fp8_rows->outputs() : 1u)) {
         throw std::runtime_error("LayerNorm stage input count does not match its compiled row-partition binding.");
     }
 }
@@ -1217,8 +1350,9 @@ void FusedEquation::StampContext::stampRmsNormStage(const CompiledExecutionStage
     if (stageInputs.size() != expectedRmsNormInputs) {
         throw std::runtime_error("RMSNorm stage input count does not match its compiled row-partition binding.");
     }
-    if (stage.outputs.size() != 1) {
-        throw std::runtime_error("RMSNorm stage expects exactly one output.");
+    const std::optional<NormFp8Rows>& fp8Rows = stage.rms_norm->fp8_rows;
+    if (stage.outputs.size() != (fp8Rows.has_value() ? fp8Rows->outputs() : 1u)) {
+        throw std::runtime_error("RMSNorm stage expects exactly one output, or its rows' FP8 copy and scales and the rows where written.");
     }
 
     Tensor inputTensor = runtimeInputTensor(stageInputs[0]);
@@ -1231,21 +1365,32 @@ void FusedEquation::StampContext::stampRmsNormStage(const CompiledExecutionStage
         rowPartitionOffsets = runtimeInputTensor(stageInputs[stage.rms_norm->ragged_offsets_input_slot]);
     }
     // Packed: Thor's kernel reads the active rows only, so the rows past them need no preparation.
-    const CompiledStageOutput& stageOutput = stage.outputs[0];
-    const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-    std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
+    const auto preallocatedOf = [&](std::optional<size_t> output_idx) -> std::optional<Tensor> {
+        if (!output_idx.has_value()) return std::nullopt;
+        return preallocatedForStageOutput(stage.outputs[*output_idx], resolveOutputDimsForStageOutput(stage, *output_idx, stageInputs));
+    };
+    const std::optional<size_t> valuesOutput = fp8Rows.has_value() ? fp8Rows->values_output : std::optional<size_t>(0);
+    std::optional<NormFp8RowsTensors> fp8RowsTensors;
+    if (fp8Rows.has_value())
+        fp8RowsTensors = normFp8RowsTensors(*fp8Rows, inputTensor, preallocatedOf(fp8Rows->copy_output), preallocatedOf(fp8Rows->scales_output));
 
     std::shared_ptr<StampedRmsNorm> stampedRmsNorm =
         equation.stampRmsNorm(stage.rms_norm,
                      inputTensor,
                      scaleTensor,
-                     preallocated,
+                     preallocatedOf(valuesOutput),
                      stream,
-                     rowPartitionOffsets);
-    Tensor outputTensor = stampedRmsNorm->getOutputTensor();
+                     rowPartitionOffsets,
+                     fp8RowsTensors);
 
-    values[stageOutput.value_id] = outputTensor;
-    producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
+    const uint32_t producer_stage_idx = static_cast<uint32_t>(stampedStages.size());
+    for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
+        const CompiledStageOutput& stageOutput = stage.outputs[output_idx];
+        values[stageOutput.value_id] = !fp8Rows.has_value() || output_idx == valuesOutput ? stampedRmsNorm->getOutputTensor()
+                                       : output_idx == fp8Rows->copy_output             ? fp8RowsTensors->copy
+                                                                                        : fp8RowsTensors->scales;
+        producer_stage_by_value_id[stageOutput.value_id] = producer_stage_idx;
+    }
     stampedStages.emplace_back(stampedRmsNorm, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
 }
 
@@ -1335,7 +1480,8 @@ void FusedEquation::StampContext::stampLayerNormStage(const CompiledExecutionSta
     }
     const size_t expectedLayerNormInputs =
         stage.layer_norm->ragged_offsets_input_slot == UINT32_MAX ? 3u : 4u;
-    if (stageInputs.size() != expectedLayerNormInputs || stage.outputs.size() != 1) {
+    const std::optional<NormFp8Rows>& fp8Rows = stage.layer_norm->fp8_rows;
+    if (stageInputs.size() != expectedLayerNormInputs || stage.outputs.size() != (fp8Rows.has_value() ? fp8Rows->outputs() : 1u)) {
         throw std::runtime_error(
             "LayerNorm stage input count does not match its compiled row-partition binding.");
     }
@@ -1349,15 +1495,25 @@ void FusedEquation::StampContext::stampLayerNormStage(const CompiledExecutionSta
         }
         rowPartitionOffsets = runtimeInputTensor(stageInputs[stage.layer_norm->ragged_offsets_input_slot]);
     }
-    const CompiledStageOutput& stageOutput = stage.outputs[0];
-    const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-    std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
+    const auto preallocatedOf = [&](std::optional<size_t> output_idx) -> std::optional<Tensor> {
+        if (!output_idx.has_value()) return std::nullopt;
+        return preallocatedForStageOutput(stage.outputs[*output_idx], resolveOutputDimsForStageOutput(stage, *output_idx, stageInputs));
+    };
+    const std::optional<size_t> valuesOutput = fp8Rows.has_value() ? fp8Rows->values_output : std::optional<size_t>(0);
+    std::optional<NormFp8RowsTensors> fp8RowsTensors;
+    if (fp8Rows.has_value())
+        fp8RowsTensors = normFp8RowsTensors(*fp8Rows, inputTensor, preallocatedOf(fp8Rows->copy_output), preallocatedOf(fp8Rows->scales_output));
 
-    std::shared_ptr<StampedLayerNorm> stampedLayerNorm =
-        equation.stampLayerNorm(stage.layer_norm, inputTensor, scaleTensor, biasTensor, preallocated, stream, rowPartitionOffsets);
-    Tensor outputTensor = stampedLayerNorm->getOutputTensor();
-    values[stageOutput.value_id] = outputTensor;
-    producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
+    std::shared_ptr<StampedLayerNorm> stampedLayerNorm = equation.stampLayerNorm(
+        stage.layer_norm, inputTensor, scaleTensor, biasTensor, preallocatedOf(valuesOutput), stream, rowPartitionOffsets, fp8RowsTensors);
+    const uint32_t producer_stage_idx = static_cast<uint32_t>(stampedStages.size());
+    for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
+        const CompiledStageOutput& stageOutput = stage.outputs[output_idx];
+        values[stageOutput.value_id] = !fp8Rows.has_value() || output_idx == valuesOutput ? stampedLayerNorm->getOutputTensor()
+                                       : output_idx == fp8Rows->copy_output             ? fp8RowsTensors->copy
+                                                                                        : fp8RowsTensors->scales;
+        producer_stage_by_value_id[stageOutput.value_id] = producer_stage_idx;
+    }
     stampedStages.emplace_back(stampedLayerNorm, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
 }
 
@@ -1437,7 +1593,8 @@ std::shared_ptr<StampedRmsNorm> FusedEquation::stampRmsNorm(const std::shared_pt
                                                                Tensor& scale,
                                                                const std::optional<Tensor>& preallocatedOutput,
                                                                const Stream& stream,
-                                                               const std::optional<Tensor>& rowPartitionOffsets) const {
+                                                               const std::optional<Tensor>& rowPartitionOffsets,
+                                                               const std::optional<NormFp8RowsTensors>& fp8Rows) const {
     if (!compiledStage) {
         throw std::runtime_error("stampRmsNorm requires non-null compiled stage.");
     }
@@ -1473,13 +1630,13 @@ std::shared_ptr<StampedRmsNorm> FusedEquation::stampRmsNorm(const std::shared_pt
         if (output.getDimensions() != output_dims) {
             throw std::runtime_error("Preallocated RMSNorm output tensor dimensions are incompatible with the RMSNorm output shape.");
         }
-    } else {
+    } else if (!compiledStage->fp8_rows.has_value() || compiledStage->fp8_rows->values_output.has_value()) {
         TensorDescriptor outputDescriptor(compiledStage->output_dtype, output_dims);
         output = Tensor(adaptedInput.getPlacement(), outputDescriptor);
     }
 
     return std::make_shared<StampedRmsNorm>(
-        compiledStage, adaptedInput, adaptedScale, output, stream, rowPartitionOffsets);
+        compiledStage, adaptedInput, adaptedScale, output, stream, rowPartitionOffsets, nullptr, fp8Rows);
 }
 
 std::shared_ptr<StampedRmsNormBackward> FusedEquation::stampRmsNormBackward(
@@ -1547,7 +1704,8 @@ std::shared_ptr<StampedLayerNorm> FusedEquation::stampLayerNorm(
     Tensor& bias,
     const std::optional<Tensor>& preallocatedOutput,
     const Stream& stream,
-    const std::optional<Tensor>& rowPartitionOffsets) const {
+    const std::optional<Tensor>& rowPartitionOffsets,
+    const std::optional<NormFp8RowsTensors>& fp8Rows) const {
     if (!compiledStage) {
         throw std::runtime_error("stampLayerNorm requires non-null compiled stage.");
     }
@@ -1567,10 +1725,10 @@ std::shared_ptr<StampedLayerNorm> FusedEquation::stampLayerNorm(
         if (output.getDataType() != compiledStage->output_dtype || output.getDimensions() != output_dims) {
             throw std::runtime_error("Preallocated LayerNorm output does not match compiled dtype/shape.");
         }
-    } else {
+    } else if (!compiledStage->fp8_rows.has_value() || compiledStage->fp8_rows->values_output.has_value()) {
         output = Tensor(input.getPlacement(), TensorDescriptor(compiledStage->output_dtype, output_dims));
     }
-    return std::make_shared<StampedLayerNorm>(compiledStage, input, scale, bias, output, stream, rowPartitionOffsets);
+    return std::make_shared<StampedLayerNorm>(compiledStage, input, scale, bias, output, stream, rowPartitionOffsets, nullptr, fp8Rows);
 }
 
 std::shared_ptr<StampedLayerNormBackward> FusedEquation::stampLayerNormBackward(
@@ -1686,6 +1844,18 @@ shared_ptr<CompiledRmsNorm> EquationCompiler::compileRmsNorm(const PhysicalExpre
     compiled->compute_dtype = compute_dtype;
     requireLayerNormContract("Thor RMSNorm expression stage", input_dtype, output_dtype, scale_dtype, scale_dtype, compute_dtype,
                              compiled->epsilon);
+    return compiled;
+}
+
+shared_ptr<CompiledRmsNorm> EquationCompiler::compileRmsNorm(const PhysicalExpression& expr, const std::vector<CompiledStageOutput>& outputs) {
+    shared_ptr<CompiledRmsNorm> compiled = compileRmsNorm(expr);
+    compiled->fp8_rows = normFp8RowsOf(expr, outputs, "RMSNorm");
+    return compiled;
+}
+
+shared_ptr<CompiledLayerNorm> EquationCompiler::compileLayerNorm(const PhysicalExpression& expr, const std::vector<CompiledStageOutput>& outputs) {
+    shared_ptr<CompiledLayerNorm> compiled = compileLayerNorm(expr);
+    compiled->fp8_rows = normFp8RowsOf(expr, outputs, "LayerNorm");
     return compiled;
 }
 

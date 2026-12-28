@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -12,11 +13,16 @@
 #include <vector>
 #include "DeepLearning/Implementation/ThorError.h"
 
+#include "DeepLearning/Implementation/Layers/CustomLayer.h"
 #include "DeepLearning/Implementation/Layers/Layer.h"
 #include "DeepLearning/Implementation/Layers/MultiConnectionLayer.h"
 #include "DeepLearning/Implementation/Layers/DistinctProducerStreamJoin.h"
 #include "DeepLearning/Implementation/Layers/DistinctTargetStreamFanout.h"
+#include "DeepLearning/Implementation/Layers/OwnKernels.h"
 #include "Utilities/Expression/CudaHelpers.h"
+#include "Utilities/Expression/DirectConvSourceText.h"
+#include "Utilities/Expression/FusableKernels.h"
+#include "Utilities/Expression/PlanFusion.h"
 #include "Utilities/TensorOperations/Misc/Concatenate.h"
 #include "Utilities/TensorOperations/Misc/Split.h"
 
@@ -56,8 +62,16 @@ namespace ThorImplementation {
  * it moves (one kernel launch reads every input and writes the output, converting as TypeConverter does). The backward
  * split converts the output's gradient back to each input's type. An input of an integral type (BOOLEAN included), or
  * every input when the output's type is integral, takes no gradient: its split destination is null.
+ *
+ * A partial batch is moved whole, as every dense layer computes it (Thor's partial-batch contract, NetworkInput.h). The
+ * gradient is zero past the valid examples, and what reads an input's gradient reads all of it: rows left out would keep an
+ * earlier batch's.
+ *
+ * Fusing (OwnKernels.h): the copy of each input is offered by itself, to be one kernel with the one that makes the input,
+ * which then writes it in its place in the output; and in the backward with the one that reads the input's gradient, which
+ * then reads it in its place there. What no kernel takes is moved in one launch, as when nothing is fused.
  */
-class Concatenate : public MultiConnectionLayer {
+class Concatenate : public MultiConnectionLayer, public OwnKernels {
    public:
     ~Concatenate() override {}
 
@@ -190,14 +204,86 @@ class Concatenate : public MultiConnectionLayer {
         }
         THOR_THROW_IF_FALSE(packedSliceElements > 0);
 
-        outerSlicesPerBatch = 1;
-        for (uint32_t d = 1; d < axis; ++d)
-            outerSlicesPerBatch = checkedMultiply(outerSlicesPerBatch, outputDimensions[d],
-                                                  "Concatenate outer geometry overflow.");
+        outerSlices = 1;
+        for (uint32_t d = 0; d < axis; ++d)
+            outerSlices = checkedMultiply(outerSlices, outputDimensions[d], "Concatenate outer geometry overflow.");
 
         for (unsigned int i = 0; i < featureInputs.size(); ++i)
             allFeatureInputTensorIds.insert(featureInputs[i].value().getTensorId());
+
+        // The gradients' dtypes: BF16 of an FP8 tensor (gradientDataTypeOf), as the layers that read the output and wrote
+        // the inputs make them.
+        errorSplitTensorDataTypes.assign(numSplitTensors, outputDataType);
+        for (uint32_t i = 0; i < numSplitTensors; ++i)
+            errorSplitTensorDataTypes[i] = i < errorOutputs.size() && errorOutputs[i].has_value() ? errorOutputs[i]->getDataType() : gradientDataTypeOf(splitTensorDataTypes[i]);
+
+        // Nothing is fused until NetworkKernelFusion says so again.
+        fusions.clear();
+        ++changes;
     }
+
+    void replaceErrorInput(std::optional<Tensor> oldErrorInput, std::optional<Tensor> newErrorInput) override {
+        MultiConnectionLayer::replaceErrorInput(oldErrorInput, newErrorInput);
+        ++changes;
+    }
+
+    // Fusing kernels across layers (OwnKernels.h): a launch an input.
+    [[nodiscard]] std::vector<Launch> ownLaunchesIn(LayerPass pass) override {
+        const bool forward = pass != LayerPass::Backward;
+        if (spanElementsPerSplitTensor.empty() || !featureOutputs.at(0).has_value() || (!forward && !errorInputs.at(0).has_value())) return {};
+        const Tensor whole = forward ? featureOutputs[0].value() : errorInputs[0].value();
+        const bool offered = hasWordPackets(pass) && whole.isDenseContiguous();
+        const uint64_t bytes = TensorDescriptor::getArraySizeInBytes(1, whole.getDataType());
+        ConcatenatedSpan span;
+        span.slice = packedSliceElements();
+        span.slices = whole.getTotalNumElements() / span.slice;
+        uintptr_t part = reinterpret_cast<uintptr_t>(whole.getMemPtr<void>());
+        std::vector<Launch> launches(featureInputs.size());
+        for (size_t i = 0; i < launches.size(); ++i) {
+            span.span = spanElementsPerSplitTensor[i];
+            const std::optional<Tensor> &own = forward ? featureInputs[i] : errorOutputs[i];
+            const uint64_t partBytes = span.slices * span.span * bytes;
+            if (span.span != 0 && own.has_value()) {
+                // (The part's memory is counted as if the parts were one after another.)
+                (forward ? launches[i].written_parts : launches[i].read_parts).push_back({part, partBytes});
+                (forward ? launches[i].reads : launches[i].writes).push_back(own.value());
+                (forward ? launches[i].writes : launches[i].reads).push_back(whole);
+                if (offered && (forward ? isWrittenInSectors(span) : span.span * bytes >= kSectorBytes) && own->isDenseContiguous() && isFused(own->getDataType()) && isFused(whole.getDataType())) {
+                    auto offer = std::make_shared<StageFusionOffer>();
+                    offer->inputs = launches[i].reads;
+                    offer->outputs = launches[i].writes;
+                    offer->own_kernel = [span, forward](const std::vector<StageFusionTensor> &reads, const std::vector<StageFusionTensor> &writes) {
+                        const StageFusionTensor &from = reads.at(0), &to = writes.at(0);
+                        return StageFusion{{fusableSpanCopy(from.tensor, from.dtype, to.tensor, to.dtype, span, /*apart=*/!forward)}, {}};
+                    };
+                    launches[i].offer = std::move(offer);
+                }
+            }
+            part += partBytes;
+            span.offset += span.span;
+        }
+        return launches;
+    }
+    [[nodiscard]] Stream ownKernelsStream() const override { return streams.at(0); }
+    [[nodiscard]] std::string ownKernelsLabel() const override { return "Concatenate#" + std::to_string(getId()); }
+    [[nodiscard]] std::vector<Layer *> layersReadingOwnOutput(LayerPass pass, const Tensor &output) const override {
+        if (pass != LayerPass::Backward) return nextLayers.at(0).has_value() ? CustomLayer::layersReadingFeature(nextLayers[0].value()) : std::vector<Layer *>{};
+        for (size_t i = 0; i < errorOutputs.size(); ++i)
+            if (errorOutputs[i].has_value() && errorOutputs[i].value() == output && previousLayers[i].has_value())
+                return CustomLayer::layersReadingGradient(previousLayers[i].value(), output);
+        return {};
+    }
+    [[nodiscard]] bool ownBackwardMayRead(const Tensor &) const override { return false; }
+    void setOwnKernelFusion(LayerPass pass, std::shared_ptr<const PlanFusion> fusion) override {
+        fusions.erase(pass);
+        if (fusion == nullptr) return;
+        // Null for the inputs whose copy a fused kernel does.
+        std::vector<void *> moved = pass == LayerPass::Backward ? splitTensorErrorOutputMemories : splitTensorFeatureInputMemories;
+        for (size_t i = 0; i < moved.size(); ++i)
+            if (fusion->stages.at(i) != PlanFusion::Launches::AsStamped) moved[i] = nullptr;
+        fusions[pass] = {std::move(fusion), std::move(moved)};
+    }
+    [[nodiscard]] uint64_t ownKernelsGeneration() const override { return changes; }
 
     void initialize() override {
         MultiConnectionLayer::initialize();
@@ -217,14 +303,14 @@ class Concatenate : public MultiConnectionLayer {
 
     void backward(std::optional<Tensor> errorInput, uint32_t batchSize = 0) override {
         if (errorInput.has_value()) {
-            const uint64_t activeOuterSlices = resolveActiveOuterSlices(errorInput.value().getDescriptor(), batchSize);
-            launchSplit(splitTensorErrorOutputMemories,
-                        splitTensorDataTypes,
+            launchSplit(memoriesMovedIn(LayerPass::Backward),
+                        errorSplitTensorDataTypes,
                         errorInput.value().getMemPtr(),
-                        outputDataType,
-                        activeOuterSlices,
+                        errorInput.value().getDataType(),
+                        outerSlices,
                         spanElementsPerSplitTensor,
                         streams[0]);
+            launchFused(LayerPass::Backward);
         }
 
         ThorImplementation::detail::recordCompletionAndWaitOnDistinctTargetStreams(
@@ -271,17 +357,17 @@ class Concatenate : public MultiConnectionLayer {
 
         detail::waitForDistinctProducerStreams(streams[0], streams, forwardInputReadyEvents, 1);
 
-        const uint64_t activeOuterSlices =
-            axis == 0 ? 1 : checkedMultiply(currentValidExampleCount, outerSlicesPerBatch,
-                                            "Concatenate active outer-slice count overflow.");
+        const LayerPass pass = isInferenceOnly() || validationPass ? LayerPass::Evaluation : LayerPass::Training;
         launchConcatenate(
             featureOutputs[0].value().getMemPtr(),
             outputDataType,
-            splitTensorFeatureInputMemories,
+            memoriesMovedIn(pass),
             splitTensorDataTypes,
-            activeOuterSlices,
+            outerSlices,
             spanElementsPerSplitTensor,
-            streams[0]);
+            streams[0],
+            NullSources::AreWrittenElsewhere);
+        launchFused(pass);
 
         uint32_t outputValidExampleCount = currentValidExampleCount;
         if (axis == 0) {
@@ -306,7 +392,7 @@ class Concatenate : public MultiConnectionLayer {
         splitTensorErrorOutputMemories.clear();
         splitTensorDataTypes.clear();
         spanElementsPerSplitTensor.clear();
-        outerSlicesPerBatch = 1;
+        outerSlices = 1;
         for (Event& event : forwardInputReadyEvents)
             event = Event();
         backwardOutputsReadyEvent = Event();
@@ -365,7 +451,7 @@ class Concatenate : public MultiConnectionLayer {
         previousLayers[inputIndex] = previousLayer;
         featureInputs[inputIndex] = featureInput;
         if (backPropagateError && !isInferenceOnly() && takesGradient(featureInput.value().getDescriptor().getDataType()))
-            errorOutputs[inputIndex] = featureInput.value().clone();
+            errorOutputs[inputIndex] = gradientTensorLike(featureInput.value());
         else
             errorOutputs[inputIndex] = std::nullopt;
 
@@ -386,6 +472,52 @@ class Concatenate : public MultiConnectionLayer {
     // A gradient passes through the conversion only between floating-point types.
     bool takesGradient(DataType inputDataType) const {
         return !TensorDescriptor::isIntegralType(inputDataType) && !TensorDescriptor::isIntegralType(outputDataType);
+    }
+
+    static bool isFused(DataType dataType) { return DirectConvText::isValueDType(dataType) || DirectConvText::isFp8DType(dataType); }
+
+    uint64_t packedSliceElements() const {
+        uint64_t elements = 0;
+        for (const uint64_t span : spanElementsPerSplitTensor) elements += span;
+        return elements;
+    }
+
+    // Memory is moved in sectors. One launch writes a slice's inputs into the sectors they share while these are in the L2.
+    // Launches of their own each read and write the shared ones again: with 40 of a slice's 160 bytes, and 12 of 48, networks
+    // took 1.4 and 1.7 times as long fused as apart (RTX 5090, zip 2553). So an input is written in place only where it shares
+    // no sector. Read in place, it costs at most the two sectors its ends share, against a write and a read of the copy: that
+    // pays from a sector on.
+    static constexpr uint64_t kSectorBytes = 32;
+    bool isWrittenInSectors(const ConcatenatedSpan &span) const {
+        return (span.slice | span.offset | span.span) * TensorDescriptor::getArraySizeInBytes(1, outputDataType) % kSectorBytes == 0;
+    }
+
+    // Whether every input's part of a slice is 4-byte words of both types from a word on. Narrower ones are moved in shifted
+    // packets, all of them together (launchConcatenate), which no fused kernel does.
+    // Of the backward, of their gradients.
+    bool hasWordPackets(LayerPass pass) const {
+        constexpr uint64_t kWordBytes = 4;
+        const bool backward = pass == LayerPass::Backward;
+        if (backward && (errorInputs.empty() || !errorInputs[0].has_value())) return false;
+        const DataType whole = backward ? errorInputs[0]->getDataType() : outputDataType;
+        uint64_t bytes = 0;
+        for (size_t i = 0; i < spanElementsPerSplitTensor.size(); ++i)
+            for (const DataType dataType : {backward ? errorSplitTensorDataTypes.at(i) : splitTensorDataTypes[i], whole})
+                bytes |= spanElementsPerSplitTensor[i] * TensorDescriptor::getArraySizeInBytes(1, dataType);
+        return bytes % kWordBytes == 0;
+    }
+
+    // The inputs, or in the backward their gradients, that the one launch moves; the others are null.
+    const std::vector<void *> &memoriesMovedIn(LayerPass pass) const {
+        const auto fused = fusions.find(pass);
+        if (fused != fusions.end()) return fused->second.moved;
+        return pass == LayerPass::Backward ? splitTensorErrorOutputMemories : splitTensorFeatureInputMemories;
+    }
+    // The fused kernels that are launched here: a forward's, which end in an input's copy, and a backward's, which begin with it.
+    void launchFused(LayerPass pass) {
+        const auto fused = fusions.find(pass);
+        if (fused == fusions.end()) return;
+        for (const auto &[input, kernels] : fused->second.fusion->launched_at) kernels->run(streams[0]);
     }
 
     static std::string dimensionsToString(const std::vector<uint64_t> &dimensions) {
@@ -430,32 +562,26 @@ class Concatenate : public MultiConnectionLayer {
         return lhs * rhs;
     }
 
-    uint64_t resolveActiveOuterSlices(const TensorDescriptor &descriptor, uint32_t batchSize) const {
-        if (axis == 0) return 1;
-        const std::vector<uint64_t> &dimensions = descriptor.getDimensions();
-        THOR_THROW_IF_FALSE(!dimensions.empty());
-        THOR_THROW_IF_FALSE(dimensions.front() >= 1);
-        THOR_THROW_IF_FALSE(dimensions.front() <= std::numeric_limits<uint32_t>::max());
-        const uint32_t physicalBatchCapacity = static_cast<uint32_t>(dimensions.front());
-        const uint32_t validExamples = batchSize == 0 ? physicalBatchCapacity : batchSize;
-        THOR_THROW_IF_FALSE(validExamples >= 1);
-        THOR_THROW_IF_FALSE(validExamples <= physicalBatchCapacity);
-        return checkedMultiply(validExamples, outerSlicesPerBatch,
-                               "Concatenate active outer-slice count overflow.");
-    }
-
     unsigned int axis;
 
     std::vector<void *> splitTensorFeatureInputMemories;
     std::vector<void *> splitTensorErrorOutputMemories;
     std::vector<DataType> splitTensorDataTypes;
+    std::vector<DataType> errorSplitTensorDataTypes;  // of the inputs' gradients
     std::vector<uint64_t> spanElementsPerSplitTensor;
-    uint64_t outerSlicesPerBatch = 1;
+    uint64_t outerSlices = 1;
 
     std::set<unsigned long> allFeatureInputTensorIds;
     std::set<unsigned long> stillWaitingForFeatureInputTensors;
     uint32_t currentValidExampleCount = 0;
     bool batchCardinalitySet = false;
+
+    struct Fused {
+        std::shared_ptr<const PlanFusion> fusion;
+        std::vector<void *> moved;  // memoriesMovedIn
+    };
+    std::map<LayerPass, Fused> fusions;
+    uint64_t changes = 0;  // of its launches, for NetworkKernelFusion
 
     std::vector<Event> forwardInputReadyEvents;
     Event backwardOutputsReadyEvent;

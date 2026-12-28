@@ -325,7 +325,6 @@ TEST(LayerNormLogicalRagged, SavedTrainingAtB2AndB7MatchesFiniteDifferenceInputG
         const auto actualDx = downloadFloats(errors[0].value(), ends.back() * 3);
         const array<float,3> gamma = {initialWeights[0], initialWeights[1], initialWeights[2]};
         const array<float,3> beta = {initialBiases[0], initialBiases[1], initialBiases[2]};
-        const float gradientScale = Impl::Loss::getLossScalingFactor();
         for (uint64_t token = 0; token < ends.back(); ++token) {
             array<float,3> x = {inputValue(token,0), inputValue(token,1), inputValue(token,2)};
             for (uint32_t c = 0; c < 3; ++c) {
@@ -336,7 +335,7 @@ TEST(LayerNormLogicalRagged, SavedTrainingAtB2AndB7MatchesFiniteDifferenceInputG
                 lower[c] -= h;
                 const float numerical = (tokenLoss(upper, gamma, beta, token) -
                                          tokenLoss(lower, gamma, beta, token)) / (2.0f*h);
-                EXPECT_NEAR(actualDx[token*3+c] / gradientScale, numerical, 3e-2f)
+                EXPECT_NEAR(actualDx[token*3+c], numerical, 3e-2f)
                     << "token " << token << " channel " << c;
             }
         }

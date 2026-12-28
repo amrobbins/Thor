@@ -113,7 +113,7 @@ vector<float> copyFp32ToHost(const Impl::Tensor& tensor) {
 
 pair<double, double> poissonReference(double prediction, double label) {
     const double loss = exp(prediction) - label * prediction;
-    const double gradient = (exp(prediction) - label) * Impl::Loss::getLossScalingFactor();
+    const double gradient = exp(prediction) - label;
     return {loss, gradient};
 }
 
@@ -128,8 +128,7 @@ pair<double, double> tweedieReference(double prediction, double label) {
     const double loss = 2.0 * (pow(safeTarget, twoMinusP) / (oneMinusP * twoMinusP) -
                                target * pow(mean, oneMinusP) / oneMinusP +
                                pow(mean, twoMinusP) / twoMinusP);
-    const double gradient = 2.0 * (pow(mean, 1.0 - power) - target * pow(mean, -power)) *
-                            Impl::Loss::getLossScalingFactor();
+    const double gradient = 2.0 * (pow(mean, 1.0 - power) - target * pow(mean, -power));
     return {loss, gradient};
 }
 
@@ -148,8 +147,7 @@ pair<double, double> gammaReference(double meanInput, double target, double disp
     const double mean = max(meanInput, eps);
     const double phi = max(dispersion, eps);
     const double concentration = 1.0 / phi;
-    const double meanGradient = concentration * (1.0 / mean - target / (mean * mean)) *
-                                Impl::Loss::getLossScalingFactor();
+    const double meanGradient = concentration * (1.0 / mean - target / (mean * mean));
 
     // Use a numerical reference for dLoss/dDispersion so this test is independent
     // of Thor's digamma implementation while still qualifying the second ragged
@@ -157,7 +155,7 @@ pair<double, double> gammaReference(double meanInput, double target, double disp
     const double h = 1.0e-4 * max(1.0, phi);
     const double dispersionGradient =
         (gammaLossReference(meanInput, target, phi + h) - gammaLossReference(meanInput, target, phi - h)) /
-        (2.0 * h) * Impl::Loss::getLossScalingFactor();
+        (2.0 * h);
     return {meanGradient, dispersionGradient};
 }
 

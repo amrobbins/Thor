@@ -10,6 +10,7 @@
 #include "Utilities/Expression/ExprShapeRules.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/Fp8BlockCopies.h"
+#include "Utilities/Expression/GeneralFormLowering.h"
 #include "Utilities/Expression/SqueezeAxes.h"
 
 #include <algorithm>
@@ -1880,11 +1881,13 @@ std::shared_ptr<PreparedConvenienceRunPlan> FusedEquation::prepareConvenienceRun
 
 // A retained forward pre-activation is a direct Conv1D fold's or a DIRECT_CONVND's whose own stage runs (not one whose
 // value is computed another way, its beta), stored by that stage, which names the node it is kept for, so the node
-// need not be a public output.
+// need not be a public output. A POOL of overlapping max windows keeps a second value the same way: each maximum's
+// place (poolKeepsPlaces).
 bool fused_equation_parts::keepsPreactivationNode(const PhysicalExpression& expr, uint32_t node_idx) {
     if (node_idx >= expr.nodes.size()) return false;
     const ExprNode& node = expr.nodes[node_idx];
-    return (node.op == ExprOp::DIRECT_CONV1D && node.direct_conv1d_fold) || (isDirectConvNdForwardOp(node.op) && node.beta_node == UINT32_MAX);
+    return (node.op == ExprOp::DIRECT_CONV1D && node.direct_conv1d_fold) || (isDirectConvNdForwardOp(node.op) && node.beta_node == UINT32_MAX) ||
+           (isPoolOp(node.op) && poolKeepsPlaces(node));
 }
 
 static bool expressionHasBiasedAttention(const PhysicalExpression& expr) {
@@ -1948,6 +1951,51 @@ static bool rewriteByteFreeTransposesAsReshapes(PhysicalExpression& expr,
     return changed;
 }
 
+// Every node's dims in a compile, its tensor inputs' taken from the values bound to them.
+static std::vector<std::vector<uint64_t>> boundNodeDims(const PhysicalExpression& expr,
+                                                        const std::vector<NamedInput>& root_inputs,
+                                                        const std::unordered_map<uint32_t, RuntimeInputValue>& root_values) {
+    std::unordered_map<std::string, std::vector<uint64_t>> input_dims;
+    for (const NamedInput& input : root_inputs) {
+        auto value_it = root_values.find(input.slot);
+        if (input.kind == NamedInput::Kind::Tensor && value_it != root_values.end()) {
+            input_dims.emplace(input.name, runtimeInputDims(value_it->second));
+        }
+    }
+    return autodiff_detail::inferForwardNodeDims(expr, input_dims);
+}
+
+// A node whose value is a view that is not dense, as the stamp tells a reshape's source
+// (runtimeAliasLayoutKindForNode): a bound input or a strided view whose layout is not dense, seen through squeezes,
+// unsqueezes and reshapes. A computed value is dense.
+static bool isNonDenseView(const PhysicalExpression& expr,
+                           const std::unordered_map<uint32_t, RuntimeInputValue>& root_values,
+                           uint32_t node_idx) {
+    const ExprNode& node = expr.nodes.at(node_idx);
+    switch (node.op) {
+        case ExprOp::INPUT: {
+            auto value_it = root_values.find(node.input_slot);
+            if (value_it == root_values.end()) {
+                throw std::runtime_error("An input has no bound value to read its layout from.");
+            }
+            return runtimeInputIsNonDenseTensorView(value_it->second);
+        }
+        case ExprOp::STRIDED_VIEW:
+            return node.view_strides != StridedSpan::denseStrides(node.view_dims);
+        case ExprOp::SQUEEZE:
+        case ExprOp::UNSQUEEZE:
+        case ExprOp::RESHAPE:
+            return isNonDenseView(expr, root_values, node.lhs);
+        default:
+            return false;
+    }
+}
+
+static std::function<bool(uint32_t)> nonDenseViewTest(const PhysicalExpression& expr,
+                                                      const std::unordered_map<uint32_t, RuntimeInputValue>& root_values) {
+    return [&expr, &root_values](uint32_t node_idx) { return isNonDenseView(expr, root_values, node_idx); };
+}
+
 // rewriteByteFreeTransposesAsReshapes over a compile's expression, with its tensor inputs' dims taken from the values
 // bound to them.
 static void rewriteByteFreeTransposesForRootValues(PhysicalExpression& expr,
@@ -1956,36 +2004,7 @@ static void rewriteByteFreeTransposesForRootValues(PhysicalExpression& expr,
     if (std::none_of(expr.nodes.begin(), expr.nodes.end(), [](const ExprNode& node) { return node.op == ExprOp::TRANSPOSE; })) {
         return;
     }
-    std::unordered_map<std::string, std::vector<uint64_t>> input_dims;
-    for (const NamedInput& input : root_inputs) {
-        auto value_it = root_values.find(input.slot);
-        if (input.kind == NamedInput::Kind::Tensor && value_it != root_values.end()) {
-            input_dims.emplace(input.name, runtimeInputDims(value_it->second));
-        }
-    }
-    // As the stamp tells a reshape's source (runtimeAliasLayoutKindForNode): a bound input or a strided view whose
-    // layout is not dense, seen through squeezes, unsqueezes and reshapes. A computed value is dense.
-    std::function<bool(uint32_t)> non_dense_view = [&](uint32_t node_idx) -> bool {
-        const ExprNode& node = expr.nodes.at(node_idx);
-        switch (node.op) {
-            case ExprOp::INPUT: {
-                auto value_it = root_values.find(node.input_slot);
-                if (value_it == root_values.end()) {
-                    throw std::runtime_error("A transposed input has no bound value to read its layout from.");
-                }
-                return runtimeInputIsNonDenseTensorView(value_it->second);
-            }
-            case ExprOp::STRIDED_VIEW:
-                return node.view_strides != StridedSpan::denseStrides(node.view_dims);
-            case ExprOp::SQUEEZE:
-            case ExprOp::UNSQUEEZE:
-            case ExprOp::RESHAPE:
-                return non_dense_view(node.lhs);
-            default:
-                return false;
-        }
-    };
-    rewriteByteFreeTransposesAsReshapes(expr, autodiff_detail::inferForwardNodeDims(expr, input_dims), non_dense_view);
+    rewriteByteFreeTransposesAsReshapes(expr, boundNodeDims(expr, root_inputs, root_values), nonDenseViewTest(expr, root_values));
 }
 
 // An additive attention bias whose key-sequence (last) extent is one adds the same value to every score of a softmax
@@ -2023,14 +2042,27 @@ static void elideKeyConstantAttentionBiasesForRootValues(PhysicalExpression& exp
     if (!expressionHasBiasedAttention(expr)) {
         return;
     }
-    std::unordered_map<std::string, std::vector<uint64_t>> input_dims;
-    for (const NamedInput& input : root_inputs) {
-        auto value_it = root_values.find(input.slot);
-        if (input.kind == NamedInput::Kind::Tensor && value_it != root_values.end()) {
-            input_dims.emplace(input.name, runtimeInputDims(value_it->second));
-        }
+    elideKeyConstantAttentionBiases(expr, boundNodeDims(expr, root_inputs, root_values));
+}
+
+// lowerToGeneralForms over a compile's outputs, with the tensor inputs' dims and dtypes those of the values bound to them.
+static void lowerToGeneralFormsForRootValues(PhysicalOutputs& outputs,
+                                             const std::vector<NamedInput>& root_inputs,
+                                             const std::unordered_map<uint32_t, RuntimeInputValue>& root_values,
+                                             const std::vector<DataType>& root_input_dtypes) {
+    PhysicalExpression& expr = *outputs.expr;
+    if (!expressionMayHaveGeneralForms(expr)) {
+        return;
     }
-    elideKeyConstantAttentionBiases(expr, autodiff_detail::inferForwardNodeDims(expr, input_dims));
+    PhysicalOutputs resolved = outputs;
+    resolved.expr = std::make_shared<PhysicalExpression>(expr);
+    resolveOutputsDTypesInPlace(resolved, root_input_dtypes);
+    std::vector<DataType> node_dtypes;
+    node_dtypes.reserve(resolved.expr->nodes.size());
+    for (const ExprNode& node : resolved.expr->nodes) {
+        node_dtypes.push_back(node.output_dtype.value());
+    }
+    lowerToGeneralForms(expr, outputs.outputs, boundNodeDims(expr, root_inputs, root_values), node_dtypes, nonDenseViewTest(expr, root_values));
 }
 
 // A forward plan writes no output named in forward_unwritten_outputs (PhysicalOutputs); a retained value at its node is
@@ -2064,11 +2096,14 @@ std::shared_ptr<CompiledOutputs> FusedEquation::compileForRootValues(
                                              [](const ExprNode& node) { return node.op == ExprOp::TRANSPOSE; });
     // So is a biased attention: a bias constant along the key sequence is dropped (elideKeyConstantAttentionBiases).
     const bool has_biased_attention = outputs_template.expr && expressionHasBiasedAttention(*outputs_template.expr);
+    // And an op that is a broadcast or a reduction at some shapes (GeneralFormLowering.h).
+    const bool has_general_forms = outputs_template.expr && expressionMayHaveGeneralForms(*outputs_template.expr);
     const bool has_shape_dependent_gemm_lowering =
         (outputs_template.expr && expressionHasPotentialGemmLoweringPattern(*outputs_template.expr)) ||
         !retained_forward_preactivation_node_indices.empty();
 
-    if (!backward_config.has_value() && !has_shape_dependent_gemm_lowering && !has_transpose && !has_biased_attention) {
+    if (!backward_config.has_value() && !has_shape_dependent_gemm_lowering && !has_transpose && !has_biased_attention &&
+        !has_general_forms) {
         std::shared_ptr<CompiledOutputs> cached_compiled_outputs;
         if (compiled_outputs_runtime_cache->tryGet(dtype_cache_key, cached_compiled_outputs)) {
             return cached_compiled_outputs;
@@ -2118,12 +2153,19 @@ std::shared_ptr<CompiledOutputs> FusedEquation::compileForRootValues(
                                               dtype_resolved_outputs.expr.get(),
                                               retained_forward_nodes.empty() ? nullptr : &retained_forward_nodes);
 
-        // A direct Conv1D fold or a direct convNd stores its pre-activation beside its output, for each node named here.
+        // A direct Conv1D fold or a direct convNd stores its pre-activation beside its output, and a pooling of
+        // overlapping max windows its maxima's places, for each node named here.
         for (uint32_t node_idx : retained_forward_preactivation_node_indices) {
             if (node_idx >= resolved_outputs.expr->nodes.size() || !keepsPreactivationNode(*resolved_outputs.expr, node_idx)) {
-                throw std::runtime_error("A retained pre-activation must name a direct Conv1D fold or a direct convNd node.");
+                throw std::runtime_error(
+                    "A retained pre-activation must name a direct Conv1D fold, a direct convNd or an overlapping max pooling node.");
             }
             ExprNode& fold = resolved_outputs.expr->nodes[node_idx];
+            if (isPoolOp(fold.op)) {
+                fold.pool_keeps_places = true;
+                fold.pool_places_node = node_idx;
+                continue;
+            }
             fold.direct_conv1d_fold_preactivation = true;
             fold.direct_conv1d_fold_preactivation_node = node_idx;
         }
@@ -2131,6 +2173,7 @@ std::shared_ptr<CompiledOutputs> FusedEquation::compileForRootValues(
 
     elideKeyConstantAttentionBiasesForRootValues(*resolved_outputs.expr, root_inputs, root_values);
     rewriteByteFreeTransposesForRootValues(*resolved_outputs.expr, root_inputs, root_values);
+    lowerToGeneralFormsForRootValues(resolved_outputs, root_inputs, root_values, dtype_cache_key.root_input_dtypes);
     resolveOutputsDTypesInPlace(resolved_outputs, dtype_cache_key.root_input_dtypes);
 
     std::shared_ptr<CompiledOutputs> compiled_outputs = EquationCompiler::compile(resolved_outputs, base_signature, true);

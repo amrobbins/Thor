@@ -55,6 +55,8 @@
 // and its time by itself (as the layer table's infer_fwd; apart, the normalization's kernel is not in it). With --fp8
 // the block's convolutions of one group have fp8BlockScaling, each pass on the faster engine as timed at placement.
 //
+// --census[=<csv>]: nothing is timed. Each block's launches that are still apart, and why (FusionCensus.h).
+//
 // Engines (--engines). A 1x1 stride-1 convolution on channels-last data is a GEMM on [N x H x W, C_in] with no copy.
 // At each block's 1x1 shapes, four engines, each a placed training network as above (rivet, the layer, MSE, SGD), no
 // bias, no activation:
@@ -206,8 +208,10 @@
 #include "Utilities/TensorOperations/DeepLearning/BatchNormKernels.h"
 #include "Utilities/TensorOperations/DeepLearning/LayerNormForward.h"
 #include "Utilities/TensorOperations/GpuMatrixMultiply/CublasMatrixMultiply.h"
+#include "GatedBatchEnd.h"
 #include "Utilities/Common/Event.h"
 #include "Utilities/Common/Stream.h"
+#include "benchmarks/FusionCensus.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
 
 #include "cuda_bf16.h"
@@ -367,24 +371,14 @@ class Runner {
                 throw std::runtime_error("the stamp has no inputs");
             Stream gateStream(0);
             Event start(0, /*enableTiming=*/true);
-            Event end(0, /*enableTiming=*/true);
             checkCuda(launchSmallNetworkGateKernel(gateStream, static_cast<uint64_t>(holdUs * 1000.0)), "gate");
             start.record(gateStream);
             for (const std::shared_ptr<Impl::NetworkInput>& input : networkInputs) input->getStream().waitEvent(start);
-            uint32_t lastSlot = 0;
-            for (uint32_t i = 0; i < batches; ++i) {
-                lastSlot = static_cast<uint32_t>(next % kQueueDepth);
-                submit(lastSlot);
-            }
+            for (uint32_t i = 0; i < batches; ++i) submit(static_cast<uint32_t>(next % kQueueDepth));
             const bool gateStillHeld = cudaEventQuery(static_cast<cudaEvent_t>(start)) == cudaErrorNotReady;
-            // The last batch's end: its processing and its outputs.
-            gateStream.waitEvent(processingFinished[lastSlot]);
-            for (auto& [name, event] : outputReady[lastSlot]) {
-                (void)name;
-                gateStream.waitEvent(event);
-            }
-            end.record(gateStream);
-            const float ms = end.synchronizeAndReportElapsedTimeInMilliseconds(start);
+            // The last batch's end: its processing and its outputs, on their own streams (GatedBatchEnd.h).
+            std::vector<Event> ends = GatedBatchEnd::record(stamp);
+            const float ms = GatedBatchEnd::elapsedToLast(start, ends);
             drain();
             if (gateStillHeld) {
                 lastGatedBatches = batches;
@@ -711,6 +705,8 @@ struct Options {
     bool bias1x1 = false;  // each block's 1x1 with a bias and no activation, on cuDNN and on a GEMM; nothing else (runBias1x1)
     int placements = 5;
     bool otherNorms = false;  // RMSNorm, AdaptiveLayerNorm and InstanceNorm on cuDNN beside Thor's kernels; nothing else
+    bool census = false;  // --census: what fusing leaves apart in each block (FusionCensus.h); nothing is timed
+    std::string censusCsv;
     std::string profile;  // "train" or "infer": only that placement of each block, its gated batches inside cudaProfilerStart/Stop
     uint32_t batches = 16;
     int runs = 20;
@@ -738,6 +734,21 @@ PlacedBlock placeAndTime(const Options& o, const BlockSpec& spec, bool inference
     runner.warm(4);
     block.us = runner.gated(o.batches);
     return block;
+}
+
+// --census: every block, placed for training and for inference.
+void runCensus(const Options& o) {
+    FusionCensus census(o.censusCsv);
+    for (const std::string& kind : o.blocks) {
+        const BlockSpec spec{kind, o.batch, o.size, o.channels.at(kind), false, false, o.groupWidth};
+        for (const bool inference : {false, true}) {
+            const BuiltBlock built = buildBlock(spec, inference);
+            census.add(kind + (inference ? ", inference" : ", training"),
+                       built.network->place(static_cast<uint32_t>(spec.batch), inference, std::vector<int32_t>{0}, 1, /*networkOutputsOnGpu=*/inference),
+                       inference);
+        }
+    }
+    census.printReasons();
 }
 
 std::string usOrWhy(const std::optional<double>& us) { return us.has_value() ? fmt(us.value()) : "- (the gate opened early)"; }
@@ -2780,6 +2791,11 @@ Options parse(int argc, char** argv) {
                     throw std::invalid_argument("--channels takes block:C[,block:C...], not '" + pair + "'");
                 o.channels[pair.substr(0, colon)] = std::stoull(pair.substr(colon + 1));
             }
+        } else if (arg == "--census") {
+            o.census = true;
+        } else if (auto v = valueOf("--census=")) {
+            o.census = true;
+            o.censusCsv = v.value();
         } else if (arg == "--engines") {
             o.engines = true;
         } else if (arg == "--engines-only") {
@@ -2840,6 +2856,10 @@ int main(int argc, char** argv) {
         cudaDeviceProp prop{};
         checkCuda(cudaGetDeviceProperties(&prop, 0), "device properties");
         std::printf("%s; runs %d, samples %d\n", prop.name, o.runs, o.samples);
+        if (o.census) {
+            runCensus(o);
+            return 0;
+        }
         if (o.otherNorms) {
             runOtherNorms(o);
             return 0;

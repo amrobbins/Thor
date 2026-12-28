@@ -135,9 +135,9 @@ void applyRMSpropReferenceStep(RMSpropReferenceState& state,
     ASSERT_EQ(state.square_average.size(), rawGradient.size());
     ASSERT_GT(batchSize, 0u);
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
-        const float g = rawGradient[i] * invBatchLossScale;
+        const float g = rawGradient[i] * invBatchSize;
         state.square_average[i] = rho * state.square_average[i] + (1.0f - rho) * g * g;
         state.weights[i] -= alpha * g / (std::sqrt(state.square_average[i]) + epsilon);
     }

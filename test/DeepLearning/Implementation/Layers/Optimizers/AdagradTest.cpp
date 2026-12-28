@@ -148,9 +148,9 @@ void applyAdagradReferenceStep(AdagradReferenceState& state,
     ASSERT_EQ(state.accumulator.size(), rawGradient.size());
     ASSERT_GT(batchSize, 0u);
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
-        const float g = rawGradient[i] * invBatchLossScale;
+        const float g = rawGradient[i] * invBatchSize;
         state.accumulator[i] += g * g;
         state.weights[i] -= alpha * g / (std::sqrt(state.accumulator[i]) + epsilon);
     }
@@ -169,13 +169,13 @@ void applySparseAdagradReferenceStep(AdagradReferenceState& state,
     ASSERT_EQ(state.weights.size(), state.accumulator.size());
     ASSERT_GT(batchSize, 0u);
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     for (uint64_t u = 0; u < numRows; ++u) {
         const uint64_t row = rows[u];
         for (uint64_t d = 0; d < embeddingDim; ++d) {
             const uint64_t denseIndex = row * embeddingDim + d;
             ASSERT_LT(denseIndex, state.weights.size());
-            const float g = sparseGradientValues[u * embeddingDim + d] * invBatchLossScale;
+            const float g = sparseGradientValues[u * embeddingDim + d] * invBatchSize;
             state.accumulator[denseIndex] += g * g;
             state.weights[denseIndex] -= alpha * g / (std::sqrt(state.accumulator[denseIndex]) + epsilon);
         }
@@ -378,17 +378,17 @@ TEST(AdagradTest, SparseRowUpdatesOnlyTouchedRowsAndMatchCpuReference) {
     expectAllClose(copyGpuFp32TensorToValues(accumulator, stream), expected.accumulator, 4e-5f, 4e-5f);
 }
 
-TEST(AdagradTest, DenseAndSparseRuntimeScalarsIncludeLossScaling) {
+TEST(AdagradTest, DenseAndSparseRuntimeScalarsIncludeTheBatchSize) {
     Adagrad adagrad(5, 0.03f, 1e-7f);
 
     std::unordered_map<std::string, float> dense = adagrad.denseUpdateRuntimeScalars(/*batchSize=*/5, "__test__");
     ASSERT_EQ(dense.size(), 2u);
     expectMapHasValue(dense, "__test__alpha", 0.03f);
-    expectMapHasValue(dense, "__test__invBatchLossScale", 1.0f / (5.0f * Loss::getLossScalingFactor()));
+    expectMapHasValue(dense, "__test__invBatchSize", 1.0f / 5.0f);
 
     std::unordered_map<std::string, float> sparse = adagrad.sparseRowUpdateRuntimeScalars(/*batchSize=*/7);
     ASSERT_EQ(sparse.size(), 2u);
     expectMapHasValue(sparse, "alpha", 0.03f);
-    expectMapHasValue(sparse, "invBatchLossScale", 1.0f / (7.0f * Loss::getLossScalingFactor()));
+    expectMapHasValue(sparse, "invBatchSize", 1.0f / 7.0f);
 }
 

@@ -261,6 +261,10 @@ static uint64_t perElementSemanticFlops(ExprOp op) {
         case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::POOL:
+        case ExprOp::POOL_BACKWARD:
+        case ExprOp::UPSAMPLE:
+        case ExprOp::UPSAMPLE_BACKWARD:
         case ExprOp::DIRECT_CONVND:
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
@@ -398,6 +402,10 @@ std::vector<std::vector<uint64_t>> fused_equation_parts::inferFusedStageNodeDims
             case ExprOp::FP8_BLOCKS_ALONG_COLUMNS:
             case ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS:
             case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+            case ExprOp::POOL:
+            case ExprOp::POOL_BACKWARD:
+            case ExprOp::UPSAMPLE:
+            case ExprOp::UPSAMPLE_BACKWARD:
                 throw std::runtime_error("inferFusedStageNodeDimsForReachable encountered unknown ExprOp.");
             default:
                 node_dims[i] = inferNodeOutputDims(expr, static_cast<uint32_t>(i), node_dims);
@@ -572,6 +580,10 @@ static uint64_t computeFusedStageNodeFlops(const PhysicalExpression& expr,
         case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
         case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::POOL:
+        case ExprOp::POOL_BACKWARD:
+        case ExprOp::UPSAMPLE:
+        case ExprOp::UPSAMPLE_BACKWARD:
             throw std::runtime_error("Unexpected staged op inside fused kernel while computing FLOPs.");
     }
     throw std::runtime_error("Unknown fused expression op while computing FLOPs.");

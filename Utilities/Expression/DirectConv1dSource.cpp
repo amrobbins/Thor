@@ -36,6 +36,8 @@ std::string storageType(DataType dtype) {
             return "unsigned int";
         case DataType::UINT64:
             return "unsigned long long";
+        case DataType::INT64:
+            return "long long";
         default:
             throw std::invalid_argument("Direct conv1d: unsupported dtype.");
     }
@@ -50,6 +52,9 @@ std::string decode(const std::string& expr, DataType dtype) {
             return "__half2float(" + expr + ")";
         case DataType::BF16:
             return "__bfloat162float(" + expr + ")";
+        case DataType::FP8_E4M3:
+        case DataType::FP8_E5M2:
+            return "static_cast<float>(" + expr + ")";
         default:
             throw std::invalid_argument("Direct conv1d: unsupported value dtype.");
     }
@@ -74,17 +79,23 @@ std::string encode(const std::string& expr, DataType dtype) {
     }
 }
 
-// Two FP32 values as one pair of a 16-bit format: one conversion for both. a is the element at the lower address.
+// Two FP32 values as one pair of a 16-bit or FP8 format: one conversion for both. a is the element at the lower address.
 std::string encodePair(const std::string& a, const std::string& b, DataType dtype) {
     switch (dtype) {
         case DataType::FP16:
             return "thor::rounding::toFp16x2(" + a + ", " + b + ")";
         case DataType::BF16:
             return "thor::rounding::toBf16x2(" + a + ", " + b + ")";
+        case DataType::FP8_E4M3:
+            return "thor::rounding::toE4m3x2(" + a + ", " + b + ")";
+        case DataType::FP8_E5M2:
+            return "thor::rounding::toE5m2x2(" + a + ", " + b + ")";
         default:
             throw std::invalid_argument("Direct conv1d: unsupported pair dtype.");
     }
 }
+
+std::string decodeFp8Pair(const std::string& pair) { return "static_cast<float2>(" + pair + ")"; }
 
 std::string pairType(DataType dtype) {
     switch (dtype) {
@@ -92,6 +103,10 @@ std::string pairType(DataType dtype) {
             return "__half2";
         case DataType::BF16:
             return "__nv_bfloat162";
+        case DataType::FP8_E4M3:
+            return "__nv_fp8x2_e4m3";
+        case DataType::FP8_E5M2:
+            return "__nv_fp8x2_e5m2";
         default:
             throw std::invalid_argument("Direct conv1d: unsupported pair dtype.");
     }
@@ -107,6 +122,8 @@ std::string packetType(uint32_t packet_bytes, DataType dtype) {
             return "unsigned long long";
         case 4:
             return "unsigned int";
+        case 2:
+            return "unsigned short";
         default:
             throw std::logic_error("Direct conv1d: unsupported packet size.");
     }
@@ -207,7 +224,7 @@ void encodePacket(std::ostringstream& ss,
                   const std::function<std::string(uint32_t)>& value) {
     const uint32_t bytes = P * elementBytes(dtype);
     ss << indent << packetType(bytes, dtype) << " " << name << ";\n";
-    if (P >= 2 && elementBytes(dtype) == 2) {
+    if (P >= 2 && dtype != DataType::FP32) {
         for (uint32_t j = 0; j < P; j += 2) {
             ss << indent << "reinterpret_cast<" << pairType(dtype) << "*>(&" << name << ")[" << j / 2 << "] = "
                << encodePair(value(j), value(j + 1), dtype) << ";\n";
@@ -284,12 +301,13 @@ void validate(const RaggedForwardSpec& spec) {
     const uint32_t widest = spec.fold ? kMaxFoldKernelWidth : kMaxWideKernelWidth;
     if (spec.kernel_width == 0 || spec.kernel_width > widest)
         throw std::invalid_argument("Direct conv1d kernel width must be 1 ... " + std::to_string(widest) + (spec.fold ? " for a fold." : "."));
-    const bool wide = isWide(spec);
-    if (spec.filter_by_tap && (spec.fold || spec.kernel_width < kWideTapChunk))
-        throw std::invalid_argument("Direct conv1d: a filter is read by tap from " + std::to_string(kWideTapChunk) + " taps, and not by a fold.");
-    if (spec.reversed_filter && !wide) throw std::invalid_argument("Direct conv1d: only a wide filter is read reversed.");
-    if (!spec.epilogue.value_operands.empty() && !wide)
-        throw std::invalid_argument("Direct conv1d: only the wide ragged forward takes value operands.");
+    const bool wide = isWide(spec), walks = spec.taps == Taps::WALK;
+    if (walks && !walkTapsApply(spec))
+        throw std::invalid_argument("Direct conv1d walk taps are not a fold's, and take at most " +
+                                    std::to_string(kMaxChannelsLastKernelWidth) + " taps.");
+    if (spec.reversed_filter && !wide && !walks) throw std::invalid_argument("Direct conv1d: only a wide filter and walk taps are read reversed.");
+    if (!spec.epilogue.value_operands.empty() && !wide && !walks)
+        throw std::invalid_argument("Direct conv1d: only the wide ragged forward and walk taps take value operands.");
     if (spec.epilogue.value_operands.size() > kMaxValueOperands)
         throw std::invalid_argument("Direct conv1d: at most " + std::to_string(kMaxValueOperands) + " value operands.");
     for (DataType dtype : spec.epilogue.value_operands) {
@@ -308,40 +326,49 @@ void validate(const RaggedForwardSpec& spec) {
     if (spec.epilogue.result.empty()) throw std::invalid_argument("Direct conv1d epilogue result must not be empty.");
     if (spec.max_packet_elements != 1 && spec.max_packet_elements != 2 && spec.max_packet_elements != 4 && spec.max_packet_elements != 8)
         throw std::invalid_argument("Direct conv1d max_packet_elements must be 1, 2, 4 or 8.");
-    if (spec.taps != Taps::GATHER && spec.taps != Taps::WINDOW) throw std::invalid_argument("Direct conv1d: unknown tap form.");
+    if (spec.taps != Taps::GATHER && spec.taps != Taps::WINDOW && !walks) throw std::invalid_argument("Direct conv1d: unknown tap form.");
     if (spec.taps == Taps::WINDOW && !windowTapsApply(spec))
         throw std::invalid_argument("Direct conv1d window taps need dilation 1 and a kernel width of 2 ... " + std::to_string(kMaxKernelWidth) +
                                     ".");
     if (spec.values_per_step != 1 && spec.values_per_step != 2 && spec.values_per_step != 4 && spec.values_per_step != 8 &&
         spec.values_per_step != 16)
         throw std::invalid_argument("Direct conv1d values_per_step must be 1, 2, 4, 8 or 16.");
-    if (spec.values_per_step != 1 && spec.taps != Taps::WINDOW && !(wide && spec.dilation == 1))
-        throw std::invalid_argument("Direct conv1d values_per_step above 1 needs window taps, or a wide filter at dilation 1.");
+    if (spec.values_per_step != 1 && spec.taps == Taps::GATHER && !(wide && spec.dilation == 1))
+        throw std::invalid_argument("Direct conv1d values_per_step above 1 needs window or walk taps, or a wide filter at dilation 1.");
     if (spec.fold && spec.taps != Taps::GATHER) throw std::invalid_argument("Direct conv1d: a fold takes gather taps.");
     if (spec.keep_preactivation && !spec.fold) throw std::invalid_argument("Direct conv1d: only a fold keeps its pre-activation.");
     if (spec.fold_group_channels != 0 && (!spec.fold || spec.channels % spec.fold_group_channels != 0))
         throw std::invalid_argument("Direct conv1d: a fold's group channels divide its channels.");
 }
 
-bool isWide(const RaggedForwardSpec& spec) { return !spec.fold && (spec.kernel_width > kMaxKernelWidth || spec.filter_by_tap); }
-
-bool windowTapsApply(const RaggedForwardSpec& spec) {
-    return spec.dilation == 1 && spec.kernel_width >= 2 && !isWide(spec);
+bool isWide(const RaggedForwardSpec& spec) {
+    return !spec.fold && spec.taps != Taps::WALK && spec.kernel_width > kMaxKernelWidth;
 }
 
-bool wideBackwardPreferred(const RaggedForwardSpec& forward, uint32_t min_taps) {
-    if (forward.fold) return false;
-    if (forward.kernel_width > kMaxKernelWidth) return true;
-    return forward.dilation == 1 && forward.kernel_width >= std::max(min_taps, kWideTapChunk);
+bool windowTapsApply(const RaggedForwardSpec& spec) {
+    return spec.dilation == 1 && spec.kernel_width >= 2 && spec.kernel_width <= kMaxKernelWidth && !isWide(spec);
+}
+
+bool walkTapsApply(const RaggedForwardSpec& spec) {
+    return !spec.fold && spec.kernel_width >= 1 && spec.kernel_width <= kMaxChannelsLastKernelWidth;
 }
 
 uint64_t laneSlots(const RaggedForwardSpec& spec) {
     const uint64_t packets_per_row = spec.channels / packetElements(spec);
-    if (spec.taps != Taps::WINDOW) return packets_per_row;
+    if (spec.taps == Taps::GATHER) return packets_per_row;
     return (packets_per_row + kWarpSize - 1) / kWarpSize * kWarpSize;
 }
 
+namespace {
+// Whether walk taps are the ones to use, from min_taps taps without a dilation.
+bool walkTapsPreferred(const RaggedForwardSpec& spec, uint32_t min_taps) {
+    if (spec.dilation > 1) min_taps = spec.dilation <= kWalkSmallDilation ? kWalkMinTapsDilated : kWalkMinTapsFarApart;
+    return walkTapsApply(spec) && spec.kernel_width >= min_taps;
+}
+}  // namespace
+
 Taps preferredTaps(const RaggedForwardSpec& spec) {
+    if (walkTapsPreferred(spec, kWalkMinTaps)) return Taps::WALK;
     if (!windowTapsApply(spec) || spec.kernel_width < 4) return Taps::GATHER;
     RaggedForwardSpec window = spec;
     window.taps = Taps::WINDOW;
@@ -357,8 +384,8 @@ uint32_t packetElements(const RaggedForwardSpec& spec) {
     const bool wide = isWide(spec);
     if (wide) {
         widest = std::max(widest, 4U);
-        for (DataType dtype : spec.epilogue.value_operands) widest = std::max(widest, elementBytes(dtype));
     }
+    for (DataType dtype : spec.epilogue.value_operands) widest = std::max(widest, elementBytes(dtype));
     uint32_t packet = 1;
     // A fold's packet stays within a group of its planes.
     const uint64_t group = spec.fold_group_channels != 0 ? spec.fold_group_channels : spec.channels;
@@ -371,15 +398,42 @@ uint32_t packetElements(const RaggedForwardSpec& spec) {
     return packet;
 }
 
+namespace {
+
+// A ragged forward with walk taps as the dense one whose passes it takes. Its rows are the offsets', so the widths say nothing.
+ChannelsLastForwardSpec walkShape(const RaggedForwardSpec& spec) {
+    ChannelsLastForwardSpec shape;
+    shape.input_dtype = spec.input_dtype;
+    shape.filter_dtype = spec.filter_dtype;
+    shape.output_dtype = spec.output_dtype;
+    shape.channels = spec.channels;
+    shape.input_width = shape.output_width = 1ULL << 31;
+    shape.kernel_width = spec.kernel_width;
+    shape.dilation = spec.dilation;
+    shape.pre_padding = spec.pre_padding;
+    shape.epilogue = spec.epilogue;
+    shape.max_packet_elements = spec.max_packet_elements;
+    shape.reversed_filter = spec.reversed_filter;
+    return shape;
+}
+
+}  // namespace
+
 uint32_t preferredValuesPerStep(const RaggedForwardSpec& spec) {
+    if (spec.taps == Taps::WALK) return preferredValuesPerStep(walkShape(spec));
     // A wide filter: its values share their taps' loads where the taps are adjacent values.
     if (isWide(spec)) return spec.dilation == 1 ? kWideValuesPerStep : 1;
     if (spec.taps != Taps::WINDOW) return 1;
     return spec.kernel_width <= 8 ? 4 : 8;
 }
 
+namespace {
+RaggedForwardSource emitRaggedWalk(const RaggedForwardSpec& spec);
+}  // namespace
+
 RaggedForwardSource emitRaggedForward(const RaggedForwardSpec& spec) {
     validate(spec);
+    if (spec.taps == Taps::WALK) return emitRaggedWalk(spec);
     const uint32_t P = packetElements(spec);
     const uint32_t R = spec.kernel_width;
     const size_t operands = spec.epilogue.channel_operands.size();
@@ -1142,19 +1196,23 @@ DenseForwardSource emitDenseForward(const DenseForwardSpec& spec) {
 // ---------------------------------------------------------------------------------------------------------------------
 // Dense [N, W, C] (channels last), forward.
 
+static bool isSumsTogether(uint32_t sums) { return sums == 1 || sums == 2 || sums == 4 || sums == 8 || sums == 16; }
+
 void validate(const ChannelsLastForwardSpec& spec) {
     if (!isValueDType(spec.input_dtype) || !isValueDType(spec.filter_dtype) || !isValueDType(spec.output_dtype))
         throw std::invalid_argument("Direct conv1d supports FP16, BF16 and FP32 values, filter and output.");
     for (DataType dtype : spec.epilogue.channel_operands) {
         if (!isValueDType(dtype)) throw std::invalid_argument("Direct conv1d supports FP16, BF16 and FP32 channel operands.");
     }
-    if (!spec.epilogue.value_operands.empty())
-        throw std::invalid_argument("Direct conv1d: only the wide ragged forward takes value operands.");
+    if (spec.epilogue.value_operands.size() > kMaxValueOperands) throw std::invalid_argument("Direct conv1d: too many value operands.");
+    for (DataType dtype : spec.epilogue.value_operands) {
+        if (!isValueDType(dtype)) throw std::invalid_argument("Direct conv1d supports FP16, BF16 and FP32 value operands.");
+    }
     if (spec.channels == 0 || spec.channels > (1ULL << 31)) throw std::invalid_argument("Direct conv1d channels must be 1 ... 2^31.");
     if (spec.input_width == 0 || spec.input_width > (1ULL << 31) || spec.output_width == 0 || spec.output_width > (1ULL << 31))
         throw std::invalid_argument("Direct conv1d widths must be 1 ... 2^31.");
-    if (spec.kernel_width == 0 || spec.kernel_width > kMaxKernelWidth)
-        throw std::invalid_argument("Direct conv1d kernel width must be 1 ... " + std::to_string(kMaxKernelWidth) + ".");
+    if (spec.kernel_width == 0 || spec.kernel_width > kMaxChannelsLastKernelWidth)
+        throw std::invalid_argument("Direct conv1d kernel width must be 1 ... " + std::to_string(kMaxChannelsLastKernelWidth) + ".");
     if (spec.stride == 0 || spec.stride > (1U << 16)) throw std::invalid_argument("Direct conv1d stride must be 1 ... 2^16.");
     if (spec.dilation == 0 || spec.dilation > (1U << 20)) throw std::invalid_argument("Direct conv1d dilation must be 1 ... 2^20.");
     if (spec.pre_padding > static_cast<uint64_t>(spec.dilation) * (spec.kernel_width - 1))
@@ -1165,6 +1223,8 @@ void validate(const ChannelsLastForwardSpec& spec) {
     if (spec.values_per_step != 0 && spec.values_per_step != 1 && spec.values_per_step != 2 && spec.values_per_step != 4 &&
         spec.values_per_step != 8 && spec.values_per_step != 16)
         throw std::invalid_argument("Direct conv1d values_per_step must be 0 (the rule), 1, 2, 4, 8 or 16.");
+    if (spec.sums_together != 0 && !isSumsTogether(spec.sums_together))
+        throw std::invalid_argument("Direct conv1d sums_together must be 0 (the rule), 1, 2, 4, 8 or 16.");
 }
 
 ChannelsLastWalk channelsLastWalk(const ChannelsLastForwardSpec& spec) {
@@ -1210,7 +1270,8 @@ uint64_t channelsLastLaneSteps(uint64_t run_steps, uint64_t shortest_lane, uint6
 
 uint32_t packetElements(const ChannelsLastForwardSpec& spec) {
     validate(spec);
-    const uint32_t widest = std::max(elementBytes(spec.input_dtype), elementBytes(spec.output_dtype));
+    uint32_t widest = std::max(elementBytes(spec.input_dtype), elementBytes(spec.output_dtype));
+    for (DataType dtype : spec.epilogue.value_operands) widest = std::max(widest, elementBytes(dtype));
     uint32_t packet = 1;
     while (packet * 2 <= spec.max_packet_elements && spec.channels % (packet * 2) == 0 && packet * 2 * widest <= 16 &&
            packet * 2 * spec.kernel_width <= kPacketTapBudget) {
@@ -1224,43 +1285,208 @@ uint32_t preferredValuesPerStep(const ChannelsLastForwardSpec& spec) {
     const uint32_t R = spec.kernel_width;
     if (walk.slot_shift >= R) return 1;
     const uint64_t P = packetElements(spec);
-    uint32_t values = R <= 8 ? 4 : 8;
-    while (values > 1 && (static_cast<uint64_t>(values - 1) * walk.slot_shift + R) * P > kChannelsLastWindowBudget) values /= 2;
+    const bool wide = R > kMaxKernelWidth;
+    uint32_t values = R <= 8 ? 4 : wide ? 16 : 8;
+    const auto window = [&]() { return (static_cast<uint64_t>(values - 1) * walk.slot_shift + R) * P; };
+    while (values > 1 && (wide ? window() + R * P > kChannelsLastWideHeldBudget : window() > kChannelsLastWindowBudget)) values /= 2;
     return values;
 }
+
+uint32_t preferredSumsTogether(const ChannelsLastForwardSpec& spec, uint32_t values_per_step) {
+    return spec.kernel_width <= 8 ? 1 : std::min(4U, values_per_step);
+}
+
+namespace {
+
+// The text a strand of the channels-last forward walks its row by: what it holds, the passes of a run of outputs, and what
+// a pass does with each output. The kernel around it names the row and the run (emitPasses). The dense forward, and on
+// ragged values the forward and the filter gradient (Taps::WALK).
+class ChannelsLastPasses {
+   public:
+    ChannelsLastPasses(std::ostringstream& ss, const ChannelsLastForwardSpec& spec, uint32_t values_per_step)
+        : ss_(ss), spec_(spec), P_(packetElements(spec)), R_(spec.kernel_width), V_(values_per_step), walk_(channelsLastWalk(spec)), shift_(walk_.slot_shift) {
+        // Tap slot `slot` of a pass is `slot * dilation` positions after the pass's first tap; output v of the pass reads
+        // slots v * shift ... v * shift + R - 1. The first `kept` slots are the pass before's last.
+        kept_ = R_ > shift_ ? R_ - shift_ : 0;
+        slots_ = (V_ - 1) * shift_ + R_;
+        // The slots a pass reads, ascending.
+        for (uint64_t v = 0; v < V_; ++v) {
+            for (uint64_t k = 0; k < R_; ++k) {
+                const uint64_t slot = v * shift_ + k;
+                if (read_.empty() || read_.back() < slot) read_.push_back(slot);
+            }
+        }
+    }
+
+    [[nodiscard]] uint64_t slots() const { return slots_; }
+    [[nodiscard]] uint64_t kept() const { return kept_; }
+    [[nodiscard]] static std::string slotName(uint64_t slot, uint32_t j) { return "s" + std::to_string(slot) + "_" + std::to_string(j); }
+    // Output v's tap k is in this slot.
+    [[nodiscard]] uint64_t slotOf(uint64_t v, uint64_t k) const { return v * shift_ + k; }
+
+    // The strand's P * R filter taps, read once (`filter`, tap k of channel c at c * TAPS + k).
+    void emitFilter() const {
+        for (uint32_t k = 0; k < R_; ++k) {
+            for (uint32_t j = 0; j < P_; ++j) {
+                ss_ << "  const float w" << k << "_" << j << " = "
+                    << decode("filter[(c0 + " + std::to_string(j) + "LL) * TAPS + " + std::to_string(spec_.reversed_filter ? R_ - 1 - k : k) + "LL]",
+                              spec_.filter_dtype)
+                    << ";\n";
+            }
+        }
+    }
+    // Its channel operands.
+    void emitOperands() const {
+        for (size_t i = 0; i < spec_.epilogue.channel_operands.size(); ++i) {
+            for (uint32_t j = 0; j < P_; ++j) {
+                ss_ << "  const float e" << i << "_" << j << " = "
+                    << decode("e" + std::to_string(i) + "[c0 + " + std::to_string(j) + "LL]", spec_.epilogue.channel_operands[i]) << ";\n";
+            }
+        }
+    }
+    // Its window.
+    void emitSlots() const {
+        for (uint64_t slot : read_) {
+            for (uint32_t j = 0; j < P_; ++j) ss_ << "  float " << slotName(slot, j) << ";\n";
+        }
+    }
+
+    // The passes over a run of outputs a walk step apart: steps `step` ... step_end - 1, the first of them output `output` of
+    // the row, whose tap 0 is position `position` of it. x_row and v<i>_row are the strand's channels at the row's position
+    // 0; W_IN is the row's length: a tap outside it reads zero. The run's first pass has no pass before it, so the slots it
+    // would have kept are loaded. body is a pass's: what it does once its loads are made.
+    void emitPasses(const std::string& in, const std::function<void(const std::string&)>& body) const {
+        for (uint64_t slot = 0; slot < kept_; ++slot) emitLoad(in, slot);
+        ss_ << in << "for (; step < step_end; step += VALUES, position += VALUES * SLOT_SHIFT * DILATION, output += VALUES * PHASE_STEP) {\n";
+        for (uint64_t slot : read_) {
+            if (slot >= kept_) emitLoad(in + "  ", slot);
+        }
+        emitValueLoads(in + "  ");
+        body(in + "  ");
+        // The next pass's first slots.
+        for (uint64_t slot = 0; slot < kept_; ++slot) {
+            for (uint32_t j = 0; j < P_; ++j) ss_ << in << "  " << slotName(slot, j) << " = " << slotName(slot + V_ * shift_, j) << ";\n";
+        }
+        ss_ << in << "}\n";
+    }
+
+    // Value operand i at output v of the pass, element j, in FP32: 0 where the output is past the run.
+    [[nodiscard]] std::string valueAt(size_t i, uint64_t v, uint32_t j) const {
+        const DataType dtype = spec_.epilogue.value_operands[i];
+        return decode(packetLane(valueName(i, v), P_ * elementBytes(dtype), dtype, j, /*for_write=*/false), dtype);
+    }
+
+    // A pass of the forward: every output's sum, the epilogue, and the store at y_row where the output is the run's.
+    void emitOutputs(const std::string& in) const {
+        // The sums of `together` outputs side by side, a tap of each in turn, whether or not the outputs are the run's:
+        // nothing is asked between them. One at a time, a sum is in its output's block below.
+        const uint32_t together = std::min(V_, spec_.sums_together != 0 ? spec_.sums_together : preferredSumsTogether(spec_, V_));
+        const auto sumName = [](uint64_t v, uint32_t j) { return "sum" + std::to_string(v) + "_" + std::to_string(j); };
+        for (uint64_t v = 0; v < V_; ++v) {
+            if (together > 1 && v % together == 0) {
+                const uint64_t end = std::min<uint64_t>(v + together, V_);
+                for (uint32_t k = 0; k < R_; ++k) {
+                    for (uint64_t o = v; o < end; ++o) {
+                        for (uint32_t j = 0; j < P_; ++j) {
+                            const std::string name = sumName(o, j), weight = "w" + std::to_string(k) + "_" + std::to_string(j);
+                            const std::string value = slotName(slotOf(o, k), j);
+                            if (k == 0) ss_ << in << "float " << name << " = " << weight << " * " << value << ";\n";
+                            else ss_ << in << name << " = fmaf(" << weight << ", " << value << ", " << name << ");\n";
+                        }
+                    }
+                }
+            }
+            // The pass's outputs past the run's end are not stored.
+            if (v == 0) {
+                ss_ << in << "{\n";
+            } else {
+                ss_ << in << "if (step + " << v << "LL < step_end) {\n";
+            }
+            for (uint32_t j = 0; j < P_; ++j) {
+                if (together > 1) {
+                    ss_ << in << "  float acc_" << j << " = " << sumName(v, j) << ";\n";
+                    continue;
+                }
+                ss_ << in << "  float acc_" << j << " = w0_" << j << " * " << slotName(slotOf(v, 0), j) << ";\n";
+                for (uint32_t k = 1; k < R_; ++k) {
+                    ss_ << in << "  acc_" << j << " = fmaf(w" << k << "_" << j << ", " << slotName(slotOf(v, k), j) << ", acc_" << j << ");\n";
+                }
+            }
+            for (size_t i = 0; i < spec_.epilogue.value_operands.size(); ++i) {
+                for (uint32_t j = 0; j < P_; ++j) ss_ << in << "  const float v" << i << "_" << j << " = " << valueAt(i, v, j) << ";\n";
+            }
+            epilogueAndStore(ss_, in + "  ", P_, spec_.epilogue, spec_.output_dtype,
+                             "y_row + (output + " + std::to_string(v * walk_.phase_step) + "LL) * CHANNELS");
+            ss_ << in << "}\n";
+        }
+    }
+
+   private:
+    [[nodiscard]] static std::string valueName(size_t i, uint64_t v) { return "v" + std::to_string(i) + "_at" + std::to_string(v); }
+
+    // One tap slot: its packet if the position is in the row, else zeros, decoded.
+    void emitLoad(const std::string& in, uint64_t slot) const {
+        const uint32_t bytes = P_ * elementBytes(spec_.input_dtype);
+        const std::string packet = packetType(bytes, spec_.input_dtype);
+        ss_ << in << "{\n";
+        ss_ << in << "  const long long at = position + " << slot << "LL * DILATION;\n";
+        ss_ << in << "  " << packet << " packet{};\n";
+        ss_ << in << "  if (at >= 0 && at < W_IN) packet = ";
+        if (bytes == elementBytes(spec_.input_dtype)) {
+            ss_ << "*(x_row + at * CHANNELS);\n";
+        } else {
+            ss_ << "*reinterpret_cast<const " << packet << "*>(x_row + at * CHANNELS);\n";
+        }
+        for (uint32_t j = 0; j < P_; ++j) {
+            ss_ << in << "  " << slotName(slot, j) << " = " << decode(packetLane("packet", bytes, spec_.input_dtype, j, /*for_write=*/false), spec_.input_dtype)
+                << ";\n";
+        }
+        ss_ << in << "}\n";
+    }
+
+    // The value operands at each output of the pass that is the run's, before any sum.
+    void emitValueLoads(const std::string& in) const {
+        for (uint64_t v = 0; v < V_; ++v) {
+            for (size_t i = 0; i < spec_.epilogue.value_operands.size(); ++i) {
+                const DataType dtype = spec_.epilogue.value_operands[i];
+                const std::string type = packetType(P_ * elementBytes(dtype), dtype);
+                const std::string address = "v" + std::to_string(i) + "_row + (output + " + std::to_string(v * walk_.phase_step) + "LL) * CHANNELS";
+                ss_ << in << type << " " << valueName(i, v) << "{};\n";
+                ss_ << in << "if (step + " << v << "LL < step_end) " << valueName(i, v) << " = "
+                    << (P_ == 1 ? "*(" + address + ")" : "*reinterpret_cast<const " + type + "*>(" + address + ")") << ";\n";
+            }
+        }
+    }
+
+    std::ostringstream& ss_;
+    const ChannelsLastForwardSpec& spec_;
+    uint32_t P_, R_, V_;
+    ChannelsLastWalk walk_;
+    uint64_t shift_, kept_ = 0, slots_ = 0;
+    std::vector<uint64_t> read_;
+};
+
+// The dtypes a channels-last kernel's text names.
+std::vector<DataType> dtypesOf(const ChannelsLastForwardSpec& spec) {
+    std::vector<DataType> dtypes = {spec.input_dtype, spec.filter_dtype, spec.output_dtype};
+    dtypes.insert(dtypes.end(), spec.epilogue.channel_operands.begin(), spec.epilogue.channel_operands.end());
+    dtypes.insert(dtypes.end(), spec.epilogue.value_operands.begin(), spec.epilogue.value_operands.end());
+    return dtypes;
+}
+
+}  // namespace
 
 ChannelsLastForwardSource emitChannelsLastForward(const ChannelsLastForwardSpec& spec) {
     validate(spec);
     const uint32_t P = packetElements(spec);
-    const uint32_t R = spec.kernel_width;
     const uint32_t V = spec.values_per_step != 0 ? spec.values_per_step : preferredValuesPerStep(spec);
     const ChannelsLastWalk walk = channelsLastWalk(spec);
-    const uint64_t shift = walk.slot_shift;
-    // Tap slot `slot` of a pass is `slot * dilation` positions after the pass's first tap; output v of the pass reads
-    // slots v * shift ... v * shift + R - 1. The first `kept` slots are the pass before's last.
-    const uint64_t kept = R > shift ? R - shift : 0;
-    const uint64_t slots = (V - 1) * shift + R;
-    const auto slotIsRead = [&](uint64_t slot) {
-        for (uint64_t v = 0; v < V; ++v) {
-            if (slot >= v * shift && slot - v * shift < R) return true;
-        }
-        return false;
-    };
-    // The slots a pass loads, ascending.
-    std::vector<uint64_t> loaded;
-    for (uint64_t v = 0; v < V; ++v) {
-        for (uint64_t k = 0; k < R; ++k) {
-            const uint64_t slot = v * shift + k;
-            if (slot >= kept && (loaded.empty() || loaded.back() < slot)) loaded.push_back(slot);
-        }
-    }
-
     const size_t operands = spec.epilogue.channel_operands.size();
-    const uint32_t in_bytes = P * elementBytes(spec.input_dtype);
-    const uint32_t out_bytes = P * elementBytes(spec.output_dtype);
+    const size_t value_operands = spec.epilogue.value_operands.size();
     const std::string in_type = storageType(spec.input_dtype);
     const std::string out_type = storageType(spec.output_dtype);
-    const std::string in_packet = packetType(in_bytes, spec.input_dtype);
+    std::ostringstream ss;
+    const ChannelsLastPasses passes(ss, spec, V);
 
     ChannelsLastForwardSource out;
     out.kernel_name = "thor_direct_conv1d_channels_last_forward";
@@ -1268,32 +1494,27 @@ ChannelsLastForwardSource emitChannelsLastForward(const ChannelsLastForwardSpec&
     out.lane_slots = spec.channels / P;
     out.walk = walk;
     out.values_per_step = V;
-    out.window_slots = static_cast<uint32_t>(slots);
-    out.kept_slots = static_cast<uint32_t>(kept);
-    out.input_packet_bytes = in_bytes;
-    out.output_packet_bytes = out_bytes;
+    out.window_slots = static_cast<uint32_t>(passes.slots());
+    out.kept_slots = static_cast<uint32_t>(passes.kept());
+    out.input_packet_bytes = P * elementBytes(spec.input_dtype);
+    out.output_packet_bytes = P * elementBytes(spec.output_dtype);
 
-    std::vector<DataType> dtypes = {spec.input_dtype, spec.filter_dtype, spec.output_dtype};
-    dtypes.insert(dtypes.end(), spec.epilogue.channel_operands.begin(), spec.epilogue.channel_operands.end());
-
-    const auto slotName = [](uint64_t slot, uint32_t j) { return "s" + std::to_string(slot) + "_" + std::to_string(j); };
-
-    std::ostringstream ss;
-    ss << formatIncludes(dtypes) << "\n";
+    ss << formatIncludes(dtypesOf(spec)) << "\n";
     ss << "extern \"C\" __global__\n";
     ss << "void " << out.kernel_name << "(const " << in_type << "* x, const " << storageType(spec.filter_dtype) << "* filter";
     for (size_t i = 0; i < operands; ++i) ss << ", const " << storageType(spec.epilogue.channel_operands[i]) << "* e" << i;
+    for (size_t i = 0; i < value_operands; ++i) ss << ", const " << storageType(spec.epilogue.value_operands[i]) << "* v" << i;
     ss << ", " << out_type << "* y, unsigned int active_rows, unsigned int steps_per_lane) {\n";
     ss << "  constexpr long long CHANNELS = " << spec.channels << "LL;\n";
     ss << "  constexpr long long W_IN = " << spec.input_width << "LL;\n";
     ss << "  constexpr long long W_OUT = " << spec.output_width << "LL;\n";
     ss << "  constexpr long long PACKET = " << P << "LL;\n";
-    ss << "  constexpr long long TAPS = " << R << "LL;\n";
+    ss << "  constexpr long long TAPS = " << spec.kernel_width << "LL;\n";
     ss << "  constexpr long long STRIDE = " << spec.stride << "LL;\n";
     ss << "  constexpr long long DILATION = " << spec.dilation << "LL;\n";
     ss << "  constexpr long long PRE_PADDING = " << spec.pre_padding << "LL;\n";
     ss << "  constexpr long long PHASE_STEP = " << walk.phase_step << "LL;\n";
-    ss << "  constexpr long long SLOT_SHIFT = " << shift << "LL;\n";
+    ss << "  constexpr long long SLOT_SHIFT = " << walk.slot_shift << "LL;\n";
     ss << "  constexpr long long PHASES = " << walk.phases << "LL;\n";
     ss << "  constexpr long long PHASE_STEPS = " << walk.phase_steps << "LL;\n";
     ss << "  constexpr long long VALUES = " << V << "LL;\n";
@@ -1315,78 +1536,21 @@ ChannelsLastForwardSource emitChannelsLastForward(const ChannelsLastForwardSpec&
     ss << "  if (step >= phase_steps) return;\n";
     ss << "  const long long step_end = (step + lane_steps < phase_steps) ? (step + lane_steps) : phase_steps;\n\n";
 
-    // The strand's P * R filter taps and its operands, read once.
-    for (uint32_t k = 0; k < R; ++k) {
-        for (uint32_t j = 0; j < P; ++j) {
-            ss << "  const float w" << k << "_" << j << " = "
-               << decode("filter[(c0 + " + std::to_string(j) + "LL) * TAPS + " + std::to_string(k) + "LL]", spec.filter_dtype) << ";\n";
-        }
-    }
-    for (size_t i = 0; i < operands; ++i) {
-        for (uint32_t j = 0; j < P; ++j) {
-            ss << "  const float e" << i << "_" << j << " = "
-               << decode("e" + std::to_string(i) + "[c0 + " + std::to_string(j) + "LL]", spec.epilogue.channel_operands[i]) << ";\n";
-        }
-    }
+    passes.emitFilter();
+    passes.emitOperands();
     ss << "\n";
 
     // The strand's channels at position 0 of its row, in and out; position p is p * CHANNELS elements on.
     ss << "  const " << in_type << "* const x_row = x + (row * W_IN * CHANNELS + c0);\n";
     ss << "  " << out_type << "* const y_row = y + (row * W_OUT * CHANNELS + c0);\n";
+    for (size_t i = 0; i < value_operands; ++i) {
+        ss << "  const " << storageType(spec.epilogue.value_operands[i]) << "* const v" << i << "_row = v" << i << " + (row * W_OUT * CHANNELS + c0);\n";
+    }
     // The position of the pass's tap slot 0, and its first output.
     ss << "  long long position = phase * STRIDE - PRE_PADDING + step * (SLOT_SHIFT * DILATION);\n";
     ss << "  long long output = phase + step * PHASE_STEP;\n";
-    for (uint64_t slot = 0; slot < slots; ++slot) {
-        if (!slotIsRead(slot)) continue;
-        for (uint32_t j = 0; j < P; ++j) ss << "  float " << slotName(slot, j) << ";\n";
-    }
-
-    // One tap slot: its packet if the position is in the row, else zeros, decoded.
-    const auto emitLoad = [&](const std::string& indent, uint64_t slot) {
-        ss << indent << "{\n";
-        ss << indent << "  const long long at = position + " << slot << "LL * DILATION;\n";
-        ss << indent << "  " << in_packet << " packet{};\n";
-        ss << indent << "  if (at >= 0 && at < W_IN) packet = ";
-        if (in_bytes == elementBytes(spec.input_dtype)) {
-            ss << "*(x_row + at * CHANNELS);\n";
-        } else {
-            ss << "*reinterpret_cast<const " << in_packet << "*>(x_row + at * CHANNELS);\n";
-        }
-        for (uint32_t j = 0; j < P; ++j) {
-            ss << indent << "  " << slotName(slot, j) << " = "
-               << decode(packetLane("packet", in_bytes, spec.input_dtype, j, /*for_write=*/false), spec.input_dtype) << ";\n";
-        }
-        ss << indent << "}\n";
-    };
-
-    // A lane's first pass has no pass before it: the slots it would have kept are loaded.
-    for (uint64_t slot = 0; slot < kept; ++slot) emitLoad("  ", slot);
-    ss << "  for (; step < step_end; step += VALUES, position += VALUES * SLOT_SHIFT * DILATION, output += VALUES * PHASE_STEP) {\n";
-    for (uint64_t slot : loaded) emitLoad("    ", slot);
-    for (uint64_t v = 0; v < V; ++v) {
-        // The pass's outputs past the lane's end are not stored.
-        if (v == 0) {
-            ss << "    {\n";
-        } else {
-            ss << "    if (step + " << v << "LL < step_end) {\n";
-        }
-        for (uint32_t j = 0; j < P; ++j) {
-            ss << "      float acc_" << j << " = w0_" << j << " * " << slotName(v * shift, j) << ";\n";
-            for (uint32_t k = 1; k < R; ++k) {
-                ss << "      acc_" << j << " = fmaf(w" << k << "_" << j << ", " << slotName(v * shift + k, j) << ", acc_" << j << ");\n";
-            }
-        }
-        epilogueAndStore(ss, "      ", P, spec.epilogue, spec.output_dtype,
-                         "y_row + (output + " + std::to_string(v * walk.phase_step) + "LL) * CHANNELS");
-        ss << "    }\n";
-    }
-    // The next pass's first slots.
-    for (uint64_t slot = 0; slot < kept; ++slot) {
-        for (uint32_t j = 0; j < P; ++j) {
-            ss << "    " << slotName(slot, j) << " = " << slotName(slot + V * shift, j) << ";\n";
-        }
-    }
-    ss << "  }\n";
+    passes.emitSlots();
+    passes.emitPasses("  ", [&](const std::string& in) { passes.emitOutputs(in); });
     ss << "}\n";
 
     out.source = ss.str();
@@ -1394,6 +1558,124 @@ ChannelsLastForwardSource emitChannelsLastForward(const ChannelsLastForwardSpec&
 }
 
 namespace {
+
+// A kernel that walks packed ragged values by ChannelsLastPasses, from its name on: `arguments` is its argument list up to
+// the active values'. A strand takes a packet of one lane, a run of values_per_lane consecutive values, and walks the part of
+// each row that the lane holds, in `dilation` runs. before is written once the strand's channels are known, body is a
+// pass's, and after follows the last row's part.
+void emitRaggedWalkKernel(std::ostringstream& ss,
+                          const std::string& name,
+                          const std::string& arguments,
+                          const ChannelsLastForwardSpec& shape,
+                          const ChannelsLastPasses& passes,
+                          uint32_t values_per_step,
+                          uint64_t lane_slots,
+                          const std::vector<std::string>& rows,
+                          const std::function<void()>& before,
+                          const std::function<void(const std::string&)>& body,
+                          const std::function<void()>& after) {
+    const uint32_t P = packetElements(shape);
+    ss << "extern \"C\" __global__\n";
+    ss << "void " << name << "(" << arguments << ", unsigned long long active_values, unsigned int num_rows, unsigned int values_per_lane) {\n";
+    ss << "  constexpr long long CHANNELS = " << shape.channels << "LL;\n";
+    ss << "  constexpr long long PACKET = " << P << "LL;\n";
+    ss << "  constexpr long long TAPS = " << shape.kernel_width << "LL;\n";
+    ss << "  constexpr long long DILATION = " << shape.dilation << "LL;\n";
+    ss << "  constexpr long long PRE_PADDING = " << shape.pre_padding << "LL;\n";
+    ss << "  constexpr long long PHASE_STEP = DILATION;  // outputs a walk step apart, and the runs of a row's part\n";
+    ss << "  constexpr long long SLOT_SHIFT = 1LL;\n";
+    ss << "  constexpr long long VALUES = " << values_per_step << "LL;\n";
+    ss << "  constexpr unsigned long long STRANDS = " << shape.channels / P << "ULL;    // of a lane's slots, those with channels\n";
+    ss << "  constexpr unsigned long long LANE_SLOTS = " << lane_slots << "ULL;  // whole warps\n\n";
+    ss << "  const unsigned long long strand = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;\n";
+    ss << "  const unsigned long long lane = strand / LANE_SLOTS;\n";
+    ss << "  const unsigned long long slot = strand % LANE_SLOTS;\n";
+    ss << "  if (slot >= STRANDS) return;\n";
+    ss << "  const long long c0 = static_cast<long long>(slot) * PACKET;\n";
+    ss << "  const long long active = static_cast<long long>(active_values);\n";
+    ss << "  const long long t_begin = static_cast<long long>(lane * values_per_lane);\n";
+    ss << "  if (t_begin >= active) return;\n";
+    ss << "  const long long t_end = (t_begin + values_per_lane < active) ? (t_begin + values_per_lane) : active;\n\n";
+    before();
+    // The row holding t_begin: offsets[row] <= t_begin < offsets[row + 1]; empty rows are never selected.
+    ss << "  unsigned int row = 0U;\n";
+    ss << "  unsigned int row_above = num_rows;\n";
+    ss << "  while (row_above - row > 1U) {\n";
+    ss << "    const unsigned int middle = row + ((row_above - row) >> 1);\n";
+    ss << "    if (static_cast<long long>(offsets[middle]) <= t_begin) row = middle; else row_above = middle;\n";
+    ss << "  }\n";
+    ss << "  long long row_begin = static_cast<long long>(offsets[row]);\n";
+    ss << "  long long row_end = static_cast<long long>(offsets[row + 1U]);\n";
+    passes.emitSlots();
+    ss << "  for (long long t = t_begin; t < t_end;) {\n";
+    ss << "    while (t >= row_end && row + 1U < num_rows) {\n";
+    ss << "      ++row;\n";
+    ss << "      row_begin = row_end;\n";
+    ss << "      row_end = static_cast<long long>(offsets[row + 1U]);\n";
+    ss << "    }\n";
+    ss << "    if (t >= row_end) break;\n";
+    // The row's part in the lane: outputs first ... last - 1 of the row. The row's own names are the dense kernel's.
+    ss << "    const long long part_end = t_end < row_end ? t_end : row_end;\n";
+    ss << "    const long long first = t - row_begin;\n";
+    ss << "    const long long last = part_end - row_begin;\n";
+    ss << "    const long long W_IN = row_end - row_begin;\n";
+    for (const std::string& row_pointer : rows) ss << "    " << row_pointer << ";\n";
+    ss << "    for (long long phase = 0; phase < PHASE_STEP && first + phase < last; ++phase) {\n";
+    ss << "      long long step = 0;\n";
+    ss << "      const long long step_end = (last - first - phase + PHASE_STEP - 1) / PHASE_STEP;\n";
+    ss << "      long long output = first + phase;\n";
+    ss << "      long long position = output - PRE_PADDING;\n";
+    passes.emitPasses("      ", body);
+    ss << "    }\n";
+    ss << "    t = part_end;\n";
+    ss << "  }\n";
+    after();
+    ss << "}\n";
+}
+
+// A strand's channels at a ragged row's position 0, of a tensor of packed values.
+std::string raggedRowPointer(const std::string& type, const std::string& tensor, bool constant) {
+    return std::string(constant ? "const " : "") + type + "* const " + tensor + "_row = " + tensor + " + (row_begin * CHANNELS + c0)";
+}
+
+RaggedForwardSource emitRaggedWalk(const RaggedForwardSpec& spec) {
+    const ChannelsLastForwardSpec shape = walkShape(spec);
+    const uint32_t P = packetElements(shape), V = spec.values_per_step;
+    RaggedForwardSource out;
+    out.kernel_name = "thor_direct_conv1d_ragged_walk_forward";
+    out.packet_elements = P;
+    out.packets_per_row = spec.channels / P;
+    out.lane_slots = laneSlots(spec);
+    out.input_packet_bytes = P * elementBytes(spec.input_dtype);
+    out.output_packet_bytes = P * elementBytes(spec.output_dtype);
+    out.values_per_step = V;
+
+    std::ostringstream ss;
+    const ChannelsLastPasses passes(ss, shape, V);
+    out.window_slots = static_cast<uint32_t>(passes.slots());
+    const std::string in_type = storageType(spec.input_dtype), out_type = storageType(spec.output_dtype);
+    std::string arguments =
+        "const " + in_type + "* x, const " + storageType(spec.offsets_dtype) + "* offsets, const " + storageType(spec.filter_dtype) + "* filter";
+    std::vector<std::string> rows = {raggedRowPointer(in_type, "x", true), raggedRowPointer(out_type, "y", false)};
+    for (size_t i = 0; i < spec.epilogue.channel_operands.size(); ++i)
+        arguments += ", const " + storageType(spec.epilogue.channel_operands[i]) + "* e" + std::to_string(i);
+    for (size_t i = 0; i < spec.epilogue.value_operands.size(); ++i) {
+        const std::string type = storageType(spec.epilogue.value_operands[i]), name = "v" + std::to_string(i);
+        arguments += ", const " + type + "* " + name;
+        rows.push_back(raggedRowPointer(type, name, true));
+    }
+    arguments += ", " + out_type + "* y";
+    ss << formatIncludes(dtypesOf(shape)) << "\n";
+    emitRaggedWalkKernel(
+        ss, out.kernel_name, arguments, shape, passes, V, out.lane_slots, rows,
+        [&]() {
+            passes.emitFilter();
+            passes.emitOperands();
+        },
+        [&](const std::string& in) { passes.emitOutputs(in); }, []() {});
+    out.source = ss.str();
+    return out;
+}
 
 bool isGrouped(const DenseForwardSpec& f) { return f.channels_per_group != 1 || f.outputs_per_group != 1; }
 
@@ -1863,12 +2145,16 @@ std::vector<uint64_t> passSlots(uint32_t R, uint64_t shift, uint32_t V) {
 
 namespace {
 
-// The floats a strand of the backward holds at V steps a pass: its filter, its windows of x and of dZ, and its sums.
+// The floats a strand of the backward holds at V steps a pass: its filter, its windows of x and of dZ, and its sums,
+// each where its kernel reads them.
 uint64_t channelsLastBackwardHeld(const ChannelsLastBackwardSpec& spec, uint32_t V) {
     const uint32_t R = spec.forward.kernel_width;
     const uint64_t shift = spec.forward.stride;
+    const bool sums_z = !spec.forward.epilogue.derivative.empty();
+    const uint64_t x = sums_z || spec.filter_gradient ? passSlots(R, shift, V).size() : 0;
+    const uint64_t filter = sums_z || spec.input_gradient ? R : 0;
     const uint64_t dz = (spec.input_gradient ? (R + shift - 1) / shift - 1 : 0) + V;
-    return (passSlots(R, shift, V).size() + dz + R + (spec.filter_gradient ? R + 1 : 0)) * packetElements(spec.forward);
+    return (x + dz + filter + (spec.filter_gradient ? R + 1 : 0)) * packetElements(spec.forward);
 }
 
 }  // namespace
@@ -1905,6 +2191,60 @@ uint32_t preferredValuesPerPass(const ChannelsLastBackwardSpec& spec) {
     // that says where the sums are held has said so for every pass.)
     if (values == 16 && !spec.sum_taps_per_group.has_value() && sumsGoToMemory(spec, 16) && !sumsGoToMemory(spec, 8)) values = 8;
     return values;
+}
+
+bool channelsLastBackwardSplits(const ChannelsLastBackwardSpec& spec) {
+    validate(spec);
+    if (spec.forward.kernel_width > kMaxKernelWidth) return true;
+    if (!spec.input_gradient || !spec.filter_gradient || !spec.forward.epilogue.derivative.empty() || elementBytes(spec.forward.output_dtype) != 2) return false;
+    return spec.forward.stride == 1 ? spec.forward.kernel_width > kOneBackwardKernelMaxTaps : preferredSumTapsPerGroup(spec) != 0;
+}
+
+ChannelsLastBackwardPlan planChannelsLastBackward(const ChannelsLastBackwardSpec& spec, std::optional<bool> split) {
+    validate(spec);
+    ChannelsLastBackwardPlan plan;
+    if (!split.value_or(channelsLastBackwardSplits(spec))) {
+        plan.gradients.push_back(spec);
+        return plan;
+    }
+    ChannelsLastBackwardSpec gradient = spec;
+    Epilogue& epilogue = gradient.forward.epilogue;
+    if (!epilogue.derivative.empty()) {
+        // The forward, with dY * derivative(Z) in place of the epilogue's result.
+        ChannelsLastForwardSpec dz = spec.forward;
+        dz.output_dtype = DataType::FP32;
+        dz.values_per_step = 0;
+        dz.epilogue = Epilogue{};
+        dz.epilogue.channel_operands = epilogue.channel_operands;
+        dz.epilogue.statements = epilogue.derivative_statements;
+        dz.epilogue.result = "({v0} * " + epilogue.derivative + ")";
+        dz.epilogue.value_operands = {spec.forward.output_dtype};
+        plan.preactivation_gradient = dz;
+        // What is left of the epilogue is its bias, for dBias.
+        gradient.forward.output_dtype = DataType::FP32;
+        epilogue.derivative.clear();
+        epilogue.derivative_statements.clear();
+    }
+    for (const bool input : {true, false}) {
+        if (input ? !spec.input_gradient : !spec.filter_gradient) continue;
+        if (input && spec.forward.stride == 1) {
+            // dX[p] = sum over k of filter[k] * dZ[p + pre - k * dilation]: the forward on dZ with the filter reversed.
+            ChannelsLastForwardSpec& dx = plan.input_gradient.emplace(gradient.forward);
+            dx.input_dtype = gradient.forward.output_dtype;
+            dx.output_dtype = gradient.forward.input_dtype;
+            dx.input_width = spec.forward.output_width;
+            dx.output_width = spec.forward.input_width;
+            dx.pre_padding = spec.forward.dilation * (spec.forward.kernel_width - 1) - spec.forward.pre_padding;
+            dx.epilogue = Epilogue::none();
+            dx.values_per_step = 0;
+            dx.reversed_filter = true;
+            continue;
+        }
+        gradient.input_gradient = input;
+        gradient.filter_gradient = !input;
+        plan.gradients.push_back(gradient);
+    }
+    return plan;
 }
 
 ChannelsLastBackwardSource emitChannelsLastBackward(const ChannelsLastBackwardSpec& spec) {
@@ -2882,7 +3222,7 @@ void validate(const RaggedBackwardSpec& spec) {
 uint32_t raggedLanesPerSum(const RaggedBackwardSpec& spec) {
     validate(spec);
     // A wide backward's filter gradient adds every lane in its blocks (RaggedWideFilterGradientSpec).
-    if (!spec.filter_gradient || isWide(spec.forward)) return 1;
+    if (!spec.filter_gradient || isWide(spec.forward) || spec.forward.taps == Taps::WALK) return 1;
     // Lanes are whole in a block of 256 where their slots divide it.
     const uint64_t slots = laneSlots(spec.forward);
     if (slots > 128 || 256 % slots != 0) return 1;
@@ -2890,6 +3230,9 @@ uint32_t raggedLanesPerSum(const RaggedBackwardSpec& spec) {
 }
 
 Taps preferredTaps(const RaggedBackwardSpec& spec) {
+    const bool fp32 = spec.forward.output_dtype == DataType::FP32, derivative = !spec.forward.epilogue.derivative.empty();
+    const uint32_t min_taps = fp32 && derivative ? kWalkBackwardMinTapsFp32 : fp32 || derivative ? kWalkBackwardMinTaps : kWalkBackwardMinTapsNoDerivative;
+    if (walkTapsPreferred(spec.forward, min_taps)) return Taps::WALK;
     // Measured (RTX 5090, zip 1827): one x and one dY packet per output beat the gathers wherever both forms exist.
     return windowTapsApply(spec.forward) ? Taps::WINDOW : Taps::GATHER;
 }
@@ -2898,7 +3241,7 @@ uint32_t preferredMaxPacketElements(const RaggedBackwardSpec& spec) {
     validate(spec);
     // A wide backward's forward-shaped kernels hand over no sums.
     return largestPacketForSums(spec.forward.max_packet_elements, spec.forward.kernel_width, spec.input_gradient,
-                                spec.filter_gradient && !isWide(spec.forward), [&](uint32_t most) {
+                                spec.filter_gradient && !isWide(spec.forward) && spec.forward.taps != Taps::WALK, [&](uint32_t most) {
                                     RaggedBackwardSpec candidate = spec;
                                     candidate.forward.max_packet_elements = most;
                                     return std::pair<uint32_t, uint32_t>(packetElements(candidate.forward), raggedLanesPerSum(candidate));
@@ -2916,9 +3259,9 @@ uint32_t preferredValuesPerStep(const RaggedBackwardSpec& spec) {
 
 RaggedBackwardSource emitRaggedBackward(const RaggedBackwardSpec& spec) {
     validate(spec);
-    if (isWide(spec.forward))
+    if (isWide(spec.forward) || spec.forward.taps == Taps::WALK)
         throw std::invalid_argument("Direct conv1d: past " + std::to_string(kMaxKernelWidth) +
-                                    " taps, or with the filter by tap, the backward is planRaggedWideBackward's kernels.");
+                                    " taps, with the filter by tap, or with walk taps, the backward is planRaggedWideBackward's kernels.");
     const RaggedForwardSpec& f = spec.forward;
     const uint32_t P = packetElements(f);
     const uint32_t R = f.kernel_width;
@@ -3651,20 +3994,106 @@ RaggedWideFilterGradientSource emitRaggedWideFilterGradient(const RaggedWideFilt
     return out;
 }
 
+RaggedWalkFilterGradientSource emitRaggedWalkFilterGradient(const RaggedWideFilterGradientSpec& spec) {
+    // The passes of a forward on x with dZ as its value operand; no filter is read and nothing stored but the sums.
+    RaggedForwardSpec walk;
+    walk.taps = Taps::WALK;
+    walk.input_dtype = walk.filter_dtype = spec.input_dtype;
+    walk.output_dtype = spec.gradient_dtype;
+    walk.offsets_dtype = spec.offsets_dtype;
+    walk.channels = spec.channels;
+    walk.kernel_width = spec.kernel_width;
+    walk.dilation = spec.dilation;
+    walk.pre_padding = spec.pre_padding;
+    walk.values_per_step = spec.values_per_step;
+    walk.epilogue.value_operands = {spec.gradient_dtype};
+    validate(walk);
+    if (!isValueDType(spec.filter_gradient_dtype) || !isValueDType(spec.bias_gradient_dtype))
+        throw std::invalid_argument("Direct conv1d supports FP16, BF16 and FP32 gradients.");
+    const ChannelsLastForwardSpec shape = walkShape(walk);
+    const uint32_t P = packetElements(shape), R = spec.kernel_width, V = spec.values_per_step;
+
+    RaggedWalkFilterGradientSource out;
+    out.kernel_name = "thor_direct_conv1d_ragged_walk_filter_gradient";
+    out.packet_elements = P;
+    out.lane_slots = laneSlots(walk);
+    out.values_per_step = V;
+    out.scratch_values_per_sum = spec.channels * (R + 1ULL);
+    out.finish_kernel_name = "thor_direct_conv1d_ragged_walk_filter_gradient_finish";
+    out.finish_source = channelsLastFinishSource(out.finish_kernel_name, spec.channels, R, spec.bias_gradient, spec.filter_gradient_dtype,
+                                                 spec.bias_gradient_dtype);
+    out.finish_threads = channelsLastFinishThreads(spec.channels, R, spec.bias_gradient);
+
+    std::ostringstream ss;
+    const ChannelsLastPasses passes(ss, shape, V);
+    const auto sum = [](uint32_t k, uint32_t j) { return "dw" + std::to_string(k) + "_" + std::to_string(j); };
+    const std::string in_type = storageType(spec.input_dtype), dz_type = storageType(spec.gradient_dtype);
+    std::vector<DataType> dtypes = dtypesOf(shape);
+    dtypes.push_back(spec.filter_gradient_dtype);
+    dtypes.push_back(spec.bias_gradient_dtype);
+    ss << formatIncludes(dtypes) << "\n";
+    const auto declareSums = [&]() {
+        for (uint32_t j = 0; j < P; ++j) {
+            for (uint32_t k = 0; k < R; ++k) ss << "  float " << sum(k, j) << " = 0.0f;\n";
+            if (spec.bias_gradient) ss << "  float db_" << j << " = 0.0f;\n";
+        }
+    };
+    // Every output's terms, ascending: dZ of an output past the run is 0 and adds nothing.
+    const auto addTerms = [&](const std::string& in) {
+        for (uint32_t v = 0; v < V; ++v) {
+            for (uint32_t j = 0; j < P; ++j) {
+                const std::string z = "z" + std::to_string(v) + "_" + std::to_string(j);
+                ss << in << "const float " << z << " = " << passes.valueAt(0, v, j) << ";\n";
+                for (uint32_t k = 0; k < R; ++k) {
+                    ss << in << sum(k, j) << " = fmaf(" << z << ", " << ChannelsLastPasses::slotName(passes.slotOf(v, k), j) << ", " << sum(k, j) << ");\n";
+                }
+                if (spec.bias_gradient) ss << in << "db_" << j << " += " << z << ";\n";
+            }
+        }
+    };
+    // A strand's channels are its own: a launch of one lane stores dW and dBias, a larger one a set of sums a lane.
+    const auto storeSums = [&]() {
+        ss << "  if (active <= static_cast<long long>(values_per_lane)) {\n";
+        for (uint32_t j = 0; j < P; ++j) {
+            const std::string channel = "(c0 + " + std::to_string(j) + "LL)";
+            for (uint32_t k = 0; k < R; ++k) {
+                ss << "    dw[" << channel << " * TAPS + " << k << "LL] = " << encode(sum(k, j), spec.filter_gradient_dtype) << ";\n";
+            }
+            if (spec.bias_gradient) ss << "    dbias[" << channel << "] = " << encode("db_" + std::to_string(j), spec.bias_gradient_dtype) << ";\n";
+        }
+        ss << "  } else {\n";
+        ss << "    float* const set = scratch + (static_cast<long long>(lane) * (TAPS + 1LL) * CHANNELS + c0);\n";
+        for (uint32_t j = 0; j < P; ++j) {
+            for (uint32_t k = 0; k < R; ++k) ss << "    set[" << k << "LL * CHANNELS + " << j << "LL] = " << sum(k, j) << ";\n";
+            if (spec.bias_gradient) ss << "    set[TAPS * CHANNELS + " << j << "LL] = db_" << j << ";\n";
+        }
+        ss << "  }\n";
+    };
+    emitRaggedWalkKernel(ss, out.kernel_name,
+                         "const " + in_type + "* x, const " + dz_type + "* v0, const " + storageType(spec.offsets_dtype) + "* offsets, float* scratch, " +
+                             storageType(spec.filter_gradient_dtype) + "* dw, " + storageType(spec.bias_gradient_dtype) + "* dbias",
+                         shape, passes, V, out.lane_slots, {raggedRowPointer(in_type, "x", true), raggedRowPointer(dz_type, "v0", true)}, declareSums, addTerms,
+                         storeSums);
+    out.source = ss.str();
+    return out;
+}
+
 RaggedWideBackwardPlan planRaggedWideBackward(const RaggedBackwardSpec& spec) {
     validate(spec);
     const RaggedForwardSpec& f = spec.forward;
-    if (!isWide(f))
+    const bool walk = f.taps == Taps::WALK;
+    if (!isWide(f) && !walk)
         throw std::invalid_argument("Direct conv1d: the wide backward is for filters past " + std::to_string(kMaxKernelWidth) +
-                                    " taps, or read by tap.");
+                                    " taps, read by tap, or with walk taps.");
     RaggedWideBackwardPlan plan;
+    plan.walk = walk;
     plan.preactivation_gradient = !f.epilogue.derivative.empty();
     plan.gradient_dtype = plan.preactivation_gradient ? DataType::FP32 : f.output_dtype;
     plan.input_gradient = spec.input_gradient;
     plan.filter_gradient = spec.filter_gradient;
 
     RaggedForwardSpec shape = f;
-    shape.taps = Taps::GATHER;
+    if (!walk) shape.taps = Taps::GATHER;
     shape.reversed_filter = false;
     shape.values_per_step = preferredValuesPerStep(shape);
     if (plan.preactivation_gradient) {
@@ -3701,6 +4130,11 @@ RaggedWideBackwardPlan planRaggedWideBackward(const RaggedBackwardSpec& spec) {
         g.pre_padding = f.pre_padding;
         g.bias_gradient = f.epilogue.bias_operand >= 0;
         g.values_per_step = shape.values_per_step;
+        if (walk) {
+            // The dense dW's passes: its window, dZ of the pass and its sums within what registers were seen to hold.
+            g.values_per_step = f.kernel_width > 16 ? 16 : 8;
+            while (g.values_per_step > 1 && 2 * (f.kernel_width + g.values_per_step) > kChannelsLastBackwardSumsHeldLimitAt16WithoutDx) g.values_per_step /= 2;
+        }
         g.filter_gradient_dtype = spec.filter_gradient_dtype;
         g.bias_gradient_dtype = spec.bias_gradient_dtype;
     }

@@ -213,7 +213,7 @@ optional<Tensor> RaggedCustomLoss::connectToPreviousLayer(Layer* previousLayer,
     secondary.previousLayer = previousLayer;
     secondary.stream = connectedStream;
     if (!isInferenceOnly())
-        secondary.errorOutput = input.clone();
+        secondary.errorOutput = gradientTensorLike(input);
     return secondary.errorOutput;
 }
 
@@ -353,11 +353,11 @@ void RaggedCustomLoss::compileImpl() {
     if (!isInferenceOnly()) {
         if (!errorOutput.has_value())
             throw logic_error("RaggedCustomLoss training requires prediction-gradient storage.");
-        if (errorOutput.value().getDescriptor() != predictions.getDescriptor())
+        if (errorOutput.value().getDescriptor() != gradientDescriptorOf(predictions.getDescriptor()))
             throw logic_error("RaggedCustomLoss prediction gradient must match the prediction descriptor.");
         for (const SecondaryInputState& secondary : secondaryInputs) {
             if (!secondary.input.has_value() || !secondary.errorOutput.has_value() ||
-                secondary.errorOutput->getDescriptor() != secondary.input->getDescriptor())
+                secondary.errorOutput->getDescriptor() != gradientDescriptorOf(secondary.input->getDescriptor()))
                 throw logic_error("RaggedCustomLoss secondary gradient must match the secondary input descriptor.");
         }
     }
@@ -405,6 +405,7 @@ void RaggedCustomLoss::compileImpl() {
             gradientStamped = make_shared<StampedExecutionPlan>(gradientPrepared->stamp(gradientOutputs));
         }
     }
+    releaseRawLossIfUnread();
 }
 
 DynamicExpression RaggedCustomLoss::weightedLossExpression() const {
@@ -419,10 +420,10 @@ vector<string> RaggedCustomLoss::differentiableInputNames() const {
 
 unordered_map<string, DataType> RaggedCustomLoss::gradientDataTypes() const {
     THOR_THROW_IF_FALSE(featureInput.has_value());
-    unordered_map<string, DataType> gradientDTypes{{gradientName, featureInput->getDataType()}};
+    unordered_map<string, DataType> gradientDTypes{{gradientName, gradientDataTypeOf(featureInput->getDataType())}};
     for (const SecondaryInputState& secondary : secondaryInputs) {
         THOR_THROW_IF_FALSE(secondary.input.has_value());
-        gradientDTypes.emplace(secondary.gradientName, secondary.input->getDataType());
+        gradientDTypes.emplace(secondary.gradientName, gradientDataTypeOf(secondary.input->getDataType()));
     }
     return gradientDTypes;
 }
@@ -433,7 +434,7 @@ DynamicExpression RaggedCustomLoss::weightedGradientExpression() const {
         return autodiffLossGradientExpression(
             weightedLossExpression(), differentiableInputNames(), std::move(gradientDTypes), "RaggedCustomLoss");
     DynamicExpression scaled =
-        scaledSuppliedLossGradientExpression(gradientExpression.value(), gradientDTypes, "RaggedCustomLoss gradient");
+        suppliedLossGradientExpression(gradientExpression.value(), gradientDTypes, "RaggedCustomLoss gradient");
     return applyLossWeightToDynamicExpression(scaled, std::move(gradientDTypes), lossWeight, "RaggedCustomLoss gradient");
 }
 

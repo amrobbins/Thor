@@ -3,6 +3,7 @@
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/FusedEquation.h"
+#include "Utilities/Expression/PlanFusion.h"
 
 #include "cuda_runtime.h"
 #include "gtest/gtest.h"
@@ -230,6 +231,42 @@ TEST(PlanTemporaryArena, PlansOnOneStreamShareTheirTemporariesAndStayCorrect) {
     plan4->run();
     EXPECT_EQ(hostValues(plan3->output("y"), packedStream), expected1);
     EXPECT_EQ(hostValues(plan4->output("y"), packedStream), expected2);
+}
+
+// Where kernels are fused, a temporary is written over an input that the plan may write over, if one stage alone reads that.
+TEST(PlanTemporaryArena, ATemporaryIsWrittenOverAnInputThatNothingElseReads) {
+    if (!haveVirtualMemoryDevice())
+        GTEST_SKIP() << "A CUDA device with virtual memory management is required.";
+    Stream stream(0);
+    const std::vector<float> x = integerValues(kRows * kInner, 1), w = integerValues(kInner * kColumns, 2);
+    std::vector<float> temporary = x;
+    for (float& value : temporary) value = value * value + value;
+    Tensor wGpu = gpuTensor({kInner, kColumns}, w, stream);
+    const auto xIn = [] { return Expression::input("x", DataType::FP32, DataType::FP32); };
+    const auto times = [](const Expression& left) { return Expression::matmul(left, Expression::input("w", DataType::FP32, DataType::FP32), false, false, DataType::FP32, DataType::FP32); };
+    struct Case {
+        const char* name;
+        bool told, fusing, read_twice;
+    };
+    for (const Case& c : {Case{"told", true, true, false}, Case{"not told", false, true, false}, Case{"without fusing", true, false, false}, Case{"another stage reads it", true, true, true}}) {
+        SCOPED_TRACE(c.name);
+        std::vector<std::pair<std::string, Expression>> outputs = {{"y", times(xIn() * xIn() + xIn())}};
+        if (c.read_twice) outputs.emplace_back("z", times(xIn()));
+        FusedEquation equation = FusedEquation::compile(Expression::outputs(outputs).physicalOutputs(), 0);
+        Tensor xGpu = gpuTensor({kRows, kInner}, x, stream);
+        std::optional<StampedExecutionPlan> plan;
+        {
+            const ScopedKernelFusion fusing(c.fusing);
+            ScopedPlanTemporaries temporaries;
+            if (c.told) temporaries.mayWriteOver(xGpu.getTensorId());
+            plan.emplace(equation.stamp({{"x", xGpu}, {"w", wGpu}}, stream));
+        }
+        const bool over = c.told && c.fusing && !c.read_twice;
+        EXPECT_EQ(plan->usesStreamPlanTemporaries(), !over);
+        plan->run();
+        EXPECT_EQ(hostValues(plan->output("y"), stream), expectedY(x, w));
+        EXPECT_EQ(hostValues(xGpu, stream), over ? temporary : x);
+    }
 }
 
 TEST(PlanTemporaryArena, APlanWithArenaTemporariesRunsOnlyOnItsStream) {

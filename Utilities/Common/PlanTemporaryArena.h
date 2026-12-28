@@ -73,12 +73,19 @@ class ScopedPlanTemporaries {
     // as needed. Returns the arena, which the caller keeps alive while it uses the bytes.
     std::shared_ptr<PlanTemporaryArena> reserve(const Stream& stream, uint64_t bytes, uint64_t& offset);
 
+    // The next plan stamped in this scope may write a temporary over this tensor (its id), one of the plan's inputs, once the
+    // plan has read it: nothing else reads it until the plan has run. The plan's stage that writes there may then run before
+    // the rest of the plan, which in the arena could be written over by the stream's other plans in between.
+    void mayWriteOver(uint64_t tensor_id) { may_write_over.push_back(tensor_id); }
+    [[nodiscard]] std::vector<uint64_t> takeMayWriteOver() { return std::exchange(may_write_over, {}); }
+
     // Bytes packed so far in this scope, over every stream.
     [[nodiscard]] uint64_t packedBytes() const;
 
    private:
     ScopedPlanTemporaries* previous = nullptr;
     std::vector<std::pair<uint64_t, uint64_t>> cursor_by_stream_id;
+    std::vector<uint64_t> may_write_over;
 };
 
 }  // namespace ThorImplementation

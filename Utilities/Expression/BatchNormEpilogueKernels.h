@@ -85,6 +85,7 @@ class BatchNormEpilogueKernels {
                              double epsilon,
                              const Tensor& workspace,
                              Stream stream) const;
+    // summed: a fused kernel has made the backward sums' partials (fusableBackwardSums).
     void backward(const BatchNormKernelPlan& plan,
                   const Tensor& x,
                   const Tensor& dy,
@@ -96,7 +97,8 @@ class BatchNormEpilogueKernels {
                   Tensor& dGamma,
                   Tensor& dBeta,
                   const Tensor& workspace,
-                  Stream stream) const;
+                  Stream stream,
+                  bool summed = false) const;
     // The backward of a forward on the running statistics (validation, a partial training batch): dx = a * dy *
     // epilogue'(z) at the z that forward computed; the statistics are constants, and there are no parameter gradients.
     void backwardOnRunningStatistics(const BatchNormKernelPlan& plan,
@@ -116,7 +118,8 @@ class BatchNormEpilogueKernels {
     // workspace. And the same launch in the kernel stitcher's form (fusableBatchNormApply).
     void apply(const BatchNormKernelPlan& plan, const Tensor& x, Tensor& y, const Tensor& workspace, Stream stream) const;
     [[nodiscard]] FusableKernel fusableApply(const BatchNormKernelPlan& plan, const BatchNormApplyFusion& apply) const;
-    // The backward's last launch in that form (fusableBatchNormBackwardApply).
+    // The backward's first launch in that form (fusableBatchNormBackwardSums), and its last (fusableBatchNormBackwardApply).
+    [[nodiscard]] FusableKernel fusableBackwardSums(const BatchNormKernelPlan& plan, const BatchNormBackwardSumsFusion& sums) const;
     [[nodiscard]] FusableKernel fusableBackwardApply(const BatchNormKernelPlan& plan, const BatchNormBackwardApplyFusion& apply) const;
 
     [[nodiscard]] bool hasBackward() const { return withBackward_; }

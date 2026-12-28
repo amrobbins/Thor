@@ -52,7 +52,7 @@ class RaggedCustomLoss : public Loss {
 
     // The gradients (of predictions and of each secondary input) are derived by autodiff from the loss expression unless
     // gradientExpression supplies them: d loss / d input, outputs `<input>_grad` (lossGradientName). Either way they are
-    // scaled by the loss weight and the loss scaling factor here.
+    // scaled by the loss weight here.
     RaggedCustomLoss(DynamicExpression lossExpression,
                      std::optional<DynamicExpression> gradientExpression,
                      uint64_t batchSize,

@@ -199,12 +199,11 @@ Impl::DynamicExpression mse() {
 void compareGrad(const std::vector<float>& gpu, const std::vector<double>& expected,
                    uint64_t activeElements, const char* component) {
     ASSERT_GE(gpu.size(),activeElements);
-    const float scale=Impl::Loss::getLossScalingFactor();
     bool nonzero=false;
     for (uint64_t i=0;i<activeElements;++i) {
         SCOPED_TRACE(::testing::Message()<<component<<" index="<<i);
         ASSERT_TRUE(std::isfinite(gpu[i]));
-        const double got=gpu[i]/scale;
+        const double got=gpu[i];
         const double reference=expected[i];
         const double tolerance=.009+std::abs(reference)*.20;
         EXPECT_NEAR(got,reference,tolerance);

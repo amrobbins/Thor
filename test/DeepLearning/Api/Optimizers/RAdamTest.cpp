@@ -168,11 +168,11 @@ void applyRAdamReferenceStep(RAdamReferenceState& state,
     ASSERT_GT(batchSize, 0u);
 
     state.t += 1.0f;
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     const RAdamStepScalars scalars = computeRAdamStepScalars(state.t, alpha, beta1, beta2);
 
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
-        const float g = rawGradient[i] * invBatchLossScale;
+        const float g = rawGradient[i] * invBatchSize;
         state.m[i] = beta1 * state.m[i] + (1.0f - beta1) * g;
         state.v[i] = beta2 * state.v[i] + (1.0f - beta2) * g * g;
         const float step = scalars.useRectified > 0.5f

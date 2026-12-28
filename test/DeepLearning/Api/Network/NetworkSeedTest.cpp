@@ -15,6 +15,7 @@
 #include "DeepLearning/Implementation/Parameter/PhysicalParameter.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Event.h"
+#include "Utilities/Common/Rounding.h"
 #include "Utilities/Common/Stream.h"
 #include "gtest/gtest.h"
 #include <cuda_runtime.h>
@@ -26,7 +27,9 @@
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Api = Thor;
@@ -246,6 +249,70 @@ TEST(NetworkSeed, SeededInitializersAreTheSameForAnyThreadCount) {
         EXPECT_NEAR(std, c.expectedStd, 0.01 * c.expectedStd) << c.name;
     }
     omp_set_num_threads(omp_get_num_procs());
+}
+
+// FP8 weights take the seeded initializers' FP32 values rounded to nearest into their format, bit for bit (no
+// stochastic rounding: an initial value is not an accumulating store), for every initializer that fills by value.
+TEST(NetworkSeed, Fp8WeightsGetTheFp32ValuesRoundedToNearest) {
+    Stream stream(gpuPlacement);
+    const std::vector<uint64_t> dims = {300, 500};
+    const uint64_t count = dims[0] * dims[1];
+    const std::vector<std::pair<const char*, std::function<std::shared_ptr<Impl::Initializer>()>>> cases = {
+        {"uniform", [] { return std::make_shared<Impl::UniformRandom>(0.25f, -0.75f); }},
+        {"glorot uniform", [] { return std::make_shared<Impl::Glorot>(Impl::Glorot::Mode::UNIFORM); }},
+        {"glorot normal", [] { return std::make_shared<Impl::Glorot>(Impl::Glorot::Mode::NORMAL); }},
+    };
+    auto initialize = [&](const std::function<std::shared_ptr<Impl::Initializer>()>& make, DataType dataType) {
+        Impl::Tensor weights(gpuPlacement, Impl::TensorDescriptor(dataType, dims));
+        std::shared_ptr<Impl::Initializer> initializer = make();
+        initializer->compile(weights, 300, 500);
+        initializer->setSeed(21);
+        initializer->initialize(stream);
+        Impl::Tensor host = weights.clone(cpuPlacement);
+        host.copyFromAsync(weights, stream);
+        stream.synchronize();
+        return host;
+    };
+    for (const auto& [name, make] : cases) {
+        Impl::Tensor reference = initialize(make, DataType::FP32);
+        const float* values = reference.getMemPtr<float>();
+        Impl::Tensor e4m3 = initialize(make, DataType::FP8_E4M3);
+        Impl::Tensor e5m2 = initialize(make, DataType::FP8_E5M2);
+        const __nv_fp8_e4m3* e4m3Values = e4m3.getMemPtr<__nv_fp8_e4m3>();
+        const __nv_fp8_e5m2* e5m2Values = e5m2.getMemPtr<__nv_fp8_e5m2>();
+        uint64_t e4m3Mismatches = 0;
+        uint64_t e5m2Mismatches = 0;
+        uint64_t nonzero = 0;
+        for (uint64_t i = 0; i < count; ++i) {
+            e4m3Mismatches += e4m3Values[i].__x != thor::rounding::toE4m3(values[i]).__x ? 1 : 0;
+            e5m2Mismatches += e5m2Values[i].__x != thor::rounding::toE5m2(values[i]).__x ? 1 : 0;
+            nonzero += (e4m3Values[i].__x & 0x7F) != 0 ? 1 : 0;
+        }
+        EXPECT_EQ(e4m3Mismatches, 0u) << name;
+        EXPECT_EQ(e5m2Mismatches, 0u) << name;
+        EXPECT_GT(nonzero, count * 9 / 10) << name;  // the values are the distribution's, not zeros
+    }
+}
+
+// A UniformRandom range the weights' dtype cannot hold is refused, as Tensor::fillRandom refuses one, rather than
+// saturated: [-500, 500] does not fit E4M3 (448) and does fit E5M2; the format's own limits are accepted.
+TEST(NetworkSeed, AUniformRangeOutsideTheWeightsDtypeIsRefused) {
+    Stream stream(gpuPlacement);
+    auto initialize = [&](float maxValue, float minValue, DataType dataType) {
+        Impl::Tensor weights(gpuPlacement, Impl::TensorDescriptor(dataType, {64, 64}));
+        Impl::UniformRandom initializer(maxValue, minValue);
+        initializer.compile(weights, 64, 64);
+        initializer.setSeed(3);
+        initializer.initialize(stream);
+        stream.synchronize();
+    };
+    EXPECT_THROW(initialize(500.0f, -500.0f, DataType::FP8_E4M3), std::invalid_argument);
+    EXPECT_THROW(initialize(500.0f, 500.0f, DataType::FP8_E4M3), std::invalid_argument);  // the constant fill too
+    EXPECT_NO_THROW(initialize(448.0f, -448.0f, DataType::FP8_E4M3));
+    EXPECT_NO_THROW(initialize(500.0f, -500.0f, DataType::FP8_E5M2));
+    EXPECT_THROW(initialize(60000.0f, -1.0f, DataType::FP8_E5M2), std::invalid_argument);
+    EXPECT_THROW(initialize(70000.0f, -1.0f, DataType::FP16), std::invalid_argument);
+    EXPECT_NO_THROW(initialize(70000.0f, -1.0f, DataType::BF16));
 }
 
 // A training run places with its own seed (Network::setPlacementSeedOverride): it wins over the network's seed while

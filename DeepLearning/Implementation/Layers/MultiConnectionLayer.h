@@ -167,7 +167,7 @@ class MultiConnectionLayer : public Layer {
 
             std::optional<Tensor> lastFeatureOutput = getLastPresentTensor(featureOutputs);
             if (lastFeatureOutput.has_value()) {
-                THOR_THROW_IF_FALSE(firstErrorInput.value().getDescriptor() == lastFeatureOutput.value().getDescriptor());
+                THOR_THROW_IF_FALSE(isGradientDescriptorOf(firstErrorInput.value().getDescriptor(), lastFeatureOutput.value().getDescriptor()));
                 THOR_THROW_IF_FALSE(firstErrorInput.value().getPlacement() == lastFeatureOutput.value().getPlacement());
             }
         }
@@ -179,7 +179,7 @@ class MultiConnectionLayer : public Layer {
         // backPropagateError allows the previous layer to specify that it does not support back propagation,
         // inferenceOnly means that even though back propagation may be supported, we are not using it since we are not training.
         if (backPropagateError && !isInferenceOnly())
-            return getFirstPresentTensor(featureInputs).value().clone();
+            return gradientTensorLike(getFirstPresentTensor(featureInputs).value());
         else
             return std::nullopt;
     }
@@ -207,7 +207,7 @@ class MultiConnectionLayer : public Layer {
             THOR_THROW_IF_FALSE(lastFeatureInput.value().getDescriptor() == firstFeatureInput.value().getDescriptor());
             THOR_THROW_IF_FALSE(lastFeatureInput.value().getPlacement() == firstFeatureInput.value().getPlacement());
             if (lastErrorOutput.has_value()) {
-                THOR_THROW_IF_FALSE(lastFeatureInput.value().getDescriptor() == lastErrorOutput.value().getDescriptor());
+                THOR_THROW_IF_FALSE(isGradientDescriptorOf(lastErrorOutput.value().getDescriptor(), lastFeatureInput.value().getDescriptor()));
                 THOR_THROW_IF_FALSE(lastFeatureInput.value().getPlacement() == lastErrorOutput.value().getPlacement());
             }
         } else if (lastErrorOutput.has_value()) {

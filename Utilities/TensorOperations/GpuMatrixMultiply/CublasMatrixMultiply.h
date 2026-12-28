@@ -55,6 +55,13 @@ class CublasMatrixMultiply {
 
     virtual ~CublasMatrixMultiply() {}
 
+    // FP8 GEMMs run on Blackwell (compute capability 10 and later) only (the owner, 27 Dec 2026): Thor's FP8 recipe is
+    // cuBLASLt's 32-element block scales, which older GPUs do not take, and no other GPU is tested.
+    static bool deviceRunsFp8Gemms(int gpuNum);
+    // The refusal of an FP8 GEMM on a GPU below Blackwell, naming the GPU; nothing on Blackwell. what: who asks.
+    static std::optional<std::string> fp8GemmDeviceProblem(int gpuNum, const std::string &what);
+    static void requireDeviceRunsFp8Gemms(int gpuNum, const std::string &what);
+
     struct MatmulDataTypes {
         DataType A;
         DataType B;

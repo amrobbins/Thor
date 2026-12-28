@@ -61,6 +61,8 @@ class RowPartitionRuntime;
 
 // One block-scaled FP8 copy of a matrix (Tensor::getFp8BlockCopy): its blocks of 32 elements run along its rows (32
 // columns of a row share a scale) or down its columns (32 rows of a column), in an FP8 element dtype.
+// {along_rows = true, FP16} names the matrix's tensor-scaled FP16 copy (Fp16TensorScale.h): one scale for the tensor, so no
+// direction; it is kept as the copy along rows.
 struct Fp8BlockCopyKey {
     bool along_rows = true;
     DataType element_dtype = DataType::FP8_E4M3;
@@ -218,6 +220,9 @@ class Tensor {
     // stamped (CustomLayer::shareFp8BlockCopiesBeforeCompile), never while it runs.
     //
     // This FP8 [rows, columns] tensor's block scales, and the way its blocks run.
+    // A tensor-scaled FP16 copy (Fp16TensorScale.h) travels the same way: an FP16 [rows, columns] tensor whose scale is 4
+    // UINT32 (the exponent its values were stored with), kept as the copy along rows (key {true, FP16}): one copy serves
+    // every GEMM, whichever way its K runs.
     void setFp8BlockScales(bool alongRows, const Tensor &scales);
     [[nodiscard]] bool hasFp8BlockScales() const;
     [[nodiscard]] Tensor getFp8BlockScales() const;

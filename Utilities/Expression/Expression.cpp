@@ -8,6 +8,7 @@
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/ExpressionInternal.h"
 #include "Utilities/Expression/ExprNodeFields.h"
+#include "Utilities/Expression/ExprShapeRules.h"
 #include "Utilities/Expression/ExprTraversal.h"
 #include "Utilities/Expression/LogicalExpression.h"
 
@@ -1051,6 +1052,34 @@ void ExpressionDefinition::validate() const {
         if (node.op == ExprOp::TAKE_ALONG_AXIS_BACKWARD && node.take_along_axis_source_length == 0) {
             throw std::runtime_error("ExpressionDefinition take_along_axis_backward requires a non-zero take_along_axis_source_length.");
         }
+        if (isAnyPoolOp(node.op)) {
+            try {
+                (void)poolSpatialRank(node);
+            } catch (const std::runtime_error& e) {
+                throw std::runtime_error(std::string("ExpressionDefinition pooling geometry is invalid: ") + e.what());
+            }
+            // The places a forward keeps (ExprNode::pool_keeps_places): on a POOL whose windows share positions, for a
+            // node of the forward expression.
+            if (node.pool_keeps_places != (node.pool_places_node != UINT32_MAX) ||
+                (node.pool_keeps_places && (node.op != ExprOp::POOL || !poolKeepsPlaces(node)))) {
+                throw std::runtime_error(
+                    "ExpressionDefinition pooling keeps its maxima's places on a POOL of overlapping max windows only, for a forward node.");
+            }
+            // What tells a backward where each maximum is: there for a maximum, not for an average or a forward.
+            const bool locates = node.op == ExprOp::POOL_BACKWARD && !node.pool_average;
+            if ((node.alpha_node != UINT32_MAX) != locates) {
+                throw std::runtime_error(
+                    "ExpressionDefinition pool_backward takes what locates its maxima (alpha) exactly for a maximum's gradient.");
+            }
+        }
+
+        if (isAnyUpsampleOp(node.op)) {
+            try {
+                (void)upsampleSpatialRank(node);
+            } catch (const std::runtime_error& e) {
+                throw std::runtime_error(std::string("ExpressionDefinition upsampling geometry is invalid: ") + e.what());
+            }
+        }
 
         // Whatever an op does with them, every reference a node holds names an earlier node.
         forEachNodeOperandOfKind(node, [&](uint32_t referenced, LogicalDependencyKind) {
@@ -1763,6 +1792,10 @@ static bool isTransposePushThroughUnaryOp(ExprOp op) {
         case ExprOp::DROPOUT:
         case ExprOp::SCALE_GRADIENT:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::POOL:
+        case ExprOp::POOL_BACKWARD:
+        case ExprOp::UPSAMPLE:
+        case ExprOp::UPSAMPLE_BACKWARD:
         case ExprOp::DIRECT_CONVND:
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
@@ -1917,6 +1950,10 @@ static bool isTransposePushThroughBinaryOp(ExprOp op) {
         case ExprOp::DROPOUT:
         case ExprOp::SCALE_GRADIENT:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::POOL:
+        case ExprOp::POOL_BACKWARD:
+        case ExprOp::UPSAMPLE:
+        case ExprOp::UPSAMPLE_BACKWARD:
         case ExprOp::DIRECT_CONVND:
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
@@ -2112,6 +2149,13 @@ Expression Expression::quantizeFp8Blocks(DataType element_dtype) const {
     semantics.compute_dtype = DataType::FP32;
     return unaryOp(*this, std::move(semantics));
 }
+Expression Expression::quantizeFp16TensorScaled() const {
+    ExprNode semantics{};
+    semantics.op = ExprOp::FP8_QUANTIZE_BLOCKS;  // of element type FP16: the tensor-wide quantization (ExprOp.h)
+    semantics.output_dtype = DataType::FP16;
+    semantics.compute_dtype = DataType::FP32;
+    return unaryOp(*this, std::move(semantics));
+}
 Expression Expression::quantizeFp8Blocks(DataType element_dtype, const StoredFp8Blocks& stored) const {
     const Expression quantized = quantizeFp8Blocks(element_dtype);
     if (stored.along_rows.has_value() != stored.along_rows_scales.has_value() ||
@@ -2137,8 +2181,9 @@ Expression Expression::quantizeFp8Blocks(DataType element_dtype, const StoredFp8
     return Expression(LogicalExpressionNode::create(std::move(semantics), std::move(dependencies)));
 }
 Expression Expression::fp8BlockCopy(bool along_rows, DataType element_dtype) const {
-    if (element_dtype != DataType::FP8_E4M3 && element_dtype != DataType::FP8_E5M2) {
-        throw std::invalid_argument("Expression::fp8BlockCopy stores FP8_E4M3 or FP8_E5M2, not " +
+    // FP16: the tensor-scaled copy (quantizeFp16TensorScaled), which has no direction and is kept as the one along rows.
+    if (element_dtype != DataType::FP8_E4M3 && element_dtype != DataType::FP8_E5M2 && !(element_dtype == DataType::FP16 && along_rows)) {
+        throw std::invalid_argument("Expression::fp8BlockCopy stores FP8_E4M3 or FP8_E5M2 (or FP16 under a tensor-wide scale, along rows), not " +
                                     TensorDescriptor::getElementTypeName(element_dtype) + ".");
     }
     ExprNode semantics{};
@@ -2147,11 +2192,15 @@ Expression Expression::fp8BlockCopy(bool along_rows, DataType element_dtype) con
     semantics.compute_dtype = DataType::FP32;
     return unaryOp(*this, std::move(semantics));
 }
-Expression Expression::fp8BlockScales(bool along_rows) const {
+Expression Expression::fp8BlockScales(bool along_rows, DataType element_dtype) const {
+    if (element_dtype == DataType::FP16 && !along_rows) {
+        throw std::invalid_argument("Expression::fp8BlockScales: a tensor-scaled FP16 copy is the one along rows.");
+    }
     ExprNode semantics{};
     semantics.op = along_rows ? ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS : ExprOp::FP8_BLOCK_SCALES_ALONG_COLUMNS;
-    semantics.output_dtype = DataType::UINT8;
-    semantics.compute_dtype = DataType::UINT8;
+    // A byte a block; a tensor-scaled FP16 copy's scale is UINT32 (Fp16TensorRoutes.h).
+    semantics.output_dtype = element_dtype == DataType::FP16 ? DataType::UINT32 : DataType::UINT8;
+    semantics.compute_dtype = semantics.output_dtype;
     return unaryOp(*this, std::move(semantics));
 }
 Expression Expression::abs() const { return unaryOp(*this, ExprOp::ABS); }
@@ -2401,6 +2450,73 @@ Expression Expression::takeAlongAxis(const Expression& input, const Expression& 
     semantics.op = ExprOp::TAKE_ALONG_AXIS;
     semantics.reduction_axes = {static_cast<uint64_t>(axis < 0 ? UINT64_MAX : axis)};
     return binaryOp(input, indices, std::move(semantics));
+}
+
+namespace {
+
+// A POOL node's fields: the windows as given, a padding not given 0 along every axis.
+ExprNode poolSemantics(bool average,
+                       const std::vector<uint64_t>& window,
+                       const std::vector<uint64_t>& stride,
+                       const std::vector<uint64_t>& padding_before,
+                       const std::vector<uint64_t>& padding_after) {
+    ExprNode semantics{};
+    semantics.op = ExprOp::POOL;
+    semantics.pool_average = average;
+    semantics.pool_window = window;
+    semantics.pool_stride = stride;
+    semantics.pool_padding_before = padding_before.empty() ? std::vector<uint64_t>(window.size(), 0) : padding_before;
+    semantics.pool_padding_after = padding_after.empty() ? std::vector<uint64_t>(window.size(), 0) : padding_after;
+    try {
+        (void)poolSpatialRank(semantics);
+    } catch (const std::runtime_error& e) {
+        throw std::invalid_argument(std::string("Expression::") + (average ? "averagePool: " : "maxPool: ") + e.what());
+    }
+    return semantics;
+}
+
+}  // namespace
+
+Expression Expression::maxPool(const std::vector<uint64_t>& window,
+                               const std::vector<uint64_t>& stride,
+                               const std::vector<uint64_t>& padding_before,
+                               const std::vector<uint64_t>& padding_after) const {
+    return unaryOp(*this, poolSemantics(false, window, stride, padding_before, padding_after));
+}
+
+Expression Expression::averagePool(const std::vector<uint64_t>& window,
+                                   const std::vector<uint64_t>& stride,
+                                   const std::vector<uint64_t>& padding_before,
+                                   const std::vector<uint64_t>& padding_after) const {
+    return unaryOp(*this, poolSemantics(true, window, stride, padding_before, padding_after));
+}
+
+namespace {
+
+// An UPSAMPLE node's fields; one of scale and size is empty.
+ExprNode upsampleSemantics(const char* what, const std::vector<uint64_t>& scale, const std::vector<uint64_t>& size, UpsamplingKind kind, bool align_corners) {
+    ExprNode semantics{};
+    semantics.op = ExprOp::UPSAMPLE;
+    semantics.upsample_linear = kind == UpsamplingKind::Linear;
+    semantics.upsample_align_corners = align_corners;
+    semantics.upsample_scale = scale;
+    semantics.upsample_size = size;
+    try {
+        (void)upsampleSpatialRank(semantics);
+    } catch (const std::runtime_error& e) {
+        throw std::invalid_argument(std::string(what) + ": " + e.what());
+    }
+    return semantics;
+}
+
+}  // namespace
+
+Expression Expression::upsample(const std::vector<uint64_t>& scale, UpsamplingKind kind, bool align_corners) const {
+    return unaryOp(*this, upsampleSemantics("Expression::upsample", scale, {}, kind, align_corners));
+}
+
+Expression Expression::upsampleTo(const std::vector<uint64_t>& size, UpsamplingKind kind, bool align_corners) const {
+    return unaryOp(*this, upsampleSemantics("Expression::upsampleTo", {}, size, kind, align_corners));
 }
 
 namespace {
@@ -2694,11 +2810,19 @@ Expression Expression::fp8BlockMatmul(const Expression& lhs,
                                       bool transpose_lhs,
                                       bool transpose_rhs,
                                       Fp8MatmulRecipe recipe,
-                                      std::optional<DataType> output_dtype) {
+                                      std::optional<DataType> output_dtype,
+                                      std::optional<uint64_t> packed_row_capacity) {
     if (!lhs.node || !rhs.node) {
         throw std::runtime_error("Cannot combine empty expressions");
     }
+    if (packed_row_capacity.has_value() && (packed_row_capacity.value() == 0 || transpose_lhs || transpose_rhs)) {
+        throw std::invalid_argument("Expression::fp8BlockMatmul packed rows are a non-zero capacity of a non-transposed projection.");
+    }
     ExprNode semantics{};
+    if (packed_row_capacity.has_value()) {
+        semantics.matmul_packed_row_binding = MatmulPackedRowBinding::RowsA;
+        semantics.matmul_packed_row_capacity = packed_row_capacity.value();
+    }
     semantics.op = ExprOp::MATMUL;
     semantics.transpose_lhs = transpose_lhs;
     semantics.transpose_rhs = transpose_rhs;
@@ -2715,6 +2839,47 @@ Expression Expression::fp8BlockMatmul(const Expression& lhs,
     if (!recipe.forward && (lhs.node->op() == ExprOp::FP8_QUANTIZE_BLOCKS || rhs.node->op() == ExprOp::FP8_QUANTIZE_BLOCKS)) {
         throw std::invalid_argument("Expression::fp8BlockMatmul: a quantized operand is read by an FP8 forward.");
     }
+    return recipe.forward ? binaryOp(quantized(lhs), quantized(rhs), std::move(semantics)) : binaryOp(lhs, rhs, std::move(semantics));
+}
+
+Expression Expression::fp16ScaledMatmul(const Expression& lhs,
+                                        const Expression& rhs,
+                                        bool transpose_lhs,
+                                        bool transpose_rhs,
+                                        Fp16MatmulRecipe recipe,
+                                        std::optional<DataType> output_dtype) {
+    if (!lhs.node || !rhs.node) {
+        throw std::runtime_error("Cannot combine empty expressions");
+    }
+    const auto quantizedAs = [](const Expression& operand) -> std::optional<DataType> {
+        if (operand.node->op() != ExprOp::FP8_QUANTIZE_BLOCKS) return std::nullopt;
+        return operand.node->semantics().output_dtype.value_or(DataType::FP8_E4M3);
+    };
+    for (const Expression* operand : {&lhs, &rhs}) {
+        const std::optional<DataType> element = quantizedAs(*operand);
+        if (element.has_value() && element.value() != DataType::FP16) {
+            throw std::invalid_argument("Expression::fp16ScaledMatmul: an operand quantized by FP8 blocks is read by an FP8 matmul.");
+        }
+        if (element.has_value() && !recipe.forward) {
+            throw std::invalid_argument("Expression::fp16ScaledMatmul: a quantized operand is read by a tensor-scaled FP16 forward.");
+        }
+    }
+    ExprNode semantics{};
+    semantics.op = ExprOp::MATMUL;
+    semantics.transpose_lhs = transpose_lhs;
+    semantics.transpose_rhs = transpose_rhs;
+    semantics.compute_dtype = DataType::FP32;
+    if (output_dtype.has_value()) {
+        semantics.output_dtype = output_dtype.value();
+    } else if (recipe.forward) {
+        semantics.output_dtype = DataType::FP32;  // the product of two scaled copies leaves FP16's range as it pleases
+    }
+    semantics.matmul_fp8_lhs_gradient = recipe.lhs_gradient;
+    semantics.matmul_fp8_rhs_gradient = recipe.rhs_gradient;
+    semantics.matmul_gradients_fp16_scaled = recipe.lhs_gradient || recipe.rhs_gradient;
+    const auto quantized = [&](const Expression& operand) {
+        return quantizedAs(operand).has_value() ? operand : operand.quantizeFp16TensorScaled();
+    };
     return recipe.forward ? binaryOp(quantized(lhs), quantized(rhs), std::move(semantics)) : binaryOp(lhs, rhs, std::move(semantics));
 }
 
@@ -2813,6 +2978,13 @@ Expression Expression::hardSwish() const { return *this * ((*this + Expression(3
 
 Expression Expression::threshold(double threshold, double value) const {
     return Expression::where(*this > Expression(threshold), *this, Expression(value));
+}
+
+Expression Expression::leakyRelu(double negative_slope) const {
+    if (!std::isfinite(negative_slope)) {
+        throw std::invalid_argument("Expression::leakyRelu requires a finite negative_slope.");
+    }
+    return Expression::where(*this > Expression(0.0), *this, *this * Expression(negative_slope));
 }
 
 Expression Expression::swish() const { return *this * this->sigmoid(); }
@@ -3582,6 +3754,22 @@ Expression Expression::fp8Conv2d(const Expression& input,
     return binaryOp(input, filter, std::move(semantics));
 }
 
+Expression Expression::convolutionOp(const Expression& lhs, const Expression& rhs, const std::optional<Expression>& forward, ExprNode semantics) {
+    if (!forward.has_value()) {
+        return binaryOp(lhs, rhs, std::move(semantics));
+    }
+    // The value computed another way is the node's beta (ExprOperandRole::ForwardValue), as a direct convolution's.
+    if (!lhs.node || !rhs.node || !forward->node) {
+        throw std::runtime_error("Cannot combine empty expressions");
+    }
+    std::vector<LogicalDependency> dependencies{
+        {LogicalDependencyKind::Lhs, 0, lhs.node},
+        {LogicalDependencyKind::Rhs, 0, rhs.node},
+        {LogicalDependencyKind::Beta, 0, forward->node},
+    };
+    return Expression(LogicalExpressionNode::create(std::move(semantics), std::move(dependencies)));
+}
+
 Expression Expression::conv3d(const Expression& input,
                               const Expression& filter,
                               ConvolutionSpatial3d spatial,
@@ -3613,19 +3801,7 @@ Expression Expression::conv3d(const Expression& input,
     if (output_dtype.has_value()) {
         semantics.output_dtype = output_dtype.value();
     }
-    if (!forward.has_value()) {
-        return binaryOp(input, filter, std::move(semantics));
-    }
-    // The value computed another way is the node's beta (ExprOperandRole::ForwardValue), as a direct convolution's.
-    if (!input.node || !filter.node || !forward->node) {
-        throw std::runtime_error("Cannot combine empty expressions");
-    }
-    std::vector<LogicalDependency> dependencies{
-        {LogicalDependencyKind::Lhs, 0, input.node},
-        {LogicalDependencyKind::Rhs, 0, filter.node},
-        {LogicalDependencyKind::Beta, 0, forward->node},
-    };
-    return Expression(LogicalExpressionNode::create(std::move(semantics), std::move(dependencies)));
+    return convolutionOp(input, filter, forward, std::move(semantics));
 }
 
 Expression Expression::conv3dBackwardData(const Expression& filter,
@@ -3633,7 +3809,9 @@ Expression Expression::conv3dBackwardData(const Expression& filter,
                                           ConvolutionSpatial3d spatial,
                                           std::optional<DataType> compute_dtype,
                                           std::optional<DataType> output_dtype,
-                                          uint64_t groups) {
+                                          uint64_t groups,
+                                          const std::vector<uint64_t>& output_dims,
+                                          const std::optional<Expression>& forward) {
     if (spatial.stride_d <= 0 || spatial.stride_h <= 0 || spatial.stride_w <= 0 || spatial.dilation_d <= 0 || spatial.dilation_h <= 0 ||
         spatial.dilation_w <= 0) {
         throw std::runtime_error("conv3dBackwardData strides and dilations must be positive.");
@@ -3646,18 +3824,101 @@ Expression Expression::conv3dBackwardData(const Expression& filter,
         throw std::runtime_error("conv3dBackwardData groups must be positive.");
     }
 
-    // As BackwardGraphBuilder::conv3dBackwardData builds it: the filter, then the output's gradient; no explicit shape.
+    // As BackwardGraphBuilder::conv3dBackwardData builds it: the filter, then the output's gradient, and the result's
+    // shape where the caller gives one (where it is not the smallest the geometry implies).
     ExprNode semantics{};
     semantics.op = ExprOp::CONV3D_BACKWARD_DATA;
     semantics.conv_spatial_3d = spatial;
     semantics.conv_groups = groups;
+    semantics.fill_dims = output_dims;
     if (compute_dtype.has_value()) {
         semantics.compute_dtype = compute_dtype.value();
     }
     if (output_dtype.has_value()) {
         semantics.output_dtype = output_dtype.value();
     }
-    return binaryOp(filter, grad_output, std::move(semantics));
+    return convolutionOp(filter, grad_output, forward, std::move(semantics));
+}
+
+Expression Expression::conv2dBackwardData(const Expression& filter,
+                                          const Expression& grad_output,
+                                          ConvolutionSpatial2d spatial,
+                                          std::optional<DataType> compute_dtype,
+                                          std::optional<DataType> output_dtype,
+                                          uint64_t groups,
+                                          const std::vector<uint64_t>& output_dims,
+                                          const std::optional<Expression>& forward) {
+    if (spatial.stride_h <= 0 || spatial.stride_w <= 0 || spatial.dilation_h <= 0 || spatial.dilation_w <= 0) {
+        throw std::runtime_error("conv2dBackwardData strides and dilations must be positive.");
+    }
+    if (spatial.pre_padding_h < 0 || spatial.post_padding_h < 0 || spatial.pre_padding_w < 0 || spatial.post_padding_w < 0) {
+        throw std::runtime_error("conv2dBackwardData padding must be non-negative.");
+    }
+    if (groups == 0) {
+        throw std::runtime_error("conv2dBackwardData groups must be positive.");
+    }
+
+    // As BackwardGraphBuilder::conv2dBackwardData builds it: the filter, then the output's gradient, and the result's
+    // shape where the caller gives one (where it is not the smallest the geometry implies).
+    ExprNode semantics{};
+    semantics.op = ExprOp::CONV2D_BACKWARD_DATA;
+    semantics.conv_spatial_2d = spatial;
+    semantics.conv_groups = groups;
+    semantics.fill_dims = output_dims;
+    if (compute_dtype.has_value()) {
+        semantics.compute_dtype = compute_dtype.value();
+    }
+    if (output_dtype.has_value()) {
+        semantics.output_dtype = output_dtype.value();
+    }
+    return convolutionOp(filter, grad_output, forward, std::move(semantics));
+}
+
+Expression Expression::conv1dBackwardData(const Expression& filter,
+                                          const Expression& grad_output,
+                                          ConvolutionSpatial1d spatial,
+                                          std::optional<DataType> compute_dtype,
+                                          std::optional<DataType> output_dtype,
+                                          uint64_t groups,
+                                          const std::vector<uint64_t>& output_dims,
+                                          const std::optional<Expression>& forward) {
+    if (spatial.stride <= 0 || spatial.dilation <= 0) {
+        throw std::runtime_error("conv1dBackwardData stride and dilation must be positive.");
+    }
+    if (spatial.pre_padding < 0 || spatial.post_padding < 0) {
+        throw std::runtime_error("conv1dBackwardData padding must be non-negative.");
+    }
+    if (groups == 0) {
+        throw std::runtime_error("conv1dBackwardData groups must be positive.");
+    }
+
+    // As conv1d: the sequence axis is the 2d convolution's height, its width is 1, and the reshapes are of the same bytes.
+    ConvolutionSpatial2d spatial2d;
+    spatial2d.stride_h = spatial.stride;
+    spatial2d.stride_w = 1;
+    spatial2d.dilation_h = spatial.dilation;
+    spatial2d.dilation_w = 1;
+    spatial2d.pre_padding_h = spatial.pre_padding;
+    spatial2d.post_padding_h = spatial.post_padding;
+    spatial2d.pre_padding_w = 0;
+    spatial2d.post_padding_w = 0;
+
+    constexpr uint64_t copy_dim = 0;
+    constexpr uint64_t infer_dim = std::numeric_limits<uint64_t>::max();
+    const Expression filter2d = filter.reshape({copy_dim, copy_dim, 1, infer_dim});
+    const Expression grad_output2d = grad_output.reshape({copy_dim, copy_dim, 1, infer_dim});
+    std::vector<uint64_t> output_dims2d;
+    if (!output_dims.empty()) {
+        if (output_dims.size() != 3) {
+            throw std::runtime_error("conv1dBackwardData output_dims is [N, W, C].");
+        }
+        output_dims2d = {output_dims[0], output_dims[1], 1, output_dims[2]};
+    }
+    std::optional<Expression> forward2d;
+    if (forward.has_value()) forward2d = forward->reshape({copy_dim, copy_dim, 1, infer_dim});
+    const Expression input2d =
+        Expression::conv2dBackwardData(filter2d, grad_output2d, spatial2d, compute_dtype, output_dtype, groups, output_dims2d, forward2d);
+    return input2d.reshape({copy_dim, copy_dim, infer_dim});
 }
 
 Expression Expression::conv3d(const Expression& input,

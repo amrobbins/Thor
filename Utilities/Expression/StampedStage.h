@@ -48,12 +48,15 @@ enum class StampedStageKind {
     DirectConv1d,
     DirectConv1dBackward,
     TakeAlongAxisBackward,
+    Pooling,
+    Upsampling,
     DirectConvNd,
     DirectConvNdBackward,
     Fp8BlockStore,
     Fp8Convolution,
     Einsum,
-    EinsumBackward
+    EinsumBackward,
+    Fp16TensorStore
 };
 
 [[nodiscard]] inline std::string stampedStageKindName(const StampedStageKind kind) {
@@ -120,8 +123,14 @@ enum class StampedStageKind {
             return "DirectConvNdBackward";
         case StampedStageKind::TakeAlongAxisBackward:
             return "TakeAlongAxisBackward";
+        case StampedStageKind::Pooling:
+            return "Pooling";
+        case StampedStageKind::Upsampling:
+            return "Upsampling";
         case StampedStageKind::Fp8BlockStore:
             return "Fp8BlockStore";
+        case StampedStageKind::Fp16TensorStore:
+            return "Fp16TensorStore";
         case StampedStageKind::Fp8Convolution:
             return "Fp8Convolution";
         case StampedStageKind::Einsum:
@@ -202,14 +211,18 @@ class StampedStage {
     // runs on scratch_stream (lane 0).
     virtual void bindScratchToStream(const Stream& scratch_stream) const { (void)scratch_stream; }
 
-    // Diagnostics (benchmarks): what the stage runs and the tensors it reads and writes. Empty for a kind of stage that
-    // does not describe itself.
-    [[nodiscard]] virtual StageIoDiagnostic ioDiagnostic() const { return {}; }
+    // What the stage runs, and every tensor it reads or writes that is not its own scratch. More than a diagnostic: a
+    // network fuses kernels across a tensor, and then may leave it unwritten, by whether a stage reads it
+    // (StampedExecutionPlan::stageReads, NetworkKernelFusion). A read left out is a read of memory nothing wrote.
+    [[nodiscard]] virtual StageIoDiagnostic ioDiagnostic() const = 0;
 
     // The debug build's per-kind execution counter (expressionTestExecutionCounters) this stage counts in, if any.
     [[nodiscard]] virtual std::optional<detail::ExpressionPhysicalExecutionKind> testExecutionCounterKind() const {
         return std::nullopt;
     }
+    // Whether its fused kernels write none of its outputs, only alsoWrites's: runRestOn, which finishes them, writes those
+    // (CompiledStagePayload::restFinishesFused).
+    [[nodiscard]] virtual bool restWritesOutputs() const { return false; }
 
    protected:
     StampedStage() = default;
@@ -230,6 +243,7 @@ class StampedDependencyBarrier final : public StampedStage {
     [[nodiscard]] StampedStageKind kind() const override { return kStageKind; }
     [[nodiscard]] uint32_t gpuNum() const override { return gpu_num; }
     void runOn(Stream& run_stream) const override { (void)run_stream; }
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override { return {}; }
 
    private:
     uint32_t gpu_num;

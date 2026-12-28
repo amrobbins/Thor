@@ -150,8 +150,6 @@ class Loss : public Layer {
     Network *network;
 
     uint64_t getFirstInstanceMemRequirementInBytes(uint32_t batchSize, ThorImplementation::TensorPlacement tensorPlacement) const override {
-        uint32_t fixedMem = 4;  // loss scaling factor, FP32
-
         // Labels
         uint64_t labelsBytes = labelsTensor.getTotalSizeInBytes();
 
@@ -167,7 +165,7 @@ class Loss : public Layer {
         // Loss
         uint64_t lossBytes = getRawLoss().getTotalSizeInBytes();
 
-        return fixedMem + batchSize * (predictionsOutputBytes + labelsBytes + exampleWeightsBytes + errorOutputBytes + lossBytes);
+        return batchSize * (predictionsOutputBytes + labelsBytes + exampleWeightsBytes + errorOutputBytes + lossBytes);
     }
 
     LossShape lossShape;

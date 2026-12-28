@@ -197,7 +197,7 @@ std::unordered_map<std::string, DataType> MultiInputCustomLoss::gradientDataType
             continue;
         THOR_THROW_IF_FALSE(i < featureInputs.size());
         THOR_THROW_IF_FALSE(featureInputs[i].has_value());
-        outputDTypes.emplace(gradientNames[i].value(), featureInputs[i].value().getDescriptor().getDataType());
+        outputDTypes.emplace(gradientNames[i].value(), gradientDataTypeOf(featureInputs[i].value().getDescriptor().getDataType()));
     }
     return outputDTypes;
 }
@@ -214,7 +214,7 @@ DynamicExpression MultiInputCustomLoss::weightedGradientExpression() const {
             weightedLossExpression(), std::move(differentiableInputs), std::move(outputDTypes), "MultiInputCustomLoss");
     }
     DynamicExpression scaled =
-        scaledSuppliedLossGradientExpression(gradientExpression.value(), outputDTypes, "MultiInputCustomLoss gradient");
+        suppliedLossGradientExpression(gradientExpression.value(), outputDTypes, "MultiInputCustomLoss gradient");
     return applyLossWeightToDynamicExpression(scaled, std::move(outputDTypes), lossWeight, "MultiInputCustomLoss gradient");
 }
 
@@ -275,7 +275,7 @@ optional<Tensor> MultiInputCustomLoss::connectToPreviousLayer(
     // was connected first. This mirrors Loss::connectToPredictionsInputLayer().
     const bool createTrainingErrorOutput = backPropagateError || !isInferenceOnly();
     if (gradientNames[inputIndex].has_value() && createTrainingErrorOutput && !isInferenceOnly())
-        errorOutputs[inputIndex] = featureInput.value().clone();
+        errorOutputs[inputIndex] = gradientTensorLike(featureInput.value());
     else
         errorOutputs[inputIndex] = nullopt;
 
@@ -369,7 +369,7 @@ void MultiInputCustomLoss::compileImpl() {
             THOR_THROW_IF_FALSE(errorOutputs[i].has_value());
             THOR_THROW_IF_FALSE(errorOutputs[i].value().isInitialized());
             THOR_THROW_IF_FALSE(errorOutputs[i].value().getPlacement() == featureInputs[i].value().getPlacement());
-            THOR_THROW_IF_FALSE(errorOutputs[i].value().getDescriptor() == featureInputs[i].value().getDescriptor());
+            THOR_THROW_IF_FALSE(errorOutputs[i].value().getDescriptor() == gradientDescriptorOf(featureInputs[i].value().getDescriptor()));
         } else if (!gradientNames[i].has_value()) {
             THOR_THROW_IF_FALSE(!errorOutputs[i].has_value());
         }
@@ -425,6 +425,7 @@ void MultiInputCustomLoss::compileImpl() {
             gradientStamped = make_shared<StampedExecutionPlan>(gradientPrepared->stamp(gradientOutputs));
         }
     }
+    releaseRawLossIfUnread();
 }
 
 void MultiInputCustomLoss::cleanup() {

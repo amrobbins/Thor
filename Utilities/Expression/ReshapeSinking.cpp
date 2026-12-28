@@ -173,7 +173,7 @@ PhysicalOutputs sinkReshapesBelowPointwiseOps(const PhysicalOutputs& outputs,
     }
     const PhysicalExpression& source = *outputs.expr;
     for (const ExprNode& node : source.nodes) {
-        if (node.direct_conv1d_fold_preactivation_node != UINT32_MAX) {
+        if (node.direct_conv1d_fold_preactivation_node != UINT32_MAX || node.pool_places_node != UINT32_MAX) {
             return outputs;
         }
     }

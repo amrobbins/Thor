@@ -28,6 +28,14 @@ def _numpy_storage_dtype(dtype: thor.DataType) -> np.dtype:
     return numpy_dtypes.from_thor(dtype)
 
 
+def _gradient_dtype(dtype: thor.DataType) -> thor.DataType:
+    # A gradient of an FP8 value is BF16 by default (C++ gradientDataTypeOf): no GEMM writes FP8, and a gradient needs a
+    # range that unscaled FP8 lacks. Every other dtype's gradient is in that dtype.
+    if dtype in (thor.DataType.fp8_e4m3, thor.DataType.fp8_e5m2):
+        return thor.DataType.bf16
+    return dtype
+
+
 def _cast_reference_to_storage_dtype_with_saturation(values: np.ndarray, dtype: thor.DataType) -> np.ndarray:
     values32 = values.astype(np.float32)
     storage_dtype = _numpy_storage_dtype(dtype)
@@ -2187,13 +2195,15 @@ def test_compile_backward_accumulate_grad_outputs_run_distinguishes_overwrite_an
     assert bwd_eq_accumulate.output_names() == ["x_grad", "y_grad"]
 
     storage_dtype = _numpy_storage_dtype(dtype)
+    grad_dtype = _gradient_dtype(dtype)
+    grad_storage_dtype = _numpy_storage_dtype(grad_dtype)
 
     x_np = np.array([[1.0, 2.0, 3.0], [1.5, 2.5, 3.5]], dtype=np.float32).astype(storage_dtype)
     y_np = np.array([[2.5, 3.5, 4.0], [1.75, 2.25, 2.75]], dtype=np.float32).astype(storage_dtype)
     grad_np = np.array([[0.5, -1.0, 0.25], [1.5, -0.75, 2.0]], dtype=np.float32).astype(storage_dtype)
 
-    prefill_x_grad_np = np.array([[10.0, 20.0, 30.0], [40.0, 50.0, 60.0]], dtype=np.float32).astype(storage_dtype)
-    prefill_y_grad_np = np.array([[-3.0, -2.0, -1.0], [1.0, 2.0, 3.0]], dtype=np.float32).astype(storage_dtype)
+    prefill_x_grad_np = np.array([[10.0, 20.0, 30.0], [40.0, 50.0, 60.0]], dtype=np.float32).astype(grad_storage_dtype)
+    prefill_y_grad_np = np.array([[-3.0, -2.0, -1.0], [1.0, 2.0, 3.0]], dtype=np.float32).astype(grad_storage_dtype)
 
     x_ref = x_np.astype(np.float32)
     y_ref = y_np.astype(np.float32)
@@ -2207,13 +2217,13 @@ def test_compile_backward_accumulate_grad_outputs_run_distinguishes_overwrite_an
     }
 
     expected_overwrite = {
-        "x_grad": computed["x_grad"].astype(storage_dtype),
-        "y_grad": computed["y_grad"].astype(storage_dtype),
+        "x_grad": computed["x_grad"].astype(grad_storage_dtype),
+        "y_grad": computed["y_grad"].astype(grad_storage_dtype),
     }
 
     expected_accumulate = {
-        "x_grad": (prefill_x_ref + computed["x_grad"]).astype(storage_dtype),
-        "y_grad": (prefill_y_ref + computed["y_grad"]).astype(storage_dtype),
+        "x_grad": (prefill_x_ref + computed["x_grad"]).astype(grad_storage_dtype),
+        "y_grad": (prefill_y_ref + computed["y_grad"]).astype(grad_storage_dtype),
     }
 
     stream = Stream(gpu_num=0)
@@ -2224,12 +2234,12 @@ def test_compile_backward_accumulate_grad_outputs_run_distinguishes_overwrite_an
     }
 
     overwrite_outputs_gpu = {
-        "x_grad": _host_to_gpu(prefill_x_grad_np, dtype, stream),
-        "y_grad": _host_to_gpu(prefill_y_grad_np, dtype, stream),
+        "x_grad": _host_to_gpu(prefill_x_grad_np, grad_dtype, stream),
+        "y_grad": _host_to_gpu(prefill_y_grad_np, grad_dtype, stream),
     }
     accumulate_outputs_gpu = {
-        "x_grad": _host_to_gpu(prefill_x_grad_np, dtype, stream),
-        "y_grad": _host_to_gpu(prefill_y_grad_np, dtype, stream),
+        "x_grad": _host_to_gpu(prefill_x_grad_np, grad_dtype, stream),
+        "y_grad": _host_to_gpu(prefill_y_grad_np, grad_dtype, stream),
     }
 
     overwrite_forward, overwrite_backward = bwd_eq_overwrite.stamp_forward_backward_pair(
@@ -2249,7 +2259,7 @@ def test_compile_backward_accumulate_grad_outputs_run_distinguishes_overwrite_an
         stream.synchronize()
         got = out_host.numpy().copy()
         assert got.shape == expected_overwrite[name].shape
-        _assert_close(got, expected_overwrite[name], dtype)
+        _assert_close(got, expected_overwrite[name], grad_dtype)
 
     for name in bwd_eq_accumulate.output_names():
         out_host = _cpu_tensor(list(accumulate_outputs_gpu[name].dimensions), thor.DataType.fp32)
@@ -2257,7 +2267,7 @@ def test_compile_backward_accumulate_grad_outputs_run_distinguishes_overwrite_an
         stream.synchronize()
         got = out_host.numpy().copy()
         assert got.shape == expected_accumulate[name].shape
-        _assert_close(got, expected_accumulate[name], dtype)
+        _assert_close(got, expected_accumulate[name], grad_dtype)
 
 
 @pytest.mark.cuda
@@ -2283,14 +2293,16 @@ def test_compile_backward_multi_output_accumulate_grad_outputs_run_numerical(dty
     assert bwd_eq.output_names() == ["x_grad", "y_grad"]
 
     storage_dtype = _numpy_storage_dtype(dtype)
+    grad_dtype = _gradient_dtype(dtype)
+    grad_storage_dtype = _numpy_storage_dtype(grad_dtype)
 
     x_np = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float32).astype(storage_dtype)
     y_np = np.array([[0.5, 1.5, -2.0], [2.0, -1.0, 0.25]], dtype=np.float32).astype(storage_dtype)
     grad_prod_np = np.array([[1.0, -0.5, 2.0], [0.25, 1.5, -1.0]], dtype=np.float32).astype(storage_dtype)
     grad_row_sum_np = np.array([2.0, -3.0], dtype=np.float32).astype(storage_dtype)
 
-    prefill_x_grad_np = np.array([[5.0, 4.0, 3.0], [2.0, 1.0, 0.0]], dtype=np.float32).astype(storage_dtype)
-    prefill_y_grad_np = np.array([[-1.0, -2.0, -3.0], [1.0, 2.0, 3.0]], dtype=np.float32).astype(storage_dtype)
+    prefill_x_grad_np = np.array([[5.0, 4.0, 3.0], [2.0, 1.0, 0.0]], dtype=np.float32).astype(grad_storage_dtype)
+    prefill_y_grad_np = np.array([[-1.0, -2.0, -3.0], [1.0, 2.0, 3.0]], dtype=np.float32).astype(grad_storage_dtype)
 
     x_ref = x_np.astype(np.float32)
     y_ref = y_np.astype(np.float32)
@@ -2305,8 +2317,8 @@ def test_compile_backward_multi_output_accumulate_grad_outputs_run_numerical(dty
     }
 
     expected = {
-        "x_grad": (prefill_x_ref + computed["x_grad"]).astype(storage_dtype),
-        "y_grad": (prefill_y_ref + computed["y_grad"]).astype(storage_dtype),
+        "x_grad": (prefill_x_ref + computed["x_grad"]).astype(grad_storage_dtype),
+        "y_grad": (prefill_y_ref + computed["y_grad"]).astype(grad_storage_dtype),
     }
 
     stream = Stream(gpu_num=0)
@@ -2317,8 +2329,8 @@ def test_compile_backward_multi_output_accumulate_grad_outputs_run_numerical(dty
         "__grad_row_sum": _host_to_gpu(grad_row_sum_np, dtype, stream),
     }
     outputs_gpu = {
-        "x_grad": _host_to_gpu(prefill_x_grad_np, dtype, stream),
-        "y_grad": _host_to_gpu(prefill_y_grad_np, dtype, stream),
+        "x_grad": _host_to_gpu(prefill_x_grad_np, grad_dtype, stream),
+        "y_grad": _host_to_gpu(prefill_y_grad_np, grad_dtype, stream),
     }
 
     bwd_eq.run(inputs_gpu, outputs_gpu, stream)
@@ -2329,7 +2341,7 @@ def test_compile_backward_multi_output_accumulate_grad_outputs_run_numerical(dty
         stream.synchronize()
         got = out_host.numpy().copy()
         assert got.shape == expected[name].shape
-        _assert_close(got, expected[name], dtype)
+        _assert_close(got, expected[name], grad_dtype)
 
 
 @pytest.mark.cuda
@@ -2388,13 +2400,15 @@ def test_compile_backward_accumulate_grad_outputs_stamp_uses_provided_accumulato
     )
 
     storage_dtype = _numpy_storage_dtype(dtype)
+    grad_dtype = _gradient_dtype(dtype)
+    grad_storage_dtype = _numpy_storage_dtype(grad_dtype)
 
     x_np = np.array([[1.0, 2.0, 3.0], [1.5, 2.5, 3.5]], dtype=np.float32).astype(storage_dtype)
     y_np = np.array([[2.5, 3.5, 4.0], [1.75, 2.25, 2.75]], dtype=np.float32).astype(storage_dtype)
     grad_np = np.array([[0.5, -1.0, 0.25], [1.5, -0.75, 2.0]], dtype=np.float32).astype(storage_dtype)
 
-    prefill_x_grad_np = np.array([[10.0, 20.0, 30.0], [40.0, 50.0, 60.0]], dtype=np.float32).astype(storage_dtype)
-    prefill_y_grad_np = np.array([[-3.0, -2.0, -1.0], [1.0, 2.0, 3.0]], dtype=np.float32).astype(storage_dtype)
+    prefill_x_grad_np = np.array([[10.0, 20.0, 30.0], [40.0, 50.0, 60.0]], dtype=np.float32).astype(grad_storage_dtype)
+    prefill_y_grad_np = np.array([[-3.0, -2.0, -1.0], [1.0, 2.0, 3.0]], dtype=np.float32).astype(grad_storage_dtype)
 
     x_ref = x_np.astype(np.float32)
     y_ref = y_np.astype(np.float32)
@@ -2403,8 +2417,8 @@ def test_compile_backward_accumulate_grad_outputs_stamp_uses_provided_accumulato
     prefill_y_ref = prefill_y_grad_np.astype(np.float32)
 
     expected = {
-        "x_grad": (prefill_x_ref + grad_ref * (y_ref + np.exp(x_ref))).astype(storage_dtype),
-        "y_grad": (prefill_y_ref + grad_ref * (x_ref - (1.0 / y_ref))).astype(storage_dtype),
+        "x_grad": (prefill_x_ref + grad_ref * (y_ref + np.exp(x_ref))).astype(grad_storage_dtype),
+        "y_grad": (prefill_y_ref + grad_ref * (x_ref - (1.0 / y_ref))).astype(grad_storage_dtype),
     }
 
     stream = Stream(gpu_num=0)
@@ -2414,8 +2428,8 @@ def test_compile_backward_accumulate_grad_outputs_stamp_uses_provided_accumulato
         upstream_name: _host_to_gpu(grad_np, dtype, stream),
     }
     outputs_gpu = {
-        "x_grad": _host_to_gpu(prefill_x_grad_np, dtype, stream),
-        "y_grad": _host_to_gpu(prefill_y_grad_np, dtype, stream),
+        "x_grad": _host_to_gpu(prefill_x_grad_np, grad_dtype, stream),
+        "y_grad": _host_to_gpu(prefill_y_grad_np, grad_dtype, stream),
     }
 
     forward_stamped, stamped = bwd_eq.stamp_forward_backward_pair(
@@ -2431,7 +2445,7 @@ def test_compile_backward_accumulate_grad_outputs_stamp_uses_provided_accumulato
         got = out_host.numpy().copy()
 
         assert got.shape == expected[name].shape
-        _assert_close(got, expected[name], dtype)
+        _assert_close(got, expected[name], grad_dtype)
 
 
 @pytest.mark.cuda

@@ -13,7 +13,6 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Common/Stream.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
-#include "test/DeepLearning/Api/Layers/Loss/LossNumericalTestTolerance.h"
 
 #include "gtest/gtest.h"
 
@@ -537,13 +536,11 @@ TEST(PoissonNLLLossApi, NumericalRawLossAndBackwardGradientMatchReferenceForLogI
 
     vector<float> referenceLoss = referencePoissonNLLRawLoss(predictions, labels, logInput, full, eps);
     vector<float> referenceGradient = numericalPoissonNLLPredictionGradient(predictions, labels, logInput, full, eps);
-    for (float& value : referenceGradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     PoissonNLLRunResult actual = runRawPoissonNLLLossNetwork(predictions, labels, logInput, full, eps);
 
     expectClose(actual.loss, referenceLoss, 2.0e-5f);
-    expectClose(actual.predictionGradient, referenceGradient, ThorTest::lossScaleAwareGradientTolerance(2.5e-3f));
+    expectClose(actual.predictionGradient, referenceGradient, 2.5e-3f);
 }
 
 TEST(PoissonNLLLossApi, NumericalRawLossAndBackwardGradientMatchReferenceForRateInput) {
@@ -555,13 +552,11 @@ TEST(PoissonNLLLossApi, NumericalRawLossAndBackwardGradientMatchReferenceForRate
 
     vector<float> referenceLoss = referencePoissonNLLRawLoss(predictions, labels, logInput, full, eps);
     vector<float> referenceGradient = numericalPoissonNLLPredictionGradient(predictions, labels, logInput, full, eps);
-    for (float& value : referenceGradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     PoissonNLLRunResult actual = runRawPoissonNLLLossNetwork(predictions, labels, logInput, full, eps);
 
     expectClose(actual.loss, referenceLoss, 2.0e-5f);
-    expectClose(actual.predictionGradient, referenceGradient, ThorTest::lossScaleAwareGradientTolerance(5.0e-3f));
+    expectClose(actual.predictionGradient, referenceGradient, 5.0e-3f);
 }
 
 TEST(PoissonNLLLossApi, PerExampleWeightsScaleRawLossAndBackwardGradient) {
@@ -578,13 +573,13 @@ TEST(PoissonNLLLossApi, PerExampleWeightsScaleRawLossAndBackwardGradient) {
     for (size_t i = 0; i < predictions.size(); ++i) {
         const float weight = exampleWeights[i / numFeatures];
         referenceLoss[i] *= weight;
-        referenceGradient[i] *= weight * Impl::Loss::getLossScalingFactor();
+        referenceGradient[i] *= weight;
     }
 
     PoissonNLLRunResult actual =
         runRawWeightedPoissonNLLLossNetwork(predictions, labels, exampleWeights, logInput, full, eps);
     expectClose(actual.loss, referenceLoss, 2.0e-5f);
-    expectClose(actual.predictionGradient, referenceGradient, ThorTest::lossScaleAwareGradientTolerance(1.0e-2f));
+    expectClose(actual.predictionGradient, referenceGradient, 1.0e-2f);
 }
 
 TEST(GaussianNLLLossApi, NumericalRawLossAndBackwardGradientsMatchReference) {
@@ -597,14 +592,10 @@ TEST(GaussianNLLLossApi, NumericalRawLossAndBackwardGradientsMatchReference) {
     vector<float> referenceLoss = referenceGaussianNLLRawLoss(mean, target, variance, full, eps);
     vector<float> referenceMeanGradient = numericalGaussianNLLGradient(mean, target, variance, full, eps, 'm');
     vector<float> referenceVarianceGradient = numericalGaussianNLLGradient(mean, target, variance, full, eps, 'v');
-    for (float& value : referenceMeanGradient)
-        value *= Impl::Loss::getLossScalingFactor();
-    for (float& value : referenceVarianceGradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     GaussianNLLRunResult actual = runRawGaussianNLLLossNetwork(mean, target, variance, full, eps);
 
     expectClose(actual.loss, referenceLoss, 2.0e-5f);
-    expectClose(actual.meanGradient, referenceMeanGradient, ThorTest::lossScaleAwareGradientTolerance(2.5e-3f));
-    expectClose(actual.varianceGradient, referenceVarianceGradient, ThorTest::lossScaleAwareGradientTolerance(2.5e-3f));
+    expectClose(actual.meanGradient, referenceMeanGradient, 2.5e-3f);
+    expectClose(actual.varianceGradient, referenceVarianceGradient, 2.5e-3f);
 }

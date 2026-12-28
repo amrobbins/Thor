@@ -4,19 +4,24 @@
 // three times the L2 together) and warm
 // (the same set every run: in L2 where a set fits, set_mib against the L2 in the first line). The channels-last specs
 // are filled as DirectConv1dStage fills them; the NCW ones as thor_conv1d_benchmark did, with the backward's neighbors
-// by its rule. At 49 to 64 taps the layer's forward runs the ragged kernel (denseForwardTakesTheDenseKernel): the
-// channels-last forward rows there are the dense kernel the layer does not take.
+// by its rule (to 64 taps; the channels-last ones go to 96).
 //
 //   thor_conv1d_kernel_compare [--taps=1,3,7,15,31,47,63] [--dtypes=bf16,fp32] [--shapes=16x512x2048,4x512x2048]
-//                              [--modes=fwd,bwd,bwd_dx,bwd_dw] [--csv=<file>]
-//                              [--epilogue=bias_relu|bias]
+//                              [--modes=fwd,bwd,bwd_dx,bwd_dw,bwd_split] [--csv=<file>]
+//                              [--epilogue=bias_relu|bias] [--layouts=ncw,channels_last]
 //                              [--cl-packet=1|2|4|8] [--cl-pass=1|2|4|8|16] [--cl-forward-pass=1|2|4|8|16]
+//                              [--cl-forward-together=1|2|4|8|16]
 //
 // --epilogue=bias gives both layouts' kernels a bias and no activation: the backward then has no derivative to take,
 // so it does not sum Z again, and its time against the default's is what summing Z again costs.
+// bwd_split, channels-last alone and only where asked for: dX and dW by a kernel each, after one that makes dZ where the
+// epilogue has a derivative (DirectConv1d::planChannelsLastBackward), at any tap count; bwd is one kernel at any tap
+// count. Which of them the layer takes is DirectConv1d::channelsLastBackwardSplits. The row's
+// blocks and lanes are dW's kernel's, its registers the most of any kernel, its launches all of them.
 // The --cl- flags are for measuring the channels-last kernels. The backward: the most channels a strand takes in place
 // of the rule's (preferredMaxPacketElements) and the steps a pass in place of the rule's (preferredValuesPerPass). The
-// forward: the outputs a pass in place of the rule's (preferredValuesPerStep).
+// forward: the outputs a pass in place of the rule's (preferredValuesPerStep), and the outputs whose sums it takes side by
+// side in place of the rule's (preferredSumsTogether).
 // block_threads is the threads of the row's blocks, and blocks_per_sm counts blocks of that size.
 // lanes, launches and scratch_mib are the launch's: its lanes, 2 where a finish kernel follows the main one, and the
 // scratch the two share. finish_us is the finish kernel alone, on the scratch the last run left (0 where there is
@@ -125,6 +130,42 @@ void timeBackward(Row& row,
     row.compile_ms = conv.compileMilliseconds();
 }
 
+// The backward by a kernel a gradient (bwd_split).
+void timeSplitBackward(Row& row,
+                       const ChannelsLastDirectConv1dBackwardKernels& conv,
+                       std::vector<Set>& sets,
+                       const Tensor& filter,
+                       const std::vector<Tensor>& operands,
+                       Tensor& dw,
+                       Tensor& dbias,
+                       Stream& stream) {
+    const uint64_t n = row.shape.n;
+    Tensor scratch = randomTensor(DataType::FP32, {std::max<uint64_t>(conv.scratchElements(n), 4)}, stream);
+    stream.synchronize();
+    size_t next = 0;
+    const auto runOn = [&](Set& set) { conv.run(set.x, set.y, filter, operands, set.dx, dw, dbias, scratch, n, stream); };
+    row.cold_us = medianMicroseconds([&]() { runOn(sets[next++ % sets.size()]); }, stream);
+    row.warm_us = medianMicroseconds([&]() { runOn(sets[0]); }, stream);
+    row.scratch_mib = static_cast<double>(conv.scratchElements(n)) * 4.0 / 1048576.0;
+    const ChannelsLastDirectConv1dBackward& first = *conv.gradients().front();
+    row.blocks = static_cast<uint32_t>(first.launchFor(n).grid_blocks);
+    row.lanes = first.launchFor(n).lanes;
+    row.blocks_per_sm = first.blocksPerSm();
+    row.packet = first.packetElements();
+    row.launches = 0;
+    for (const ChannelsLastDirectConv1dForward* forward : {conv.preactivationGradient(), conv.inputGradient()}) {
+        if (forward == nullptr) continue;
+        ++row.launches;
+        row.registers = std::max(row.registers, forward->registersPerThread());
+        row.compile_ms += forward->compileMilliseconds();
+    }
+    for (const auto& gradient : conv.gradients()) {
+        row.launches += gradient->needsFinish(n) ? 2 : 1;
+        row.registers = std::max(row.registers, gradient->registersPerThread());
+        row.compile_ms += gradient->compileMilliseconds();
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -132,8 +173,9 @@ int main(int argc, char** argv) {
     std::vector<std::string> dtype_names = {"bf16", "fp32"};
     std::vector<Shape> shapes = {Shape{16, 512, 2048}, Shape{4, 512, 2048}};
     std::vector<std::string> mode_names = {"fwd", "bwd", "bwd_dx", "bwd_dw"};
+    std::vector<std::string> layout_names = {"ncw", "channels_last"};
     std::string csv_path;
-    uint32_t cl_packet = 0, cl_pass = 0, cl_forward_pass = 0;  // 0: the rule
+    uint32_t cl_packet = 0, cl_pass = 0, cl_forward_pass = 0, cl_forward_together = 0;  // 0: the rule
     bool activation = true;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -157,8 +199,16 @@ int main(int argc, char** argv) {
         } else if (arg.rfind("--modes=", 0) == 0) {
             mode_names = splitList(arg.substr(8), ',');
             for (const std::string& name : mode_names) {
-                if (name != "fwd" && name != "bwd" && name != "bwd_dx" && name != "bwd_dw") {
-                    std::fprintf(stderr, "--modes takes fwd, bwd, bwd_dx and bwd_dw, not %s\n", name.c_str());
+                if (name != "fwd" && name != "bwd" && name != "bwd_dx" && name != "bwd_dw" && name != "bwd_split") {
+                    std::fprintf(stderr, "--modes takes fwd, bwd, bwd_dx, bwd_dw and bwd_split, not %s\n", name.c_str());
+                    return 2;
+                }
+            }
+        } else if (arg.rfind("--layouts=", 0) == 0) {
+            layout_names = splitList(arg.substr(10), ',');
+            for (const std::string& name : layout_names) {
+                if (name != "ncw" && name != "channels_last") {
+                    std::fprintf(stderr, "--layouts takes ncw and channels_last, not %s\n", name.c_str());
                     return 2;
                 }
             }
@@ -180,6 +230,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "--cl-forward-pass takes 1, 2, 4, 8 or 16\n");
                 return 2;
             }
+        } else if (arg.rfind("--cl-forward-together=", 0) == 0) {
+            cl_forward_together = static_cast<uint32_t>(std::stoul(arg.substr(22)));  // the spec's validation refuses what is no count
         } else if (arg.rfind("--epilogue=", 0) == 0) {
             const std::string name = arg.substr(11);
             if (name != "bias_relu" && name != "bias") {
@@ -200,8 +252,9 @@ int main(int argc, char** argv) {
     const uint64_t l2_bytes = static_cast<uint64_t>(properties.l2CacheSize);
     std::printf("# thor_conv1d_kernel_compare: %s, L2 %.0f MiB\n", properties.name, static_cast<double>(l2_bytes) / 1048576.0);
     const auto ruleOr = [](uint32_t value) { return value == 0 ? std::string("rule") : std::to_string(value); };
-    std::printf("# channels-last backward: packet=%s pass=%s; forward: pass=%s; epilogue=%s\n", ruleOr(cl_packet).c_str(),
-                ruleOr(cl_pass).c_str(), ruleOr(cl_forward_pass).c_str(), activation ? "bias_relu" : "bias");
+    std::printf("# channels-last backward: packet=%s pass=%s; forward: pass=%s together=%s; epilogue=%s\n", ruleOr(cl_packet).c_str(),
+                ruleOr(cl_pass).c_str(), ruleOr(cl_forward_pass).c_str(), ruleOr(cl_forward_together).c_str(),
+                activation ? "bias_relu" : "bias");
     const std::string header =
         "layout,dtype,n,c,w,taps,mode,cold_us,warm_us,blocks,blocks_per_sm,registers,packet,instances,set_mib,compile_ms,lanes,launches,scratch_mib,finish_us,block_threads";
     std::printf("%s\n", header.c_str());
@@ -226,6 +279,7 @@ int main(int argc, char** argv) {
     };
     // A kernel one layout does not have is a line of its own, not the end of the run.
     const auto attempt = [&](const Row& row, const std::function<void(Row&)>& time) {
+        if (std::find(layout_names.begin(), layout_names.end(), row.layout) == layout_names.end()) return;
         Row timed = row;
         try {
             time(timed);
@@ -270,8 +324,9 @@ int main(int argc, char** argv) {
             stream.synchronize();
 
             for (uint32_t taps : taps_list) {
-                if (taps == 0 || taps > DirectConv1d::kMaxKernelWidth) {
-                    std::printf("# %u taps: the dense kernels have 1 to %u\n", taps, static_cast<uint32_t>(DirectConv1d::kMaxKernelWidth));
+                if (taps == 0 || taps > DirectConv1d::kMaxChannelsLastKernelWidth) {
+                    std::printf("# %u taps: the dense kernels have 1 to %u\n", taps,
+                                static_cast<uint32_t>(DirectConv1d::kMaxChannelsLastKernelWidth));
                     continue;
                 }
                 Tensor ncw_filter = randomTensor(dtype, {shape.c, 1, taps}, stream);
@@ -322,6 +377,7 @@ int main(int argc, char** argv) {
                     attempt(row, [&](Row& timed) {
                         DirectConv1d::ChannelsLastForwardSpec spec = last_spec;
                         spec.values_per_step = cl_forward_pass;
+                        spec.sums_together = cl_forward_together;
                         ChannelsLastDirectConv1dForward conv(spec, gpu);
                         timed.block_threads = conv.threadsPerBlock();
                         timeForward(timed, conv, last_sets, last_filter, operands, stream);
@@ -351,6 +407,19 @@ int main(int argc, char** argv) {
                         spec.values_per_pass = cl_pass;
                         ChannelsLastDirectConv1dBackward conv(spec, gpu);
                         timeBackward(timed, conv, last_sets, last_filter, operands, last_dw, dbias, stream);
+                    });
+                }
+
+                if (wanted("bwd_split")) {
+                    row.mode = "bwd_split";
+                    row.layout = "channels_last";
+                    attempt(row, [&](Row& timed) {
+                        DirectConv1d::ChannelsLastBackwardSpec spec;
+                        spec.forward = last_spec;
+                        spec.forward.max_packet_elements = cl_packet != 0 ? cl_packet : DirectConv1d::preferredMaxPacketElements(spec);
+                        spec.values_per_pass = cl_pass;
+                        const ChannelsLastDirectConv1dBackwardKernels conv(spec, gpu, /*split=*/true);
+                        timeSplitBackward(timed, conv, last_sets, last_filter, operands, last_dw, dbias, stream);
                     });
                 }
             }

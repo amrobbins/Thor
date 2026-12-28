@@ -138,7 +138,7 @@ class ASGD(Optimizer):
     - before ``t0``: ``averaged_weights`` is unchanged
     - from ``t0`` onward: ``averaged_weights`` tracks the running average of ``w``
 
-    where ``g`` is Thor's batch/loss-scale normalized gradient and ``t`` is the
+    where ``g`` is the batch's gradient divided by the batch size and ``t`` is the
     optimizer update count. Sparse-row updates are intentionally not supported
     because the averaged parameter tensor is full-weight state and untouched rows
     would otherwise become stale.
@@ -361,7 +361,7 @@ class Adamax(Optimizer):
     - ``u <- max(beta2 * u, abs(g))``
     - ``w <- w - (alpha / (1 - beta1**t)) * m / (u + epsilon)``
 
-    where ``g`` is Thor's batch/loss-scale normalized gradient.
+    where ``g`` is the batch's gradient divided by the batch size.
 
     For sparse-row embedding updates, the same expression is applied to the touched rows.
 
@@ -425,7 +425,7 @@ class NAdam(Optimizer):
     - ``w <- w - (m_scale * m + gradient_scale * g) / (sqrt(v) + epsilon)``
 
     where ``m_scale`` and ``gradient_scale`` include the learning rate and NAdam bias-correction terms,
-    and ``g`` is Thor's batch/loss-scale normalized gradient.
+    and ``g`` is the batch's gradient divided by the batch size.
 
     For sparse-row embedding updates, the same expression is applied to the touched rows.
 
@@ -492,7 +492,7 @@ class RAdam(Optimizer):
     - otherwise use ``unrectified_alpha_t * m``
 
     where the runtime step sizes include the learning rate and bias-correction terms,
-    and ``g`` is Thor's batch/loss-scale normalized gradient.
+    and ``g`` is the batch's gradient divided by the batch size.
 
     For sparse-row embedding updates, the same expression is applied to the touched rows.
 
@@ -550,7 +550,7 @@ class Adagrad(Optimizer):
     - ``accumulator <- accumulator + g * g``
     - ``w <- w - alpha * g / (sqrt(accumulator) + epsilon)``
 
-    where ``g`` is Thor's batch/loss-scale normalized gradient.
+    where ``g`` is the batch's gradient divided by the batch size.
 
     For sparse-row embedding updates, the same expression is applied to the touched rows.
 
@@ -612,7 +612,7 @@ class Adadelta(Optimizer):
     - ``update_square_average <- rho * update_square_average + (1 - rho) * update * update``
     - ``w <- w - alpha * update``
 
-    where ``g`` is Thor's batch/loss-scale normalized gradient.
+    where ``g`` is the batch's gradient divided by the batch size.
 
     For sparse-row embedding updates, the same expression is applied to the touched rows.
 
@@ -713,7 +713,7 @@ class RMSprop(Optimizer):
     - ``square_average <- rho * square_average + (1 - rho) * g * g``
     - ``w <- w - alpha * g / (sqrt(square_average) + epsilon)``
 
-    where ``g`` is Thor's batch/loss-scale normalized gradient.
+    where ``g`` is the batch's gradient divided by the batch size.
 
     For sparse-row embedding updates, the same expression is applied to the touched rows.
 
@@ -782,7 +782,7 @@ class Lamb(Optimizer):
     - ``trust_ratio <- ||w||_2 / (||u||_2 + trust_ratio_epsilon)``
     - ``w <- w - alpha * trust_ratio * u``
 
-    where ``g`` is Thor's batch/loss-scale normalized gradient. For 1-D tensors,
+    where ``g`` is the batch's gradient divided by the batch size. For 1-D tensors,
     Thor uses a trust ratio of 1.0, matching the common practice of excluding bias
     and normalization parameters from LAMB's layer-wise scaling.
 
@@ -851,7 +851,7 @@ class Lars(Optimizer):
     - ``v <- momentum * v + alpha * trust_ratio * u``
     - ``w <- w - v``
 
-    where ``g`` is Thor's batch/loss-scale normalized gradient. For 1-D tensors,
+    where ``g`` is the batch's gradient divided by the batch size. For 1-D tensors,
     Thor uses a trust ratio of 1.0, matching the common practice of excluding bias
     and normalization parameters from layer-wise scaling.
 

@@ -372,8 +372,10 @@ void GroupNorm::computeFeatureOut(uint32_t connectionNumber) {
     THOR_THROW_IF_FALSE(workspace.has_value());
     const BatchNormKernelPlan& plan = kernelPlans[connectionNumber].value();
     Stream stream = streams[connectionNumber];
+    const bool summed = sumsAreFused(forwardPass);
+    if (summed) launchFusedSums(forwardPass, stream);
     launchBatchNormSampleStatistics(plan, input, weights, biases, saveMean[connectionNumber], saveInvVariance[connectionNumber], epsilon,
-                                    workspace.value(), stream);
+                                    workspace.value(), stream, summed);
     if (applyIsFused(forwardPass)) {
         launchFusedApply(forwardPass, stream);
     } else {
@@ -390,13 +392,14 @@ optional<FusableNormApply::NormInPass> GroupNorm::normIn(LayerPass pass) const {
     if (kernelPlans.size() != 1 || !kernelPlans[0].has_value())
         return nullopt;
     const Tensor x = featureInputs[0].value();
-    NormInPass norm{.plan = &kernelPlans[0].value(), .rows = {x}, .read_before = {x, weights, biases}};
+    NormInPass norm{.plan = &kernelPlans[0].value(), .rows = {x}, .read_before = {weights, biases}};
     if (pass == LayerPass::Backward) {
         if (isInferenceOnly() || !errorInputs.at(0).has_value() || !errorOutputs.at(0).has_value())
             return nullopt;
         norm.rows.push_back(errorInputs[0].value());
         norm.result = errorOutputs[0].value();
-        norm.read_before.insert(norm.read_before.end(), {errorInputs[0].value(), saveMean.at(0), saveInvVariance.at(0)});
+        norm.read_before.insert(norm.read_before.end(), {saveMean.at(0), saveInvVariance.at(0)});
+        norm.read_by_sums = norm.read_before;
         norm.written_before = {scratchDScale.at(0), scratchDBias.at(0)};
         norm.workspace = backwardWorkspaces.at(0);
         norm.stream = gradientUpdateStream.has_value() ? gradientUpdateStream.value() : streams.at(0);
@@ -474,6 +477,8 @@ optional<detail::ProducerCompletionEvent> GroupNorm::computeErrorOutAccumulateWe
     // dscale and dbias are written (the sums over the samples); without an input gradient no pass writes a dx. Nor where that is a
     // fused kernel's, launched after the rest.
     const bool fused = applyIsFused(LayerPass::Backward);
+    const bool summed = sumsAreFused(LayerPass::Backward);
+    if (summed) launchFusedSums(LayerPass::Backward, executionStream);
     launchBatchNormBackward(kernelPlans[connectionNumber].value(),
                             featureInputs[connectionNumber].value(),
                             errorInputs[connectionNumber].value(),
@@ -485,7 +490,8 @@ optional<detail::ProducerCompletionEvent> GroupNorm::computeErrorOutAccumulateWe
                             dscaleOutput,
                             dbiasOutput,
                             workspace.value(),
-                            executionStream);
+                            executionStream,
+                            summed);
     if (fused)
         launchFusedApply(LayerPass::Backward, executionStream);
 

@@ -27,6 +27,7 @@
 #include "DeepLearning/Implementation/Training/DeviceStartupCoordinator.h"
 #include "Utilities/Random/SeedDerivation.h"
 #include "Utilities/Expression/PlanFusion.h"
+#include "Utilities/Expression/KernelStitcher.h"
 #include <chrono>
 #include <cstdio>
 #include <exception>
@@ -644,6 +645,7 @@ ApiSubgraphCloneResult Network::cloneSubgraphInto(const Network& sourceNetworkCo
         }
     }
     kernelFusionEnabled = kernelFusionEnabled && sourceNetworkConst.kernelFusionEnabled;
+    fp8PromotedBetweenFusedKernels = fp8PromotedBetweenFusedKernels && sourceNetworkConst.fp8PromotedBetweenFusedKernels;
     gradientStreamsEnabled = gradientStreamsEnabled && sourceNetworkConst.gradientStreamsEnabled;
 
     return result;
@@ -1142,10 +1144,11 @@ Network::StatusCode Network::stampNetwork(uint32_t gpuNum,
                 ThorImplementation::CustomLayer::shareFp8BlockCopiesBeforeCompile(customLayers);
             }
         }
-        // FP8 weights, in an inference-only placement (CustomLayer::quantizeFp8WeightsOnceBeforeCompile): a layer whose
-        // block-scaled FP8 GEMMs read a parameter only quantized quantizes it once, and again only when its values
-        // change, not every batch. THOR_FP8_WEIGHT_COPIES=0 turns it off (a reference for tests and benchmarks).
-        if (inferenceOnly) {
+        // FP8 weights (CustomLayer::quantizeFp8WeightsOnceBeforeCompile): a layer whose block-scaled FP8 GEMMs read a
+        // parameter only quantized quantizes it once, and again only when its values change, not every batch. In training
+        // one store writes the copies the forward and the backward read, once a step where the weights train and once
+        // where they are frozen. THOR_FP8_WEIGHT_COPIES=0 turns it off (a reference for tests and benchmarks).
+        {
             const char *fp8WeightCopiesSetting = std::getenv("THOR_FP8_WEIGHT_COPIES");
             if (fp8WeightCopiesSetting == nullptr || std::string(fp8WeightCopiesSetting) != "0") {
                 std::vector<ThorImplementation::CustomLayer *> customLayers;
@@ -1402,6 +1405,8 @@ shared_ptr<PlacedNetwork> Network::place(uint32_t batchSize,
         ThorImplementation::ScopedReductionTuningDepth reductionTuningScope(getReductionTuningDepth());
         // The layers' plans keep what fusing their kernels takes (stampNetwork fuses them once all have compiled).
         ThorImplementation::ScopedKernelFusion kernelFusionScope(kernelFusionEnabled && ThorImplementation::kernelFusionAllowed());
+        // And round an FP8 tensor's values between the kernels they fuse, where the network asks for it.
+        ThorImplementation::KernelStitcher::ScopedFp8RoundedBetweenKernels fp8RoundingScope(!fp8PromotedBetweenFusedKernels);
         // Every device is pre-optimized before any stamp is made.
         for (uint32_t i = 0; i < devices.size(); ++i) {
             preOptimize(devices[i], batchSize);

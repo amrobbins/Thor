@@ -538,6 +538,10 @@ static std::string emitUnaryComputeExpr(ExprOp op, const std::string& x, DataTyp
         case ExprOp::DROPOUT:
         case ExprOp::SCALE_GRADIENT:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::POOL:
+        case ExprOp::POOL_BACKWARD:
+        case ExprOp::UPSAMPLE:
+        case ExprOp::UPSAMPLE_BACKWARD:
         case ExprOp::DIRECT_CONVND:
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
@@ -758,6 +762,10 @@ static std::string emitBinaryComputeExpr(ExprOp op, const std::string& a, const 
         case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
         case ExprOp::DROPOUT:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::POOL:
+        case ExprOp::POOL_BACKWARD:
+        case ExprOp::UPSAMPLE:
+        case ExprOp::UPSAMPLE_BACKWARD:
         case ExprOp::DIRECT_CONVND:
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:

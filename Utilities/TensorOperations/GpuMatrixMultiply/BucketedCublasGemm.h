@@ -106,6 +106,10 @@ class BucketedCublasGemm {
     // Throws unless the operands are as aligned as every bucket's algorithm needs.
     void requireOperandAlignment(const Tensor &A, const Tensor &B, const Tensor &C, const Tensor &D) const;
 
+    // A stamp's scales on every bucket's kernel, once (CublasKernel::bindFp8Scales): a block-scaled FP8 GEMM's A and B
+    // block scales, none for any other.
+    void bindFp8Scales(CublasFp8MatmulScales fp8Scales);
+
     cublasStatus_t launchUncheckedPrevalidated(uint64_t activeRows,
                                                Tensor A,
                                                Tensor B,

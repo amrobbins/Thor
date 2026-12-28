@@ -100,16 +100,15 @@ float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 pair<float, float> referenceLossGradient(Kind kind, float logit, float label, float gamma = 2.0f, float alpha = 0.25f) {
     const float bce = max(logit, 0.0f) - logit * label + log1p(exp(-abs(logit)));
     const float bceGradient = sigmoid(logit) - label;
-    const float scale = Impl::Loss::getLossScalingFactor();
-    if (kind == Kind::BCE) return {bce, bceGradient * scale};
+    if (kind == Kind::BCE) return {bce, bceGradient};
 
     const float alphaFactor = label * alpha + (1.0f - label) * (1.0f - alpha);
-    if (gamma == 0.0f) return {alphaFactor * bce, alphaFactor * bceGradient * scale};
+    if (gamma == 0.0f) return {alphaFactor * bce, alphaFactor * bceGradient};
     const float pt = exp(-bce);
     const float oneMinusPt = max(1.0f - pt, 1.0e-7f);
     const float focalWeight = pow(oneMinusPt, gamma);
     const float derivativeTerm = gamma * bce * pt * pow(oneMinusPt, gamma - 1.0f);
-    return {alphaFactor * bce * focalWeight, alphaFactor * bceGradient * (focalWeight + derivativeTerm) * scale};
+    return {alphaFactor * bce * focalWeight, alphaFactor * bceGradient * (focalWeight + derivativeTerm)};
 }
 
 Tensor buildBatchLoss(Kind kind, Network& network, const Inputs& inputs, float gamma = 2.0f, float alpha = 0.25f) {

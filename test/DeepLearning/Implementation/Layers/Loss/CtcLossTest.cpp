@@ -581,9 +581,8 @@ TEST(CtcLossImplementationLayer, BackwardMatchesFiniteDifferenceCpuReferenceForS
                                                                              1.0e-3);
 
     ASSERT_EQ(actualGradient.size(), referenceGradient.size());
-    const double gradientScale = static_cast<double>(Loss::getLossScalingFactor());
     for (uint64_t i = 0; i < actualGradient.size(); ++i) {
-        const double expected = referenceGradient[i] * gradientScale;
+        const double expected = referenceGradient[i];
         const double tolerance = std::abs(expected) < 1.0e-10 ? 1.0e-5 : 8.0e-2;
         ASSERT_TRUE(std::isfinite(actualGradient[i]));
         EXPECT_NEAR(static_cast<double>(actualGradient[i]), expected, tolerance) << "gradient index " << i;
@@ -627,7 +626,7 @@ TEST(CtcLossImplementationLayer, LossWeightScalesForwardAndBackwardNumerically) 
     }
 
     ASSERT_EQ(actualGradient.size(), referenceGradient.size());
-    const double gradientScale = static_cast<double>(Loss::getLossScalingFactor()) * static_cast<double>(lossWeight);
+    const double gradientScale = static_cast<double>(lossWeight);
     for (uint64_t i = 0; i < actualGradient.size(); ++i) {
         const double expected = referenceGradient[i] * gradientScale;
         const double tolerance = std::abs(expected) < 1.0e-10 ? 1.0e-5 : 8.0e-2;
@@ -683,10 +682,9 @@ TEST(CtcLossImplementationLayer, PartialBatchUsesEmptyRaggedTailAndZerosLossAndG
     EXPECT_NEAR(actualLoss[0], expectedLoss[0], 1.0e-4);
     EXPECT_EQ(actualLoss[1], 0.0f);
 
-    const double gradientScale = static_cast<double>(Loss::getLossScalingFactor());
     const uint64_t elementsPerSequence = T * C;
     for (uint64_t i = 0; i < elementsPerSequence; ++i) {
-        EXPECT_NEAR(static_cast<double>(actualGradient[i]), expectedGradient[i] * gradientScale, 8.0e-2)
+        EXPECT_NEAR(static_cast<double>(actualGradient[i]), expectedGradient[i], 8.0e-2)
             << "valid gradient index " << i;
     }
     for (uint64_t i = elementsPerSequence; i < B * elementsPerSequence; ++i)

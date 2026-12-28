@@ -7,6 +7,8 @@
 //   loss             (a - b)^2, reduced: a loss whose gradient the layer before it computes
 //   mean metric      a v, reduced to one value (Thor stores a v in a's dtype)
 //   loss metric      (a - b)^2 v, reduced to one value
+//   average metric   the mean metric divided by the valid values, as a network's average is (ReductionMetrics.h): the one
+//                    whose sum something reads. Library rows only
 //   sum              the reducer by itself on an FP32 tensor, its kernel through NVRTC and with wider slots: what the
 //                    changes would do to a reducer that fuses with nothing
 // Reported: batch (one value) or per_example (one a row).
@@ -14,8 +16,10 @@
 // Rows of each:
 //   today            Thor's kernels as they run now: the expression's kernel, then the stamped Reducer (its own contest).
 //                    Its reducer's shape is given: s<bytes> a Split of that many bytes a chunk, b a Block, g<lanes> a Group
-//   library          (metrics, FP32 and BF16) the same plan with its reduction fused as the network's metrics have it
+//   library          (metrics) the same plan with its reduction fused as the network's metrics have it
 //                    (StampedExecutionPlan::fuseReductions), at the reducer's own shape
+//   library, divided apart   (average metric) the same with the sum an output too, so that it is stored and the division
+//                    is by itself: what fusing the sum with what reads it is measured against
 //   slot N           a fused kernel whose threads load N neighbouring elements at a time (KR.cu's slot is 4 bytes of the
 //                    reducer's input: one element of an FP32 raw loss, two of a BF16 metric's product)
 //   slot N, at load  and make their values where they load them, not once all of a step's loads are out
@@ -30,7 +34,7 @@
 // Every row's results are compared with today's on one set: the sums within 1e-4, the gradient bit for bit. A row that
 // differs says so, and the exit code is 1.
 //
-//   thor_fused_reduction_benchmark [--ops=loss_gradient,loss,mean_metric,loss_metric,sum] [--dtypes=bf16,fp32,fp8_e4m3]
+//   thor_fused_reduction_benchmark [--ops=loss_gradient,loss,mean_metric,loss_metric,average_metric,sum] [--dtypes=bf16,fp32,fp8_e4m3]
 //       [--sizes=1024x1024,4096x4096,8192x8192] [--reports=batch,per_example] [--samples=9] [--pass-us=3000] [--csv=<file>]
 //       [--library-only]   (today and library rows; cases that have no library row are left out)
 
@@ -86,11 +90,12 @@ struct NamedOperation {
     const char* name;
     const char* title;
     Operation operation;
+    bool divided = false;  // by the valid values, after the sum
 };
 constexpr NamedOperation kOperations[] = {
     {"loss_gradient", "loss + gradient", Operation::LossGradient}, {"loss", "loss", Operation::Loss},
     {"mean_metric", "mean metric", Operation::Mean},               {"loss_metric", "loss metric", Operation::LossMetric},
-    {"sum", "sum", Operation::Sum},
+    {"average_metric", "average metric", Operation::Mean, true},   {"sum", "sum", Operation::Sum},
 };
 struct NamedDType {
     const char* name;
@@ -100,7 +105,7 @@ struct NamedDType {
 constexpr NamedDType kDTypes[] = {{"bf16", DataType::BF16, "__nv_bfloat16"}, {"fp32", DataType::FP32, "float"}, {"fp8_e4m3", DataType::FP8_E4M3, "__nv_fp8_e4m3"}};
 
 struct Options {
-    std::vector<std::string> operations{"loss_gradient", "loss", "mean_metric", "loss_metric", "sum"};
+    std::vector<std::string> operations{"loss_gradient", "loss", "mean_metric", "loss_metric", "average_metric", "sum"};
     std::vector<std::string> dtypes{"bf16", "fp32", "fp8_e4m3"};
     std::vector<std::string> reports{"batch", "per_example"};
     std::vector<std::pair<uint64_t, uint64_t>> sizes{{1024, 1024}, {4096, 4096}, {8192, 8192}};
@@ -266,7 +271,7 @@ bool runCase(const Case& of, const Options& options, std::vector<std::string>& c
 
     std::vector<Row> table;
     // ---- Today: Thor's own kernels, stamped for every set.
-    std::unique_ptr<FusedEquation> metric_equation;
+    std::unique_ptr<FusedEquation> metric_equation, stored_sum_equation;
     std::vector<std::unique_ptr<StampedExecutionPlan>> plans;
     std::vector<std::shared_ptr<StampedReducer>> reducers;
     std::shared_ptr<StampedReducer> selected;  // the reduction that `today` runs, for its shape
@@ -280,7 +285,12 @@ bool runCase(const Case& of, const Options& options, std::vector<std::string>& c
         if (metric) {
             // As ReductionMetrics.h's sum and LossExpression.h's batch loss metric have it: one plan, whose second stage reduces.
             const Expression product = operation == Operation::Mean ? (a * v).withOutputDType(raw_dtype) : ((a - b) * (a - b) * v).withOutputDType(DataType::FP32);
-            const ExpressionDefinition definition = ExpressionDefinition::fromOutputs(Expression::outputs({{"metric", product.reduce_sum({0, 1}, {0}, DataType::FP32)}}));
+            const Expression sum = product.reduce_sum({0, 1}, {0}, DataType::FP32);
+            const Expression metric_value = of.operation.divided ? sum / (v.reduce_sum({0, 1}, {0}, DataType::FP32) * Expression::constantScalar(static_cast<double>(features))) : sum;
+            const ExpressionDefinition definition = ExpressionDefinition::fromOutputs(Expression::outputs({{"metric", metric_value}}));
+            if (of.operation.divided)
+                stored_sum_equation = std::make_unique<FusedEquation>(
+                    FusedEquation::compile(ExpressionDefinition::fromOutputs(Expression::outputs({{"metric", metric_value}, {"sum", sum}})).outputs, kGpu));
             metric_equation = std::make_unique<FusedEquation>(FusedEquation::compile(definition.outputs, kGpu));
             for (Set& set : sets) {
                 std::unordered_map<std::string, Tensor> inputs = {{"a", set.a}, {"v", valid}};
@@ -320,22 +330,34 @@ bool runCase(const Case& of, const Options& options, std::vector<std::string>& c
     }
 
     // ---- The library's own fused plan.
-    std::vector<std::unique_ptr<StampedExecutionPlan>> fused_plans;
-    if (metric && of.dtype.dtype != DataType::FP8_E4M3) {
+    std::vector<std::unique_ptr<StampedExecutionPlan>> fused_plans, apart_plans;
+    if (metric) {
         const ScopedKernelFusion keeps_offers(true);
         for (Set& set : sets) {
             std::unordered_map<std::string, Tensor> inputs = {{"a", set.a}, {"v", valid}};
             if (has_b) inputs.emplace("b", set.b);
             fused_plans.push_back(std::make_unique<StampedExecutionPlan>(metric_equation->stamp(inputs, stream, {}, {{"metric", set.out}})));
-            if (fused_plans.back()->fuseReductions() != 1) throw std::runtime_error("the library does not fuse this metric (THOR_EXPRESSION_PLAN_AUDIT=1 says why)");
+            if (fused_plans.back()->fuseReductions({set.a}) != 1) throw std::runtime_error("the library does not fuse this metric (THOR_EXPRESSION_PLAN_AUDIT=1 says why)");
+            if (stored_sum_equation == nullptr) continue;
+            apart_plans.push_back(std::make_unique<StampedExecutionPlan>(stored_sum_equation->stamp(inputs, stream, {}, {{"metric", set.out}})));
+            if (apart_plans.back()->fuseReductions({set.a}) != 1) throw std::runtime_error("the library does not fuse this metric's sum (THOR_EXPRESSION_PLAN_AUDIT=1 says why)");
         }
         Row library;
         library.how = "library";
         library.shape = table.front().shape;
-        library.launches = table.front().launches - 1;
+        library.launches = table.front().launches - 1 - static_cast<uint32_t>(fused_plans.front()->reductionsFusedWithTheirReader());  // the values, and what reads the sum
         library.bytes = tensor * (has_b ? 2.0 : 1.0);
         library.run = [&](size_t i) { fused_plans[i]->runOn(stream); };
         table.push_back(std::move(library));
+        if (!apart_plans.empty()) {
+            Row apart;
+            apart.how = "library, divided apart";
+            apart.shape = table.front().shape;
+            apart.launches = table.front().launches - 1;
+            apart.bytes = tensor * (has_b ? 2.0 : 1.0);
+            apart.run = [&](size_t i) { apart_plans[i]->runOn(stream); };
+            table.push_back(std::move(apart));
+        }
     }
 
     // ---- The fused kernels.
@@ -433,7 +455,7 @@ bool runCase(const Case& of, const Options& options, std::vector<std::string>& c
         if (reaches && !(shapes[best] == *reducers_shape)) add(*reducers_shape, ", reducer's shape");
     };
     for (const uint32_t slot : {1U, 2U, 4U, 8U, 16U}) {
-        if (options.library_only || slot * bytes > 16 || row % slot != 0 || features % slot != 0) continue;
+        if (options.library_only || of.operation.divided || slot * bytes > 16 || row % slot != 0 || features % slot != 0) continue;
         const RowValue row_value = metric ? RowValue::Element : RowValue::None;
         addForm(slot, false, row_value);
         if (slot == 1 && pointwise) addForm(slot, true, row_value);
@@ -569,7 +591,7 @@ int main(int argc, char** argv) {
                     // The reducer by itself is measured on FP32, a raw loss's dtype, whatever --dtypes says.
                     if (operation.operation == Operation::Sum && dtype_name != options.dtypes.front()) continue;
                     const NamedDType dtype = named(kDTypes, operation.operation == Operation::Sum ? "fp32" : dtype_name);
-                    if (options.library_only && (!metric || dtype.dtype == DataType::FP8_E4M3)) continue;
+                    if (options.library_only && !metric) continue;
                     try {
                         ok = runCase({operation, dtype, batch, features, report == "per_example"}, options, csv) && ok;
                     } catch (const std::exception& error) {

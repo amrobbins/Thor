@@ -2,6 +2,9 @@
 
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Stream.h"
+#include "Utilities/Common/Rounding.h"
+#include "Utilities/Expression/Fp8BlockStore.h"
+#include "Utilities/Expression/Fp8BlockStoreSource.h"
 #include "Utilities/Expression/PackedLayerNormBackwardKernel.h"
 
 #include <cuda_bf16.h>
@@ -13,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <optional>
 #include <string>
@@ -390,5 +394,82 @@ TEST(LayerNormForward, ThorsBackwardFromTheForwardsStatisticsMatchesTheReference
                 ADD_FAILURE() << "dbias " << c << ": got " << gotBias << ", expected " << refDbias[c];
         }
         EXPECT_EQ(wrong, 0u);
+    }
+}
+
+// A norm that writes its rows as an FP8 copy along rows (NormForwardFp8RowsKernel) writes what the norm and then Thor's FP8
+// block store of its rows write: the same bytes of the copy, every byte of its scales (the padding past the rows and past
+// a row's blocks too), the same statistics, and the same rows where it is given them.
+TEST(LayerNormForward, WritingItsRowsAsAnFp8CopyIsTheStoreOfItsRows) {
+    if (!hasCudaDevice()) GTEST_SKIP() << "A CUDA device is required.";
+    EXPECT_TRUE(normForwardFp8RowsCovers(DataType::BF16, 2048));
+    EXPECT_TRUE(normForwardFp8RowsCovers(DataType::FP32, 1024));
+    EXPECT_FALSE(normForwardFp8RowsCovers(DataType::BF16, 2056)) << "past 256 packets";
+    EXPECT_FALSE(normForwardFp8RowsCovers(DataType::FP32, 1040)) << "past 256 packets";
+    EXPECT_FALSE(normForwardFp8RowsCovers(DataType::BF16, 24)) << "features not a multiple of 16";
+    EXPECT_FALSE(normForwardFp8RowsCovers(DataType::FP8_E4M3, 64));
+
+    struct Case {
+        DataType dtype;
+        uint64_t features, rows;
+        bool centered, bias, values, e5m2;
+    };
+    const std::vector<Case> cases = {{DataType::BF16, 2048, 200, false, false, false, false}, {DataType::BF16, 1024, 37, true, true, false, false},
+                                     {DataType::BF16, 272, 64, true, true, true, false},     {DataType::BF16, 256, 129, false, false, true, true},
+                                     {DataType::FP16, 512, 300, true, true, false, false},   {DataType::FP32, 1024, 130, false, false, false, false},
+                                     {DataType::FP32, 48, 17, true, true, true, true},       {DataType::BF16, 16, 5, false, false, false, false},
+                                     {DataType::BF16, 1536, 1024, true, false, false, false}};
+    Stream stream(0);
+    for (const Case& c : cases) {
+        SCOPED_TRACE(TensorDescriptor::getElementTypeName(c.dtype) + " features " + std::to_string(c.features) + " rows " + std::to_string(c.rows));
+        const DataType fp8 = c.e5m2 ? DataType::FP8_E5M2 : DataType::FP8_E4M3;
+        const uint64_t scaleBytes = thor::rounding::ue8m0ScaleBytes(c.rows, c.features);
+        const Tensor input = toDevice(hostRows(c.dtype, c.rows, c.features), stream);
+        const Tensor scale = toDevice(hostParameter(c.features, 0.5f, 0.125f, 7), stream);
+        const std::optional<Tensor> bias = c.bias ? std::optional<Tensor>(toDevice(hostParameter(c.features, -0.3f, 0.0625f, 11), stream)) : std::nullopt;
+        const auto filled = [&](DataType dtype, std::vector<uint64_t> dims) {
+            Tensor t(gpu(), TensorDescriptor(dtype, dims));
+            t.memsetAsync(stream, 0xEE);
+            return t;
+        };
+        // The norm, then the store of its rows.
+        Tensor rows = filled(c.dtype, {c.rows, c.features});
+        Tensor copy = filled(fp8, {c.rows, c.features}), scales = filled(DataType::UINT8, {scaleBytes});
+        Tensor mean = filled(DataType::FP32, {c.rows}), invStd = filled(DataType::FP32, {c.rows});
+        const Tensor biasOrScale = bias.value_or(scale);  // the kernel is the same with or without one
+        const NormForwardKernel& norm = kernelFor(input, rows, scale, biasOrScale, c.features);
+        norm.launch(input, rows, scale, bias, c.centered ? std::optional<Tensor>(mean) : std::nullopt, invStd, c.rows, c.rows, c.centered, 1.0e-5, stream);
+        Fp8BlockStore::Spec spec;
+        spec.input_dtype = c.dtype;
+        spec.columns = c.features;
+        spec.along_rows = fp8;
+        spec.epilogue.result = "{acc}";
+        const Fp8BlockStoreKernel store(spec, 0);
+        store.run(rows, {}, {}, Fp8BlockStoreKernel::Outputs{.along_rows = &copy, .along_rows_scales = &scales}, c.rows, stream);
+        // The norm that writes them itself.
+        Tensor rows2 = filled(c.dtype, {c.rows, c.features});
+        Tensor copy2 = filled(fp8, {c.rows, c.features}), scales2 = filled(DataType::UINT8, {scaleBytes});
+        Tensor mean2 = filled(DataType::FP32, {c.rows}), invStd2 = filled(DataType::FP32, {c.rows});
+        const NormForwardFp8RowsKernel fused(c.dtype, fp8, c.features, 0);
+        fused.launch(input, c.values ? std::optional<Tensor>(rows2) : std::nullopt, copy2, scales2, scale, bias,
+                     c.centered ? std::optional<Tensor>(mean2) : std::nullopt, invStd2, c.rows, c.rows, c.centered, 1.0e-5, stream);
+        const auto same = [&](const Tensor& a, const Tensor& b, const char* what) {
+            const Tensor ha = toHost(a, stream), hb = toHost(b, stream);
+            const uint64_t bytes = ha.getArraySizeInBytes();
+            // As bytes, whatever the dtype: getMemPtr<unsigned char> is only for a UINT8 tensor.
+            const unsigned char* const pa = static_cast<const unsigned char*>(ha.getMemPtr<void>());
+            const unsigned char* const pb = static_cast<const unsigned char*>(hb.getMemPtr<void>());
+            uint64_t differing = 0, first = 0;
+            for (uint64_t i = 0; i < bytes; ++i) {
+                if (pa[i] != pb[i] && differing++ == 0) first = i;
+            }
+            EXPECT_EQ(differing, 0u) << what << ": " << differing << " bytes differ, the first at " << first;
+        };
+        same(copy2, copy, "the copy");
+        same(scales2, scales, "the scales");
+        same(invStd2, invStd, "1 / RMS or deviation");
+        if (c.centered) same(mean2, mean, "the mean");
+        if (c.values) same(rows2, rows, "the rows");
+        else same(rows2, filled(c.dtype, {c.rows, c.features}), "the rows, not given and not written");
     }
 }

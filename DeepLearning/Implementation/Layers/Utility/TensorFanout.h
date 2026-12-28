@@ -56,7 +56,7 @@ class TensorFanout : public MultiConnectionLayer, public OwnKernels {
         featureInputs.push_back(featureInput);
         featureOutputs.push_back(featureInput);
         if (backPropagateError && !isInferenceOnly())
-            errorOutputs.push_back(featureInput.value().clone());
+            errorOutputs.push_back(gradientTensorLike(featureInput.value()));
         else
             errorOutputs.push_back(std::nullopt);
         streams.push_back(stream);

@@ -6,6 +6,7 @@
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/EquationCompilerInternal.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
 
 // The compile functions came from EquationCompiler.cpp, which uses namespace std.
@@ -178,6 +179,17 @@ std::optional<uint64_t> StampedScan::runtimeLogicalByteCount(uint64_t valid_exam
     }
 }
 
+StageIoDiagnostic StampedScan::ioDiagnostic() const {
+    StageIoDiagnostic diagnostic;
+    diagnostic.detail = "op " + std::to_string(static_cast<int>(compiled_scan->op)) + ", mode " + std::to_string(static_cast<int>(compiled_scan->mode)) +
+                        ", axis " + std::to_string(compiled_scan->axis) + (compiled_scan->reverse ? ", reverse" : "");
+    diagnostic.reads.push_back(detail::stageTensorDiagnostic("input", input));
+    detail::addStageTensor(diagnostic.reads, "offsets", segment_offsets);
+    diagnostic.writes.push_back(detail::stageTensorDiagnostic("output", output));
+    if (has_value_output) detail::addStageTensor(diagnostic.writes, "values", value_output);
+    return diagnostic;
+}
+
 void StampedScan::run() { runOn(stream); }
 
 void StampedScan::runOn(Stream& run_stream) const { segmented_scan->runOn(run_stream); }
@@ -274,6 +286,18 @@ std::optional<uint64_t> StampedScanMinMaxBackward::runtimeLogicalByteCount(uint6
     } catch (...) {
         return std::nullopt;
     }
+}
+
+StageIoDiagnostic StampedScanMinMaxBackward::ioDiagnostic() const {
+    StageIoDiagnostic diagnostic;
+    const CompiledScanMinMaxBackward& compiled = *compiled_scan_minmax_backward;
+    diagnostic.detail = "op " + std::to_string(static_cast<int>(compiled.value_op)) + ", mode " + std::to_string(static_cast<int>(compiled.mode)) + ", axis " +
+                        std::to_string(compiled.axis) + (compiled.reverse ? ", reverse" : "");
+    diagnostic.reads.push_back(detail::stageTensorDiagnostic("input", input));
+    diagnostic.reads.push_back(detail::stageTensorDiagnostic("dOutput", grad_output));
+    detail::addStageTensor(diagnostic.reads, "offsets", segment_offsets);
+    diagnostic.writes.push_back(detail::stageTensorDiagnostic("dInput", output));
+    return diagnostic;
 }
 
 void StampedScanMinMaxBackward::run() { runOn(stream); }

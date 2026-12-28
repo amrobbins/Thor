@@ -149,9 +149,9 @@ void applyRMSpropReferenceStep(RMSpropReferenceState& state,
     ASSERT_EQ(state.square_average.size(), rawGradient.size());
     ASSERT_GT(batchSize, 0u);
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
-        const float g = rawGradient[i] * invBatchLossScale;
+        const float g = rawGradient[i] * invBatchSize;
         state.square_average[i] = rho * state.square_average[i] + (1.0f - rho) * g * g;
         state.weights[i] -= alpha * g / (std::sqrt(state.square_average[i]) + epsilon);
     }
@@ -171,13 +171,13 @@ void applySparseRMSpropReferenceStep(RMSpropReferenceState& state,
     ASSERT_EQ(state.weights.size(), state.square_average.size());
     ASSERT_GT(batchSize, 0u);
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     for (uint64_t u = 0; u < numRows; ++u) {
         const uint64_t row = rows[u];
         for (uint64_t d = 0; d < embeddingDim; ++d) {
             const uint64_t denseIndex = row * embeddingDim + d;
             ASSERT_LT(denseIndex, state.weights.size());
-            const float g = sparseGradientValues[u * embeddingDim + d] * invBatchLossScale;
+            const float g = sparseGradientValues[u * embeddingDim + d] * invBatchSize;
             state.square_average[denseIndex] = rho * state.square_average[denseIndex] + (1.0f - rho) * g * g;
             state.weights[denseIndex] -= alpha * g / (std::sqrt(state.square_average[denseIndex]) + epsilon);
         }
@@ -386,17 +386,17 @@ TEST(RMSpropTest, SparseRowUpdatesOnlyTouchedRowsAndMatchCpuReference) {
     expectAllClose(copyGpuFp32TensorToValues(square_average, stream), expected.square_average, 4e-5f, 4e-5f);
 }
 
-TEST(RMSpropTest, DenseAndSparseRuntimeScalarsIncludeLossScaling) {
+TEST(RMSpropTest, DenseAndSparseRuntimeScalarsIncludeTheBatchSize) {
     RMSprop rmsprop(5, 0.03f, 0.9f, 1e-7f);
 
     std::unordered_map<std::string, float> dense = rmsprop.denseUpdateRuntimeScalars(/*batchSize=*/5, "__test__");
     ASSERT_EQ(dense.size(), 2u);
     expectMapHasValue(dense, "__test__alpha", 0.03f);
-    expectMapHasValue(dense, "__test__invBatchLossScale", 1.0f / (5.0f * Loss::getLossScalingFactor()));
+    expectMapHasValue(dense, "__test__invBatchSize", 1.0f / 5.0f);
 
     std::unordered_map<std::string, float> sparse = rmsprop.sparseRowUpdateRuntimeScalars(/*batchSize=*/7);
     ASSERT_EQ(sparse.size(), 2u);
     expectMapHasValue(sparse, "alpha", 0.03f);
-    expectMapHasValue(sparse, "invBatchLossScale", 1.0f / (7.0f * Loss::getLossScalingFactor()));
+    expectMapHasValue(sparse, "invBatchSize", 1.0f / 7.0f);
 }
 

@@ -175,7 +175,7 @@ class MultiInputCustomLoss::Builder {
     }
 
     // Optional: replaces the gradients autodiff derives from the loss expression. It computes d loss / d input for each
-    // differentiable input as the output `<input>_grad`, without the loss weight or loss scaling, which Thor applies.
+    // differentiable input as the output `<input>_grad`, without the loss weight, which Thor applies.
     virtual MultiInputCustomLoss::Builder& gradientExpression(ThorImplementation::DynamicExpression expression) {
         THOR_THROW_IF_FALSE(!this->_gradientExpression.has_value());
         this->_gradientExpression = std::move(expression);

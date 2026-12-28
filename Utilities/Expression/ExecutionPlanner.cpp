@@ -6,6 +6,7 @@
 #include "Utilities/Expression/ExprNodeFields.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/Fp8BlockLowering.h"
+#include "Utilities/Expression/Fp16TensorRoutes.h"
 #include "Utilities/Expression/Fp8BlockStoreStage.h"
 #include "Utilities/Expression/FusedEquation.h"
 #include "Utilities/Expression/InPlaceRopeStage.h"
@@ -13,6 +14,7 @@
 #include "Utilities/Expression/StageBuilders.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <optional>
@@ -172,6 +174,22 @@ static void validateRaggedRuntimeExtentConsumers(const PhysicalExpression& expr)
 
             // MATMUL consumes the runtime extent for host bucket dispatch. Its result is
             // an ordinary dense-capacity tensor unless the caller explicitly re-wraps it.
+            depends_on_ragged_extent[node_idx] = false;
+            ragged_offsets_input_slot[node_idx] = std::nullopt;
+            ambiguous_ragged_partition[node_idx] = false;
+            continue;
+        }
+
+        if (isFp8BlockRouteOp(node.op)) {
+            // A packed-row GEMM's FP8 copy of a matrix read behind a marker (Fp8BlockLowering.h): the store reads the
+            // marker's values, over the rows of the GEMM's bucket, through the partition its routes carry (the marker's).
+            const std::optional<DirectRaggedRuntimeExtent> extent = directRaggedRuntimeExtent(expr, node.lhs);
+            if (!extent.has_value() || ambiguous_partition || !dependency_offsets_slot.has_value() ||
+                extent->offsets_input_slot != dependency_offsets_slot.value() || node.ragged_runtime_max_active_values == 0 ||
+                node.ragged_runtime_offsets_input_slot != extent->offsets_input_slot ||
+                node.ragged_runtime_max_active_values != extent->max_active_values) {
+                throw std::runtime_error("An FP8 block store of packed rows reads them through the direct ragged extent marker of its GEMM.");
+            }
             depends_on_ragged_extent[node_idx] = false;
             ragged_offsets_input_slot[node_idx] = std::nullopt;
             ambiguous_ragged_partition[node_idx] = false;
@@ -604,6 +622,11 @@ static std::string directConvNdBackwardMergeKey(const PhysicalExecutionStage& st
 static std::string fp8BlockStoreMergeKey(const PhysicalExecutionStage& stage) {
     std::string key = "fp8_block_store";
     for (uint32_t value_id : stage.input_value_ids) key += ":" + std::to_string(value_id);
+    // A packed-row GEMM's copies (stored over the rows of its bucket) are not a dense GEMM's.
+    const ExprNode& route = stage.expr.nodes.at(stage.expr.output_node);
+    key += ";packed=" + std::to_string(route.ragged_runtime_max_active_values) + "," + std::to_string(route.ragged_runtime_batch_size);
+    // Nor is a tensor-scaled FP16 copy an FP8 block store's: its own store writes it (Fp16TensorStoreStage.h).
+    if (isFp16TensorRoute(route)) key += ";fp16_tensor";
     return key;
 }
 
@@ -822,6 +845,91 @@ static void fuseFp8BlockStoreProducers(PlannedExecution& planned) {
             merged.outputs.push_back(fused.outputs[0]);  // the matrix itself, for its other readers or as a plan output
         }
         stages[f] = std::move(merged);
+        removed[s] = true;
+    }
+    std::vector<PhysicalExecutionStage> kept_stages;
+    kept_stages.reserve(stages.size());
+    for (size_t i = 0; i < stages.size(); ++i) {
+        if (!removed[i]) kept_stages.push_back(std::move(stages[i]));
+    }
+    stages = std::move(kept_stages);
+}
+
+// An FP8 block store of a norm's rows along rows alone (the copy an FP8 GEMM's forward reads, and its scales), with
+// nothing in front of the routes, is done by the norm: its kernel writes the copy and the scales
+// (NormForwardFp8RowsKernel), and the rows themselves only where another stage reads them or they are a plan output.
+// Dense norms of rows of the norm's input type that the kernel takes (normForwardFp8RowsCovers), and a norm whose rows have
+// no alias. THOR_NORM_FP8_ROWS=0 leaves every store its own stage.
+static void fuseFp8BlockStoresIntoNorms(PlannedExecution& planned) {
+    if (const char* setting = std::getenv("THOR_NORM_FP8_ROWS"); setting != nullptr && std::string(setting) == "0") return;
+    std::vector<PhysicalExecutionStage>& stages = planned.stages;
+    std::unordered_map<uint32_t, uint32_t> uses;
+    for (const PhysicalExecutionStage& stage : stages) {
+        for (const uint32_t value_id : stage.input_value_ids) ++uses[value_id];
+    }
+    std::unordered_set<uint32_t> plan_outputs;
+    for (const CompiledStageOutput& output : planned.final_outputs) plan_outputs.insert(output.value_id);
+    std::unordered_set<uint32_t> aliased;
+    for (const CompiledValueAlias& alias : planned.value_aliases) {
+        aliased.insert(alias.value_id);
+        aliased.insert(alias.source_value_id);
+    }
+    std::unordered_map<uint32_t, size_t> producer;
+    for (size_t i = 0; i < stages.size(); ++i) {
+        for (const CompiledStageOutput& output : stages[i].outputs) producer[output.value_id] = i;
+    }
+    // The features of a dense norm stage of one output whose rows the kernel writes as an FP8 copy; 0 for any other stage.
+    const auto normFeatures = [](const PhysicalExecutionStage& stage) -> uint64_t {
+        if ((stage.kind != PhysicalExecutionStage::Kind::RmsNorm && stage.kind != PhysicalExecutionStage::Kind::LayerNorm) || stage.outputs.size() != 1 ||
+            stage.expr.output_node >= stage.expr.nodes.size() || stage.outputs[0].local_node_idx != stage.expr.output_node ||
+            stage.outputs[0].materialized_layout != MaterializedTensorLayout::RowMajor) {
+            return 0;
+        }
+        const ExprNode& norm = stage.expr.nodes[stage.expr.output_node];
+        const bool rms = stage.kind == PhysicalExecutionStage::Kind::RmsNorm;
+        if (rms ? !isRmsNormOp(norm.op) || norm.rms_norm_packed_row_capacity != 0 : !isLayerNormOp(norm.op) || norm.layer_norm_packed_row_capacity != 0) return 0;
+        if (norm.lhs >= stage.expr.nodes.size() || !stage.expr.nodes[norm.lhs].input_tensor_dtype.has_value() || !norm.output_dtype.has_value() ||
+            stage.expr.nodes[norm.lhs].input_tensor_dtype != norm.output_dtype) {
+            return 0;
+        }
+        const uint64_t features = rms ? norm.rms_norm_normalized_feature_count : norm.layer_norm_normalized_feature_count;
+        return normForwardFp8RowsCovers(norm.output_dtype.value(), features) ? features : 0;
+    };
+
+    std::vector<bool> removed(stages.size(), false);
+    for (size_t s = 0; s < stages.size(); ++s) {
+        const PhysicalExecutionStage& store = stages[s];
+        if (store.kind != PhysicalExecutionStage::Kind::Fp8BlockStore || store.input_value_ids.size() != 1 || store.outputs.size() != 2) continue;
+        // The store of its one input as it is: an INPUT node and the two routes along rows.
+        bool plain = true, copy = false, scales = false;
+        for (const CompiledStageOutput& output : store.outputs) {
+            const ExprNode& route = store.expr.nodes.at(output.local_node_idx);
+            // (The norm writes FP8 rows: a tensor-scaled FP16 copy stays its own store's.)
+            plain = plain && !isFp16TensorRoute(route) && route.lhs < store.expr.nodes.size() && store.expr.nodes[route.lhs].op == ExprOp::INPUT;
+            copy = copy || route.op == ExprOp::FP8_BLOCKS_ALONG_ROWS;
+            scales = scales || route.op == ExprOp::FP8_BLOCK_SCALES_ALONG_ROWS;
+        }
+        for (const ExprNode& node : store.expr.nodes) plain = plain && (node.op == ExprOp::INPUT || isFp8BlockRouteOp(node.op));
+        const uint32_t rows_id = store.input_value_ids[0];
+        const auto made = producer.find(rows_id);
+        if (!plain || !copy || !scales || aliased.contains(rows_id) || made == producer.end() || made->second >= s || removed[made->second] ||
+            normFeatures(stages[made->second]) == 0) {
+            continue;
+        }
+        PhysicalExecutionStage& norm = stages[made->second];
+        PhysicalExecutionStage merged{.kind = norm.kind, .expr = norm.expr, .input_value_ids = norm.input_value_ids, .outputs = {}};
+        for (const CompiledStageOutput& output : store.outputs) {
+            ExprNode route = store.expr.nodes.at(output.local_node_idx);
+            route.lhs = norm.expr.output_node;
+            merged.expr.nodes.push_back(std::move(route));
+            CompiledStageOutput routed = output;
+            routed.local_node_idx = static_cast<uint32_t>(merged.expr.nodes.size() - 1);
+            merged.outputs.push_back(std::move(routed));
+        }
+        if (uses.at(rows_id) > 1 || plan_outputs.contains(rows_id)) {
+            merged.outputs.push_back(norm.outputs[0]);  // the rows, for their other readers or as a plan output
+        }
+        norm = std::move(merged);
         removed[s] = true;
     }
     std::vector<PhysicalExecutionStage> kept_stages;
@@ -1138,9 +1246,13 @@ static bool regionSupportsTiledTransposeMaterialization(const PhysicalExpression
 
 // A node whose value is its operand's storage under other dimensions: a reshape, a strided view, and a squeeze or an
 // unsqueeze, which drop or add extent-one axes and so never move a byte (a scalar literal's has no storage to share).
+// Not a reshape of a view that is not dense (viewReadByReshape): its elements are not one after another in that storage.
 static bool isStorageAliasNode(const PhysicalExpression& expr, uint32_t node_idx) {
     const ExprNode& node = expr.nodes.at(node_idx);
-    if (node.op == ExprOp::RESHAPE || node.op == ExprOp::STRIDED_VIEW) {
+    if (node.op == ExprOp::RESHAPE) {
+        return viewReadByReshape(expr, node_idx) == UINT32_MAX;
+    }
+    if (node.op == ExprOp::STRIDED_VIEW) {
         return true;
     }
     if ((node.op != ExprOp::SQUEEZE && node.op != ExprOp::UNSQUEEZE) || node.lhs >= expr.nodes.size()) {
@@ -1389,6 +1501,50 @@ static void readPastRedundantInnerRaggedExtents(PhysicalExpression& expr, std::v
     if (changed) {
         dropNodesNoLongerRead(expr, outputs, reachable_before);
     }
+}
+
+// A convolution whose value is computed another way (convolutionForwardValueNode: a direct N-d convolution's by cuDNN's convolution
+// with the bias and the epilogue after it, the library's rank 3 convolution's by its backward-data pass on the filter the other way
+// round, a transposed convolution's by a GEMM and a permutation) has no stage: whatever reads it (an operation, a plan output, a
+// retained forward value its gradient routes take the epilogue's derivative at) reads that expression. So a value that ends in
+// pointwise work is computed in its reader's kernel. (Through patch 2602 it was always a value of its own: a permutation and the
+// bias after it would have been two launches.) The two are one value, so one dtype.
+static void readConvolutionsAtTheirForwardValues(PhysicalExpression& expr, std::vector<NamedOutput>& outputs) {
+    const uint32_t node_count = static_cast<uint32_t>(expr.nodes.size());
+    std::vector<uint32_t> read_at(node_count);
+    bool any = false;
+    for (uint32_t i = 0; i < node_count; ++i) {
+        read_at[i] = i;
+        const uint32_t forward = convolutionForwardValueNode(expr.nodes[i]);
+        if (forward == UINT32_MAX) {
+            continue;
+        }
+        if (forward >= i) {
+            throw std::runtime_error("A convolution's forward value does not come before it.");
+        }
+        const DataType forward_dtype = materializedValueStorageDType(expr, forward).value();
+        const DataType convolution_dtype = expr.nodes[i].output_dtype.value();
+        if (forward_dtype != convolution_dtype) {
+            throw std::runtime_error("A convolution's forward value is " + TensorDescriptor::getElementTypeName(forward_dtype) +
+                                     ", not the convolution's " + TensorDescriptor::getElementTypeName(convolution_dtype) + ".");
+        }
+        read_at[i] = read_at[forward];  // which may be such a convolution itself
+        any = true;
+    }
+    if (!any) {
+        return;
+    }
+    const std::vector<uint8_t> reachable_before = nodesReachableFromOutputs(expr, outputs);
+    for (ExprNode& node : expr.nodes) {
+        forEachSetNodeReference(node, [&](uint32_t& reference) { reference = read_at[reference]; });
+    }
+    for (NamedOutput& output : outputs) {
+        output.node_idx = read_at[output.node_idx];
+    }
+    if (expr.output_node < node_count) {
+        expr.output_node = read_at[expr.output_node];
+    }
+    dropNodesNoLongerRead(expr, outputs, reachable_before);
 }
 
 // One value for every set of identical ones that would each cost work of their own: a stage-boundary op (each node of
@@ -1720,6 +1876,7 @@ class ExecutionPlanner {
             }
         }
         requireResolvedDTypes(expr);
+        readConvolutionsAtTheirForwardValues(expr, requested_outputs);
         lowerFp8BlockQuantization(expr, requested_outputs);
         lowerOutputStorageDTypes(expr, requested_outputs);
         readPastRedundantInnerRaggedExtents(expr, requested_outputs);
@@ -1764,6 +1921,8 @@ class ExecutionPlanner {
             {isEmbeddingLookupOp, builderOf(buildEmbeddingLookupStage)},
             {isAnyEinsumOp, builderOf(buildEinsumStage)},
             {isTakeAlongAxisBackwardOp, builderOf(buildTakeAlongAxisBackwardStage)},
+            {isAnyPoolOp, builderOf(buildPoolingStage)},
+            {isAnyUpsampleOp, builderOf(buildUpsamplingStage)},
             {isFp8BlockRouteOp, builderOf(buildFp8BlockStoreStage)},
             {isMatmulOp, builderOf(buildMatmulStage)},
             {isAttentionForwardOp, builderOf(buildAttentionStage)},
@@ -1796,6 +1955,7 @@ class ExecutionPlanner {
         mergeRouteStages(planned.stages, PhysicalExecutionStage::Kind::Fp8BlockStore, fp8BlockStoreMergeKey);
         fuseMixConv1dStages(planned, expr.numInputs());
         fuseFp8BlockStoreProducers(planned);
+        fuseFp8BlockStoresIntoNorms(planned);
 
         // Planner invariant: every staged input must be either a root input, an
         // alias of an already-available value, or an output of an earlier stage.
@@ -2398,44 +2558,6 @@ class ExecutionPlanner {
     // callers differ where noted: a requested output can pass an input straight through, expose a matmul bias gradient,
     // pair a scan only with a requested partner, and defer a plain fused region into a terminal group; a read node
     // materializes a pending terminal group it is already in and merges a plain region into a pending group at once.
-    // A convolution whose value is computed another way (convolutionForwardValueNode: a direct N-d convolution's by
-    // cuDNN's convolution with the bias and the epilogue after it, the library's rank 3 convolution's by its
-    // backward-data pass on the filter the other way round) has no stage: its value is that node's, under that node's
-    // id, as a HOST_EXTENT marker's is its source's. What reads the convolution (a plan output, a retained forward value its
-    // gradient routes take the epilogue's derivative at) reads what those stages wrote. The two are one value, so
-    // one dtype.
-    uint32_t emitConvolutionForwardValue(uint32_t node_idx) {
-        auto existing_it = node_output_value_id.find(node_idx);
-        if (existing_it != node_output_value_id.end()) {
-            return existing_it->second;
-        }
-        const ExprNode& convolution = expr.nodes[node_idx];
-        const uint32_t forward_idx = convolutionForwardValueNode(convolution);
-        if (forward_idx == UINT32_MAX || forward_idx >= expr.nodes.size()) {
-            throw std::runtime_error("emitConvolutionForwardValue called on a convolution without a forward value.");
-        }
-        const std::optional<DataType> forward_dtype = materializedValueStorageDType(expr, forward_idx);
-        if (forward_dtype.value() != convolution.output_dtype.value()) {
-            throw std::runtime_error("A convolution's forward value is " + TensorDescriptor::getElementTypeName(forward_dtype.value()) +
-                                     ", not the convolution's " + TensorDescriptor::getElementTypeName(convolution.output_dtype.value()) + ".");
-        }
-
-        const ExprNode& forward = expr.nodes[forward_idx];
-        uint32_t forward_value_id = UINT32_MAX;
-        if (forward.op == ExprOp::INPUT && !inputRequiresMaterialization(forward)) {
-            forward_value_id = forward.input_slot;
-        } else {
-            emitForDependency(forward_idx);
-            auto forward_it = node_output_value_id.find(forward_idx);
-            if (forward_it == node_output_value_id.end()) {
-                throw std::runtime_error("A convolution's forward value was not materialized.");
-            }
-            forward_value_id = forward_it->second;
-        }
-        node_output_value_id[node_idx] = forward_value_id;
-        return forward_value_id;
-    }
-
     void emitBoundaryStage(uint32_t node_idx, const NamedOutput* requested) {
         const ExprNode& root = expr.nodes[node_idx];
         const std::string output_name = requested != nullptr ? requested->name : std::string();
@@ -2483,12 +2605,6 @@ class ExecutionPlanner {
 
         if (isExtentMetadataAlias(expr, root)) {
             const uint32_t value_id = emitHostExtentMetadataAlias(node_idx);
-            recordFinalOutput(value_id);
-            return;
-        }
-
-        if (convolutionForwardValueNode(root) != UINT32_MAX) {
-            const uint32_t value_id = emitConvolutionForwardValue(node_idx);
             recordFinalOutput(value_id);
             return;
         }
@@ -2798,7 +2914,7 @@ class ExecutionPlanner {
 
     // Authoritative planner runtime-value identity: one mapping per physical node.
     // Equal structure does not permit two different node ids to share a value id; a node that is another's value
-    // with no launch (a HOST_EXTENT marker, a direct convNd's forward value, an identity cast) shares its id.
+    // with no launch (a HOST_EXTENT marker, an identity cast) shares its id.
     std::unordered_map<uint32_t, uint32_t> node_output_value_id;
 
     std::vector<std::optional<TerminalFusedGroup>> terminal_groups;

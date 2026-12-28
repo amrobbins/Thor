@@ -34,11 +34,14 @@ StageFusion StageFusionOffer::fusion(const TensorName& nameRead, const TensorNam
         return out;
     };
     std::vector<Tensor> reads = inputs, writes = outputs;
+    for (const Number& number : numbers) reads.insert(reads.begin() + static_cast<std::ptrdiff_t>(number.input), number.tensor);
     if (stamped != nullptr) {
         for (Tensor& tensor : stamped->alsoReads()) reads.push_back(std::move(tensor));
         for (Tensor& tensor : stamped->alsoWrites()) writes.push_back(std::move(tensor));
     }
-    const std::vector<StageFusionTensor> read = described(reads, nameRead), written = described(writes, nameWritten);
+    std::vector<StageFusionTensor> read = described(reads, nameRead);
+    for (const Number& number : numbers) read[number.input].number_at = number.place;
+    const std::vector<StageFusionTensor> written = described(writes, nameWritten);
     StageFusion fusion = own_kernel != nullptr ? own_kernel(read, written)
                          : stamped != nullptr  ? stamped->stageFusion(*stage, read, written)
                                                : stage->payload->stageFusion(*stage, read, written);
@@ -48,6 +51,7 @@ StageFusion StageFusionOffer::fusion(const TensorName& nameRead, const TensorNam
 
 std::vector<Tensor> StageFusionOffer::fusedOutputs() const {
     if (own_kernel != nullptr) return outputs;
+    if (stamped != nullptr && stamped->restWritesOutputs()) return {};
     const std::optional<size_t> only = stage->payload->onlyFusedOutput(*stage);
     return only.has_value() ? std::vector<Tensor>{outputs.at(*only)} : outputs;
 }

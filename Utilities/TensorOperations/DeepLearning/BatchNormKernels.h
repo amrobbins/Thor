@@ -140,6 +140,7 @@ struct BatchNormWorkspaceView {
 void requireBatchNormRows(const BatchNormKernelPlan& plan, const Tensor& tensor, const Tensor& x, const char* name);
 
 // The training forward's statistics: the saved and running statistics, and the apply's coefficients in the workspace.
+// summed: a fused kernel has made the partials (fusableBatchNormStatistics), which are then only finished.
 void launchBatchNormStatistics(const BatchNormKernelPlan& plan,
                                const Tensor& x,
                                const Tensor& gamma,
@@ -151,7 +152,8 @@ void launchBatchNormStatistics(const BatchNormKernelPlan& plan,
                                double exponentialAverageFactor,
                                double epsilon,
                                const Tensor& workspace,
-                               Stream stream);
+                               Stream stream,
+                               bool summed = false);
 // The same for each sample on its own (an instance normalization plan; any plan): the saved statistics, [samples,
 // channels], and the apply's coefficients. No running statistics.
 void launchBatchNormSampleStatistics(const BatchNormKernelPlan& plan,
@@ -162,7 +164,8 @@ void launchBatchNormSampleStatistics(const BatchNormKernelPlan& plan,
                                      Tensor& saveInvStd,
                                      double epsilon,
                                      const Tensor& workspace,
-                                     Stream stream);
+                                     Stream stream,
+                                     bool summed = false);
 // The apply's coefficients from the running statistics.
 void launchBatchNormInferenceCoefficients(const BatchNormKernelPlan& plan,
                                           const Tensor& x,
@@ -187,9 +190,25 @@ void launchBatchNormRunningBackwardCoefficients(const BatchNormKernelPlan& plan,
 // The coefficients in the workspace as a tensor, FP32 [samples * 3 * channels], or the backward apply's [samples * 6 *
 // channels]: its start.
 [[nodiscard]] Tensor batchNormApplyCoefficients(const BatchNormKernelPlan& plan, const Tensor& workspace, bool backward = false);
-// The applies in the kernel stitcher's form (KernelStitcher.h), their tensors so named. Kernels before the forward's are
-// fused at its load of x, kernels after either at its store. Before the backward's there are none: the backward sums read dy
-// too. epilogue: an activation's text, a struct Epilogue as BatchNormEpilogueKernels writes it (empty: none).
+// What the passes that sum the rows leave for the finishes, as tensors on the workspace's memory: the statistics' means and
+// M2s, or the backward sums' g and g * xhat.
+struct BatchNormPartials {
+    Tensor first, second;
+};
+[[nodiscard]] BatchNormPartials batchNormPartials(const BatchNormKernelPlan& plan, const Tensor& workspace);
+// The passes that sum the rows in the kernel stitcher's form (KernelStitcher.h), their tensors so named: kernels before the
+// statistics are fused at its loads of x, kernels before the backward sums at its loads of dy. What they make is summed as it
+// was made, in FP32, where the applies read it rounded to the rows' type. epilogue: as below.
+struct BatchNormStatisticsFusion {
+    std::string x, partial_mean, partial_m2;
+};
+struct BatchNormBackwardSumsFusion {
+    std::string x, dy, gamma, beta, mean, inv_std, partial_g, partial_gx;
+};
+[[nodiscard]] FusableKernel fusableBatchNormStatistics(const BatchNormKernelPlan& plan, const BatchNormStatisticsFusion& sums);
+[[nodiscard]] FusableKernel fusableBatchNormBackwardSums(const BatchNormKernelPlan& plan, const BatchNormBackwardSumsFusion& sums, const std::string& epilogue = {});
+// The applies in that form. Kernels before the forward's are fused at its load of x, kernels after either at its store.
+// Before the backward's there are none: the backward sums read dy first. epilogue: an activation's text, a struct Epilogue as BatchNormEpilogueKernels writes it (empty: none).
 struct BatchNormApplyFusion {
     std::string x, coefficients, y;
 };
@@ -269,7 +288,7 @@ void launchInstanceNormForward(const BatchNormKernelPlan& plan,
 
 // dy: the gradient of the forward's output. saveMean, saveInvStd: what the training forward saved. dGamma, dBeta: FP32
 // [channels], written (not added to). dx: nullopt when only the parameter gradients are wanted (no pass writes a dx
-// then).
+// then). summed: a fused kernel has made the partials (fusableBatchNormBackwardSums).
 void launchBatchNormBackward(const BatchNormKernelPlan& plan,
                              const Tensor& x,
                              const Tensor& dy,
@@ -281,6 +300,7 @@ void launchBatchNormBackward(const BatchNormKernelPlan& plan,
                              Tensor& dGamma,
                              Tensor& dBeta,
                              const Tensor& workspace,
-                             Stream stream);
+                             Stream stream,
+                             bool summed = false);
 
 }  // namespace ThorImplementation

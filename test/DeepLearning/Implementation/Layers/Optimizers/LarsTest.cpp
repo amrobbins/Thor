@@ -107,11 +107,11 @@ void applyLarsReferenceStep(LarsReferenceState& state,
     ASSERT_EQ(state.velocity.size(), rawGradient.size());
     ASSERT_GT(batchSize, 0u);
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
 
     std::vector<float> g(rawGradient.size());
     for (uint64_t i = 0; i < rawGradient.size(); ++i)
-        g[i] = rawGradient[i] * invBatchLossScale;
+        g[i] = rawGradient[i] * invBatchSize;
 
     float trustRatio = 1.0f;
     if (dims.size() > 1) {

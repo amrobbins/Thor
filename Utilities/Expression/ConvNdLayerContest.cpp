@@ -2,7 +2,10 @@
 
 #include "Utilities/Common/ContestColdStart.h"
 #include "Utilities/Common/CudnnFrontendPlanContest.h"
+#include "Utilities/Expression/CudnnFusedConvolution.h"
+#include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/FusedEquation.h"
+#include "Utilities/Expression/PlanFusion.h"
 #include "Utilities/Expression/StampedEquation.h"
 
 #include <algorithm>
@@ -28,8 +31,9 @@ namespace {
 
 // dY's name in the contest's backward equations.
 const char* const kUpstreamInput = "contest_dy";
-// The value the rotating operands are filled with: the time of either engine does not depend on the values.
-constexpr double kOperandValue = 0.25;
+// The operands are random numbers up to this, as a layer's are dense: cuDNN's long FP32 passes read up to 27% faster on zeros, and
+// some plans more than others (plans/Thor_Convolution_Performance_Log287).
+constexpr double kLargestOperand = 1.0;
 constexpr size_t kKeptResults = 1024;
 // The operand slots: enough that a sample of a small layer is several executions, each on a slot of its own (about
 // kSlotBytesTarget of slots, at most kMaxSlots); one for a large layer.
@@ -99,7 +103,16 @@ struct Contestant {
     CudnnFrontendContestCandidate backward;
     std::vector<StampedExecutionPlan> forwards;
     std::vector<StampedExecutionPlan> backwards;
+    // By slot, how the forward runs with its convolution and the kernel behind it as one graph; null where they run apart.
+    std::vector<std::shared_ptr<const PlanFusion>> graphs;
     std::string failure;
+
+    void runForward(size_t slot) {
+        if (graphs[slot] != nullptr)
+            forwards[slot].runFused(*graphs[slot]);
+        else
+            forwards[slot].run();
+    }
 
     // Out of both directions: a layer does not run an engine one of whose directions does not.
     void fail(const std::string& reason) {
@@ -108,6 +121,7 @@ struct Contestant {
         backward.failed = true;
         forwards.clear();
         backwards.clear();
+        graphs.clear();
     }
     [[nodiscard]] bool failed() const { return !failure.empty(); }
 };
@@ -130,8 +144,9 @@ double microsecondsOf(const CudnnFrontendContestCandidate& candidate) {
 }
 
 // What the timed contest kept of a candidate (an engine in a direction), and the stages of its plans.
-ConvNdLayerContestTiming timingOf(const CudnnFrontendContestCandidate& candidate, const std::vector<StampedExecutionPlan>& plans) {
+ConvNdLayerContestTiming timingOf(const CudnnFrontendContestCandidate& candidate, const std::vector<StampedExecutionPlan>& plans, bool one_graph = false) {
     ConvNdLayerContestTiming timing;
+    timing.one_graph = one_graph;
     if (!plans.empty()) {
         for (const std::string& kind : plans.front().stageKindNames()) timing.stages += (timing.stages.empty() ? "" : "|") + kind;
         for (size_t copy = 0; copy < plans.front().outputCopyCountForDiagnostics(); ++copy) timing.stages += "|OutputCopy";
@@ -158,7 +173,9 @@ ConvNdLayerContestResult timeEngines(const PhysicalOutputs& direct,
                                      const std::vector<std::string>& parameters,
                                      const std::string& output_name,
                                      bool training,
-                                     Stream& stream) {
+                                     bool input_gradient,
+                                     Stream& stream,
+                                     bool forms_mix) {
     const Tensor& x = inputs.at(rotating_input);
     const TensorPlacement placement = x.getPlacement();
     const int device_num = stream.getGpuNum();
@@ -169,6 +186,8 @@ ConvNdLayerContestResult timeEngines(const PhysicalOutputs& direct,
     // Where the first engine is no direct convolution (two forms of the library's), each is stamped on what it reads.
     const bool reads_differ = std::none_of(direct.expr->nodes.begin(), direct.expr->nodes.end(),
                                            [](const ExprNode& node) { return node.op == ExprOp::DIRECT_CONVND; });
+    // Whether a training layer may run the second engine's forward with the first's backward.
+    const bool mixes = training && (!reads_differ || forms_mix);
     const auto operandsOf = [&](size_t engine, const std::unordered_map<std::string, Tensor>& operands) {
         return reads_differ ? readBy(*expressions[engine], operands) : operands;
     };
@@ -206,22 +225,32 @@ ConvNdLayerContestResult timeEngines(const PhysicalOutputs& direct,
             1, std::min(wanted_slots, cudnnFrontendContestRotationSlots(slot_bytes, placement, 2 * clearing_bytes, contestants.size())));
         ContestColdStart cold(placement, stream);
         std::vector<std::unordered_map<std::string, Tensor>> slots;
-        // The gradients in the layer's order, so the backward plans' stages are in the layer's: x, then its parameters.
+        // The gradients in the layer's order, so the backward plans' stages are in the layer's: x where it wants
+        // one, then its parameters.
         // An input the layer makes itself (internal, by its name: an index a filter is gathered by) is read and has no
         // gradient. A pair is stamped on all the operands and keeps what its forward and its backward read
         // (stampForwardBackwardPair), so two forms that read different inputs need nothing more here.
-        std::vector<std::string> wrt_names = {rotating_input};
+        std::vector<std::string> wrt_names;
+        if (input_gradient) wrt_names.push_back(rotating_input);
         for (const std::string& name : parameters) {
             if (name.rfind("__", 0) != 0) wrt_names.push_back(name);
         }
+        // The parameters, one set for all the slots: a layer that is being placed has nothing in its own yet.
+        std::unordered_map<std::string, Tensor> slot_inputs = inputs;
+        for (const std::string& name : parameters) {
+            Tensor& parameter = slot_inputs.at(name);
+            if (!isSupportedFusionFloatingType(parameter.getDataType())) continue;  // an index a filter is gathered by
+            parameter = Tensor(placement, parameter.getDescriptor());
+            parameter.fillRandom(-kLargestOperand, kLargestOperand, stream);
+        }
         for (int slot = 0; slot < slot_count; ++slot) {
-            std::unordered_map<std::string, Tensor> operands = inputs;
+            std::unordered_map<std::string, Tensor> operands = slot_inputs;
             Tensor slot_x(placement, x.getDescriptor());
-            slot_x.fill(kOperandValue, stream);
+            slot_x.fillRandom(-kLargestOperand, kLargestOperand, stream);
             operands.insert_or_assign(rotating_input, slot_x);
             if (training) {
                 Tensor slot_dy(placement, output_descriptor.value());
-                slot_dy.fill(kOperandValue, stream);
+                slot_dy.fillRandom(-kLargestOperand, kLargestOperand, stream);
                 operands.insert_or_assign(kUpstreamInput, slot_dy);
             }
             slots.push_back(std::move(operands));
@@ -234,8 +263,15 @@ ConvNdLayerContestResult timeEngines(const PhysicalOutputs& direct,
         const auto stampSlot = [&](size_t engine, size_t slot) {
             Contestant& contestant = contestants[engine];
             const std::unordered_map<std::string, Tensor>& operands = slots[slot];
+            // The forward with its convolution and the kernel behind it in one graph, where the network will run it so. What the
+            // first slot's timing found holds for the others.
+            const auto withItsGraph = [&]() {
+                const bool look = slot == 0 || contestant.graphs.front() != nullptr;
+                contestant.graphs.push_back(look ? contestant.forwards.back().fusionWithConvolution({operands.at(rotating_input)}) : nullptr);
+            };
             if (!training) {
                 contestant.forwards.push_back(forward_equations[engine]->stamp(operandsOf(engine, operands), stream));
+                withItsGraph();
                 return;
             }
             if (backward_equations[engine] == nullptr) {
@@ -258,11 +294,12 @@ ConvNdLayerContestResult timeEngines(const PhysicalOutputs& direct,
             std::pair<StampedExecutionPlan, StampedExecutionPlan> pair = backward.stampForwardBackwardPair(operands, stream, {}, gradients);
             contestant.forwards.push_back(std::move(pair.first));
             contestant.backwards.push_back(std::move(pair.second));
+            withItsGraph();
         };
         // Every plan once before any is timed: no sample is a plan's first run, and every backward has its own forward's
         // values, which stay what they are (the operands do not change).
         const auto runSlot = [&](size_t engine, size_t slot) {
-            contestants[engine].forwards[slot].run();
+            contestants[engine].runForward(slot);
             if (training) contestants[engine].backwards[slot].run();
         };
         // An engine's stamping and first runs: one that throws is out, with why.
@@ -302,18 +339,18 @@ ConvNdLayerContestResult timeEngines(const PhysicalOutputs& direct,
         // plan in 228 ms every time, plans/Thor_Convolution_Performance_Log244), and an engine far behind on one slot
         // does not need the others to lose. Each engine's plans of the first slot are run kScreenRuns times and waited
         // for, kScreenBatches times, and the least batch is its time a run. The layer's choices are those below (the
-        // first engine both ways; the second's forward with the first's backward, where the two are not forms of one
-        // convolution; the second both ways): an engine is out where the best choice with it takes more than
+        // first engine both ways; the second's forward with the first's backward, where the two mix; the second both
+        // ways): an engine is out where the best choice with it takes more than
         // kScreenFactor times the best without it. It keeps its one slot and is timed on it, for the record: its
         // operands are then warm after a sample's first execution, so its times are not what a network would see, and
         // the layer does not run it.
         if (slots.size() > 1 && convNdLayerContestScreens() && !contestants[0].failed() && !contestants[1].failed()) {
             try {
-                const auto usOf = [&](StampedExecutionPlan& plan) {
+                const auto usOf = [&](const std::function<void()>& once) {
                     double least = std::numeric_limits<double>::infinity();
                     for (int batch = 0; batch < kScreenBatches; ++batch) {
                         const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-                        for (int run = 0; run < kScreenRuns; ++run) plan.run();
+                        for (int run = 0; run < kScreenRuns; ++run) once();
                         stream.synchronize();
                         const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
                         least = std::min(least, us / static_cast<double>(kScreenRuns));
@@ -322,11 +359,12 @@ ConvNdLayerContestResult timeEngines(const PhysicalOutputs& direct,
                 };
                 std::array<double, 2> forward_us = {0.0, 0.0}, backward_us = {0.0, 0.0};
                 for (size_t engine = 0; engine < contestants.size(); ++engine) {
-                    forward_us[engine] = usOf(contestants[engine].forwards.front());
-                    if (training) backward_us[engine] = usOf(contestants[engine].backwards.front());
+                    Contestant& contestant = contestants[engine];
+                    forward_us[engine] = usOf([&]() { contestant.runForward(0); });
+                    if (training) backward_us[engine] = usOf([&]() { contestant.backwards.front().run(); });
                 }
                 const double first = forward_us[0] + backward_us[0];
-                const double mixed = training && !reads_differ ? forward_us[1] + backward_us[0] : std::numeric_limits<double>::infinity();
+                const double mixed = mixes ? forward_us[1] + backward_us[0] : std::numeric_limits<double>::infinity();
                 const double second = forward_us[1] + backward_us[1];
                 screened[0] = std::min(first, mixed) > kScreenFactor * second;
                 screened[1] = std::min(mixed, second) > kScreenFactor * first;
@@ -364,8 +402,11 @@ ConvNdLayerContestResult timeEngines(const PhysicalOutputs& direct,
                 {candidateOf(contestants[0]), candidateOf(contestants[1])},
                 [&](const CudnnFrontendContestCandidate& candidate) { selected = &contestants.at(static_cast<size_t>(candidate.plan_index)); },
                 [&](int iteration) {
-                    std::vector<StampedExecutionPlan>& plans = backward ? selected->backwards : selected->forwards;
-                    plans[static_cast<size_t>(iteration) % plans.size()].run();
+                    const size_t slot = static_cast<size_t>(iteration) % selected->forwards.size();
+                    if (backward)
+                        selected->backwards[slot].run();
+                    else
+                        selected->runForward(slot);
                 },
                 backward ? "Convolution layer backward" : "Convolution layer forward",
                 max_launches,
@@ -374,7 +415,7 @@ ConvNdLayerContestResult timeEngines(const PhysicalOutputs& direct,
                 [&]() {
                     cold.emptyCache(stream);
                     for (std::unordered_map<std::string, Tensor>& operands : slots) {
-                        operands.at(backward ? std::string(kUpstreamInput) : rotating_input).fill(kOperandValue, stream);
+                        operands.at(backward ? std::string(kUpstreamInput) : rotating_input).fillRandom(-kLargestOperand, kLargestOperand, stream);
                     }
                 });
             stream.synchronize();
@@ -406,8 +447,8 @@ ConvNdLayerContestResult timeEngines(const PhysicalOutputs& direct,
         result.cudnn_forward_us = microsecondsOf(cudnn_engine.forward);
         if (training) result.cudnn_backward_us = microsecondsOf(cudnn_engine.backward);
     }
-    result.direct_forward_timing = timingOf(direct_engine.forward, direct_engine.forwards);
-    result.cudnn_forward_timing = timingOf(cudnn_engine.forward, cudnn_engine.forwards);
+    result.direct_forward_timing = timingOf(direct_engine.forward, direct_engine.forwards, !direct_engine.graphs.empty() && direct_engine.graphs.front() != nullptr);
+    result.cudnn_forward_timing = timingOf(cudnn_engine.forward, cudnn_engine.forwards, !cudnn_engine.graphs.empty() && cudnn_engine.graphs.front() != nullptr);
     if (training) {
         result.direct_backward_timing = timingOf(direct_engine.backward, direct_engine.backwards);
         result.cudnn_backward_timing = timingOf(cudnn_engine.backward, cudnn_engine.backwards);
@@ -425,9 +466,9 @@ ConvNdLayerContestResult timeEngines(const PhysicalOutputs& direct,
     const std::array<Choice, 3> choices = {{
         {ConvNdLayerEngine::DIRECT, ConvNdLayerEngine::DIRECT,
          direct_out ? infinity : training ? result.direct_forward_us + result.direct_backward_us : result.direct_forward_us},
-        // Two forms of the library's convolution are each a whole: neither's forward runs with the other's backward.
+        // Two forms of the library's convolution are each a whole, unless the caller mixes them.
         {ConvNdLayerEngine::CUDNN, ConvNdLayerEngine::DIRECT,
-         training && !reads_differ && !direct_out && !cudnn_out ? result.cudnn_forward_us + result.direct_backward_us : infinity},
+         mixes && !direct_out && !cudnn_out ? result.cudnn_forward_us + result.direct_backward_us : infinity},
         {ConvNdLayerEngine::CUDNN, ConvNdLayerEngine::CUDNN,
          cudnn_out ? infinity : training ? result.cudnn_forward_us + result.cudnn_backward_us : result.cudnn_forward_us},
     }};
@@ -455,7 +496,9 @@ ConvNdLayerContestResult convNdLayerContest(const PhysicalOutputs& direct,
                                             const std::string& output_name,
                                             const std::string& configuration,
                                             bool training,
-                                            Stream& stream) {
+                                            bool input_gradient,
+                                            Stream& stream,
+                                            bool forms_mix) {
     if (!inputs.contains(rotating_input)) {
         throw std::invalid_argument("Convolution layer contest: no input named " + rotating_input + ".");
     }
@@ -474,6 +517,9 @@ ConvNdLayerContestResult convNdLayerContest(const PhysicalOutputs& direct,
     }
     std::string key = contestKey(direct, inputs, configuration, training, stream);
     for (const std::string& parameter : parameters) key += "|then=" + parameter;
+    if (training && !input_gradient) key += "|no-input-gradient";
+    if (forms_mix) key += "|forms-mix";
+    if (ScopedKernelFusion::active()) key += "|graphs=" + std::to_string(static_cast<int>(cudnnFusedGraphSetting()));
     KeptContests& kept = keptContests();
     const std::lock_guard<std::mutex> lock(kept.mutex);
     if (const auto found = kept.results.find(key); found != kept.results.end()) {
@@ -481,7 +527,7 @@ ConvNdLayerContestResult convNdLayerContest(const PhysicalOutputs& direct,
         result.cached = true;
         return result;
     }
-    ConvNdLayerContestResult result = timeEngines(direct, cudnn, inputs, rotating_input, parameters, output_name, training, stream);
+    ConvNdLayerContestResult result = timeEngines(direct, cudnn, inputs, rotating_input, parameters, output_name, training, input_gradient, stream, forms_mix);
     result.key = key;
     if (kept.results.size() >= kKeptResults) kept.results.erase(kept.results.begin());
     kept.results.emplace(key, result);
@@ -552,6 +598,29 @@ bool convNdLayerContestScreens() {
 
 void setConvNdLayerContestScreenForTests(std::optional<bool> screens) {
     contest_screens_for_tests.store(screens.has_value() ? (screens.value() ? 2U : 1U) : 0U);
+}
+
+namespace {
+std::atomic<uint32_t> transpose_form_for_tests{0};  // 0: the environment's; else 1 + the setting a test made
+}  // namespace
+
+ConvTransposeForm parseConvTransposeForm(const char* text) {
+    if (text == nullptr || text[0] == '\0' || std::strcmp(text, "rule") == 0) return ConvTransposeForm::RULE;
+    if (std::strcmp(text, "library") == 0) return ConvTransposeForm::LIBRARY;
+    if (std::strcmp(text, "gemm") == 0) return ConvTransposeForm::GEMM;
+    if (std::strcmp(text, "mixed") == 0) return ConvTransposeForm::MIXED;
+    throw std::invalid_argument(std::string("THOR_CONV_TRANSPOSE_FORM is rule, library, gemm or mixed, not \"") + text + "\".");
+}
+
+ConvTransposeForm convTransposeForm() {
+    const uint32_t set = transpose_form_for_tests.load();
+    if (set != 0) return static_cast<ConvTransposeForm>(set - 1U);
+    static const ConvTransposeForm from_environment = parseConvTransposeForm(std::getenv("THOR_CONV_TRANSPOSE_FORM"));
+    return from_environment;
+}
+
+void setConvTransposeFormForTests(std::optional<ConvTransposeForm> form) {
+    transpose_form_for_tests.store(form.has_value() ? 1U + static_cast<uint32_t>(form.value()) : 0U);
 }
 
 }  // namespace ThorImplementation

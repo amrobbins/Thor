@@ -1,0 +1,234 @@
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
+#include <nanobind/stl/shared_ptr.h>
+#include <nanobind/stl/string.h>
+#include <nanobind/stl/unordered_map.h>
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "DeepLearning/Api/Initializers/Initializer.h"
+#include "DeepLearning/Api/Layers/Activations/Activation.h"
+#include "DeepLearning/Api/Layers/Learning/ConvolutionTranspose1d.h"
+#include "DeepLearning/Api/Layers/Learning/TrainableLayer.h"
+#include "DeepLearning/Api/Network/Network.h"
+#include "DeepLearning/Api/Tensor/Tensor.h"
+#include "Utilities/Expression/Expression.h"
+#include "bindings/python/src/core/cast.h"
+#include "bindings/python/src/core/layers/convolution_transpose_common.h"
+
+namespace nb = nanobind;
+using namespace nb::literals;
+using namespace std;
+
+using namespace Thor;
+namespace shared = Thor::PythonBindings::ConvolutionTranspose;
+
+using DataType = ThorImplementation::DataType;
+
+namespace {
+constexpr const char *kName = "ConvolutionTranspose1d";
+
+ThorImplementation::Expression makePythonEpilogueInput(const nb::object &outputDTypeObj, const nb::object &computeDTypeObj) {
+    std::optional<DataType> outputDType = shared::optionalDataType(outputDTypeObj, "ConvolutionTranspose1d.epilogue_input", "output_dtype");
+    std::optional<DataType> computeDType = shared::optionalDataType(computeDTypeObj, "ConvolutionTranspose1d.epilogue_input", "compute_dtype");
+    return ConvolutionTranspose1d::epilogueInput(computeDType, outputDType);
+}
+
+ThorImplementation::Expression makePythonEpilogueAuxInput(const std::string &inputName,
+                                                          const nb::object &outputDTypeObj,
+                                                          const nb::object &computeDTypeObj) {
+    std::optional<DataType> outputDType = shared::optionalDataType(outputDTypeObj, "ConvolutionTranspose1d.epilogue_aux_input", "output_dtype");
+    std::optional<DataType> computeDType =
+        shared::optionalDataType(computeDTypeObj, "ConvolutionTranspose1d.epilogue_aux_input", "compute_dtype");
+    return ConvolutionTranspose1d::epilogueAuxInput(inputName, computeDType, outputDType);
+}
+}  // namespace
+
+void bind_convolution_transpose_1d(nb::module_ &m) {
+    auto convolution_transpose_1d = nb::class_<ConvolutionTranspose1d, TrainableLayer>(m, "ConvolutionTranspose1d");
+    convolution_transpose_1d.attr("__module__") = "thor.layers";
+
+    convolution_transpose_1d.def(
+        "__init__",
+        [](ConvolutionTranspose1d *self,
+           Network &network,
+           Tensor featureInput,
+           uint32_t numOutputChannels,
+           uint32_t filterWidth,
+           uint32_t stride,
+           nb::object padding,
+           nb::object output_padding,
+           std::optional<bool> hasBias,
+           nb::object activation,
+           shared_ptr<Initializer> weights_initializer,
+           shared_ptr<Initializer> biases_initializer,
+           nb::object epilogue,
+           nb::object epilogue_inputs,
+           nb::object dilation,
+           uint32_t groups,
+           DataType computeDataType,
+           bool batchNormalization,
+           std::optional<double> batchNormalizationExponentialRunningAverageFactor,
+           std::optional<double> batchNormalizationEpsilon,
+           float dropOut) {
+            if (filterWidth == 0) {
+                throw nb::value_error("ConvolutionTranspose1d instance: filter_width must be >= 1.");
+            }
+            if (stride == 0) {
+                throw nb::value_error("ConvolutionTranspose1d instance: stride must be >= 1.");
+            }
+            std::vector<ConvolutionTransposeNd::Axis> axes(1);
+            axes[0].filter = filterWidth;
+            axes[0].stride = stride;
+            ConvolutionTranspose1d built = shared::construct<ConvolutionTranspose1d>(
+                kName, network, featureInput, numOutputChannels, axes, padding, output_padding, dilation, hasBias, activation,
+                weights_initializer, biases_initializer, epilogue, epilogue_inputs, groups, computeDataType, batchNormalization,
+                batchNormalizationExponentialRunningAverageFactor, batchNormalizationEpsilon, dropOut,
+                [](ConvolutionTranspose1d::Builder &builder, const std::vector<ConvolutionTransposeNd::Axis> &a, ConvolutionPaddingMode mode) {
+                    builder.filterWidth(a[0].filter).stride(a[0].stride).dilation(a[0].dilation);
+                    if (mode == ConvolutionPaddingMode::EXPLICIT)
+                        builder.padding(a[0].prePadding, a[0].postPadding);
+                    if (mode != ConvolutionPaddingMode::SAME_UPPER)
+                        builder.outputPadding(a[0].outputPadding);
+                });
+
+            new (self) ConvolutionTranspose1d(std::move(built));
+        },
+        "network"_a,
+        "feature_input"_a,
+        "num_output_channels"_a,
+        "filter_width"_a,
+        "stride"_a = 1,
+        "padding"_a = nb::str("valid"),
+        "output_padding"_a = nb::int_(0),
+        "has_bias"_a.none() = nb::none(),
+        "activation"_a.none() = nb::str(shared::kDefaultActivationSentinel),
+        "weights_initializer"_a = nb::none(),
+        "biases_initializer"_a = nb::none(),
+        "epilogue"_a.none() = nb::none(),
+        "epilogue_inputs"_a.none() = nb::none(),
+        "dilation"_a = nb::int_(1),
+        "groups"_a = 1,
+        "compute_data_type"_a = DataType::FP32,
+        "batch_normalization"_a = false,
+        "batch_normalization_exponential_running_average_factor"_a.none() = nb::none(),
+        "batch_normalization_epsilon"_a.none() = nb::none(),
+        "drop_out"_a = 0.0f);
+
+    convolution_transpose_1d.def_static(
+        "epilogue_input",
+        &makePythonEpilogueInput,
+        "output_dtype"_a.none() = nb::none(),
+        "compute_dtype"_a.none() = nb::none(),
+        R"nbdoc(
+            Return the primary tensor input expression expected by a ConvolutionTranspose1d epilogue.
+            )nbdoc");
+
+    convolution_transpose_1d.def_static(
+        "epilogue_aux_input",
+        &makePythonEpilogueAuxInput,
+        "name"_a,
+        "output_dtype"_a.none() = nb::none(),
+        "compute_dtype"_a.none() = nb::none(),
+        R"nbdoc(
+            Return a named auxiliary tensor input expression for a ConvolutionTranspose1d epilogue.
+            Bind the same name to a tensor with the ``epilogue_inputs`` constructor argument.
+            )nbdoc");
+
+    convolution_transpose_1d.def(
+        "get_feature_output",
+        [](ConvolutionTranspose1d &self) -> Tensor {
+            std::optional<Tensor> maybeFeatureOutput = self.getFeatureOutput();
+            return maybeFeatureOutput.value();
+        },
+        R"nbdoc(
+            Return the output tensor produced by this layer.
+
+            Returns
+            -------
+            thor.Tensor
+                The feature output tensor handle.
+            )nbdoc");
+
+    convolution_transpose_1d.def("get_compute_data_type", &ConvolutionTranspose1d::getComputeDataType);
+
+    convolution_transpose_1d.attr("__doc__") = R"nbdoc(
+        1D transposed convolution layer.
+
+        The layer that undoes a ``Convolution1d``'s change of shape: where a convolution with these
+        weights, stride, dilation and padding takes ``[W_out, num_output_channels]`` to ``[W, C]``,
+        this layer takes ``[W, C]`` to ``[W_out, num_output_channels]``. It is the learned upsampling
+        of vocoders and sequence decoders.
+
+        ``W_out = (W - 1) * stride + dilation * (filter_width - 1) + 1 - padding_left - padding_right + output_padding``
+
+        so padding here shortens the output and a stride lengthens it. The layer computes that
+        convolution's input gradient as its value, and trains through it. A dense ``thor.Tensor``
+        input only.
+
+        Parameters
+        ----------
+        network : thor.Network
+            The network that the layer should be added to.
+        feature_input : thor.Tensor
+            Channels-last ``[W, C]`` per example (the batch dimension is added when the network is
+            placed). The output is ``[W_out, num_output_channels]`` and the weights are
+            ``[C, filter_width, num_output_channels / groups]``.
+        num_output_channels : int
+            Number of output channels produced by the layer.
+        filter_width : int
+            Width of each filter.
+        stride : int, default 1
+            How many output positions apart neighbouring input positions land.
+        padding : {"valid", "same"} or tuple[int, int], default "valid"
+            ``"valid"`` pads nothing. ``"same"`` gives an output of exactly ``stride * W``: it is the
+            transpose of a ``Convolution1d`` with ``padding="same"``. A length-2 tuple gives explicit
+            ``(left, right)`` padding: what the convolution this layer transposes would pad its
+            input with, each amount shortening this layer's output by as much.
+        output_padding : int, default 0
+            Extra positions after the last of the output; less than the stride. A convolution of
+            stride ``s`` maps ``s`` different input widths to the same output width; this chooses
+            among them. Not taken with ``padding="same"``, which works it out.
+        has_bias : bool or None, default None
+            Whether to learn an additive bias per output channel. ``None`` is a bias, unless
+            ``batch_normalization`` is set: the normalization removes a bias in front of it and its
+            shift is the bias, so a bias asked for with it is refused.
+        activation : thor.Activation or None, default thor.activations.Swish()
+            Activation to apply after the transposed convolution and its bias. Pass ``None`` to
+            keep the layer purely linear.
+        weights_initializer : thor.initializers.Initializer, default thor.initializers.Glorot()
+            Initializer for the weights.
+        biases_initializer : thor.initializers.Initializer, default thor.initializers.UniformRandom(0.0, 0.0)
+            Initializer for the bias vector. The default is zeros.
+        epilogue : thor.physical.Expression or None, default None
+            Optional expression applied after the transposed convolution, bias, and activation.
+            Build it from ``ConvolutionTranspose1d.epilogue_input()`` and, when needed,
+            ``ConvolutionTranspose1d.epilogue_aux_input(name)``.
+        epilogue_inputs : dict[str, thor.Tensor] or None, default None
+            Named auxiliary input tensors of the output's shape consumed by the epilogue
+            expression, such as a decoder's skip connection.
+        dilation : int, default 1
+            Spacing between filter taps.
+        groups : int, default 1
+            Splits the input and output channels into this many groups, each input group reaching
+            only its own output group. Must divide both.
+        compute_data_type : thor.DataType, default thor.DataType.fp32
+            ``fp32`` requests strict FP32 convolution math. ``tf32`` explicitly permits
+            TensorFloat-32 execution for FP32 input, weight, and output storage.
+        batch_normalization : bool, default False
+            Follow the layer with a ``BatchNormalization``, and run the layer's activation after the
+            normalization (in its kernels where they can run it): layer, normalization, activation.
+            The layer then has no bias and takes no epilogue.
+        batch_normalization_exponential_running_average_factor : float or None, default None
+            The normalization's running-average factor, in (0, 1]; ``None`` is its default.
+        batch_normalization_epsilon : float or None, default None
+            The normalization's epsilon, above 0; ``None`` is its default.
+        drop_out : float, default 0.0
+            Follow the layer's output (after the activation, and the normalization before it) with
+            a ``DropOut`` of this proportion. 0 adds none.
+        )nbdoc";
+}

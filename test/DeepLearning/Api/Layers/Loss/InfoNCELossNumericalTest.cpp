@@ -3,7 +3,6 @@
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
-#include "test/DeepLearning/Api/Layers/Loss/LossNumericalTestTolerance.h"
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
 #include "DeepLearning/Implementation/Layers/Loss/CustomLoss.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkInput.h"
@@ -214,11 +213,9 @@ TEST(InfoNCELossApi, NumericalRawLossAndBackwardGradientMatchReference) {
 
     vector<float> referenceLoss = referenceInfoNCERawLoss(predictions, labels, batchSize, numCandidates, temperature);
     vector<float> referenceGradient = numericalInfoNCEGradient(predictions, labels, batchSize, numCandidates, temperature);
-    for (float& value : referenceGradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     InfoNCERunResult actual = runRawInfoNCELossNetwork(predictions, labels, temperature);
 
     expectClose(actual.loss, referenceLoss, 2.0e-5f);
-    expectClose(actual.gradient, referenceGradient, ThorTest::lossScaleAwareGradientTolerance(2.5e-3f));
+    expectClose(actual.gradient, referenceGradient, 2.5e-3f);
 }

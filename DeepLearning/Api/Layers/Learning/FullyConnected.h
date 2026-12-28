@@ -199,6 +199,8 @@ class FullyConnected : public TrainableLayer, public TrainingDropoutControllable
     bool getUseResidual() const { return residualInput.has_value(); }
     // Which of the layer's GEMMs run block-scaled FP8 (Builder::fp8BlockScaling); unset, none do.
     std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> getFp8BlockScaling() const { return fp8BlockScaling; }
+    // Which of the layer's GEMMs run on tensor-scaled FP16 copies (Builder::fp16TensorScaling); unset, none do.
+    std::optional<ThorImplementation::Expression::Fp16MatmulRecipe> getFp16TensorScaling() const { return fp16TensorScaling; }
     std::optional<RaggedTensor> getRaggedFeatureInput(uint32_t index = 0) const {
         if (index >= raggedFeatureInputs.size()) return std::nullopt;
         return raggedFeatureInputs[index];
@@ -236,6 +238,7 @@ class FullyConnected : public TrainableLayer, public TrainingDropoutControllable
     float outputDropoutProbability = 0.0f;
     std::optional<int64_t> outputDropoutSeed;
     std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8BlockScaling;
+    std::optional<ThorImplementation::Expression::Fp16MatmulRecipe> fp16TensorScaling;
     // The given seed, or the stamp's (Layer::stampRandomSeed).
     int64_t resolvedOutputDropoutSeed() const {
         return outputDropoutSeed.has_value() ? outputDropoutSeed.value() : stampRandomSeed("output_dropout");
@@ -371,6 +374,10 @@ class FullyConnected::Builder {
         return *this;
     }
 
+    // The weights' storage dtype. By default the input's; in a layer whose GEMMs run FP8 (fp8BlockScaling, or an FP8 input),
+    // BF16 (the owner, 27 Dec 2026), or, where a GEMM the layer leaves plain reads the weights beside a tensor of another
+    // dtype, that tensor's. FP32, FP16 (and FP8) weights can be chosen for an FP8 layer beside any input.
+    // With fp16TensorScaling they are FP32 by default (see there).
     virtual FullyConnected::Builder &weightsDataType(DataType _weightsDataType) {
         THOR_THROW_IF_FALSE(!this->_weightsDataType.has_value());
         this->_weightsDataType = _weightsDataType;
@@ -383,6 +390,7 @@ class FullyConnected::Builder {
         return *this;
     }
 
+    // FP16, BF16 or FP32: Thor's GEMMs write no FP8. Unset, the feature input's dtype (BF16 for an FP8 input).
     virtual FullyConnected::Builder &outputDataType(DataType _outputDataType) {
         THOR_THROW_IF_FALSE(!this->_outputDataType.has_value());
         this->_outputDataType = _outputDataType;
@@ -465,12 +473,37 @@ class FullyConnected::Builder {
     // for Y = X W, `recipe.lhs_gradient` for the input gradient dX = dY W^T, `recipe.rhs_gradient` for the weight gradient
     // dW = X^T dY. Each FP8 GEMM reads both operands quantized (E4M3) and computes in FP32; its output is the layer's
     // dtype. Where the layer computing X is an expression layer, it stores X's copies beside X and this layer reads them
-    // (CustomLayer::shareFp8BlockCopiesBeforeCompile). In an inference-only placement W is quantized once, and again only
-    // after its values change (CustomLayer::quantizeFp8WeightsOnceBeforeCompile). Input and weights FP32, BF16 or FP16;
-    // not with ragged inputs.
+    // (CustomLayer::shareFp8BlockCopiesBeforeCompile). W is quantized once, both ways the GEMMs read it, and again only
+    // after its values change: once a step in training, once for frozen weights and in inference
+    // (CustomLayer::quantizeFp8WeightsOnceBeforeCompile). An input or weights stored as FP8 are
+    // read as they are (their values the values they hold), not quantized. A ragged input's GEMMs run FP8 over the rows of
+    // the bucket its active rows select, its operands' FP8 copies stored over those rows (Fp8BlockLowering.h).
+    //
+    // Without this option, a layer whose input or weights are stored as FP8 runs FP8 GEMMs too: the operand stored as
+    // FP8 is read as it is and a wider one (FP16, BF16, FP32) is block-scaled and quantized, in the forward and in each
+    // gradient GEMM reading it (Fp8BlockLowering.h). Such a layer's output is BF16 unless outputDataType says otherwise,
+    // and FP8 weights' gradient is FP32.
     virtual FullyConnected::Builder &fp8BlockScaling(const ThorImplementation::Expression::Fp8MatmulRecipe &recipe) {
         THOR_THROW_IF_FALSE(!this->_fp8BlockScaling.has_value());
         this->_fp8BlockScaling = recipe;
+        return *this;
+    }
+
+    // GEMMs on FP16 tensor cores from FP32 tensors (Fp16TensorScale.h): `recipe.forward` for Y = X W, `recipe.lhs_gradient`
+    // for the input gradient dX = dY W^T, `recipe.rhs_gradient` for the weight gradient dW = X^T dY. Each such GEMM reads
+    // a copy of each operand in FP16 under one power-of-2 scale for the whole tensor, which puts FP16's range where the
+    // tensor's values are, and computes in FP32: TF32's accuracy at about BF16's speed, less what writing the copies
+    // costs (plans/Thor_FP16_Tensor_Scaling_Plan_2026-12-27.md). The scale is delayed: a write stores under the exponent
+    // its previous write's largest magnitude gave, the first under its own. Any GPU.
+    //
+    // The layer's input and output are FP32: the copies are made from them, and a GEMM on FP16 writes FP32 (or FP16), so
+    // BF16 tensors are refused. The weights are FP32 by default; BF16 or FP16 weights (a copy with BF16's bits, or FP16
+    // weights read as they are) can be chosen where the recipe runs both GEMMs that read them (forward and lhs_gradient).
+    // Not with fp8BlockScaling, FP8 tensors or a ragged input. For now each of the layer's plans stores the copies it
+    // reads itself (five a training step); the layer computing X does not store X's copy yet, as it does for FP8.
+    virtual FullyConnected::Builder &fp16TensorScaling(const ThorImplementation::Expression::Fp16MatmulRecipe &recipe) {
+        THOR_THROW_IF_FALSE(!this->_fp16TensorScaling.has_value());
+        this->_fp16TensorScaling = recipe;
         return *this;
     }
 
@@ -553,6 +586,7 @@ class FullyConnected::Builder {
     std::optional<float> _outputDropoutProbability;
     std::optional<int64_t> _outputDropoutSeed;
     std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> _fp8BlockScaling;
+    std::optional<ThorImplementation::Expression::Fp16MatmulRecipe> _fp16TensorScaling;
     std::optional<Tensor> _residualInput;
     std::optional<RaggedTensor> _raggedResidualInput;
     std::vector<RaggedTensor> _additionalRaggedResidualInputs;

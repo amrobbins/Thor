@@ -198,7 +198,7 @@ void savedGather(bool shared) {
                 for (uint32_t f = 0; f < 4; ++f) {
                     const float upstream = upstreamValue(qt, f);
                     labelData.getMemPtr<float>()[qt * 4 + f] = sourceValue(pt, f) - upstream;
-                    expectedGrad[pt * 4 + f] += 2.0f * upstream * Impl::Loss::getLossScalingFactor();
+                    expectedGrad[pt * 4 + f] += 2.0f * upstream;
                 }
             }
         }

@@ -11,7 +11,6 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Common/Stream.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
-#include "test/DeepLearning/Api/Layers/Loss/LossNumericalTestTolerance.h"
 
 #include "gtest/gtest.h"
 
@@ -277,8 +276,6 @@ TEST(GammaNLLLossApi, NumericalRawLossAndBackwardGradientMatchReference) {
 
     vector<float> referenceLoss = referenceGammaNLLRawLoss(predictions, labels, eps);
     vector<float> referenceGradient = numericalGammaNLLPredictionGradient(predictions, labels, eps);
-    for (float& value : referenceGradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     SingleInputLossRunResult actual = runRawSingleInputLossNetwork(
         "gamma_nll_numerical",
@@ -296,7 +293,7 @@ TEST(GammaNLLLossApi, NumericalRawLossAndBackwardGradientMatchReference) {
         });
 
     expectClose(actual.loss, referenceLoss, 2.0e-5f);
-    expectClose(actual.predictionGradient, referenceGradient, ThorTest::lossScaleAwareGradientTolerance(3.0e-3f));
+    expectClose(actual.predictionGradient, referenceGradient, 3.0e-3f);
 }
 
 TEST(TweedieLossApi, NumericalRawLossAndBackwardGradientMatchReferenceForCompoundPoissonGammaPower) {
@@ -307,8 +304,6 @@ TEST(TweedieLossApi, NumericalRawLossAndBackwardGradientMatchReferenceForCompoun
 
     vector<float> referenceLoss = referenceTweedieRawLoss(predictions, labels, power, eps);
     vector<float> referenceGradient = numericalTweediePredictionGradient(predictions, labels, power, eps);
-    for (float& value : referenceGradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     SingleInputLossRunResult actual = runRawSingleInputLossNetwork(
         "tweedie_numerical_power_1_5",
@@ -327,7 +322,7 @@ TEST(TweedieLossApi, NumericalRawLossAndBackwardGradientMatchReferenceForCompoun
         });
 
     expectClose(actual.loss, referenceLoss, 3.0e-5f);
-    expectClose(actual.predictionGradient, referenceGradient, ThorTest::lossScaleAwareGradientTolerance(3.0e-3f));
+    expectClose(actual.predictionGradient, referenceGradient, 3.0e-3f);
 }
 
 TEST(TweedieLossApi, NumericalRawLossAndBackwardGradientMatchReferenceForNormalPoissonAndGammaPowers) {
@@ -338,8 +333,6 @@ TEST(TweedieLossApi, NumericalRawLossAndBackwardGradientMatchReferenceForNormalP
     for (float power : {0.0f, 1.0f, 2.0f}) {
         vector<float> referenceLoss = referenceTweedieRawLoss(predictions, labels, power, eps);
         vector<float> referenceGradient = numericalTweediePredictionGradient(predictions, labels, power, eps);
-        for (float& value : referenceGradient)
-            value *= Impl::Loss::getLossScalingFactor();
 
         SingleInputLossRunResult actual = runRawSingleInputLossNetwork(
             string("tweedie_numerical_special_power_") + std::to_string(static_cast<int>(power)),
@@ -358,6 +351,6 @@ TEST(TweedieLossApi, NumericalRawLossAndBackwardGradientMatchReferenceForNormalP
             });
 
         expectClose(actual.loss, referenceLoss, 3.0e-5f);
-        expectClose(actual.predictionGradient, referenceGradient, ThorTest::lossScaleAwareGradientTolerance(4.0e-3f));
+        expectClose(actual.predictionGradient, referenceGradient, 4.0e-3f);
     }
 }

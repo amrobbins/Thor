@@ -619,6 +619,8 @@ class Attention::Builder {
         return *this;
     }
 
+    // The projection weights' dtype: by default the inputs'; BF16 where the FP8 recipe runs the forward and the input
+    // gradient (fp8BlockScaling), and then also FP32 or FP16.
     virtual Attention::Builder& weightsDataType(DataType value) {
         THOR_THROW_IF_FALSE(!this->_weightsDataType.has_value());
         this->_weightsDataType = value;
@@ -631,8 +633,11 @@ class Attention::Builder {
     // operands quantized (E4M3) and computes in FP32; its output is the layer's dtype. The scaled dot-product attention
     // between the projections is not FP8: it runs in the layer's dtype as before (cuDNN's FP8 attention has no
     // backward). The input feature counts, the projection widths (heads x head or value dim) and the output features are
-    // multiples of 16; not with ragged inputs. In an inference-only placement each weight matrix is quantized once
-    // (CustomLayer::quantizeFp8WeightsOnceBeforeCompile).
+    // multiples of 16; not with ragged inputs. Each weight matrix is quantized once, and again only after its values change:
+    // once a step in training, once for frozen weights and in inference (CustomLayer::quantizeFp8WeightsOnceBeforeCompile).
+    // Where the recipe runs the forward and the input gradient in FP8, only FP8 GEMMs read the weights: they are BF16 by
+    // default, and may be FP32 or FP16 (weightsDataType) beside FP16 or BF16 activations. The biases are always in the
+    // layer's output dtype.
     virtual Attention::Builder& fp8BlockScaling(const ThorImplementation::Expression::Fp8MatmulRecipe& recipe) {
         THOR_THROW_IF_FALSE(!this->_fp8BlockScaling.has_value());
         this->_fp8BlockScaling = recipe;

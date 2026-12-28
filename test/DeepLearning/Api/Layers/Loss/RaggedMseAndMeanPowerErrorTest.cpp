@@ -218,13 +218,12 @@ void runRuntimeCase(LossKind kind, DataType offsetsDType, bool weighted) {
     ASSERT_TRUE(physicalLoss->getErrorOutput().has_value());
     const vector<float> gradient = copyFp32ToHost(physicalLoss->getErrorOutput().value());
     ASSERT_EQ(gradient.size(), physicalValueCapacity * trailingWidth);
-    const float scale = Impl::Loss::getLossScalingFactor();
     for (size_t i = 0; i < activePredictions.size(); ++i) {
         const float prediction = activePredictions[i];
         const float rowWeight = weighted ? (i < 4 ? 0.5f : 2.0f) : 1.0f;
         const float expected = kind == LossKind::MSE
-                                   ? 2.0f * prediction * rowWeight * scale
-                                   : (prediction > 0.0f ? 1.0f : -1.0f) * exponent * std::sqrt(std::abs(prediction)) * rowWeight * scale;
+                                   ? 2.0f * prediction * rowWeight
+                                   : (prediction > 0.0f ? 1.0f : -1.0f) * exponent * std::sqrt(std::abs(prediction)) * rowWeight;
         EXPECT_NEAR(gradient[i], expected, 1.0e-3f) << "index=" << i;
     }
     // The inactive packed tail is intentionally left undefined; NaNs there must

@@ -59,6 +59,7 @@ class StampedEinsumStageBase : public StampedStage {
     // The einsum's plans hold the stamping stream's plan temporaries and its cuBLASLt workspace binding; keep the stage
     // on that stream, as a cuDNN convolution stage is.
     [[nodiscard]] bool requiresStampedStream() const override { return true; }
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override;
     void privatizeScratchForGraphCapture() const override;
 
     [[nodiscard]] Tensor getOutputTensor() const { return output; }
@@ -66,7 +67,10 @@ class StampedEinsumStageBase : public StampedStage {
     [[nodiscard]] size_t conversionPlanCount() const { return before.size() + after.size(); }
 
    protected:
-    StampedEinsumStageBase(std::vector<std::shared_ptr<StampedExecutionPlan>> before,
+    // equation, operands: the stage's own, before what is not in the einsum's dtype is converted.
+    StampedEinsumStageBase(std::string equation,
+                           std::vector<Tensor> operands,
+                           std::vector<std::shared_ptr<StampedExecutionPlan>> before,
                            std::vector<std::shared_ptr<StampedExecutionPlan>> after,
                            Tensor output);
 
@@ -74,6 +78,8 @@ class StampedEinsumStageBase : public StampedStage {
     void runAfter(Stream& run_stream) const;
     virtual void privatizeEinsumScratch() const = 0;
 
+    std::string equation;
+    std::vector<Tensor> operands;
     std::vector<std::shared_ptr<StampedExecutionPlan>> before;
     std::vector<std::shared_ptr<StampedExecutionPlan>> after;
     Tensor output;
@@ -85,6 +91,8 @@ class StampedEinsumStage final : public StampedEinsumStageBase {
     [[nodiscard]] StampedStageKind kind() const override { return kStageKind; }
 
     StampedEinsumStage(std::shared_ptr<StampedEinsum> einsum,
+                       std::string equation,
+                       std::vector<Tensor> operands,
                        std::vector<std::shared_ptr<StampedExecutionPlan>> before,
                        std::vector<std::shared_ptr<StampedExecutionPlan>> after,
                        Tensor output);
@@ -106,6 +114,8 @@ class StampedEinsumBackwardStage final : public StampedEinsumStageBase {
     [[nodiscard]] StampedStageKind kind() const override { return kStageKind; }
 
     StampedEinsumBackwardStage(std::shared_ptr<StampedEinsumOperandBackward> backward,
+                               std::string equation,
+                               std::vector<Tensor> operands,
                                std::vector<std::shared_ptr<StampedExecutionPlan>> before,
                                std::vector<std::shared_ptr<StampedExecutionPlan>> after,
                                Tensor output);

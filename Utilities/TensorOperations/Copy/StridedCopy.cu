@@ -740,10 +740,15 @@ DenseCopyPlan planCopyToDense(const StridedSpan& source, const StridedSpan& dest
     if (!destination.isDenseContiguous()) throw std::invalid_argument("Dense copy requires a dense destination.");
     const uint32_t element_bytes =
         static_cast<uint32_t>(TensorDescriptor::getElementSizeInBytes(source.getDataType()));
-    DenseCopyPlan plan = DenseCopyInternal::planLayout(source.getDimensions(), source.getStridesElements(),
-                                                       element_bytes,
-                                                       reinterpret_cast<uintptr_t>(source.getMemPtr<void>()),
-                                                       reinterpret_cast<uintptr_t>(destination.getMemPtr<void>()));
+    return planCopyToDense(source.getDimensions(), source.getStridesElements(), element_bytes,
+                           reinterpret_cast<uintptr_t>(source.getMemPtr<void>()),
+                           reinterpret_cast<uintptr_t>(destination.getMemPtr<void>()));
+}
+
+DenseCopyPlan planCopyToDense(const std::vector<uint64_t>& dims, const std::vector<uint64_t>& strides,
+                              uint32_t element_bytes, uintptr_t source_address, uintptr_t destination_address) {
+    DenseCopyPlan plan =
+        DenseCopyInternal::planLayout(dims, strides, element_bytes, source_address, destination_address);
     plan.grid = DenseCopyInternal::gridOf(plan);
     return plan;
 }
@@ -757,16 +762,18 @@ void launchCopyToDense(const DenseCopyPlan& plan, const StridedSpan& source, con
         TensorDescriptor::getElementSizeInBytes(source.getDataType()) != plan.element_bytes) {
         throw std::invalid_argument("Dense copy: the spans do not have the plan's layout.");
     }
+    ScopedGpu scoped_gpu(source.getPlacement().getDeviceNum());
+    launchCopyToDense(plan, source.getMemPtr<void>(), destination.getMemPtr<void>(), stream);
+}
+
+void launchCopyToDense(const DenseCopyPlan& plan, const void* in, void* out, const Stream& stream) {
     if (plan.family == DenseCopyFamily::Empty) return;
-    const void* in = source.getMemPtr<void>();
-    void* out = destination.getMemPtr<void>();
     const uint64_t out_alignment =
         plan.family == DenseCopyFamily::PackedGather ? DenseCopyInternal::PACK_BYTES : plan.word_bytes;
     if (reinterpret_cast<uintptr_t>(in) % plan.word_bytes != 0 || reinterpret_cast<uintptr_t>(out) % out_alignment != 0)
         throw std::invalid_argument("Dense copy: an address is not aligned to the plan's " +
                                     std::to_string(plan.word_bytes) + "-byte word (the destination of a packed " +
                                     "gather: 16 bytes).");
-    ScopedGpu scoped_gpu(source.getPlacement().getDeviceNum());
     if (plan.family == DenseCopyFamily::Memcpy) {
         CUDA_CHECK(
             cudaMemcpyAsync(out, in, plan.words * plan.word_bytes, cudaMemcpyDeviceToDevice, stream.getStream()));

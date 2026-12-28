@@ -346,6 +346,16 @@ struct FusedEquation::StampContext {
                                          std::vector<uint32_t>& dependency_stage_indices,
                                          uint64_t stage_flops,
                                          uint64_t logical_stage_bytes);
+    void stampPoolingStage(const CompiledExecutionStage& stage,
+                           std::vector<RuntimeInputValue>& stageInputs,
+                           std::vector<uint32_t>& dependency_stage_indices,
+                           uint64_t stage_flops,
+                           uint64_t logical_stage_bytes);
+    void stampUpsamplingStage(const CompiledExecutionStage& stage,
+                              std::vector<RuntimeInputValue>& stageInputs,
+                              std::vector<uint32_t>& dependency_stage_indices,
+                              uint64_t stage_flops,
+                              uint64_t logical_stage_bytes);
     void stampFp8BlockStoreStage(const CompiledExecutionStage& stage,
                                  std::vector<RuntimeInputValue>& stageInputs,
                                  std::vector<uint32_t>& dependency_stage_indices,
@@ -361,7 +371,8 @@ struct FusedEquation::StampContext {
     // What fusing the stage's kernels with other stages' takes (PlanFusion.h), from its inputs, taken before it is stamped,
     // and its outputs, once it is. Null where one is not a dense tensor of the GPU.
     std::shared_ptr<const StageFusionOffer> fusionOfferOf(const CompiledExecutionStage& stage,
-                                                          const std::vector<Tensor>& stage_inputs,
+                                                          const std::vector<Tensor>& stage_inputs,  // whole tensors
+                                                          std::vector<StageFusionOffer::Number> numbers,
                                                           std::shared_ptr<const StampedStage> stamped) const;
     // StageFusionOffer::only_reader.
     const CompiledExecutionStage* onlyReaderOf(const CompiledExecutionStage& stage) const;
@@ -386,6 +397,7 @@ struct FusedEquation::StampContext {
     std::unordered_map<uint32_t, Tensor> preallocated_outputs_by_source_value_id;
     ScopedPlanTemporaries* plan_temporaries = nullptr;
     std::shared_ptr<PlanTemporaryArena> plan_temporary_arena;
+    std::vector<uint64_t> may_write_over;  // ids of inputs (ScopedPlanTemporaries::mayWriteOver)
     // THOR_RAGGED_POISON_TAILS (RaggedTailPoison.h): what the plan fills before each run (setPoisonedBeforeRun).
     std::vector<Tensor> poisoned_before_run;
     std::vector<PoisonedRaggedTail> poisoned_tails_before_run;  // THOR_RAGGED_POISON_TAILS=2
@@ -468,6 +480,16 @@ struct FusedEquation::StampContext {
                                                                     DataType dtype,
                                                                     const std::vector<uint64_t>& output_dims,
                                                                     const TensorPlacement& output_placement);
+
+    // The input of a pointwise stage in whose memory its output, a temporary, can be: one that the plan may write over
+    // (ScopedPlanTemporaries::mayWriteOver) and that this stage alone reads, each element where it writes the same one. Only
+    // where kernels are fused: such a stage can join kernels that run before the plan (StageFusionOffer::writes_plan_temporary).
+    [[nodiscard]] std::optional<Tensor> inputToWriteOver(const CompiledExecutionStage& stage,
+                                                         const CompiledEquation& compiled,
+                                                         size_t output_idx,
+                                                         const std::vector<RuntimeInputValue>& stage_inputs,
+                                                         const std::vector<std::vector<uint64_t>>& output_dims,
+                                                         const TensorPlacement& output_placement) const;
 
     // A packed-row stage writes only the rows of its selected bucket, so its output is a plan temporary only when
     // everything that reads it reads the active rows alone: it is the values of ragged direct Conv1D stages (a fold

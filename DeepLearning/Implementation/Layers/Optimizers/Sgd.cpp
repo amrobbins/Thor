@@ -1,6 +1,5 @@
 #include "DeepLearning/Implementation/Layers/Optimizers/Sgd.h"
 
-#include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Expression/Expression.h"
 
@@ -91,10 +90,8 @@ CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<
 CustomOptimizer::RuntimeScalarBuilder makeRuntimeScalarBuilder(shared_ptr<Sgd::RuntimeState> state) {
     return [state](uint32_t batchSize, const string& namePrefix) {
         THOR_THROW_IF_FALSE(batchSize > 0);
-        const float lossScalingFactor = Loss::getLossScalingFactor();
-        THOR_THROW_IF_FALSE(lossScalingFactor > 0.0f);
 
-        const float step = state->currentLearningRate / (static_cast<float>(batchSize) * lossScalingFactor);
+        const float step = state->currentLearningRate / static_cast<float>(batchSize);
         return unordered_map<string, float>{{namePrefix + "step", step}};
     };
 }

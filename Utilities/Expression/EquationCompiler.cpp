@@ -132,7 +132,7 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
                 break;
             }
             case PhysicalExecutionStage::Kind::RmsNorm: {
-                std::shared_ptr<CompiledRmsNorm> rms_norm = compileRmsNorm(stage.expr);
+                std::shared_ptr<CompiledRmsNorm> rms_norm = compileRmsNorm(stage.expr, stage.outputs);
                 compiled->stages.emplace_back(rms_norm, stage.input_value_ids, stage.outputs, stage.parameter_fan_overrides);
                 break;
             }
@@ -173,7 +173,7 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
                 break;
             }
             case PhysicalExecutionStage::Kind::LayerNorm: {
-                std::shared_ptr<CompiledLayerNorm> layer_norm = compileLayerNorm(stage.expr);
+                std::shared_ptr<CompiledLayerNorm> layer_norm = compileLayerNorm(stage.expr, stage.outputs);
                 compiled->stages.emplace_back(layer_norm, stage.input_value_ids, stage.outputs, stage.parameter_fan_overrides);
                 break;
             }
@@ -239,6 +239,16 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
                 std::shared_ptr<CompiledTakeAlongAxisBackward> take_along_axis_backward = compileTakeAlongAxisBackward(stage.expr);
                 compiled->stages.emplace_back(
                     take_along_axis_backward, stage.input_value_ids, stage.outputs, stage.parameter_fan_overrides);
+                break;
+            }
+            case PhysicalExecutionStage::Kind::Pooling: {
+                std::shared_ptr<CompiledPooling> pooling = compilePooling(stage.expr);
+                compiled->stages.emplace_back(pooling, stage.input_value_ids, stage.outputs, stage.parameter_fan_overrides);
+                break;
+            }
+            case PhysicalExecutionStage::Kind::Upsampling: {
+                std::shared_ptr<CompiledUpsampling> upsampling = compileUpsampling(stage.expr);
+                compiled->stages.emplace_back(upsampling, stage.input_value_ids, stage.outputs, stage.parameter_fan_overrides);
                 break;
             }
             case PhysicalExecutionStage::Kind::Einsum:

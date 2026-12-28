@@ -677,9 +677,9 @@ def _build_c3d_ucf101(name: str, *, num_classes: int, clip_frames: int, image_si
     labels = thor.layers.NetworkInput(network, "labels", [num_classes], dtype)
 
     x = examples.get_feature_output()
-    # C3D-style all-3D stem.  Because Thor only exposes 2D Pooling today, the
-    # integration test uses strided 3D convolutions for temporal and spatial
-    # downsampling while keeping real temporal extent throughout the early blocks.
+    # C3D-style all-3D stem.  The integration test uses strided 3D convolutions
+    # for temporal and spatial downsampling while keeping real temporal extent
+    # throughout the early blocks.
     x = _conv3d_bn_relu(
         network,
         x,

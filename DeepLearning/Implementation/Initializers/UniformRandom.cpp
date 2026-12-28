@@ -12,6 +12,7 @@ UniformRandom::UniformRandom(float maxValue, float minValue) : maxValue(maxValue
 }
 
 void UniformRandom::initialize(Stream initStream) {
+    refuseRangeOutsideWeights("UniformRandom", minValue, maxValue);
     if (minValue == maxValue) {
         weights.fill(minValue, initStream);
         return;

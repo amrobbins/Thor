@@ -6,6 +6,7 @@
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/ExprShapeRules.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
 
 namespace ThorImplementation {
 
@@ -69,6 +70,15 @@ StampedTakeAlongAxisBackward::StampedTakeAlongAxisBackward(std::shared_ptr<Compi
     if (scratch_bytes != 0) {
         workspace = StageScratch::privateBuffer(output.getPlacement(), scratch_bytes, "take_along_axis_backward");
     }
+}
+
+StageIoDiagnostic StampedTakeAlongAxisBackward::ioDiagnostic() const {
+    StageIoDiagnostic diagnostic;
+    diagnostic.executable = reinterpret_cast<uintptr_t>(compiled_take_along_axis_backward.get());
+    diagnostic.reads.push_back(detail::stageTensorDiagnostic("dOutput", grad));
+    diagnostic.reads.push_back(detail::stageTensorDiagnostic("indices", indices));
+    diagnostic.writes.push_back(detail::stageTensorDiagnostic("dInput", output));
+    return diagnostic;
 }
 
 void StampedTakeAlongAxisBackward::runOn(Stream& run_stream) const {

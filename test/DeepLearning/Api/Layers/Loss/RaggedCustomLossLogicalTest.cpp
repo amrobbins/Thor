@@ -142,7 +142,7 @@ void runRawTerminalLoss(Network& network, const RaggedTensor& p, uint32_t b) {
     for (uint64_t i = 0; i < activeCount; ++i) {
         const float d = preds.getMemPtr<float>()[i] - targets.getMemPtr<float>()[i];
         EXPECT_NEAR(rawValues[i], d * d, 5e-4f) << "active value " << i;
-        EXPECT_NEAR(gradients[i], 2.0f * d * Impl::Loss::getLossScalingFactor(), 5e-3f)
+        EXPECT_NEAR(gradients[i], 2.0f * d, 5e-3f)
             << "active gradient " << i;
     }
 }

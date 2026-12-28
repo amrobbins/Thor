@@ -46,11 +46,23 @@ struct FusableLaunch {
     using Scalar = std::variant<unsigned int, unsigned long long, float, bool, const void*>;
     std::vector<Scalar> scalars;  // KernelSource::scalars' values, in the order of the function's parameters
 };
+struct PointwiseValues;  // FusableKernels.h
 struct FusableKernel {
     KernelStitcher::KernelSource source;
     // Of a kernel with its own loop (the standard loop has its own): its launch, given the compiled kernel (how many
     // blocks of it the device holds at once).
     std::function<FusableLaunch(const DirectConv1dKernel& compiled)> launch;
+    std::shared_ptr<const PointwiseValues> values;  // of an emitted pointwise kernel (fusablePointwise); null for any other
+};
+
+// Kernels on their tensors, ready to be queued in place of stages of a plan (PlanFusion).
+class FusedLaunch {
+   public:
+    FusedLaunch() = default;
+    FusedLaunch(FusedLaunch&&) = default;
+    FusedLaunch& operator=(FusedLaunch&&) = default;
+    virtual ~FusedLaunch() = default;
+    virtual void run(Stream& stream) const = 0;  // queues them, in order
 };
 
 class StitchedKernels {
@@ -110,11 +122,11 @@ class StitchedKernels {
     [[nodiscard]] const std::vector<Kernel>& kernels() const { return kernels_; }
 
     // Kernels with the tensors they run on, both kept: a launch is then the driver's calls and nothing else.
-    class Bound {
+    class Bound final : public FusedLaunch {
        public:
         // Throws std::invalid_argument for a tensor missing, short, misaligned or of another dtype.
         Bound(const std::vector<Kernel>& kernels, const std::unordered_map<std::string, Tensor>& tensors, int device_num);
-        void run(Stream& stream) const;  // queues the kernels, in order
+        void run(Stream& stream) const override;
 
        private:
         struct Launch {
@@ -137,11 +149,58 @@ class StitchedKernels {
 
     [[nodiscard]] const std::vector<Unit>& units() const { return units_; }
 
+    // Of sequences that compute the same (a fused sum at several shapes), the index of the fastest, each run as one kernel
+    // where it fuses, timed as a contest's ways are (on tensors of its own, its inputs where last_uses has them); a tie is
+    // the earlier one's. Compiles them at once (DirectKernelsCompiledAhead). Kept for the process by the candidates, as a
+    // contest's result is. Throws std::runtime_error where none compiles or runs. `keeps`, where given, holds what it
+    // compiled afterwards: the compile cache keeps a kernel only while something uses it, so the chosen sequence's kernels
+    // (fused, no register limit, as timed) made while `keeps` lives are not compiled again.
+    [[nodiscard]] static size_t fastestOf(const std::vector<std::vector<FusableKernel>>& candidates,
+                                          const std::set<std::string>& stored,
+                                          const LastUses& last_uses,
+                                          Stream& stream,
+                                          DirectKernelsCompiledAhead* keeps = nullptr);
+
+    // What the timed constructor of each sequence would compile, compiled ahead on threads and held while this lives
+    // (DirectKernelsCompiledAhead): each constructor then finds its kernels compiled. For a pass's groups, which are then
+    // made one after another. Of a contest this process has decided, its chosen way's kernels alone. A sequence that is
+    // not one is left to its constructor, which says why.
+    class CompiledAhead {
+       public:
+        struct Of {
+            const std::vector<FusableKernel>* sequence = nullptr;
+            const std::set<std::string>* stored = nullptr;
+            const LastUses* last_uses = nullptr;
+        };
+        CompiledAhead(const std::vector<Of>& sequences, int device_num);
+        [[nodiscard]] size_t compiled() const;  // compiled now
+
+       private:
+        std::vector<DirectKernelsCompiledAhead> batches_;
+    };
+
    private:
     std::vector<Kernel> kernels_;
     std::vector<Unit> units_;
     std::unordered_map<std::string, TensorNeed> tensors_;
 };
+
+// Ways to do the same work, each timed as StitchedKernels times its own: on tensors of the contest's (`needs`, by name), the
+// inputs where last_uses has them. For ways that are not all kernels of the stitcher's. The result is kept for the life of the
+// process by `key`, which says what the ways are, and where the inputs are.
+struct WayToRun {
+    // What a run queues on these tensors.
+    std::function<std::function<void(Stream&)>(const std::unordered_map<std::string, Tensor>& tensors)> on;
+};
+struct WayTimed {
+    double microseconds = 0.0;  // infinity where it does not run, with why
+    std::string failure;
+};
+[[nodiscard]] std::vector<WayTimed> timeWaysToRun(const std::string& key,
+                                                  const std::vector<WayToRun>& ways,
+                                                  const std::unordered_map<std::string, StitchedKernels::TensorNeed>& needs,
+                                                  const StitchedKernels::LastUses& last_uses,
+                                                  Stream& stream);
 
 // A contest's result is kept for the life of the process, by the kernels and their tensors' sizes: where the same ones come
 // again (a network's equal blocks, the same network placed again) nothing is timed and only the chosen kernels are

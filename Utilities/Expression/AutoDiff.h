@@ -43,7 +43,9 @@ using GradientAccumulationTargets = std::unordered_set<std::string>;
 enum class ForwardValueRequirementKind : uint8_t {
     NodeOutput = 0,
     // The pre-activation a direct Conv1D fold (ExprNode::direct_conv1d_fold) or a DIRECT_CONVND stores beside its
-    // output, for an epilogue whose derivative its output does not give.
+    // output, for an epilogue whose derivative its output does not give. And the second value a POOL of overlapping
+    // max windows stores beside its output: each maximum's place in its window (UINT8 or UINT32, the output's dims),
+    // which its gradient is gathered by.
     Preactivation = 1,
     // Graph-level conditional backward must consume the exact predicate value
     // produced by the matching real forward rather than re-evaluating the

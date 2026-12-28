@@ -321,7 +321,8 @@ void launchStatisticsAndFinish(const BatchNormKernelPlan& plan,
                                double exponentialAverageFactor,
                                double epsilon,
                                const Tensor& workspace,
-                               Stream& stream) {
+                               Stream& stream,
+                               bool summed) {
     requireWorkspace(plan, workspace, x);
     requireRows(x, plan, x, "x");
     requireFp32Channels(gamma, plan.channels, x, "gamma");
@@ -334,7 +335,7 @@ void launchStatisticsAndFinish(const BatchNormKernelPlan& plan,
     const BatchNormPartition part = partitionOf(plan);
     ScopedGpu scopedGpu(plan.gpuNum);
     const BatchNormKernels& kernels = *plan.kernels;
-    launch(kernels.statistics(), passGrid(plan), stream, rowsOf(x), w.partialA, w.partialB, part);
+    if (!summed) launch(kernels.statistics(), passGrid(plan), stream, rowsOf(x), w.partialA, w.partialB, part);
     if (plan.groupChannels > 1) {
         THOR_THROW_IF_FALSE(runningMean == nullptr && runningVariance == nullptr);
         const uint32_t channels = static_cast<uint32_t>(plan.channels);
@@ -486,12 +487,13 @@ void launchBatchNormStatistics(const BatchNormKernelPlan& plan,
                                double exponentialAverageFactor,
                                double epsilon,
                                const Tensor& workspace,
-                               Stream stream) {
+                               Stream stream,
+                               bool summed) {
     requireOneSample(plan, "a training forward with running statistics");
     requireFp32Channels(runningMean, plan.channels, x, "running mean");
     requireFp32Channels(runningVariance, plan.channels, x, "running variance");
     launchStatisticsAndFinish(plan, x, gamma, beta, runningMean.getMemPtr<float>(), runningVariance.getMemPtr<float>(), saveMean, saveInvStd,
-                              exponentialAverageFactor, epsilon, workspace, stream);
+                              exponentialAverageFactor, epsilon, workspace, stream, summed);
 }
 
 void launchBatchNormSampleStatistics(const BatchNormKernelPlan& plan,
@@ -502,8 +504,9 @@ void launchBatchNormSampleStatistics(const BatchNormKernelPlan& plan,
                                      Tensor& saveInvStd,
                                      double epsilon,
                                      const Tensor& workspace,
-                                     Stream stream) {
-    launchStatisticsAndFinish(plan, x, gamma, beta, nullptr, nullptr, saveMean, saveInvStd, 0.0, epsilon, workspace, stream);
+                                     Stream stream,
+                                     bool summed) {
+    launchStatisticsAndFinish(plan, x, gamma, beta, nullptr, nullptr, saveMean, saveInvStd, 0.0, epsilon, workspace, stream, summed);
 }
 
 void launchBatchNormInferenceCoefficients(const BatchNormKernelPlan& plan,
@@ -561,15 +564,25 @@ Tensor batchNormApplyCoefficients(const BatchNormKernelPlan& plan, const Tensor&
     return Tensor::startOfAllocation(workspace, TensorDescriptor(DataType::FP32, {static_cast<uint64_t>(plan.samples) * (backward ? 6 : 3) * plan.channels}));
 }
 
+BatchNormPartials batchNormPartials(const BatchNormKernelPlan& plan, const Tensor& workspace) {
+    requireWorkspace(plan, workspace, workspace);
+    const Workspace w = carve(plan, workspace);
+    const auto on = [&](float* address) {
+        return Tensor::onBorrowedMemory(workspace.getPlacement(), TensorDescriptor(DataType::FP32, {plan.samples * plan.channels, plan.rowBlocks}), address, std::make_shared<Tensor>(workspace));
+    };
+    return {on(w.partialA), on(w.partialB)};
+}
+
 namespace {
 
-// One of the applies, with no ports yet.
-FusableKernel fusableApplyKernel(const BatchNormKernelPlan& plan, const char* name, const char* label, const std::string& epilogue) {
+// One of the passes over the rows, with no ports yet. arguments: what its template takes after the type and the packet.
+FusableKernel fusablePass(const BatchNormKernelPlan& plan, const char* name, const char* label, const std::vector<std::string>& arguments, const std::string& epilogue) {
     requirePlan(plan);
     FusableKernel fusable;
     KernelStitcher::KernelSource& source = fusable.source;
-    source = annotatedKernel(thor::batchnorm::kHeaderSource, name,
-                             {batchNormElementType(plan.dtype), std::to_string(plan.vec), epilogue.empty() ? "IdentityEpilogue" : "Epilogue"});
+    std::vector<std::string> all = {batchNormElementType(plan.dtype), std::to_string(plan.vec)};
+    all.insert(all.end(), arguments.begin(), arguments.end());
+    source = annotatedKernel(thor::batchnorm::kHeaderSource, name, all);
     source.prelude = epilogue + source.prelude;
     source.label = std::string(plan.groupChannels > 1 ? "group_norm_" : plan.samples > 1 ? "instance_norm_" : "batch_norm_") + label;
     source.channels = plan.channels;
@@ -588,6 +601,11 @@ FusableKernel fusableApplyKernel(const BatchNormKernelPlan& plan, const char* na
     return fusable;
 }
 
+// One that takes the epilogue.
+FusableKernel fusableApplyKernel(const BatchNormKernelPlan& plan, const char* name, const char* label, const std::string& epilogue) {
+    return fusablePass(plan, name, label, {epilogue.empty() ? "IdentityEpilogue" : "Epilogue"}, epilogue);
+}
+
 using KernelStitcher::PortAccess;
 
 uint32_t portAlignment(const BatchNormKernelPlan& plan) { return plan.vec > 1 ? 16 : 0; }
@@ -598,7 +616,31 @@ KernelStitcher::KernelPort coefficientsPort(const BatchNormKernelPlan& plan, con
     return {"coef", tensor, DataType::FP32, PortAccess::Other, plan.samples * of_a_channel * plan.channels, portAlignment(plan)};
 }
 
+// A value a channel of every sample.
+KernelStitcher::KernelPort channelsPort(const BatchNormKernelPlan& plan, const char* name, const std::string& tensor, uint64_t samples) {
+    return {name, tensor, DataType::FP32, PortAccess::Other, samples * plan.channels};
+}
+KernelStitcher::KernelPort partialsPort(const BatchNormKernelPlan& plan, const char* name, const std::string& tensor) {
+    return {name, tensor, DataType::FP32, PortAccess::Other, plan.samples * plan.channels * plan.rowBlocks};
+}
+
 }  // namespace
+
+FusableKernel fusableBatchNormStatistics(const BatchNormKernelPlan& plan, const BatchNormStatisticsFusion& sums) {
+    FusableKernel fusable = fusablePass(plan, "batchNormStatsKernel", "statistics", {}, {});
+    fusable.source.inputs = {rowsPort(plan, "x", sums.x, PortAccess::Elementwise)};
+    fusable.source.outputs = {partialsPort(plan, "partialMean", sums.partial_mean), partialsPort(plan, "partialM2", sums.partial_m2)};
+    return fusable;
+}
+
+FusableKernel fusableBatchNormBackwardSums(const BatchNormKernelPlan& plan, const BatchNormBackwardSumsFusion& sums, const std::string& epilogue) {
+    FusableKernel fusable = fusableApplyKernel(plan, "batchNormBackwardSumsKernel", "backward_sums", epilogue);
+    fusable.source.inputs = {rowsPort(plan, "x", sums.x, PortAccess::Other), rowsPort(plan, "dy", sums.dy, PortAccess::Elementwise),
+                             channelsPort(plan, "gamma", sums.gamma, 1), channelsPort(plan, "beta", sums.beta, 1),
+                             channelsPort(plan, "saveMean", sums.mean, plan.samples), channelsPort(plan, "saveInvStd", sums.inv_std, plan.samples)};
+    fusable.source.outputs = {partialsPort(plan, "partialG", sums.partial_g), partialsPort(plan, "partialGX", sums.partial_gx)};
+    return fusable;
+}
 
 FusableKernel fusableBatchNormApply(const BatchNormKernelPlan& plan, const BatchNormApplyFusion& apply, const std::string& epilogue) {
     FusableKernel fusable = fusableApplyKernel(plan, "batchNormApplyKernel", "apply", epilogue);
@@ -730,7 +772,8 @@ void launchBatchNormBackward(const BatchNormKernelPlan& plan,
                              Tensor& dGamma,
                              Tensor& dBeta,
                              const Tensor& workspace,
-                             Stream stream) {
+                             Stream stream,
+                             bool summed) {
     requireWorkspace(plan, workspace, x);
     requireRows(x, plan, x, "x");
     requireRows(dy, plan, x, "dy");
@@ -743,7 +786,7 @@ void launchBatchNormBackward(const BatchNormKernelPlan& plan,
     requireStream(x, stream);
     const Workspace w = carve(plan, workspace);
     const BatchNormPartition part = partitionOf(plan);
-    {
+    if (!summed) {
         ScopedGpu scopedGpu(plan.gpuNum);
         launch(plan.kernels->backwardSums(), passGrid(plan), stream, rowsOf(x), rowsOf(dy), floats(gamma), floats(beta), floats(saveMean),
                floats(saveInvStd), w.partialA, w.partialB, part);

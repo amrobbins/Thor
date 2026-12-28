@@ -6,6 +6,7 @@
 #include "Utilities/TensorOperations/Reduction/Arg/Fp32ArgPhysicalPlan.h"
 #include "Utilities/TensorOperations/Reduction/Arg/Fp8ArgPhysicalPlan.h"
 #include "Utilities/TensorOperations/Reduction/FrontEnd.h"
+#include "Utilities/TensorOperations/Reduction/Joined/JoinedReduction.h"
 #include "Utilities/TensorOperations/Reduction/KR/KRPhysicalPlan.h"
 #include "Utilities/TensorOperations/Reduction/Planner/DenseProductionPhysicalSelectionContext.h"
 #include "Utilities/TensorOperations/Reduction/Planner/DenseReductionPlanner.h"
@@ -25,6 +26,19 @@ namespace {
 using namespace TensorRequirements;
 using namespace ReductionInternal;
 using namespace ReductionFrontEnd;
+
+// The joined pass with its kernel, compiled for the tensors' alignments.
+[[nodiscard]] std::shared_ptr<const DenseReductionPhysicalPlan> compiledJoinedPass(const Joined::JoinedPhysicalPlan& planned,
+                                                                                   const ReductionStageSemantics& semantics,
+                                                                                   const StridedSpan& input,
+                                                                                   const Tensor& output,
+                                                                                   const Stream& stream) {
+    auto pass = std::make_shared<Joined::JoinedPhysicalPlan>(planned);
+    pass->kernel = std::make_shared<const Joined::JoinedReductionKernel>(planned.shape, semantics, planned.input_dtype, planned.output_dtype, stream.getGpuNum(),
+                                                                         static_cast<uint32_t>(input.alignmentBytes(Joined::kSlotBytes)),
+                                                                         static_cast<uint32_t>(output.alignmentBytes(Joined::kSlotBytes)));
+    return pass;
+}
 
 [[nodiscard]] DenseExecutablePlan materializeDenseValueExecutablePlanImpl(ReductionOp op,
                                                                        const StridedSpan& input,
@@ -84,7 +98,8 @@ using namespace ReductionFrontEnd;
         }
 
         DenseExecutablePass pass;
-        pass.physical_plan = candidate.physical_plan;
+        const auto* const joined = dynamic_cast<const Joined::JoinedPhysicalPlan*>(candidate.physical_plan.get());
+        pass.physical_plan = joined != nullptr ? compiledJoinedPass(*joined, stage_semantics, current_input, stage_output, stream) : candidate.physical_plan;
         pass.role = role;
         pass.input = current_input;
         pass.output = stage_output;
@@ -169,6 +184,9 @@ DensePhysicalPassLayout describeDensePhysicalPass(const DenseReductionPhysicalPl
         layout.geometry = Reducer::analyzeGeometry(
             layout.input_dimensions, std::vector<uint32_t>{fp8->reduction_axis});
         layout.intermediate_dimensions = fp8->output_dimensions;
+    } else if (const auto* joined = dynamic_cast<const Joined::JoinedPhysicalPlan*>(&physical_plan)) {
+        layout.input_dimensions = joined->input_dimensions;
+        layout.geometry = Reducer::analyzeGeometry(layout.input_dimensions, joined->reduction_axes);
     } else {
         throw std::logic_error("Dense VALUE physical plan has no geometry adapter.");
     }
@@ -206,6 +224,12 @@ size_t queryDensePhysicalPassScratchBytes(const DenseReductionPhysicalPlan& phys
                                                geometry);
         // first_stage_scratch_bytes is the staged output Tensor, already
         // accounted for by the ordinary materializer. No additional scratch.
+        return 0;
+    }
+    if (const auto* joined = dynamic_cast<const Joined::JoinedPhysicalPlan*>(&physical_plan)) {
+        if (input_dtype != joined->input_dtype || output_dtype != joined->output_dtype || input_elements != joined->shape.inputElements() ||
+            geometry.output_elements != joined->shape.outputElements())
+            throw std::invalid_argument("Joined reduction pass query input/output geometry or dtype mismatch");
         return 0;
     }
     static_cast<void>(input);
@@ -257,6 +281,12 @@ void launchDensePhysicalPass(const DenseReductionPhysicalPlan& physical_plan,
             throw std::invalid_argument("Retained FP8 RK physical launch binding mismatch");
         RK::launchPhysicalFirstStage(fp8->kernel, semantics, input, output,
                                      geometry, output_scale, stream);
+        return;
+    }
+    if (const auto* joined = dynamic_cast<const Joined::JoinedPhysicalPlan*>(&physical_plan)) {
+        // The operation is compiled in, so it is the stamp's: a launch cannot ask for another.
+        if (joined->kernel == nullptr || !(joined->kernel->semantics() == semantics)) throw std::logic_error("Joined reduction pass is launched as it was not compiled.");
+        joined->kernel->launch(input, output, output_scale, stream);
         return;
     }
     throw std::logic_error("Dense executable VALUE pass has no registered physical executor.");

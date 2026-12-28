@@ -1048,7 +1048,7 @@ TEST(Convolution1dApi, RaggedPublicLayerLowersToQualifiedCausalBackendForwardAnd
     // The gradient GEMMs round what the unfold gives them to TF32's 10 bits.
     expectNearPrefix(actualDX, expectedDX, activeValues * inputChannels, 2e-3f);
 
-    const float step = learningRate / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+    const float step = learningRate / static_cast<float>(batchSize);
     vector<float> expectedUpdatedWeights = weights;
     vector<float> expectedUpdatedBiases = biases;
     for (uint64_t i = 0; i < expectedUpdatedWeights.size(); ++i)
@@ -1409,7 +1409,8 @@ TEST(Convolution1dApi, RuleTSendsDepthwiseConvolutionsToTheDirectKernel) {
     EXPECT_TRUE(dense(8, 8, 8, 4, [](auto &b) { b.causalPadding().noActivation().epilogue(Api::Convolution1d::epilogueInput().relu()); }));
     EXPECT_TRUE(dense(8, 8, 8, 3, [](auto &b) { b.dilation(3).samePadding(); }));
     EXPECT_TRUE(dense(8, 8, 8, 64, keep));
-    EXPECT_TRUE(dense(8, 8, 8, 65, keep));                                                  // the wide kernels
+    EXPECT_TRUE(dense(8, 8, 8, 65, keep));
+    EXPECT_TRUE(dense(8, 8, 8, unkept + 1, keep));                                          // the wide kernels
     EXPECT_TRUE(dense(8, 8, 8, widest, keep));
     EXPECT_FALSE(dense(8, 8, 8, widest + 1, keep));                                         // wider than the kernels take
     EXPECT_FALSE(dense(8, 8, 8, 4, [](auto &b) { b.causalPadding().activation(Api::Softmax::Builder().build()); }));  // not pointwise
@@ -1588,7 +1589,7 @@ TEST(Convolution1dApi, DenseDepthwiseTrainsOnTheDirectKernelOrTheLibrary) {
         stream.synchronize();
 
         expectNearPrefix(readCpuFp32(copyToCpu(trainable->getErrorOutputs()[0].value(), stream)), expected.dx, expected.dx.size(), tolerance);
-        const float step = learningRate / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+        const float step = learningRate / static_cast<float>(batchSize);
         const float relative = geometry.direct ? 1e-4f : 4e-3f, absolute = geometry.direct ? 1e-6f : 3e-5f;
         expectSgdStep(readCpuFp32(copyToCpu(trainable->getParameter("weights")->getStorage().value(), gradientStream)),
                       weights, expected.dw, step, "weights", relative, absolute);
@@ -1804,7 +1805,7 @@ TEST(Convolution1dApi, RaggedDepthwiseCausalAndSameTrainOnTheDirectKernel) {
         stream.synchronize();
 
         expectNearPrefix(readCpuFp32(copyToCpu(physicalConv->getErrorOutputs()[0].value(), stream)), expected.dx, expected.dx.size(), 2e-5f);
-        const float step = learningRate / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+        const float step = learningRate / static_cast<float>(batchSize);
         expectSgdStep(readCpuFp32(copyToCpu(physicalConv->getParameter("weights")->getStorage().value(), gradientStream)),
                       weights, expected.dw, step, "weights");
         expectSgdStep(readCpuFp32(copyToCpu(physicalConv->getParameter("biases")->getStorage().value(), gradientStream)),
@@ -2023,7 +2024,7 @@ void denseGroupsTrain(Impl::ConvNdLayerKernels kernels) {
         stream.synchronize();
 
         expectNearPrefix(readCpuFp32(copyToCpu(trainable->getErrorOutputs()[0].value(), stream)), asFloat(dx), dx.size(), 2e-3f);
-        const float step = learningRate / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+        const float step = learningRate / static_cast<float>(batchSize);
         expectSgdStep(readCpuFp32(copyToCpu(trainable->getParameter("weights")->getStorage().value(), gradientStream)),
                       weights, asFloat(dw), step, "weights", 4e-3f, 3e-5f);
         expectSgdStep(readCpuFp32(copyToCpu(trainable->getParameter("biases")->getStorage().value(), gradientStream)),
@@ -2418,7 +2419,7 @@ TEST(Convolution1dApi, RaggedChannelMixingCausalAndSameTrainOnTheKernelsAndOnThe
             ASSERT_GE(dx.size(), expected.dx.size());
             for (size_t i = 0; i < expected.dx.size(); ++i)
                 EXPECT_NEAR(dx[i], expected.dx[i], 1e-6f + tf32 * expected.dxScale[i]) << "dX " << i;
-            const float step = learningRate / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+            const float step = learningRate / static_cast<float>(batchSize);
             const vector<float> updatedWeights =
                 readCpuFp32(copyToCpu(physicalConv->getParameter("weights")->getStorage().value(), gradientStream));
             ASSERT_EQ(updatedWeights.size(), weights.size());

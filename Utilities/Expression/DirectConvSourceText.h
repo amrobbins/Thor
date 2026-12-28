@@ -17,7 +17,8 @@ namespace ThorImplementation::DirectConvText {
 
 // FP32, FP16 or BF16: what a direct kernel's tensors hold.
 [[nodiscard]] bool isValueDType(DataType dtype);
-// FP8 E4M3 or E5M2: what the block store (Fp8BlockStore) writes its copies in. The convolution kernels store none.
+// FP8 E4M3 or E5M2: what the block store (Fp8BlockStore) writes its copies in, and what a fused kernel's tensors may hold
+// too (KernelStitcher). The convolution kernels load and store none.
 [[nodiscard]] bool isFp8DType(DataType dtype);
 [[nodiscard]] uint32_t elementBytes(DataType dtype);
 [[nodiscard]] std::string storageType(DataType dtype);
@@ -26,8 +27,10 @@ namespace ThorImplementation::DirectConvText {
 [[nodiscard]] std::string decode(const std::string& expr, DataType dtype);
 // An FP32 value as storage, by Thor's round-to-nearest rule (thor/Rounding.h).
 [[nodiscard]] std::string encode(const std::string& expr, DataType dtype);
-// Two FP32 values as one pair of a 16-bit format: one conversion for both. a is the element at the lower address.
+// Two FP32 values as one pair of a 16-bit or FP8 format: one conversion for both. a is the element at the lower address.
 [[nodiscard]] std::string encodePair(const std::string& a, const std::string& b, DataType dtype);
+// An FP8 pair (an lvalue of pairType) as a float2, x the element at the lower address: one conversion out of FP8 for both.
+[[nodiscard]] std::string decodeFp8Pair(const std::string& pair);
 [[nodiscard]] std::string pairType(DataType dtype);
 
 // The type one packet is loaded and stored as.
@@ -100,7 +103,8 @@ void epilogueAndStore(std::ostringstream& ss,
                       DataType output_dtype,
                       const std::string& address);
 
-// One packet of dtype, declared as `name`, from P FP32 values (value(j)). 16-bit elements are converted two at a time.
+// One packet of dtype, declared as `name`, from P FP32 values (value(j)). Elements of fewer than 32 bits are converted two at
+// a time.
 void encodePacket(std::ostringstream& ss,
                   const std::string& indent,
                   uint32_t P,

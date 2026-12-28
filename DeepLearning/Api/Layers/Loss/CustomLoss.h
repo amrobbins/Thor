@@ -24,7 +24,7 @@ class CustomLoss : public Loss {
 
     // The gradient is derived by autodiff from the loss expression unless gradientExpression supplies it (for a loss
     // whose intended gradient is not the derivative of its loss, or whose ops autodiff can't differentiate): d loss /
-    // d predictions, output `<predictionsName>_grad`. Either way Thor scales it by the loss weight and loss scaling.
+    // d predictions, output `<predictionsName>_grad`. Either way Thor scales it by the loss weight.
     CustomLoss(ThorImplementation::DynamicExpression lossExpression,
                std::optional<ThorImplementation::DynamicExpression> gradientExpression,
                Tensor predictions,
@@ -190,7 +190,7 @@ class CustomLoss::Builder {
     }
 
     // Optional: replaces the gradient autodiff derives from the loss expression. It computes d loss / d predictions as
-    // the output `<predictionsName>_grad`, without the loss weight or loss scaling, which Thor applies.
+    // the output `<predictionsName>_grad`, without the loss weight, which Thor applies.
     virtual CustomLoss::Builder& gradientExpression(ThorImplementation::DynamicExpression expression) {
         THOR_THROW_IF_FALSE(!this->_gradientExpression.has_value());
         this->_gradientExpression = std::move(expression);

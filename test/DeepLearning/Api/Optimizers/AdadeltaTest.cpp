@@ -137,9 +137,9 @@ void applyAdadeltaReferenceStep(AdadeltaReferenceState& state,
     ASSERT_EQ(state.update_square_average.size(), rawGradient.size());
     ASSERT_GT(batchSize, 0u);
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
-        const float g = rawGradient[i] * invBatchLossScale;
+        const float g = rawGradient[i] * invBatchSize;
         state.gradient_square_average[i] = rho * state.gradient_square_average[i] + (1.0f - rho) * g * g;
         const float update = std::sqrt(state.update_square_average[i] + epsilon) /
                              std::sqrt(state.gradient_square_average[i] + epsilon) * g;

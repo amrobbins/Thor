@@ -236,7 +236,7 @@ void savedExecution(bool roundTrip) {
                     const bool exists = col < offsets[row + 1] - offsets[row];
                     const uint64_t token = offsets[row] + col;
                     const float expected = exists ?
-                        2.0f * upstreamValue(token, f) * Impl::Loss::getLossScalingFactor() : 0.0f;
+                        2.0f * upstreamValue(token, f) : 0.0f;
                     EXPECT_NEAR(denseGrads[(row * width + col) * 2 + f], expected, 7e-3f)
                         << "row=" << row << " col=" << col << " f=" << f;
                     if (exists) {

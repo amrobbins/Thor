@@ -45,7 +45,7 @@ class StampedReducer;
  *   by processing the predictions through a SoftMax layer, the output of which is sent as the input to the categorical loss.
  * labelsInput: ground truth labels
  * featureOutput: The elementwise loss
- * errorOutput: The loss gradient, scaled by Loss::lossScalingFactor
+ * errorOutput: The loss gradient
  * probabilitiesOutput (losses on logits whose providesProbabilities() is true): softmax of the logits, a second output
  *   connected by connectToNextLayer(consumer, PROBABILITIES_OUTPUT_CONNECTION_TYPE). It exists only when something is
  *   connected to it, and is then written by the loss's own launch, in every pass; nothing flows back through it.
@@ -401,6 +401,9 @@ class Loss : public Layer {
     // Whether a layer reads the raw loss: not where a Stub is what follows (LossShape::NONE). An element-wise loss then makes
     // none: a training pass runs its gradient alone, any other pass nothing. (With no next layer, its caller may read it.)
     [[nodiscard]] bool rawLossIsRead() const;
+    // Gives the raw loss's memory back where nothing reads it (rawLossIsRead): its tensor stays the edge's handle, with no
+    // values (Tensor::releaseValues). A loss's compileImpl calls it last.
+    void releaseRawLossIfUnread();
 
     void setTrainingActive(bool active) {
         if (active && trainingBackpropPathPruned) {
@@ -442,11 +445,14 @@ class Loss : public Layer {
 
     enum class LossType { BATCH, PER_EXAMPLE, PER_OUTPUT, RAW };
 
-    static float getLossScalingFactor() { return lossScalingFactor; }
-
    protected:
     // The plans that write the raw loss, one of which a pass runs (runLossPlan).
     [[nodiscard]] virtual std::vector<std::shared_ptr<StampedExecutionPlan>> lossPlans() const { return {}; }
+    // What the layers before write just before the loss runs, which a timed choice of its fused sum finds in the cache as
+    // far as it fits (StampedExecutionPlan::fusionWithSumOf): its predictions. Its labels and other operands are cold.
+    [[nodiscard]] virtual std::vector<Tensor> justWrittenInputs() const {
+        return featureInput.has_value() ? std::vector<Tensor>{featureInput.value()} : std::vector<Tensor>{};
+    }
     void runLossPlan(StampedExecutionPlan& plan, bool fullBatch);
     std::weak_ptr<SumWithLoss> sumWithLoss;
 
@@ -475,9 +481,6 @@ class Loss : public Layer {
             probabilitiesNextLayer.value()->forward(probabilitiesOutput, validationPass, currentValidExampleCount);
     }
 
-    // A static loss scale: dynamic loss scaling is not implemented. The losses and the optimizers all read this one
-    // value (getLossScalingFactor()), so the gradient scale and its removal always agree.
-    static constexpr float lossScalingFactor = 1.0f;
     Stream labelsStream;
     Event labelsReadyEvent;
     Event labelsReusableEvent;

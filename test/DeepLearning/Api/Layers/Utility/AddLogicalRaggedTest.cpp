@@ -487,7 +487,7 @@ TEST(AddLogicalRagged, SavedAddBackpropagatesToBothValuePortsAtTwoAndSeven) {
             for (uint32_t channel = 0; channel < 2; ++channel) {
                 const uint64_t i = token * 2 + channel;
                 const float delta = expectedDifference(token, channel);
-                const float expectedGradient = 2.0f * delta * Impl::Loss::getLossScalingFactor();
+                const float expectedGradient = 2.0f * delta;
                 sawPositive |= expectedGradient > 0.0f;
                 sawNegative |= expectedGradient < 0.0f;
                 sawDifferentMagnitude |= abs(delta) > 0.25f;
@@ -594,7 +594,7 @@ TEST(AddLogicalRagged, FanoutOverRaggedValuesSumsOnlyActiveRows) {
         for (uint32_t channel = 0; channel < 2; ++channel) {
             const float xValue = tokenValue(token, channel);
             const float sigmoid = 1.0f / (1.0f + exp(-xValue));
-            const float upstream = 2.0f * expectedDifference(token, channel) * Impl::Loss::getLossScalingFactor();
+            const float upstream = 2.0f * expectedDifference(token, channel);
             const float expected = upstream * ((xValue > 0.0f ? 1.0f : 0.0f) + sigmoid * (1.0f - sigmoid));
             EXPECT_NEAR(gradient[2 * token + channel], expected, 6e-3f + 1e-3f * abs(expected))
                 << "token " << token << " channel " << channel;

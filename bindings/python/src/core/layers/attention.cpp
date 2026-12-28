@@ -472,8 +472,11 @@ Supported production dtype surface:
   Each FP8 GEMM computes in FP32 and writes the layer's FP16/BF16 dtype; a weight
   gradient is FP32.  The input feature counts, the projection widths (heads x head
   or value dim) and ``output_features`` must be multiples of 16; ragged inputs are
-  not supported.  In an inference-only placement each weight matrix is quantized
-  once, and again only after it changes.
+  not supported.  Each weight matrix is quantized once, and again only after it
+  changes: once a training step, never again for frozen weights or in inference.
+  Where the forward and the input gradient run FP8, the weights default to BF16
+  and may be FP32, FP16 or BF16 (``weights_data_type``); the biases are in the
+  layer's dtype.
 * The scaled dot-product attention between the projections is not FP8 in this
   layer: it runs in the FP16/BF16 dtype (cuDNN's FP8 attention has no backward).
   Use ``thor.layers.ScaledDotProductAttention`` for the experimental FP8

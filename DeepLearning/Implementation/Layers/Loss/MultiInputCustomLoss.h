@@ -19,7 +19,7 @@ class MultiInputCustomLoss : public Loss {
    public:
     // The gradients are derived by autodiff from the loss expression unless gradientExpression supplies them: d loss /
     // d input for each differentiable input, outputs `<input>_grad` (lossGradientName). Either way they are scaled by the
-    // loss weight and the loss scaling factor here.
+    // loss weight here.
     MultiInputCustomLoss(DynamicExpression lossExpression,
                          std::optional<DynamicExpression> gradientExpression,
                          std::vector<std::string> inputNames,
@@ -114,6 +114,14 @@ class MultiInputCustomLoss : public Loss {
     std::function<void(Stream&)> gradientPreRunHook;
 
     [[nodiscard]] std::vector<std::shared_ptr<StampedExecutionPlan>> lossPlans() const override { return {lossStamped, lossAndGradientStamped}; }
+    // Its differentiable inputs: what layers before it compute (a GAN's scores, a ranking's pair). Not its auxiliary ones
+    // (labels, weights, a mask), which come in with the batch.
+    [[nodiscard]] std::vector<Tensor> justWrittenInputs() const override {
+        std::vector<Tensor> written;
+        for (size_t i = 0; i < featureInputs.size(); ++i)
+            if (i < gradientNames.size() && gradientNames[i].has_value() && featureInputs[i].has_value()) written.push_back(featureInputs[i].value());
+        return written;
+    }
     bool hasGradientPlan() const { return lossAndGradientStamped != nullptr || gradientStamped != nullptr; }
 
    private:

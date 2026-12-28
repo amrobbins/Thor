@@ -2,6 +2,7 @@
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 
 #include "Utilities/Expression/ExprTraversal.h"
+#include "Utilities/Expression/Fp16TensorRoutes.h"
 #include "Utilities/TensorOperations/Ragged/RowPartitionDTypePolicy.h"
 
 #include <stdexcept>
@@ -78,10 +79,11 @@ static bool isPassthroughViewOp(ExprOp op) {
 }
 
 DataType toSupportedComputeDType(ExprOp op, DataType requested_compute_dtype) {
-    if (isFp8BlockScalesRouteOp(op) && requested_compute_dtype == DataType::UINT8) {
+    if (isFp8BlockScalesRouteOp(op) && (requested_compute_dtype == DataType::UINT8 || requested_compute_dtype == DataType::UINT32)) {
         // An FP8 copy's scales (Expression::fp8BlockScales): bytes, as the planner's own routes carry them
-        // (Fp8BlockLowering.h). The store computes them in FP32 whatever this says.
-        return DataType::UINT8;
+        // (Fp8BlockLowering.h); a tensor-scaled FP16 copy's scale, UINT32 (Fp16TensorRoutes.h). The store computes them in
+        // FP32 whatever this says.
+        return requested_compute_dtype;
     }
     if (isAnyEinsumOp(op)) {
         // The einsum stage computes as the Einsum layer does: FP32 GEMMs and FP32 sums, whatever the storage dtype.
@@ -615,6 +617,15 @@ static DataType resolveNodeLogicalInputDType(const ExprNode& node,
         return resolved_output_dtypes[node.lhs];
     }
 
+    if (isAnyPoolOp(node.op) || isAnyUpsampleOp(node.op)) {
+        // A pooling's or an upsampling's values are its input's (a backward's: the incoming gradient's); what a pooling's
+        // backward locates maxima by (its alpha) is no part of its dtype.
+        if (node.lhs >= resolved_output_dtypes.size()) {
+            throw std::runtime_error("Pooling or upsampling node has parent index out of range in resolveNodeLogicalInputDType.");
+        }
+        return resolved_output_dtypes[node.lhs];
+    }
+
     if (node.op == ExprOp::TAKE_ALONG_AXIS || node.op == ExprOp::TAKE_ALONG_AXIS_BACKWARD) {
         // The backward's lhs is the incoming gradient, in the indices' dims; its rhs is the forward's indices.
         const std::string name = node.op == ExprOp::TAKE_ALONG_AXIS ? "take_along_axis" : "take_along_axis_backward";
@@ -904,6 +915,15 @@ static DataType resolveNodeOutputDType(const ExprNode& node,
         }
     }
 
+    if (isAnyPoolOp(node.op) || isAnyUpsampleOp(node.op)) {
+        // A pooling's or an upsampling's values are its input's (a backward's: the incoming gradient's); what a pooling's
+        // backward locates maxima by (its alpha) is no part of its dtype.
+        if (node.lhs >= resolved_output_dtypes.size()) {
+            throw std::runtime_error("Pooling or upsampling node has parent index out of range in resolveNodeOutputDType.");
+        }
+        return node.output_dtype.has_value() ? node.output_dtype.value() : resolved_output_dtypes[node.lhs];
+    }
+
     if (node.op == ExprOp::TAKE_ALONG_AXIS || node.op == ExprOp::TAKE_ALONG_AXIS_BACKWARD) {
         // The backward's result has the incoming gradient's dtype unless the node sets one.
         const std::string name = node.op == ExprOp::TAKE_ALONG_AXIS ? "take_along_axis" : "take_along_axis_backward";
@@ -1126,6 +1146,18 @@ static DataType resolveNodeOutputDType(const ExprNode& node,
 
     const DataType default_output = tensor_parent_dtypes.empty() ? DataType::FP32 : promoteTensorValueDTypes(tensor_parent_dtypes);
 
+    // An FP8 GEMM's output is BF16 by default (FP8 policy): a MATMUL of FP8 operands with no output dtype of its own
+    // writes BF16, not the FP8 the promotion gives. A gradient GEMM's output is asked for by autodiff.
+    if (node.op == ExprOp::MATMUL && !node.output_dtype.has_value() && isFp8Type(default_output)) {
+        return DataType::BF16;
+    }
+    // A GEMM of tensor-scaled FP16 copies (Expression::quantizeFp16TensorScaled) writes FP32 by default: the product of
+    // two scaled operands is wherever it is, not where plain FP16 holds it.
+    if (node.op == ExprOp::MATMUL && !node.output_dtype.has_value() &&
+        ((node.lhs < nodes.size() && isFp16TensorQuantization(nodes[node.lhs])) || (node.rhs < nodes.size() && isFp16TensorQuantization(nodes[node.rhs])))) {
+        return DataType::FP32;
+    }
+
     return node.output_dtype.has_value() ? node.output_dtype.value() : default_output;
 }
 
@@ -1316,7 +1348,9 @@ static void resolveExpressionDTypesInPlace(PhysicalExpression& expr,
                 compute_dtype = node.compute_dtype.value();
             }
 
-            const DataType backward_output_dtype = node.backward_output_dtype.has_value() ? node.backward_output_dtype.value() : output_dtype;
+            // A gradient's dtype, where none is asked: BF16 of an FP8 value (gradientDataTypeOf, the owner's rule of 27 Dec 2026).
+            const DataType backward_output_dtype =
+                node.backward_output_dtype.has_value() ? node.backward_output_dtype.value() : gradientDataTypeOf(output_dtype);
             DataType backward_compute_dtype = compute_dtype;
             if (node.backward_compute_dtype.has_value()) {
                 backward_compute_dtype = isSupportedFusionFloatingType(node.backward_compute_dtype.value())
@@ -1398,13 +1432,22 @@ static void resolveExpressionDTypesInPlace(PhysicalExpression& expr,
         if (fp8_matmul_storage && !node.compute_dtype.has_value()) {
             requested_compute_dtype = DataType::FP32;
         }
+        // So does a GEMM of tensor-scaled FP16 copies: FP16 tensor cores, FP32 sums. (Its gradient GEMMs, which may read
+        // the FP32 tensors themselves, take its compute dtype.)
+        if (node.op == ExprOp::MATMUL && !node.compute_dtype.has_value() &&
+            ((node.lhs < expr.nodes.size() && isFp16TensorQuantization(expr.nodes[node.lhs])) ||
+             (node.rhs < expr.nodes.size() && isFp16TensorQuantization(expr.nodes[node.rhs])))) {
+            requested_compute_dtype = DataType::FP32;
+        }
         if (isConvolutionOp(node.op) && !node.compute_dtype.has_value() &&
             (isFp8Type(logical_input_dtype) || isFp8Type(output_dtype))) {
             requested_compute_dtype = DataType::FP32;
         }
         const DataType compute_dtype = toSupportedComputeDType(node.op, requested_compute_dtype);
 
-        const DataType backward_output_dtype = node.backward_output_dtype.has_value() ? node.backward_output_dtype.value() : output_dtype;
+        // A gradient's dtype, where none is asked: BF16 of an FP8 value (gradientDataTypeOf).
+        const DataType backward_output_dtype =
+            node.backward_output_dtype.has_value() ? node.backward_output_dtype.value() : gradientDataTypeOf(output_dtype);
 
         const DataType backward_compute_dtype =
             node.backward_compute_dtype.has_value() ? toSupportedComputeDType(node.op, node.backward_compute_dtype.value()) : compute_dtype;

@@ -429,9 +429,8 @@ TEST(RaggedSparseCategoricalCrossEntropy, QualificationForwardBackwardCoversOffs
             ASSERT_TRUE(physicalLoss->getErrorOutput().has_value());
             const vector<float> gradient = copyFp32ToHost(physicalLoss->getErrorOutput().value());
             ASSERT_EQ(gradient.size(), capacity * 3);
-            const float gradientScale = static_cast<float>(Impl::Loss::getLossScalingFactor());
-            const vector<float> expected0 = sparseGradient3(&activeLogits[0], 0, gradientScale);
-            const vector<float> expected1 = sparseGradient3(&activeLogits[3], 1, gradientScale);
+            const vector<float> expected0 = sparseGradient3(&activeLogits[0], 0);
+            const vector<float> expected1 = sparseGradient3(&activeLogits[3], 1);
             for (size_t c = 0; c < 3; ++c) {
                 EXPECT_NEAR(gradient[c], expected0[c], 8.0e-4f);
                 EXPECT_NEAR(gradient[3 + c], expected1[c], 8.0e-4f);
@@ -489,9 +488,8 @@ TEST(RaggedSparseCategoricalCrossEntropy, QualificationNoneRemainsTrainingObject
 
     ASSERT_TRUE(physicalLoss->getErrorOutput().has_value());
     const vector<float> gradient = copyFp32ToHost(physicalLoss->getErrorOutput().value());
-    const float scale = static_cast<float>(Impl::Loss::getLossScalingFactor());
-    const vector<float> expected0 = sparseGradient3(&logits[0], labels[0], scale);
-    const vector<float> expected1 = sparseGradient3(&logits[3], labels[1], scale);
+    const vector<float> expected0 = sparseGradient3(&logits[0], labels[0]);
+    const vector<float> expected1 = sparseGradient3(&logits[3], labels[1]);
     for (size_t c = 0; c < 3; ++c) {
         EXPECT_NEAR(gradient[c], expected0[c], 8.0e-4f);
         EXPECT_NEAR(gradient[3 + c], expected1[c], 8.0e-4f);

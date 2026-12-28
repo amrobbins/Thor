@@ -190,6 +190,10 @@ static bool isStageLocalCseEligibleOp(ExprOp op) {
         case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
         case ExprOp::DROPOUT:
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::POOL:
+        case ExprOp::POOL_BACKWARD:
+        case ExprOp::UPSAMPLE:
+        case ExprOp::UPSAMPLE_BACKWARD:
         case ExprOp::DIRECT_CONVND:
         case ExprOp::DIRECT_CONVND_BACKWARD_X:
         case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
@@ -417,6 +421,27 @@ bool inputRequiresMaterialization(const ExprNode& node) {
     return node.input_tensor_dtype.value() != node.output_dtype.value();
 }
 
+uint32_t viewReadByReshape(const PhysicalExpression& expr, uint32_t reshape_idx) {
+    if (expr.nodes.at(reshape_idx).op != ExprOp::RESHAPE) {
+        return UINT32_MAX;
+    }
+    uint32_t view_idx = expr.nodes[reshape_idx].lhs;
+    while (view_idx < expr.nodes.size() && (expr.nodes[view_idx].op == ExprOp::SQUEEZE || expr.nodes[view_idx].op == ExprOp::UNSQUEEZE)) {
+        view_idx = expr.nodes[view_idx].lhs;
+    }
+    if (view_idx >= expr.nodes.size() || expr.nodes[view_idx].op != ExprOp::STRIDED_VIEW) {
+        return UINT32_MAX;
+    }
+    const ExprNode& view = expr.nodes[view_idx];
+    uint64_t dense = 1;
+    for (size_t axis = view.view_dims.size(); axis-- > 0;) {
+        if (view.view_strides.at(axis) != dense) return view_idx;
+        if (view.view_dims[axis] == 0) return UINT32_MAX;  // the source's extent, which the stamp knows: it decides
+        dense *= view.view_dims[axis];
+    }
+    return UINT32_MAX;
+}
+
 void collectFusableRegionStoppingAt(const PhysicalExpression& expr,
                                     uint32_t root_idx,
                                     const std::unordered_set<uint32_t>& forced_boundary_nodes,
@@ -426,9 +451,18 @@ void collectFusableRegionStoppingAt(const PhysicalExpression& expr,
         throw std::runtime_error("collectFusableRegionStoppingAt root cannot be a forced boundary node.");
     }
 
+    // The views a reshape reads as no alias of them could (viewReadByReshape).
+    std::unordered_set<uint32_t> views_under_reshapes;
+    for (uint32_t i = 0; i < expr.nodes.size(); ++i) {
+        if (const uint32_t view_idx = viewReadByReshape(expr, i); view_idx != UINT32_MAX) views_under_reshapes.insert(view_idx);
+    }
+
     auto canTraverseInternalStridedView = [&](uint32_t view_idx) -> bool {
         if (view_idx >= expr.nodes.size() || expr.nodes[view_idx].op != ExprOp::STRIDED_VIEW) {
             return false;
+        }
+        if (views_under_reshapes.contains(view_idx)) {
+            return true;
         }
         // A view straight over an input stored in another dtype than its node's (an FP16 tensor read as an FP32
         // input): as a storage alias it needs that input materialized in the node's dtype first, a stage of its own
@@ -1715,7 +1749,9 @@ struct StageLocalInputs {
 }  // namespace
 
 // One route of an FP8 block store (FP8_BLOCKS_ALONG_* / FP8_BLOCK_SCALES_ALONG_*) as a stage; the planner merges a
-// quantized tensor's routes into one (mergeRouteStages). Local input: the matrix quantized (0).
+// quantized tensor's routes into one (mergeRouteStages). Local input: the matrix quantized (0). A packed-row GEMM's copy
+// (the route carries its row partition: Fp8BlockLowering.h) reads the matrix's values through its marker where it has
+// one, and the partition's offsets (1), whose local slot the route then carries.
 PhysicalExecutionStage buildFp8BlockStoreStage(const PhysicalExpression& expr,
                                                uint32_t node_idx,
                                                uint32_t output_value_id,
@@ -1732,7 +1768,20 @@ PhysicalExecutionStage buildFp8BlockStoreStage(const PhysicalExpression& expr,
     std::vector<uint32_t> input_value_ids;
     StageLocalInputs local_inputs{expr, node_output_value_id, stage_expr, input_value_ids};
     ExprNode route = node;
-    route.lhs = local_inputs.add(node.lhs, "an FP8 block store's matrix");
+    if (node.ragged_runtime_max_active_values == 0) {
+        route.lhs = local_inputs.add(node.lhs, "an FP8 block store's matrix");
+    } else {
+        const std::optional<DirectRaggedRuntimeExtent> extent = directRaggedRuntimeExtent(expr, node.lhs);
+        route.lhs = local_inputs.add(extent.has_value() ? extent->values_node : node.lhs, "an FP8 block store's matrix");
+        uint32_t offsets = extent.has_value() ? extent->offsets_node : UINT32_MAX;
+        for (uint32_t i = 0; offsets == UINT32_MAX && i < expr.nodes.size(); ++i) {
+            if (expr.nodes[i].op == ExprOp::INPUT && expr.nodes[i].input_slot == node.ragged_runtime_offsets_input_slot) offsets = i;
+        }
+        if (offsets == UINT32_MAX || node.ragged_runtime_batch_size == 0) {
+            throw std::runtime_error("A packed-row FP8 block store is missing its row partition's offsets.");
+        }
+        route.ragged_runtime_offsets_input_slot = local_inputs.add(offsets, "a packed-row FP8 block store's row offsets");
+    }
     stage_expr.nodes.push_back(std::move(route));
     const uint32_t local_node_idx = static_cast<uint32_t>(stage_expr.nodes.size() - 1);
     stage_expr.output_node = local_node_idx;
@@ -2410,6 +2459,98 @@ PhysicalExecutionStage buildTakeAlongAxisBackwardStage(const PhysicalExpression&
     };
 }
 
+// A node that is a stage of its own on the values of its operands: the stage's expression is a local INPUT for each of
+// them, in the order the node holds them, and the node on those. `what` names the op in messages.
+static PhysicalExecutionStage buildOneNodeStage(PhysicalExecutionStage::Kind kind,
+                                                const std::string& what,
+                                                const PhysicalExpression& expr,
+                                                uint32_t node_idx,
+                                                uint32_t output_value_id,
+                                                const std::string& output_name,
+                                                const std::unordered_map<uint32_t, uint32_t>& node_output_value_id) {
+    auto resolve_stage_parent = [&](uint32_t parent_idx) -> std::pair<uint32_t, DataType> {
+        const ExprNode& parent = expr.nodes.at(parent_idx);
+        auto out_it = node_output_value_id.find(parent_idx);
+        if (out_it != node_output_value_id.end()) {
+            if (!parent.output_dtype.has_value()) {
+                throw std::runtime_error(what + "'s operand is missing its output dtype.");
+            }
+            return {out_it->second, parent.output_dtype.value()};
+        }
+        if (parent.op == ExprOp::INPUT) {
+            if (!parent.input_tensor_dtype.has_value()) {
+                throw std::runtime_error(what + "'s input is missing its dtype.");
+            }
+            return {parent.input_slot, parent.input_tensor_dtype.value()};
+        }
+        throw std::runtime_error("Missing value id for an operand of " + what + ".");
+    };
+
+    PhysicalExpression stage_expr;
+    std::vector<uint32_t> input_value_ids;
+    ExprNode stage_node = expr.nodes.at(node_idx);
+    forEachNodeReference(stage_node, [&](uint32_t& operand) {
+        if (operand == UINT32_MAX) return;
+        const auto [value_id, dtype] = resolve_stage_parent(operand);
+        const uint32_t slot = static_cast<uint32_t>(input_value_ids.size());
+        ExprNode input;
+        input.op = ExprOp::INPUT;
+        input.input_slot = slot;
+        input.input_tensor_dtype = dtype;
+        input.output_dtype = dtype;
+        input.compute_dtype = dtype;
+        input.backward_output_dtype = dtype;
+        input.backward_compute_dtype = dtype;
+        stage_expr.inputs.push_back(NamedInput{"__arg" + std::to_string(slot), slot});
+        stage_expr.nodes.push_back(std::move(input));
+        input_value_ids.push_back(value_id);
+        operand = slot;
+    });
+    const uint32_t local_node_idx = static_cast<uint32_t>(stage_expr.nodes.size());
+    stage_expr.nodes.push_back(std::move(stage_node));
+    stage_expr.output_node = local_node_idx;
+
+    return PhysicalExecutionStage{
+        .kind = kind,
+        .expr = std::move(stage_expr),
+        .input_value_ids = std::move(input_value_ids),
+        .outputs = {CompiledStageOutput{.name = output_name, .local_node_idx = local_node_idx, .value_id = output_value_id}},
+    };
+}
+
+PhysicalExecutionStage buildPoolingStage(const PhysicalExpression& expr,
+                                         uint32_t node_idx,
+                                         uint32_t output_value_id,
+                                         const std::string& output_name,
+                                         const std::unordered_map<uint32_t, uint32_t>& node_output_value_id) {
+    const ExprNode& node = expr.nodes.at(node_idx);
+    if (!isAnyPoolOp(node.op)) {
+        throw std::runtime_error("buildPoolingStage called on a node that is not a pooling.");
+    }
+    const bool locates = isPoolBackwardOp(node.op) && !node.pool_average;
+    if (node.lhs == UINT32_MAX || (node.alpha_node != UINT32_MAX) != locates) {
+        throw std::runtime_error("Pooling node missing its input, or what locates a maximum's gradient.");
+    }
+    return buildOneNodeStage(
+        PhysicalExecutionStage::Kind::Pooling, "A pooling", expr, node_idx, output_value_id, output_name, node_output_value_id);
+}
+
+PhysicalExecutionStage buildUpsamplingStage(const PhysicalExpression& expr,
+                                            uint32_t node_idx,
+                                            uint32_t output_value_id,
+                                            const std::string& output_name,
+                                            const std::unordered_map<uint32_t, uint32_t>& node_output_value_id) {
+    const ExprNode& node = expr.nodes.at(node_idx);
+    if (!isAnyUpsampleOp(node.op)) {
+        throw std::runtime_error("buildUpsamplingStage called on a node that is not an upsampling.");
+    }
+    if (node.lhs == UINT32_MAX) {
+        throw std::runtime_error("Upsampling node missing its input.");
+    }
+    return buildOneNodeStage(
+        PhysicalExecutionStage::Kind::Upsampling, "An upsampling", expr, node_idx, output_value_id, output_name, node_output_value_id);
+}
+
 PhysicalExecutionStage buildInputTransposedMaterializationStage(const PhysicalExpression& expr,
                                                                 uint32_t parent_idx,
                                                                 uint32_t output_value_id,
@@ -2641,18 +2782,24 @@ PhysicalExecutionStage buildMatmulStage(const PhysicalExpression& expr,
         ragged_offsets_local_slot = static_cast<uint32_t>(stage_expr.inputs.size());
         bind_parent_to_local_tensor_input(ragged_extent->offsets_node, ragged_offsets_local_slot);
     }
-    // A block-scaled FP8 MATMUL's operand scales, last (Fp8BlockLowering.h).
+    // A block-scaled FP8 MATMUL's operand scales, last (Fp8BlockLowering.h). An operand with none is a tensor stored as
+    // FP8, taken for what it is: the matmul stage gives it unit scales. A copy is read as stored (its blocks run the way
+    // its matmul's K does); a tensor stored as FP8 may be read through a transpose, its scales being all one.
     uint32_t lhs_block_scales_local = UINT32_MAX;
     uint32_t rhs_block_scales_local = UINT32_MAX;
     if (node.matmul_block_scales_lhs_node != UINT32_MAX || node.matmul_block_scales_rhs_node != UINT32_MAX) {
-        if (node.matmul_block_scales_lhs_node == UINT32_MAX || node.matmul_block_scales_rhs_node == UINT32_MAX ||
-            absorbed_lhs_transpose || absorbed_rhs_transpose || ragged_extent.has_value()) {
-            throw std::runtime_error("A block-scaled FP8 MATMUL reads both operands' scales, and its operands as stored.");
+        if ((node.matmul_block_scales_lhs_node != UINT32_MAX && absorbed_lhs_transpose) ||
+            (node.matmul_block_scales_rhs_node != UINT32_MAX && absorbed_rhs_transpose)) {
+            throw std::runtime_error("A block-scaled FP8 MATMUL reads its operands' copies as stored.");
         }
-        bind_parent_to_local_tensor_input(node.matmul_block_scales_lhs_node, static_cast<uint32_t>(stage_expr.inputs.size()));
-        lhs_block_scales_local = static_cast<uint32_t>(stage_expr.nodes.size() - 1);
-        bind_parent_to_local_tensor_input(node.matmul_block_scales_rhs_node, static_cast<uint32_t>(stage_expr.inputs.size()));
-        rhs_block_scales_local = static_cast<uint32_t>(stage_expr.nodes.size() - 1);
+        if (node.matmul_block_scales_lhs_node != UINT32_MAX) {
+            bind_parent_to_local_tensor_input(node.matmul_block_scales_lhs_node, static_cast<uint32_t>(stage_expr.inputs.size()));
+            lhs_block_scales_local = static_cast<uint32_t>(stage_expr.nodes.size() - 1);
+        }
+        if (node.matmul_block_scales_rhs_node != UINT32_MAX) {
+            bind_parent_to_local_tensor_input(node.matmul_block_scales_rhs_node, static_cast<uint32_t>(stage_expr.inputs.size()));
+            rhs_block_scales_local = static_cast<uint32_t>(stage_expr.nodes.size() - 1);
+        }
     }
 
     ExprNode route = node;

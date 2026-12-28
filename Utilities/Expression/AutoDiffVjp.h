@@ -17,6 +17,12 @@ namespace ThorImplementation::autodiff_detail {
 // The dtype a forward node's gradient takes: its backward output dtype, else its output dtype.
 [[nodiscard]] std::optional<DataType> preferredGradValueDType(const ExprNode& forward_node);
 
+// That of a forward value a sum gives the gradient of (a convolution's filter, a bias broadcast over the positions). A reshape,
+// a squeeze or an unsqueeze declares no gradient dtype of its own, and may not say what it is stored in: over an FP16
+// value it is that value's. The sum is then written in the FP32 a parameter's gradient is declared in, once, and not rounded to
+// FP16 (its range lost) and cast.
+[[nodiscard]] std::optional<DataType> gradValueDTypeUnderViews(const PhysicalExpression& forward_expr, uint32_t value);
+
 // contrib, of dims contrib_dims, summed over its broadcast axes down to target_dims (cast to target_dtype if given).
 [[nodiscard]] uint32_t sumToShape(BackwardGraphBuilder& builder,
                                   uint32_t contrib,
@@ -60,7 +66,7 @@ struct VjpContext {
                                               child_dims,
                                               target_grad_dtype.has_value()
                                                   ? target_grad_dtype
-                                                  : preferredGradValueDType(forward_expr.nodes.at(child_idx)));
+                                                  : gradValueDTypeUnderViews(forward_expr, child_idx));
             }
         }
         builder.addContribution(child_idx, adjusted_contrib);
@@ -210,7 +216,11 @@ void unaryMathVjp(VjpContext& ctx,
 // by name without one; the indices have no gradient. TAKE_ALONG_AXIS's gradient for its source is
 // TAKE_ALONG_AXIS_BACKWARD of the incoming gradient and the forward's indices (dense only; a ragged one is refused by
 // name); the indices have none. TAKE_ALONG_AXIS_BACKWARD's own gradient (a second derivative) is refused by name.
-void shapeVjp(VjpContext& ctx, int64_t, const ExprNode& node, uint32_t grad, const std::vector<uint64_t>& node_dims);
+// POOL's gradient for its input is POOL_BACKWARD of the incoming gradient and, for a maximum, what tells where each
+// one is: the places its forward kept beside its output where windows share positions (a Preactivation requirement on
+// the node), else the forward's input. UPSAMPLE's is a sum where it only repeats its input, else UPSAMPLE_BACKWARD.
+// POOL_BACKWARD's and UPSAMPLE_BACKWARD's own gradients are refused by name.
+void shapeVjp(VjpContext& ctx, int64_t node_idx, const ExprNode& node, uint32_t grad, const std::vector<uint64_t>& node_dims);
 
 // The reductions' gradients: the incoming gradient, unsqueezed back over any squeezed axes and broadcast to the input's
 // dims, times each reduction's local derivative. REDUCE_MIN and REDUCE_MAX route it to the forward's winners

@@ -19,6 +19,7 @@
 #include "Utilities/Expression/CudaKernelExpression.h"
 #include "Utilities/Expression/ExprShapeRules.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
+#include "Utilities/Expression/GeneralFormLowering.h"
 #include "Utilities/Expression/StampedEquation.h"
 
 namespace ThorImplementation::autodiff_detail {
@@ -33,7 +34,28 @@ std::optional<DataType> preferredGradValueDType(const ExprNode& forward_node) {
     return std::nullopt;
 }
 
+std::optional<DataType> gradValueDTypeUnderViews(const PhysicalExpression& forward_expr, uint32_t value) {
+    const std::optional<DataType> dtype = preferredGradValueDType(forward_expr.nodes.at(value));
+    if (dtype.has_value() && dtype != DataType::FP16) return dtype;
+    const auto isView = [](ExprOp op) { return op == ExprOp::RESHAPE || op == ExprOp::UNSQUEEZE || op == ExprOp::SQUEEZE; };
+    while (isView(forward_expr.nodes.at(value).op)) value = forward_expr.nodes.at(value).lhs;
+    const ExprNode& viewed = forward_expr.nodes.at(value);
+    return viewed.output_dtype == DataType::FP16 ? preferredGradValueDType(viewed) : dtype;
+}
+
 namespace {
+
+// The compute dtype of a convolution's filter gradient: the convolution's, but that no compute dtype narrower than FP32 writes FP32.
+std::optional<DataType> filterGradComputeDType(const ExprNode& convolution, std::optional<DataType> gradient_dtype) {
+    return convolution.compute_dtype == DataType::FP16 && gradient_dtype == DataType::FP32 ? DataType::FP32 : convolution.compute_dtype;
+}
+
+// The dtype a direct convolution's backward stage writes a route in: x's own of dX, and of a parameter its gradient's, which the
+// stage's sums, FP32, are rounded to once.
+std::optional<DataType> directConvolutionRouteDType(ExprOp route, const ExprNode& operand_value) {
+    const bool input_gradient = route == ExprOp::DIRECT_CONVND_BACKWARD_X || route == ExprOp::DIRECT_CONV1D_BACKWARD_X;
+    return input_gradient ? operand_value.output_dtype : preferredGradValueDType(operand_value);
+}
 
 std::optional<DataType> matmulLowPrecisionOperandDType(const PhysicalExpression& forward_expr,
                                                         const ExprNode& matmul_node) {
@@ -934,7 +956,7 @@ void unaryMathVjp(VjpContext& ctx,
     }
 }
 
-void shapeVjp(VjpContext& ctx, int64_t, const ExprNode& node, uint32_t grad, const std::vector<uint64_t>& node_dims) {
+void shapeVjp(VjpContext& ctx, int64_t node_idx, const ExprNode& node, uint32_t grad, const std::vector<uint64_t>& node_dims) {
     BackwardGraphBuilder& builder = ctx.builder;
     const PhysicalExpression& forward_expr = ctx.forward_expr;
     const std::vector<std::vector<uint64_t>>& forward_node_dims = ctx.forward_node_dims;
@@ -1200,6 +1222,94 @@ void shapeVjp(VjpContext& ctx, int64_t, const ExprNode& node, uint32_t grad, con
             if (node_reaches_requested_inputs.at(node.lhs)) {
                 throw std::runtime_error(
                     "Thor expressions autodiff does not support second derivatives through take_along_axis_backward yet.");
+            }
+            break;
+
+        case ExprOp::POOL: {
+            // The input's gradient gives each output's gradient back to its window: all of it to the maximum (the
+            // first of equal ones in row order), or a share to every position inside (POOL_BACKWARD, its own stage, but
+            // where the windows of an average tile the input).
+            // What tells where a maximum is, is chosen by the node alone (poolKeepsPlaces), so the template built
+            // before the dims are known asks its forward for the same: the places the forward keeps beside its output
+            // where windows share positions, else the forward's input. An average reads neither.
+            if (!node_reaches_requested_inputs.at(node.lhs)) {
+                break;
+            }
+            if (builder.tryGetFrontierRaggedExtent(grad).has_value()) {
+                throw std::runtime_error("Thor expressions autodiff does not support backward through a ragged pooling.");
+            }
+            const std::optional<DataType> input_grad_dtype = preferredGradValueDType(forward_expr.nodes.at(node.lhs));
+            uint32_t locator = UINT32_MAX;
+            if (!node.pool_average) {
+                locator = poolKeepsPlaces(node) ? builder.forwardPreactivation(static_cast<uint32_t>(node_idx)) : builder.forwardValue(node.lhs);
+            }
+            if (!has_forward_dims) {
+                if (!allow_shape_deferred_placeholders) {
+                    throw std::runtime_error("AutoDiff pooling backward requires forward shape information.");
+                }
+                // FusedEquation::compileBackward's shape-deferred template (see RESHAPE): the input's dims are not
+                // known yet, so they are left empty; the template is rebuilt with them before it is planned. The node is
+                // still built, so the template reads what the real backward will.
+                builder.addContribution(node.lhs, builder.poolBackward(grad, locator, node, {}, input_grad_dtype));
+                break;
+            }
+            const std::vector<uint64_t>& input_dims = forward_node_dims.at(node.lhs);
+            if (const std::optional<PoolingTiles> tiles = poolingTilesOf(node, input_dims)) {
+                // An average over windows that tile the input is a mean over each, and its gradient a broadcast
+                // (GeneralFormLowering.h: the forward is lowered by the same rule), as REDUCE_AVG's.
+                const uint32_t shares = ctx.broadcastGradToDims(builder.reshape(grad, tiles->perWindow()), tiles->apart, input_grad_dtype);
+                const uint32_t share = builder.div(shares, builder.scalar(static_cast<double>(tiles->positions)));
+                addContributionToChild(node.lhs, builder.reshape(share, input_dims), input_dims);
+                break;
+            }
+            const uint32_t input_grad = builder.poolBackward(grad, locator, node, input_dims, input_grad_dtype);
+            addContributionToChild(node.lhs, input_grad, input_dims, input_grad_dtype);
+            break;
+        }
+
+        case ExprOp::POOL_BACKWARD:
+            if (node_reaches_requested_inputs.at(node.lhs)) {
+                throw std::runtime_error("Thor expressions autodiff does not support second derivatives through pool_backward yet.");
+            }
+            break;
+
+        case ExprOp::UPSAMPLE: {
+            // Each output's gradient goes back to the input positions it was made from, by their weights. Where the
+            // upsampling only repeats its input that is a sum over each input position's repeats, on Thor's reducer
+            // (GeneralFormLowering.h: the forward is lowered by the same rule); else UPSAMPLE_BACKWARD, its own stage.
+            // Neither reads a value of the forward.
+            if (!node_reaches_requested_inputs.at(node.lhs)) {
+                break;
+            }
+            if (builder.tryGetFrontierRaggedExtent(grad).has_value()) {
+                throw std::runtime_error("Thor expressions autodiff does not support backward through a ragged upsampling.");
+            }
+            const std::optional<DataType> input_grad_dtype = preferredGradValueDType(forward_expr.nodes.at(node.lhs));
+            if (!has_forward_dims) {
+                if (!allow_shape_deferred_placeholders) {
+                    throw std::runtime_error("AutoDiff upsampling backward requires forward shape information.");
+                }
+                // FusedEquation::compileBackward's shape-deferred template (see POOL): rebuilt with the input's dims
+                // before it is planned.
+                builder.addContribution(node.lhs, builder.upsampleBackward(grad, node, {}, input_grad_dtype));
+                break;
+            }
+            const std::vector<uint64_t>& input_dims = forward_node_dims.at(node.lhs);
+            uint32_t input_grad = UINT32_MAX;
+            if (const std::optional<UpsamplingRepeat> repeat = upsamplingRepeatOf(node, input_dims)) {
+                const uint32_t repeats = builder.reshape(grad, repeat->repeated);
+                const uint32_t summed = sumToShape(builder, repeats, repeat->repeated, repeat->apart, input_grad_dtype);
+                input_grad = builder.reshape(summed, input_dims);
+            } else {
+                input_grad = builder.upsampleBackward(grad, node, input_dims, input_grad_dtype);
+            }
+            addContributionToChild(node.lhs, input_grad, input_dims, input_grad_dtype);
+            break;
+        }
+
+        case ExprOp::UPSAMPLE_BACKWARD:
+            if (node_reaches_requested_inputs.at(node.lhs)) {
+                throw std::runtime_error("Thor expressions autodiff does not support second derivatives through upsample_backward yet.");
             }
             break;
 
@@ -1624,11 +1734,12 @@ void matmulConvolutionVjp(VjpContext& ctx,
         const auto lhs_grad_dtype = preferredGradValueDType(forward_expr.nodes.at(read.lhs));
         const auto rhs_grad_dtype = preferredGradValueDType(forward_expr.nodes.at(read.rhs));
 
-        // A packed-row MATMUL's A behind its ragged extent marker: dA's rows and the A that dB reads keep the marker.
+        // A packed-row MATMUL's A behind its ragged extent marker: dA's rows and the A that dB reads keep the marker. A
+        // block-scaled one reads A quantized, the marker under the quantization (read.lhs).
         const bool packed_rows = node.matmul_packed_row_binding == MatmulPackedRowBinding::RowsA && node.matmul_packed_row_capacity != 0;
         const ExprNode* lhs_ragged_marker = nullptr;
-        if (node.lhs < forward_expr.nodes.size() && forward_expr.nodes.at(node.lhs).op == ExprOp::RAGGED_VALUEWISE_EXTENT) {
-            const ExprNode& candidate = forward_expr.nodes.at(node.lhs);
+        if (read.lhs < forward_expr.nodes.size() && forward_expr.nodes.at(read.lhs).op == ExprOp::RAGGED_VALUEWISE_EXTENT) {
+            const ExprNode& candidate = forward_expr.nodes.at(read.lhs);
             if (candidate.rhs == UINT32_MAX || candidate.ragged_runtime_batch_size == 0 ||
                 candidate.ragged_runtime_max_active_values == 0 || candidate.ragged_runtime_elements_per_value == 0) {
                 throw std::runtime_error("Autodiff found malformed ragged runtime extent on MATMUL operand.");
@@ -1671,31 +1782,48 @@ void matmulConvolutionVjp(VjpContext& ctx,
         };
 
         // A gradient GEMM the matmul's FP8 recipe names (Expression::fp8BlockMatmul) reads both its operands quantized:
-        // the planner stores each by the blocks its K runs along, as for the forward, and the GEMM computes in FP32.
-        if ((node.matmul_fp8_lhs_gradient || node.matmul_fp8_rhs_gradient) && packed_rows) {
-            throw std::runtime_error("A packed-row matmul's gradient GEMMs do not run block-scaled FP8.");
-        }
+        // the planner stores each by the blocks its K runs along, as for the forward, and the GEMM computes in FP32. A
+        // packed-row operand is quantized behind its marker (the quantization of the marked rows), as the forward's is:
+        // the planner stores its copies over the rows of the GEMM's bucket (Fp8BlockLowering.h).
         // An operand the forward read quantized with stored copies (StoredFp8Blocks) is quantized as the forward's: a
         // gradient GEMM reading it along a stored axis reads the stored copy.
-        const auto fp8 = [&](bool quantized, uint32_t value, uint32_t forward_operand = UINT32_MAX) {
+        // A recipe of tensor-scaled FP16 GEMMs (Expression::fp16ScaledMatmul) quantizes the same operands the same way,
+        // to FP16 under one scale each (quantizeFp16TensorScaled): the element type is the only difference here.
+        const DataType recipe_element = node.matmul_gradients_fp16_scaled ? DataType::FP16 : DataType::FP8_E4M3;
+        const auto fp8 = [&](bool quantized, uint32_t value, uint32_t forward_operand = UINT32_MAX, DataType element = DataType::FP8_E4M3) {
             if (!quantized) {
                 return value;
             }
             if (forward_operand != UINT32_MAX && isFp8QuantizeBlocksOp(forward_expr.nodes.at(forward_operand).op)) {
                 return builder.quantizeFp8BlocksLike(value, forward_expr.nodes.at(forward_operand));
             }
-            return builder.quantizeFp8Blocks(value);
+            return builder.quantizeFp8Blocks(value, element);
         };
 
+        // A forward operand stored as FP8 (the owner's rule, 27 Dec 2026): the gradient GEMM that reads it reads it as it is,
+        // and quantizes the upstream gradient it multiplies (a wider tensor), here, where a layer's backward can ask the
+        // layer computing that gradient for its copies and a pointwise producer in the plan can join its store.
+        // quantizeFp8Blocks of a tensor stored as FP8 is the tensor itself (Fp8BlockLowering.h).
+        const auto storedAsFp8 = [&](uint32_t operand) {
+            if (operand >= forward_expr.nodes.size()) return false;
+            const ExprNode& value = forward_expr.nodes.at(operand);
+            const uint32_t matrix = isFp8QuantizeBlocksOp(value.op) ? value.lhs : operand;
+            const std::optional<DataType> stored = materializedValueStorageDType(forward_expr, matrix);
+            return stored == DataType::FP8_E4M3 || stored == DataType::FP8_E5M2;
+        };
+        const bool lhs_gradient_fp8 = node.matmul_fp8_lhs_gradient || storedAsFp8(read.rhs);
+        const bool rhs_gradient_fp8 = node.matmul_fp8_rhs_gradient || storedAsFp8(read.lhs);
+
         if (need_lhs) {
-            const uint32_t rhs = fp8(node.matmul_fp8_lhs_gradient, asMatrixOperand(builder.forwardValue(read.rhs)), node.rhs);
-            uint32_t row_grad_operand = fp8(node.matmul_fp8_lhs_gradient, matrix_grad_like_output);
+            const uint32_t rhs = fp8(node.matmul_fp8_lhs_gradient, asMatrixOperand(builder.forwardValue(read.rhs)), node.rhs, recipe_element);
+            uint32_t row_grad_operand = matrix_grad_like_output;
             if (packed_rows && lhs_ragged_marker != nullptr) {
                 row_grad_operand =
                     wrap_with_marker(row_grad_operand, *lhs_ragged_marker, trailing_elements_per_packed_row(node_dims, *lhs_ragged_marker));
             }
+            row_grad_operand = fp8(lhs_gradient_fp8, row_grad_operand, UINT32_MAX, node.matmul_fp8_lhs_gradient ? recipe_element : DataType::FP8_E4M3);
             // dA = g op(B)^T in A's layout (transposed back when A is used transposed).
-            const std::optional<DataType> compute = node.matmul_fp8_lhs_gradient ? std::optional<DataType>(DataType::FP32) : node.compute_dtype;
+            const std::optional<DataType> compute = lhs_gradient_fp8 ? std::optional<DataType>(DataType::FP32) : node.compute_dtype;
             uint32_t lhs_grad = UINT32_MAX;
             if (!node.transpose_lhs && !node.transpose_rhs) {
                 lhs_grad = builder.matmul(row_grad_operand, rhs, false, true, lhs_grad_dtype, compute);
@@ -1723,9 +1851,11 @@ void matmulConvolutionVjp(VjpContext& ctx,
                                        *lhs_ragged_marker,
                                        lhs_ragged_marker->ragged_runtime_elements_per_value)
                     : asMatrixOperand(builder.forwardValue(read.lhs));
-            const uint32_t lhs_operand = fp8(node.matmul_fp8_rhs_gradient, lhs, lhs_ragged_marker != nullptr ? UINT32_MAX : node.lhs);
-            const uint32_t grad_operand = fp8(node.matmul_fp8_rhs_gradient, matrix_grad_like_output);
-            const std::optional<DataType> compute = node.matmul_fp8_rhs_gradient ? std::optional<DataType>(DataType::FP32) : node.compute_dtype;
+            const uint32_t lhs_operand =
+                fp8(node.matmul_fp8_rhs_gradient, lhs, lhs_ragged_marker != nullptr ? UINT32_MAX : node.lhs, recipe_element);
+            const uint32_t grad_operand =
+                fp8(rhs_gradient_fp8, matrix_grad_like_output, UINT32_MAX, node.matmul_fp8_rhs_gradient ? recipe_element : DataType::FP8_E4M3);
+            const std::optional<DataType> compute = rhs_gradient_fp8 ? std::optional<DataType>(DataType::FP32) : node.compute_dtype;
             // dB = op(A)^T g in B's layout.
             uint32_t rhs_grad = UINT32_MAX;
             if (!node.transpose_lhs && !node.transpose_rhs) {
@@ -1814,7 +1944,7 @@ void matmulConvolutionVjp(VjpContext& ctx,
             const std::vector<uint64_t> lhs_dims = has_forward_dims ? forward_node_dims.at(node.lhs) : std::vector<uint64_t>{};
             const std::vector<uint64_t> rhs_dims = has_forward_dims ? forward_node_dims.at(node.rhs) : std::vector<uint64_t>{};
             const auto lhs_grad_dtype = preferredGradValueDType(forward_expr.nodes.at(node.lhs));
-            const auto rhs_grad_dtype = preferredGradValueDType(forward_expr.nodes.at(node.rhs));
+            const auto rhs_grad_dtype = gradValueDTypeUnderViews(forward_expr, node.rhs);
 
             if (node_reaches_requested_inputs.at(node.lhs)) {
                 const uint32_t filter = builder.forwardValue(node.rhs);
@@ -1850,7 +1980,7 @@ void matmulConvolutionVjp(VjpContext& ctx,
                                                             node.conv_groups,
                                                             rhs_dims,
                                                             rhs_grad_dtype,
-                                                            node.compute_dtype);
+                                                            filterGradComputeDType(node, rhs_grad_dtype));
                 } else {
                     rhs_grad = builder.conv2dBackwardFilter(input,
                                                             grad_like_output,
@@ -1858,7 +1988,7 @@ void matmulConvolutionVjp(VjpContext& ctx,
                                                             node.conv_groups,
                                                             rhs_dims,
                                                             rhs_grad_dtype,
-                                                            node.compute_dtype,
+                                                            filterGradComputeDType(node, rhs_grad_dtype),
                                                             node.conv_fp8_filter_gradient);
                 }
                 addContributionToChild(node.rhs, rhs_grad, rhs_dims);
@@ -1963,7 +2093,7 @@ void matmulConvolutionVjp(VjpContext& ctx,
                     }
                     ctx.addRouteContribution(
                         child,
-                        builder.directConv1dBackward(route, y, no_filter, dY, bias, node, child_value.output_dtype.value(), at_preactivation),
+                        builder.directConv1dBackward(route, y, no_filter, dY, bias, node, directConvolutionRouteDType(route, child_value).value(), at_preactivation),
                         child_value,
                         forward_node_dims.at(child));
                 };
@@ -1999,7 +2129,7 @@ void matmulConvolutionVjp(VjpContext& ctx,
                     throw std::runtime_error("Autodiff direct Conv1D requires resolved x, filter and bias dtypes.");
                 }
                 ctx.addRouteContribution(child,
-                                         builder.directConv1dBackward(route, x, filter, dY, bias, node, child_value.output_dtype.value()),
+                                         builder.directConv1dBackward(route, x, filter, dY, bias, node, directConvolutionRouteDType(route, child_value).value()),
                                          child_value,
                                          forward_node_dims.at(child));
             };
@@ -2069,8 +2199,8 @@ void matmulConvolutionVjp(VjpContext& ctx,
                     throw std::runtime_error("Autodiff direct convNd requires resolved x, filter and bias dtypes.");
                 }
                 ctx.addRouteContribution(child,
-                                         builder.directConvNdBackward(route, x, filter, dY, bias, node, child_value.output_dtype.value(), result,
-                                                                      at_kept_sums),
+                                         builder.directConvNdBackward(route, x, filter, dY, bias, node, directConvolutionRouteDType(route, child_value).value(),
+                                                                      result, at_kept_sums),
                                          child_value,
                                          forward_node_dims.at(child));
             };
@@ -2086,11 +2216,41 @@ void matmulConvolutionVjp(VjpContext& ctx,
             throw std::runtime_error("Second-order autodiff through the direct convNd backward is not supported.");
 
         case ExprOp::CONV2D_BACKWARD_DATA:
+        case ExprOp::CONV3D_BACKWARD_DATA: {
+            // y = T(x; W), the transpose of the convolution u -> conv(u; W): lhs is the filter W, rhs is x. T is linear
+            // in each, and <dy, T(x; W)> = <conv(dy; W), x>. So x's gradient is conv(dy; W), and W's is that
+            // convolution's filter gradient with dy as its input and x as its output's gradient. Both are the nodes a
+            // convolution's own gradients use, on the same filter: nothing new runs.
+            const uint32_t dy = shapeGradLikeNodeOutput(grad, static_cast<uint32_t>(node_idx), node_dims);
+            const std::vector<uint64_t> filter_dims = has_forward_dims ? forward_node_dims.at(node.lhs) : std::vector<uint64_t>{};
+            const std::vector<uint64_t> x_dims = has_forward_dims ? forward_node_dims.at(node.rhs) : std::vector<uint64_t>{};
+            const auto filter_grad_dtype = gradValueDTypeUnderViews(forward_expr, node.lhs);
+            const auto x_grad_dtype = preferredGradValueDType(forward_expr.nodes.at(node.rhs));
+            const bool is_3d = node.op == ExprOp::CONV3D_BACKWARD_DATA;
+
+            if (node_reaches_requested_inputs.at(node.rhs)) {
+                const uint32_t filter = builder.forwardValue(node.lhs);
+                const uint32_t x_grad = is_3d ? builder.conv3d(dy, filter, node.conv_spatial_3d, node.conv_groups, x_grad_dtype, node.compute_dtype)
+                                              : builder.conv2d(dy, filter, node.conv_spatial_2d, node.conv_groups, x_grad_dtype, node.compute_dtype);
+                addContributionToChild(node.rhs, x_grad, x_dims);
+            }
+
+            if (node_reaches_requested_inputs.at(node.lhs)) {
+                const uint32_t x = builder.forwardValue(node.rhs);
+                const uint32_t filter_grad =
+                    is_3d ? builder.conv3dBackwardFilter(dy, x, node.conv_spatial_3d, node.conv_groups, filter_dims, filter_grad_dtype,
+                                                         filterGradComputeDType(node, filter_grad_dtype))
+                          : builder.conv2dBackwardFilter(dy, x, node.conv_spatial_2d, node.conv_groups, filter_dims, filter_grad_dtype,
+                                                         filterGradComputeDType(node, filter_grad_dtype));
+                addContributionToChild(node.lhs, filter_grad, filter_dims);
+            }
+            break;
+        }
+
         case ExprOp::CONV2D_BACKWARD_FILTER:
-        case ExprOp::CONV3D_BACKWARD_DATA:
         case ExprOp::CONV3D_BACKWARD_FILTER:
             throw std::runtime_error(
-                "Thor expressions autodiff does not support second derivatives through convolution backward yet.");
+                "Thor expressions autodiff does not support second derivatives through a convolution's filter gradient yet.");
 
         default:
             throw std::logic_error("matmulConvolutionVjp received an op outside its family: " + opName(node.op) + ".");

@@ -7,8 +7,11 @@
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Expression/DirectConv1d.h"
 #include "Utilities/Expression/Fp8BlockStoreSource.h"
+#include "Utilities/Expression/StitchedKernels.h"
 
 #include <cstdint>
+#include <map>
+#include <string>
 #include <optional>
 #include <vector>
 
@@ -67,6 +70,11 @@ class Fp8BlockStoreKernel {
         void* along_columns_scales = nullptr;
     };
     void launch(const Addresses& addresses, uint64_t rows, Stream& stream) const;
+
+    // The kernel as the kernel stitcher joins it (Fp8BlockStore::fusableSource), on `rows` rows of the spec, with its launch:
+    // tensors names the tensor of each port (z, e0.., v0.., y, yr, yr_scales, yc, yc_scales; each that the spec has).
+    // Throws std::invalid_argument for a spec it does not take (windows, a pitch) or a port without a tensor.
+    [[nodiscard]] static FusableKernel fusable(const Fp8BlockStore::Spec& spec, uint64_t rows, const std::map<std::string, std::string>& tensors);
 
     [[nodiscard]] const Fp8BlockStore::Spec& spec() const { return spec_; }
     [[nodiscard]] const std::string& source() const { return source_.source; }

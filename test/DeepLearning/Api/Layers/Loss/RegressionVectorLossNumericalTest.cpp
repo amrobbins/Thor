@@ -16,7 +16,6 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Common/Stream.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
-#include "test/DeepLearning/Api/Layers/Loss/LossNumericalTestTolerance.h"
 
 #include "gtest/gtest.h"
 
@@ -479,12 +478,6 @@ vector<float> finiteDifferenceGradient(const vector<float>& predictions, const f
     return gradient;
 }
 
-void scaleByLossScalingFactor(vector<float>& values) {
-    const float scale = Impl::Loss::getLossScalingFactor();
-    for (float& value : values)
-        value *= scale;
-}
-
 vector<float> referenceCombinedMaeQuantilePredictionGradient(const vector<float>& predictions,
                                                              const vector<float>& labels,
                                                              float maeWeight,
@@ -495,7 +488,6 @@ vector<float> referenceCombinedMaeQuantilePredictionGradient(const vector<float>
         const double quantileLoss = sumAsDouble(referenceQuantileRawLoss(perturbed, labels, quantile));
         return static_cast<double>(maeWeight) * mae + static_cast<double>(quantileWeight) * quantileLoss;
     });
-    scaleByLossScalingFactor(gradient);
     return gradient;
 }
 
@@ -527,10 +519,9 @@ TEST(RegressionVectorLossApi, Width100RawMAEForwardAndBackwardMatchNumericalRefe
     vector<float> expectedLoss = referenceMaeRawLoss(predictions, labels);
     vector<float> expectedGradient = finiteDifferenceGradient(
         predictions, [&](const vector<float>& perturbed) { return sumAsDouble(referenceMaeRawLoss(perturbed, labels)); });
-    scaleByLossScalingFactor(expectedGradient);
 
     expectClose(actual.loss, expectedLoss, 1.0e-5f);
-    expectClose(actual.predictionGradient, expectedGradient, ThorTest::lossScaleAwareGradientTolerance(1.0e-2f));
+    expectClose(actual.predictionGradient, expectedGradient, 1.0e-2f);
 }
 
 TEST(RegressionVectorLossApi, Width100RawMSEForwardAndBackwardMatchNumericalReference) {
@@ -551,10 +542,9 @@ TEST(RegressionVectorLossApi, Width100RawMSEForwardAndBackwardMatchNumericalRefe
     vector<float> expectedLoss = referenceMseRawLoss(predictions, labels);
     vector<float> expectedGradient = finiteDifferenceGradient(
         predictions, [&](const vector<float>& perturbed) { return sumAsDouble(referenceMseRawLoss(perturbed, labels)); });
-    scaleByLossScalingFactor(expectedGradient);
 
     expectClose(actual.loss, expectedLoss, 1.0e-5f);
-    expectClose(actual.predictionGradient, expectedGradient, ThorTest::lossScaleAwareGradientTolerance(1.0e-2f));
+    expectClose(actual.predictionGradient, expectedGradient, 1.0e-2f);
 }
 
 TEST(RegressionVectorLossApi, Width100RawExpectileForwardAndBackwardMatchNumericalReference) {
@@ -581,10 +571,9 @@ TEST(RegressionVectorLossApi, Width100RawExpectileForwardAndBackwardMatchNumeric
     vector<float> expectedGradient = finiteDifferenceGradient(
         predictions,
         [&](const vector<float>& perturbed) { return sumAsDouble(referenceExpectileRawLoss(perturbed, labels, expectile)); });
-    scaleByLossScalingFactor(expectedGradient);
 
     expectClose(actual.loss, expectedLoss, 1.0e-5f);
-    expectClose(actual.predictionGradient, expectedGradient, ThorTest::lossScaleAwareGradientTolerance(2.0e-2f));
+    expectClose(actual.predictionGradient, expectedGradient, 2.0e-2f);
 }
 
 TEST(RegressionVectorLossApi, Width100CenterExpectileExactlyMatchesMse) {
@@ -624,10 +613,9 @@ TEST(RegressionVectorLossApi, Width100RawAsymmetricPowerForwardAndBackwardMatchN
         [&](const vector<float>& perturbed) {
             return sumAsDouble(referenceAsymmetricPowerRawLoss(perturbed, labels, level, exponent));
         });
-    scaleByLossScalingFactor(expectedGradient);
 
     expectClose(actual.loss, expectedLoss, 1.0e-5f);
-    expectClose(actual.predictionGradient, expectedGradient, ThorTest::lossScaleAwareGradientTolerance(3.0e-2f));
+    expectClose(actual.predictionGradient, expectedGradient, 3.0e-2f);
 }
 
 TEST(RegressionVectorLossApi, Width100CenterAsymmetricPowerExactlyMatchesMeanPowerReference) {
@@ -670,10 +658,41 @@ TEST(RegressionVectorLossApi, Width100RawBCEForwardAndBackwardMatchNumericalRefe
     vector<float> expectedLoss = referenceBceRawLoss(predictions, labels);
     vector<float> expectedGradient = finiteDifferenceGradient(
         predictions, [&](const vector<float>& perturbed) { return sumAsDouble(referenceBceRawLoss(perturbed, labels)); });
-    scaleByLossScalingFactor(expectedGradient);
 
     expectClose(actual.loss, expectedLoss, 1.0e-5f);
-    expectClose(actual.predictionGradient, expectedGradient, ThorTest::lossScaleAwareGradientTolerance(1.0e-2f));
+    expectClose(actual.predictionGradient, expectedGradient, 1.0e-2f);
+}
+
+// BCE's loss and gradient element by element against double precision, over logits from -80 to 80 (exp(-|x|) from 1 down to
+// 2e-35, where its log1p is a polynomial of it) and labels 0, 1 and in between. The loss to a few FP32 ulp of its value, the
+// gradient, sigmoid(x) - y, to a few of the larger of sigmoid(x) and y.
+TEST(RegressionVectorLossApi, Width100RawBCEIsWithinUlpsOfDoublePrecision) {
+    const vector<float> magnitudes = {0.0f, 1.0e-3f, 0.125f, 0.5f, 1.0f, 1.7f, 3.0f, 6.5f, 12.0f, 16.5f, 24.0f, 40.0f, 63.0f, 80.0f};
+    const vector<float> labelValues = {0.0f, 1.0f, 0.3f, 0.9f};
+    vector<float> predictions(kBatchSize * kWidth), labels(kBatchSize * kWidth);
+    for (size_t i = 0; i < predictions.size(); ++i) {
+        const float magnitude = magnitudes[(i / 2) % magnitudes.size()] * (1.0f + 0.01f * static_cast<float>(i % 7));
+        predictions[i] = (i % 2 == 0 ? 1.0f : -1.0f) * magnitude;
+        labels[i] = labelValues[(i / 3) % labelValues.size()];
+    }
+
+    RawLossRunResult actual = runCustomBackedRawLossNetwork(
+        "bce_width_100_ulps", predictions, labels, [](Api::Network& network, Api::Tensor predictionsTensor, Api::Tensor labelsTensor) {
+            return Api::BinaryCrossEntropy::Builder().network(network).predictions(predictionsTensor).labels(labelsTensor).reportsRawLoss().build().getLoss();
+        });
+
+    const double ulp = std::ldexp(1.0, -23);
+    ASSERT_EQ(actual.loss.size(), predictions.size());
+    ASSERT_EQ(actual.predictionGradient.size(), predictions.size());
+    for (size_t i = 0; i < predictions.size(); ++i) {
+        const double x = predictions[i], y = labels[i];
+        const double loss = std::max(x, 0.0) - x * y + std::log1p(std::exp(-std::fabs(x)));
+        const double sigmoid = x >= 0.0 ? 1.0 / (1.0 + std::exp(-x)) : std::exp(x) / (1.0 + std::exp(x));
+        // The loss: its log1p term to 1.6 ulp, exp's to 2, and the rounding of its three sums.
+        EXPECT_LE(std::fabs(actual.loss[i] - loss), 8.0 * ulp * std::fabs(loss) + 1.0e-37) << "loss at x = " << x << ", y = " << y;
+        EXPECT_LE(std::fabs(actual.predictionGradient[i] - (sigmoid - y)), 6.0 * ulp * std::max(sigmoid, std::fabs(y)) + 1.0e-37)
+            << "gradient at x = " << x << ", y = " << y;
+    }
 }
 
 TEST(RegressionVectorLossApi, Width100RawMAPEForwardAndBackwardMatchNumericalReference) {
@@ -685,10 +704,9 @@ TEST(RegressionVectorLossApi, Width100RawMAPEForwardAndBackwardMatchNumericalRef
     vector<float> expectedLoss = referenceMapeRawLoss(predictions, labels);
     vector<float> expectedGradient = finiteDifferenceGradient(
         predictions, [&](const vector<float>& perturbed) { return sumAsDouble(referenceMapeRawLoss(perturbed, labels)); });
-    scaleByLossScalingFactor(expectedGradient);
 
     expectClose(actual.loss, expectedLoss, 1.0e-4f);
-    expectClose(actual.predictionGradient, expectedGradient, ThorTest::lossScaleAwareGradientTolerance(5.0e-2f));
+    expectClose(actual.predictionGradient, expectedGradient, 5.0e-2f);
 }
 
 
@@ -721,7 +739,6 @@ TEST(RegressionVectorLossApi, Width100RawMAPEStabilizesSmallLabelsCapsAndZeroesE
 
     RawLossRunResult actual = runMapeRawLossNetwork(predictions, labels);
 
-    const double lossScale = static_cast<double>(Impl::Loss::getLossScalingFactor());
     ASSERT_EQ(actual.loss.size(), predictions.size());
     ASSERT_EQ(actual.predictionGradient.size(), predictions.size());
     for (size_t i = 0; i < predictions.size(); ++i) {
@@ -743,8 +760,8 @@ TEST(RegressionVectorLossApi, Width100RawMAPEStabilizesSmallLabelsCapsAndZeroesE
             const double sign = difference > 0.0 ? 1.0 : (difference < 0.0 ? -1.0 : 0.0);
             expectedGradient = std::clamp(sign * 100.0 / magnitude, -static_cast<double>(maxMagnitude), static_cast<double>(maxMagnitude));
             EXPECT_NEAR(actual.loss[i], expectedLoss, 1.0e-4 * std::fabs(expectedLoss) + 1.0e-5) << "loss " << i << ": x=" << x << " y=" << y;
-            EXPECT_NEAR(actual.predictionGradient[i], expectedGradient * lossScale,
-                        1.0e-4 * std::fabs(expectedGradient * lossScale) + 1.0e-6)
+            EXPECT_NEAR(actual.predictionGradient[i], expectedGradient,
+                        1.0e-4 * std::fabs(expectedGradient) + 1.0e-6)
                 << "gradient " << i << ": x=" << x << " y=" << y;
         } else {
             EXPECT_EQ(actual.loss[i], 0.0f) << "loss " << i;
@@ -788,10 +805,9 @@ TEST(RegressionVectorLossApi, Width100RawQuantileForwardAndBackwardMatchNumerica
     vector<float> expectedLoss = referenceQuantileRawLoss(predictions, labels, quantile);
     vector<float> expectedGradient = finiteDifferenceGradient(
         predictions, [&](const vector<float>& perturbed) { return sumAsDouble(referenceQuantileRawLoss(perturbed, labels, quantile)); });
-    scaleByLossScalingFactor(expectedGradient);
 
     expectClose(actual.loss, expectedLoss, 1.0e-5f);
-    expectClose(actual.predictionGradient, expectedGradient, ThorTest::lossScaleAwareGradientTolerance(1.0e-2f));
+    expectClose(actual.predictionGradient, expectedGradient, 1.0e-2f);
 }
 
 TEST(RegressionVectorLossApi, SharedPredictionTensorAccumulatesMultipleLossGradientsNumerically) {
@@ -811,7 +827,7 @@ TEST(RegressionVectorLossApi, SharedPredictionTensorAccumulatesMultipleLossGradi
 
     expectClose(actual.maeLoss, expectedMaeLoss, 1.0e-5f);
     expectClose(actual.quantileLoss, expectedQuantileLoss, 1.0e-5f);
-    expectClose(actual.predictionGradient, expectedGradient, ThorTest::lossScaleAwareGradientTolerance(5.0e-2f));
+    expectClose(actual.predictionGradient, expectedGradient, 5.0e-2f);
 }
 
 
@@ -893,7 +909,6 @@ TEST(RegressionVectorLossApi, MSEAndMAEMatchReferenceAcrossMixedPrecisionDTypes)
         {FP16, FP32, FP32},
         {FP32, FP16, FP32},
     };
-    const float scale = Impl::Loss::getLossScalingFactor();
     for (PointwiseRegression kind : {PointwiseRegression::MSE, PointwiseRegression::MAE}) {
         for (const MixedRegressionDTypes& dtypes : cases) {
             const string what = string(kind == PointwiseRegression::MSE ? "MSE" : "MAE") + " " + dtypeName(dtypes.predictions) +
@@ -910,7 +925,7 @@ TEST(RegressionVectorLossApi, MSEAndMAEMatchReferenceAcrossMixedPrecisionDTypes)
                 ASSERT_NE(diff, 0.0f) << what << ": the reference needs |x| differentiable at every point";
                 expectedLoss[i] = roundTo(dtypes.loss, kind == PointwiseRegression::MSE ? diff * diff : std::fabs(diff));
                 const float derivative = kind == PointwiseRegression::MSE ? 2.0f * diff : (diff > 0.0f ? 1.0f : -1.0f);
-                expectedGradient[i] = roundTo(dtypes.predictions, derivative * scale);
+                expectedGradient[i] = roundTo(dtypes.predictions, derivative);
             }
             expectCloseInDType(actual.rawLoss, expectedLoss, dtypes.loss, what + " loss");
             expectCloseInDType(actual.predictionGradient, expectedGradient, dtypes.predictions, what + " gradient");
@@ -942,7 +957,7 @@ TEST(RegressionVectorLossApi, BCEWithFp16LogitsAndBooleanLabelsMatchesReference)
     vector<float> expectedGradient(logits.size());
     for (size_t i = 0; i < logits.size(); ++i) {
         const float probability = 1.0f / (1.0f + std::exp(-logits[i]));
-        expectedGradient[i] = roundTo(Api::DataType::FP16, (probability - labels[i]) * Impl::Loss::getLossScalingFactor());
+        expectedGradient[i] = roundTo(Api::DataType::FP16, probability - labels[i]);
     }
     expectCloseInDType(actual.rawLoss, referenceBceRawLoss(logits, labels), Api::DataType::FP32, "BCE loss");
     expectCloseInDType(actual.predictionGradient, expectedGradient, Api::DataType::FP16, "BCE gradient");
@@ -992,7 +1007,7 @@ TEST(RegressionVectorLossApi, PartialBatchMasksRawLossAndPredictionGradient) {
     vector<float> expectedGradient(predictions.size(), 0.0f);
     for (size_t i = 0; i < kWidth; ++i) {
         expectedRawLoss[i] = predictions[i] * predictions[i];
-        expectedGradient[i] = 2.0f * predictions[i] * Impl::Loss::getLossScalingFactor();
+        expectedGradient[i] = 2.0f * predictions[i];
     }
     expectClose(actual.rawLoss, expectedRawLoss, 1.0e-5f);
     expectClose(actual.predictionGradient, expectedGradient, 1.0e-5f);

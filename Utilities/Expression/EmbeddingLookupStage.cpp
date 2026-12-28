@@ -7,6 +7,7 @@
 #include "Utilities/Expression/EquationCompilerInternal.h"
 #include "Utilities/Expression/ExprShapeRules.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
 
 // The compile functions came from EquationCompiler.cpp, which uses namespace std.
 using namespace std;
@@ -40,6 +41,16 @@ StampedEmbeddingLookup::StampedEmbeddingLookup(std::shared_ptr<CompiledEmbedding
         output,
         compiled_embedding_lookup->has_padding_index ? std::optional<uint64_t>(compiled_embedding_lookup->padding_index) : std::nullopt,
         epilogue);
+}
+
+StageIoDiagnostic StampedEmbeddingLookup::ioDiagnostic() const {
+    StageIoDiagnostic diagnostic;
+    diagnostic.executable = reinterpret_cast<uintptr_t>(compiled_embedding_lookup.get());
+    diagnostic.reads.push_back(detail::stageTensorDiagnostic("indices", indices));
+    diagnostic.reads.push_back(detail::stageTensorDiagnostic("weights", weights));
+    for (const Tensor& input : epilogue_inputs) detail::addStageTensor(diagnostic.reads, "epilogue", input);
+    diagnostic.writes.push_back(detail::stageTensorDiagnostic("output", output));
+    return diagnostic;
 }
 
 void StampedEmbeddingLookup::runOn(Stream& run_stream) const {

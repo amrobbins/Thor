@@ -157,14 +157,26 @@ void runCudnnFrontendPlanContest(fe::graph::Graph& graph,
                                  const std::vector<CudnnFrontendContestCandidate*>& candidates,
                                  const CudnnFrontendContestExecute& execute,
                                  const char* op_name) {
-    if (!execute) {
-        throw std::invalid_argument(std::string("cuDNN Frontend ") + op_name + " contest requires an execute callback.");
+    runCudnnFrontendPlanContest([&](const CudnnFrontendContestCandidate&) -> fe::graph::Graph& { return graph; }, stream, candidates, execute, op_name);
+}
+
+void runCudnnFrontendPlanContest(const CudnnFrontendContestGraph& graph_of,
+                                 const Stream& stream,
+                                 const std::vector<CudnnFrontendContestCandidate*>& candidates,
+                                 const CudnnFrontendContestExecute& execute,
+                                 const char* op_name) {
+    if (!execute || !graph_of) {
+        throw std::invalid_argument(std::string("cuDNN Frontend ") + op_name + " contest requires its graph and execute callbacks.");
     }
+    fe::graph::Graph* graph = nullptr;  // the running candidate's
     runTimedContest(
         stream,
         candidates,
-        [&](const CudnnFrontendContestCandidate& candidate) { selectPlan(graph, stream, candidate.plan_index, op_name); },
-        [&](int iteration) { execute(graph, iteration); },
+        [&](const CudnnFrontendContestCandidate& candidate) {
+            graph = &graph_of(candidate);
+            selectPlan(*graph, stream, candidate.plan_index, op_name);
+        },
+        [&](int iteration) { execute(*graph, iteration); },
         op_name);
 }
 
@@ -229,6 +241,7 @@ void runTimedContest(const Stream& stream,
     // Warm-up: every candidate once, each execution followed by a synchronize. Its queueing time sizes the hold of the
     // candidate's screening sample.
     std::vector<double> warmup_host_us(candidates.size(), kFirstQueueMicrosecondsPerLaunch);
+    std::vector<double> warmup_ms(candidates.size(), std::numeric_limits<double>::infinity());
     for (size_t index = 0; index < candidates.size(); ++index) {
         CudnnFrontendContestCandidate& candidate = *candidates[index];
         if (candidate.failed) {
@@ -243,9 +256,27 @@ void runTimedContest(const Stream& stream,
             // candidate before may still run. The timed samples end with their stop event's synchronize instead.
             Stream warmup_stream = stream;
             warmup_stream.synchronize();
+            warmup_ms[index] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - queue_start).count();
         } catch (const std::exception& e) {
             markCudnnFrontendContestCandidateFailed(candidate, stream, std::string("warmup execution failed: ") + e.what());
         }
+    }
+
+    const auto screenOut = [&](size_t index, float milliseconds, double host_us, double times_the_fastest, const char* where) {
+        CudnnFrontendContestCandidate& candidate = *candidates[index];
+        candidate.screened_out = true;
+        candidate.score_ms = milliseconds;
+        candidate.samples_ms = {milliseconds};
+        recordHostSample(candidate, host_us);
+        candidate.host_us = medianCudnnFrontendContestHostMicroseconds(candidate.host_samples_us);
+        std::ostringstream reason;
+        reason << "screened out: " << times_the_fastest << "x the fastest in " << where;
+        candidate.rejection_reason = reason.str();
+    };
+    const double fastest_warmup_ms = *std::min_element(warmup_ms.begin(), warmup_ms.end());
+    for (size_t index = 0; index < candidates.size(); ++index) {
+        if (!candidates[index]->failed && cudnnFrontendContestScreenedOutInWarmup(warmup_ms[index], fastest_warmup_ms))
+            screenOut(index, static_cast<float>(warmup_ms[index]), warmup_host_us[index], warmup_ms[index] / fastest_warmup_ms, "its first execution");
     }
 
     ContestTimer timer(stream.getGpuNum());
@@ -258,7 +289,7 @@ void runTimedContest(const Stream& stream,
     float fastest_screen_ms = std::numeric_limits<float>::infinity();
     for (size_t index = 0; index < candidates.size(); ++index) {
         CudnnFrontendContestCandidate& candidate = *candidates[index];
-        if (candidate.failed) {
+        if (candidate.failed || candidate.screened_out) {
             continue;
         }
         try {
@@ -277,17 +308,10 @@ void runTimedContest(const Stream& stream,
     }
     for (size_t index = 0; index < candidates.size(); ++index) {
         CudnnFrontendContestCandidate& candidate = *candidates[index];
-        if (candidate.failed || !cudnnFrontendContestScreenedOut(screen_ms[index], fastest_screen_ms)) {
+        if (candidate.failed || candidate.screened_out || !cudnnFrontendContestScreenedOut(screen_ms[index], fastest_screen_ms)) {
             continue;
         }
-        candidate.screened_out = true;
-        candidate.score_ms = screen_ms[index];
-        candidate.samples_ms = {screen_ms[index]};
-        recordHostSample(candidate, screen_host_us[index]);
-        candidate.host_us = medianCudnnFrontendContestHostMicroseconds(candidate.host_samples_us);
-        std::ostringstream reason;
-        reason << "screened out: " << screen_ms[index] / fastest_screen_ms << "x the fastest in one warm execution";
-        candidate.rejection_reason = reason.str();
+        screenOut(index, screen_ms[index], screen_host_us[index], screen_ms[index] / fastest_screen_ms, "one warm execution");
     }
 
     // A sample's hold is sized by its own candidate's queueing, in its sample before (the screening's at first): two
@@ -357,6 +381,11 @@ bool cudnnFrontendContestScreenedOut(float screen_ms, float fastest_screen_ms) {
     }
     return static_cast<double>(screen_ms) >
            kCudnnFrontendContestScreenRatio * static_cast<double>(fastest_screen_ms) + kCudnnFrontendContestScreenSlackMicroseconds / 1000.0;
+}
+
+bool cudnnFrontendContestScreenedOutInWarmup(double warmup_ms, double fastest_warmup_ms) {
+    return std::isfinite(warmup_ms) && std::isfinite(fastest_warmup_ms) &&
+           warmup_ms > kCudnnFrontendContestWarmupScreenRatio * fastest_warmup_ms + kCudnnFrontendContestWarmupScreenSlackMilliseconds;
 }
 
 double medianCudnnFrontendContestHostMicroseconds(const std::vector<double>& samples_us) {

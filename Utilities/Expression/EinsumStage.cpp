@@ -9,6 +9,7 @@
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/FusedEquation.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
 #include "Utilities/Expression/StampedEquation.h"
 #include "Utilities/TensorOperations/Einsum/Einsum.h"
 #include "Utilities/TensorOperations/Einsum/EinsumBackwardPlanner.h"
@@ -195,7 +196,7 @@ void FusedEquation::StampContext::stampEinsumStage(const CompiledExecutionStage&
         if (!(einsum_output == output_tensor)) {
             after.push_back(stampConversion(einsum_output, output_tensor, stream));
         }
-        stamped = std::make_shared<StampedEinsumStage>(std::move(einsum), std::move(before), std::move(after), output_tensor);
+        stamped = std::make_shared<StampedEinsumStage>(std::move(einsum), compiled.equation, tensors, std::move(before), std::move(after), output_tensor);
     } else {
         // dOutput, then the forward's operands; the gradient of operand_index, planned as the layer plans it (without
         // the layer's batch axis: the equation describes these tensors as they are).
@@ -213,7 +214,7 @@ void FusedEquation::StampContext::stampEinsumStage(const CompiledExecutionStage&
         if (!(einsum_output == output_tensor)) {
             after.push_back(stampConversion(einsum_output, output_tensor, stream));
         }
-        stamped = std::make_shared<StampedEinsumBackwardStage>(std::move(backward), std::move(before), std::move(after), output_tensor);
+        stamped = std::make_shared<StampedEinsumBackwardStage>(std::move(backward), compiled.equation + ", gradient of operand " + std::to_string(compiled.operand_index), tensors, std::move(before), std::move(after), output_tensor);
     }
 
     values[stage_output.value_id] = output_tensor;
@@ -221,10 +222,21 @@ void FusedEquation::StampContext::stampEinsumStage(const CompiledExecutionStage&
     stampedStages.emplace_back(std::move(stamped), std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
 }
 
-StampedEinsumStageBase::StampedEinsumStageBase(std::vector<std::shared_ptr<StampedExecutionPlan>> before,
+StampedEinsumStageBase::StampedEinsumStageBase(std::string equation,
+                                               std::vector<Tensor> operands,
+                                               std::vector<std::shared_ptr<StampedExecutionPlan>> before,
                                                std::vector<std::shared_ptr<StampedExecutionPlan>> after,
                                                Tensor output)
-    : before(std::move(before)), after(std::move(after)), output(std::move(output)) {}
+    : equation(std::move(equation)), operands(std::move(operands)), before(std::move(before)), after(std::move(after)), output(std::move(output)) {}
+
+// The plans inside it write memory of their own but for the output.
+StageIoDiagnostic StampedEinsumStageBase::ioDiagnostic() const {
+    StageIoDiagnostic diagnostic;
+    diagnostic.detail = equation;
+    for (const Tensor& operand : operands) diagnostic.reads.push_back(detail::stageTensorDiagnostic("operand", operand));
+    diagnostic.writes.push_back(detail::stageTensorDiagnostic("output", output));
+    return diagnostic;
+}
 
 void StampedEinsumStageBase::runBefore(Stream& run_stream) const {
     for (const std::shared_ptr<StampedExecutionPlan>& plan : before) {
@@ -249,10 +261,12 @@ void StampedEinsumStageBase::privatizeScratchForGraphCapture() const {
 }
 
 StampedEinsumStage::StampedEinsumStage(std::shared_ptr<StampedEinsum> einsum,
+                                       std::string equation,
+                                       std::vector<Tensor> operands,
                                        std::vector<std::shared_ptr<StampedExecutionPlan>> before,
                                        std::vector<std::shared_ptr<StampedExecutionPlan>> after,
                                        Tensor output)
-    : StampedEinsumStageBase(std::move(before), std::move(after), std::move(output)), einsum(std::move(einsum)) {
+    : StampedEinsumStageBase(std::move(equation), std::move(operands), std::move(before), std::move(after), std::move(output)), einsum(std::move(einsum)) {
     if (this->einsum == nullptr) {
         throw std::runtime_error("StampedEinsumStage constructed without its einsum.");
     }
@@ -267,10 +281,12 @@ void StampedEinsumStage::runOn(Stream& run_stream) const {
 void StampedEinsumStage::privatizeEinsumScratch() const { einsum->privatizeScratchForGraphCapture(); }
 
 StampedEinsumBackwardStage::StampedEinsumBackwardStage(std::shared_ptr<StampedEinsumOperandBackward> backward,
+                                                       std::string equation,
+                                                       std::vector<Tensor> operands,
                                                        std::vector<std::shared_ptr<StampedExecutionPlan>> before,
                                                        std::vector<std::shared_ptr<StampedExecutionPlan>> after,
                                                        Tensor output)
-    : StampedEinsumStageBase(std::move(before), std::move(after), std::move(output)), backward(std::move(backward)) {
+    : StampedEinsumStageBase(std::move(equation), std::move(operands), std::move(before), std::move(after), std::move(output)), backward(std::move(backward)) {
     if (this->backward == nullptr) {
         throw std::runtime_error("StampedEinsumBackwardStage constructed without its backward.");
     }

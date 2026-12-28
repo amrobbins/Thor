@@ -919,6 +919,30 @@ std::string CublasMatrixMultiply::dataTypesToString(MatmulDataTypes dataTypes) {
            (dataTypes.fp8Scaling == CublasFp8Scaling::Blocks32Ue8m0 ? ", FP8 block scales" : "") + "}";
 }
 
+bool CublasMatrixMultiply::deviceRunsFp8Gemms(int gpuNum) {
+    int major = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, gpuNum));
+    return major >= 10;
+}
+
+std::optional<std::string> CublasMatrixMultiply::fp8GemmDeviceProblem(int gpuNum, const std::string &what) {
+    if (deviceRunsFp8Gemms(gpuNum))
+        return std::nullopt;
+    int major = 0;
+    int minor = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, gpuNum));
+    CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, gpuNum));
+    return what + ": FP8 GEMMs need a Blackwell GPU (compute capability 10.0 or later); GPU " + std::to_string(gpuNum) + " (" +
+           MachineEvaluator::instance().getGpuType(gpuNum) + ") is compute capability " + std::to_string(major) + "." +
+           std::to_string(minor) + ". Store the GEMM's operands as FP16, BF16 or FP32 on this GPU.";
+}
+
+void CublasMatrixMultiply::requireDeviceRunsFp8Gemms(int gpuNum, const std::string &what) {
+    const std::optional<std::string> problem = fp8GemmDeviceProblem(gpuNum, what);
+    if (problem.has_value())
+        throw std::invalid_argument(problem.value());
+}
+
 bool CublasMatrixMultiply::isFp8DataType(DataType dataType) { return dataType == DataType::FP8_E4M3 || dataType == DataType::FP8_E5M2; }
 
 bool CublasMatrixMultiply::isFp8Matmul(MatmulDataTypes dataTypes) {
@@ -1076,6 +1100,8 @@ std::unique_ptr<CublasMatrixMultiply::LtMatmulPlan> CublasMatrixMultiply::buildG
 
     ScopedGpu scopedGpu(gpuNum);
     OperationType operationType = makeOperationType(dataTypes);
+    if (isCublasLtFp8OperationType(operationType))
+        requireDeviceRunsFp8Gemms(gpuNum, "CublasMatrixMultiply::buildGemmWithEpiloguePlan");
     validateFp8GemmShapeOrThrow(operationType,
                                 A_rows,
                                 A_cols,
@@ -1202,6 +1228,8 @@ std::unique_ptr<CublasMatrixMultiply::LtMatmulPlan> CublasMatrixMultiply::buildG
 
     ScopedGpu scopedGpu(gpuNum);
     OperationType operationType = makeOperationType(dataTypes);
+    if (isCublasLtFp8OperationType(operationType))
+        requireDeviceRunsFp8Gemms(gpuNum, "CublasMatrixMultiply::buildGemmWithBackwardEpiloguePlan");
     validateFp8GemmShapeOrThrow(operationType,
                                 A_rows,
                                 A_cols,
@@ -1636,9 +1664,18 @@ static void runGemmContestRounds(const Stream &stream,
     }
 }
 
-static void touchContestTensors(std::vector<Tensor> &tensors, Stream stream) {
+static void zeroContestTensors(std::vector<Tensor> &tensors, Stream stream) {
     for (Tensor &tensor : tensors) {
         tensor.memsetAsync(stream, 0);
+    }
+}
+
+// Random values, as a network's are dense: on zeros the convolutions' contests read some kernels up to 27% faster than on these and
+// others hardly (plans/Thor_Convolution_Performance_Log287). A ReLU's bits are random too.
+static void fillContestTensors(std::vector<Tensor> &tensors, Stream stream) {
+    for (Tensor &tensor : tensors) {
+        if (tensor.getDataType() == DataType::UINT8) tensor.fillRandom(0.0, 255.0, stream);
+        else tensor.fillRandom(-1.0, 1.0, stream);
     }
 }
 
@@ -1923,7 +1960,7 @@ static std::optional<CublasMatrixMultiply::LtMatmulAlgorithmSelection> cublasLtS
     }
 
     Stream stream(gpuNum);
-    touchContestTensors(contestWorkspaces, stream);
+    zeroContestTensors(contestWorkspaces, stream);
     stream.synchronize();
 
     size_t contestInstanceIndex = 0;
@@ -2156,6 +2193,8 @@ std::optional<CublasMatrixMultiply::LtMatmulAlgorithmSelection> CublasMatrixMult
         selectionKey, [&]() -> std::optional<LtMatmulAlgorithmSelectionSet> {
             ScopedGpu scopedGpu(gpuNum);
             OperationType operationType = makeOperationType(dataTypes);
+            if (isCublasLtFp8OperationType(operationType))
+                requireDeviceRunsFp8Gemms(gpuNum, "CublasMatrixMultiply::selectGemmWithEpilogueAlgorithm");
             validateFp8GemmShapeOrThrow(operationType,
                                         A_rows,
                                         A_cols,
@@ -2226,11 +2265,11 @@ std::optional<CublasMatrixMultiply::LtMatmulAlgorithmSelection> CublasMatrixMult
                 }
             }
             Stream contestInitStream(gpuNum);
-            touchContestTensors(contestA, contestInitStream);
-            touchContestTensors(contestB, contestInitStream);
-            touchContestTensors(contestD, contestInitStream);
-            touchContestTensors(contestAddend, contestInitStream);
-            touchContestTensors(contestAux, contestInitStream);
+            fillContestTensors(contestA, contestInitStream);
+            fillContestTensors(contestB, contestInitStream);
+            fillContestTensors(contestD, contestInitStream);
+            fillContestTensors(contestAddend, contestInitStream);
+            fillContestTensors(contestAux, contestInitStream);
             contestInitStream.synchronize();
 
             cublasLtMatmulDesc_t operationDesc;
@@ -2373,6 +2412,8 @@ std::optional<CublasMatrixMultiply::LtMatmulAlgorithmSelection> CublasMatrixMult
         selectionKey, [&]() -> std::optional<LtMatmulAlgorithmSelectionSet> {
             ScopedGpu scopedGpu(gpuNum);
             OperationType operationType = makeOperationType(dataTypes);
+            if (isCublasLtFp8OperationType(operationType))
+                requireDeviceRunsFp8Gemms(gpuNum, "CublasMatrixMultiply::selectGemmWithBackwardEpilogueAlgorithm");
             validateFp8GemmShapeOrThrow(operationType,
                                         A_rows,
                                         A_cols,
@@ -2435,12 +2476,12 @@ std::optional<CublasMatrixMultiply::LtMatmulAlgorithmSelection> CublasMatrixMult
                 }
             }
             Stream contestInitStream(gpuNum);
-            touchContestTensors(contestA, contestInitStream);
-            touchContestTensors(contestB, contestInitStream);
-            touchContestTensors(contestD, contestInitStream);
-            touchContestTensors(contestEpilogueAux, contestInitStream);
-            touchContestTensors(contestAddend, contestInitStream);
-            touchContestTensors(contestBiasGradient, contestInitStream);
+            fillContestTensors(contestA, contestInitStream);
+            fillContestTensors(contestB, contestInitStream);
+            fillContestTensors(contestD, contestInitStream);
+            fillContestTensors(contestEpilogueAux, contestInitStream);
+            fillContestTensors(contestAddend, contestInitStream);
+            fillContestTensors(contestBiasGradient, contestInitStream);
             contestInitStream.synchronize();
 
             cublasLtMatmulDesc_t operationDesc;
@@ -2620,6 +2661,8 @@ vector<CublasKernel> CublasMatrixMultiply::getHeuristicGemmKernels(const int32_t
     cublasLtMatrixLayout_t DDesc;
 
     OperationType operationType = makeOperationType(dataTypes);
+    if (isCublasLtFp8OperationType(operationType))
+        requireDeviceRunsFp8Gemms(gpuNum, "CublasMatrixMultiply::getHeuristicGemmKernels");
     if (batchConfig.isBatched() && usesFp8ColumnMajorLtPath(operationType)) {
         throw std::runtime_error(
             "CublasMatrixMultiply strided-batched GEMM is not enabled for FP8 yet.");
@@ -2888,6 +2931,8 @@ void CublasMatrixMultiply::chooseOptimalGemmKernel(int gpuNum,
                                                    const CublasOperandAlignment alignment,
                                                    const CublasOperandReuse reuse) {
     const OperationType operationType = makeOperationType(dataTypes);
+    if (isCublasLtFp8OperationType(operationType))
+        requireDeviceRunsFp8Gemms(gpuNum, "CublasMatrixMultiply::chooseOptimalGemmKernel");
 
     bool bestKernelHasWorkspace = chooseOptimalGemmKernel(gpuNum,
                                                           rowsA,
@@ -3005,6 +3050,8 @@ void CublasMatrixMultiply::chooseOptimalStridedBatchedGemmKernel(const int gpuNu
 
     const Fp8MatmulScales fp8Scales = Fp8MatmulScales::none();
     const OperationType operationType = makeOperationType(dataTypes);
+    if (isCublasLtFp8OperationType(operationType))
+        requireDeviceRunsFp8Gemms(gpuNum, "CublasMatrixMultiply::chooseOptimalStridedBatchedGemmKernel");
 
     bool bestKernelHasWorkspace = chooseOptimalGemmKernel(gpuNum,
                                                           rowsA,
@@ -3221,6 +3268,8 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
                                         reuse);
 
     OperationType operationType = makeOperationType(dataTypes);
+    if (isCublasLtFp8OperationType(operationType))
+        requireDeviceRunsFp8Gemms(gpuNum, "CublasMatrixMultiply::chooseOptimalGemmKernel");
     if (batchConfig.isBatched() && usesFp8ColumnMajorLtPath(operationType)) {
         throw std::runtime_error(
             "CublasMatrixMultiply strided-batched GEMM is not enabled for FP8 yet.");
@@ -3442,11 +3491,11 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
         workspace.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum),
                                TensorDescriptor(DataType::UINT8, {maxWorkspaceSizeInBytes}));
     }
-    touchContestTensors(A, stream);
-    touchContestTensors(B, stream);
-    touchContestTensors(C, stream);
-    touchContestTensors(D, stream);
-    touchContestTensors(workspace, stream);
+    fillContestTensors(A, stream);
+    fillContestTensors(B, stream);
+    fillContestTensors(C, stream);
+    fillContestTensors(D, stream);
+    zeroContestTensors(workspace, stream);
     stream.synchronize();
 
     if (ContestDiagnostics &diagnostics = contestDiagnosticsForTests(); diagnostics.eachCandidate) {
@@ -3785,6 +3834,8 @@ CublasKernel CublasMatrixMultiply::materializeSelectedGemmKernel(int gpuNum,
                                         alignment,
                                         reuse);
     OperationType operationType = makeOperationType(dataTypes);
+    if (isCublasLtFp8OperationType(operationType))
+        requireDeviceRunsFp8Gemms(gpuNum, "CublasMatrixMultiply::materializeSelectedGemmKernel");
     CublasKernelRequirement cublasKernelRequirement(kernelRequirement, operationType);
 
     auto optimalSelection = optimalKernelSelections.get(cublasKernelRequirement);
@@ -3889,6 +3940,8 @@ unsigned int CublasMatrixMultiply::getGemmWorkspaceSizeInBytes(int gpuNum,
                                         true);
 
     OperationType operationType = makeOperationType(dataTypes);
+    if (isCublasLtFp8OperationType(operationType))
+        requireDeviceRunsFp8Gemms(gpuNum, "CublasMatrixMultiply::getGemmWorkspaceSizeInBytes");
     validateFp8GemmShapeOrThrow(operationType,
                                 rowsA,
                                 colsA,

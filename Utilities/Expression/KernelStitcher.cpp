@@ -61,15 +61,66 @@ bool isIdentifier(const std::string& text) {
                        [](char c) { return c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); });
 }
 
-// The one size and channel count of a group's elementwise tensors, or why there is none. A loop owner's inputs and
-// outputs may differ in size: `elements` is then its output's side's, checked tensor by tensor by the edges.
-std::string groupShape(const std::vector<const KernelSource*>& kernels, uint64_t& elements, uint64_t& channels) {
-    elements = 0;
-    channels = 0;
-    for (const KernelSource* kernel : kernels) {
+// Whether the elements of a slot are at one place of a Mapped port's tensor.
+bool isOneValue(const IndexMap& map, uint32_t slot) {
+    return std::all_of(map.steps.begin(), map.steps.end(), [&](const IndexMap::Step& step) { return step.inner % slot == 0; });
+}
+// Whether the elements beside each other are beside each other in the tensor too.
+bool isByElement(const IndexMap& map) { return !map.steps.empty() && map.steps.front().inner == 1 && map.steps.front().stride == 1; }
+// Whether a slot is at one place there, or is the packets of a slot there. No other slot can be loaded or stored.
+bool holdsSlots(const IndexMap& map, uint32_t slot) {
+    if (isOneValue(map, slot)) return true;
+    return isByElement(map) && map.offset % slot == 0 && map.steps.front().extent % slot == 0 &&
+           std::all_of(map.steps.begin() + 1, map.steps.end(), [&](const IndexMap::Step& step) { return step.inner % slot == 0 && step.stride % slot == 0; });
+}
+// Whether every slot is in one place of a port's tensor, or, of a Part's, wholly in it or not in it.
+bool isInOnePlace(const KernelPort& port, uint32_t slot) {
+    if (port.access == PortAccess::Part) return port.part.slice % slot == 0 && port.part.offset % slot == 0 && port.part.span % slot == 0;
+    return port.access != PortAccess::Mapped || holdsSlots(port.map, slot);
+}
+// Whether a tensor's elements are loaded or stored a slot at a time: its dtype counts for the slot's size.
+bool isInSlots(const KernelPort& port) { return port.access == PortAccess::Elementwise || port.access == PortAccess::Part || (port.access == PortAccess::Mapped && isByElement(port.map)); }
+
+// Why the map is not one of a tensor of so many elements for each of a kernel's `elements`; empty where it is. An output's
+// elements are each written once.
+std::string whyNoMap(const IndexMap& map, uint64_t elements, uint64_t of_tensor, bool output) {
+    uint64_t inner = 1, last = map.offset;
+    for (const IndexMap::Step& step : map.steps) {
+        if (step.extent < 2 || step.stride == 0 || step.inner % inner != 0 || elements % (step.inner * step.extent) != 0) return "its steps are not of its kernel's elements";
+        if (output && last - map.offset >= step.stride) return "it writes an element twice";
+        inner = step.inner * step.extent;
+        last += (step.extent - 1) * step.stride;
+    }
+    if (output && !isOnePlaceEach(map, elements)) return "it writes an element twice";
+    return last < of_tensor ? "" : "it is past the tensor's end";
+}
+
+// The elements of a group's elementwise tensors. The kernels before a loop's owner run at its load and those after it at
+// its store, and its input and output may differ in size (a reduction's do): each side has a size of its own, 0 where it
+// has no kernel. Without an owner every kernel is of the one size, `after`. The owner's own tensors are checked by the edges.
+struct GroupElements {
+    uint64_t before = 0, after = 0;
+    // The side an index of the k-th kernel's elements is in.
+    [[nodiscard]] uint64_t of(size_t kernel, int owner) const { return static_cast<int>(kernel) < owner ? before : after; }
+};
+
+// Those and the channels, or why there are none. The channels are the group's, one count, but of an owner whose slots differ
+// from side to side (KernelSource::output_slot): its sides have counts of their own, as they have sizes.
+std::string groupShape(const std::vector<const KernelSource*>& kernels, GroupElements& sizes, GroupElements& channels) {
+    sizes = {};
+    channels = {};
+    const auto owner = std::find_if(kernels.begin(), kernels.end(), [](const KernelSource* kernel) { return kernel->ownsLoop(); });
+    const bool of_a_side = owner != kernels.end() && (*owner)->output_slot != 0;
+    for (auto at = kernels.begin(); at != kernels.end(); ++at) {
+        const KernelSource* const kernel = *at;
+        const bool is_before = owner != kernels.end() && at < owner;
+        uint64_t& elements = is_before ? sizes.before : sizes.after;
         if (kernel->channels != 0) {
-            if (channels != 0 && channels != kernel->channels) return "their channels differ";
-            channels = kernel->channels;
+            for (uint64_t* const side : {&channels.before, &channels.after}) {
+                if (of_a_side && !kernel->ownsLoop() && side != (is_before ? &channels.before : &channels.after)) continue;
+                if (*side != 0 && *side != kernel->channels) return "their channels differ";
+                *side = kernel->channels;
+            }
         }
         if (kernel->ownsLoop()) continue;
         for (const std::vector<KernelPort>* ports : {&kernel->inputs, &kernel->outputs}) {
@@ -114,13 +165,17 @@ std::string whyNoGroup(const std::vector<const KernelSource*>& kernels) {
             if (const auto from = made.find(input.tensor); from != made.end() && from->second.first < *owner) loaded.insert(input.tensor);
         if (loaded.size() > 1) return kernels[*owner]->label + " reads several tensors the kernels before it make";
     }
-    uint64_t elements = 0, channels = 0;
-    if (const std::string why = groupShape(kernels, elements, channels); !why.empty()) return why;
+    GroupElements sizes, channels;
+    if (const std::string why = groupShape(kernels, sizes, channels); !why.empty()) return why;
     if (owner.has_value()) {
-        const uint32_t slot = kernels[*owner]->elements_per_slot;
-        for (const KernelSource* kernel : kernels)
-            for (const KernelPort& input : kernel->inputs)
-                if (input.access == PortAccess::Row && elements / input.elements % slot != 0) return "a slot of " + kernels[*owner]->label + " crosses rows of " + input.tensor;
+        const KernelSource& loop = *kernels[*owner];
+        if (channels.before % loop.elements_per_slot != 0 || channels.after % (loop.output_slot != 0 ? loop.output_slot : loop.elements_per_slot) != 0)
+            return "a slot of " + loop.label + " crosses rows of the channels";
+        for (size_t k = 0; k < kernels.size(); ++k)
+            for (const std::vector<KernelPort>* ports : {&kernels[k]->inputs, &kernels[k]->outputs})
+                for (const KernelPort& port : *ports)
+                    if (!isInOnePlace(port, k > *owner && loop.output_slot != 0 ? loop.output_slot : loop.elements_per_slot))
+                        return "a slot of " + loop.label + " is in several places of " + port.tensor;
     }
     return {};
 }
@@ -131,31 +186,47 @@ std::vector<const KernelSource*> pointers(const std::vector<KernelSource>& kerne
     return out;
 }
 
-// Whether a slot's elements are of one row, of every tensor that is read a value a row.
-bool withinRows(const std::vector<const KernelSource*>& kernels, uint64_t elements, uint32_t slot) {
-    return std::all_of(kernels.begin(), kernels.end(), [&](const KernelSource* kernel) {
-        return std::all_of(kernel->inputs.begin(), kernel->inputs.end(),
-                           [&](const KernelPort& port) { return port.access != PortAccess::Row || elements / port.elements % slot == 0; });
-    });
+// Whether a slot is in one place of every tensor that is Mapped, of the kernels before `end`.
+bool inOnePlace(const std::vector<const KernelSource*>& kernels, uint32_t slot, size_t end) {
+    for (size_t k = 0; k < end; ++k)
+        for (const std::vector<KernelPort>* ports : {&kernels[k]->inputs, &kernels[k]->outputs})
+            for (const KernelPort& port : *ports)
+                if (!isInOnePlace(port, slot)) return false;
+    return true;
 }
 
-// Slots of the standard loop: 16 bytes of the narrowest elementwise tensor, or fewer elements where the tensors (or the
-// channels) are not a multiple of that.
-uint32_t standardSlot(const std::vector<const KernelSource*>& kernels, uint64_t elements, uint64_t channels) {
+// The standard loop's slot: 16 bytes of the narrowest elementwise tensor, or fewer elements where the tensors (or the
+// channels, or what a Mapped tensor holds together) are not a multiple of that. A launch of more blocks than kSpreadBlocks
+// whose slot is fewer has threads that take several, up to 16 bytes of that tensor (zip 2553, RTX 5090: 2 to 4 % less time of
+// networks with groups of 4 and 8 bytes a slot).
+struct StandardLoop {
+    uint32_t slot = 1, slots_per_thread = 1;
+};
+constexpr uint64_t kSpreadBlocks = 768;  // as the concatenate's launches, which were measured on both sides of it (Concatenate.cu)
+
+StandardLoop standardLoop(const std::vector<const KernelSource*>& kernels, const GroupElements& sizes, uint64_t channels) {
     uint32_t narrowest = 4;
     bool by_channel = false;
     for (const KernelSource* kernel : kernels) {
         for (const std::vector<KernelPort>* ports : {&kernel->inputs, &kernel->outputs}) {
             for (const KernelPort& port : *ports) {
-                if (port.access == PortAccess::Elementwise) narrowest = std::min(narrowest, elementBytes(port.dtype));
+                if (isInSlots(port)) narrowest = std::min(narrowest, elementBytes(port.dtype));
                 by_channel = by_channel || port.access == PortAccess::Channel;
             }
         }
     }
-    for (uint32_t slot = 16 / narrowest; slot > 1; slot /= 2)
-        if (elements % slot == 0 && (!by_channel || channels % slot == 0) && withinRows(kernels, elements, slot)) return slot;
-    return 1;
+    StandardLoop loop;
+    const uint32_t widest = 16 / narrowest;
+    const auto fits = [&](uint32_t slot) { return sizes.after % slot == 0 && (!by_channel || channels % slot == 0) && inOnePlace(kernels, slot, kernels.size()); };
+    for (loop.slot = widest; loop.slot > 1 && !fits(loop.slot);) loop.slot /= 2;
+    while (loop.slot * loop.slots_per_thread < widest && sizes.after / loop.slot > kSpreadBlocks * kStandardLoopThreads * loop.slots_per_thread) loop.slots_per_thread *= 2;
+    return loop;
 }
+
+// An element of an Other port's tensor, or of one that is read as it is (isNumber), which may be of a type no value of a kernel is.
+uint32_t otherElementBytes(DataType dtype) { return dtype == DataType::UINT8 ? 1U : dtype == DataType::UINT32 ? 4U : dtype == DataType::INT64 ? 8U : elementBytes(dtype); }
+// Whether a port is one integer for all of its kernel's elements, which its text has as it is and no FP32 value.
+bool isNumber(const KernelPort& port) { return port.dtype == DataType::INT64 && port.access == PortAccess::Mapped && port.map.steps.empty(); }
 
 // The parameter of the name, among those the kernel's author wrote or in a struct of them; null where there is none.
 const KernelParameter* parameterNamed(const std::vector<KernelParameter>& parameters, const std::string& name) {
@@ -168,9 +239,32 @@ const KernelParameter* parameterNamed(const std::vector<KernelParameter>& parame
 
 std::string num(uint64_t value) { return std::to_string(value) + "ull"; }
 
-std::string standardLoopBody(uint64_t channels, uint32_t slot) {
+std::string standardLoopBody(uint64_t channels, const StandardLoop& loop) {
     const std::string at = "at";
+    const uint32_t slot = loop.slot;
     std::string text;
+    if (loop.slots_per_thread > 1) {
+        // Slot s of a warp's threads are beside each other. All are loaded before the first is computed and stored.
+        text += "  // A thread takes " + std::to_string(loop.slots_per_thread) + " slots of " + std::to_string(slot) + " elements, " + std::to_string(kStandardLoopThreads) + " slots apart.\n";
+        text += "  const unsigned long long packet = static_cast<unsigned long long>(blockIdx.x) * " + num(uint64_t{kStandardLoopThreads} * loop.slots_per_thread) + " + threadIdx.x;\n";
+        text += "  if (packet >= packets) return;\n";
+        const auto guard = [](uint32_t s) { return s == 0 ? std::string() : "has" + std::to_string(s); };  // whether the thread has the slot
+        for (uint32_t s = 0; s < loop.slots_per_thread; ++s) {
+            const std::string n = std::to_string(s), of_slot = "at" + n;
+            if (s != 0) text += "  const bool " + guard(s) + " = packet + " + num(uint64_t{s} * kStandardLoopThreads) + " < packets;\n";
+            text += "  const unsigned long long " + of_slot + " = (packet + " + num(uint64_t{s} * kStandardLoopThreads) + ") * " + num(slot) + ";\n";
+            text += mark("channels early", {n, guard(s), "(" + of_slot + " % " + num(std::max<uint64_t>(channels, 1)) + ")"});
+            text += Marks::early(s, guard(s), of_slot);
+        }
+        for (uint32_t s = 0; s < loop.slots_per_thread; ++s) {
+            const std::string n = std::to_string(s);
+            text += s == 0 ? "  {\n" : "  if (" + guard(s) + ") {\n";
+            text += mark("channels", {n});
+            text += mark("element", {n, "at" + n});
+            text += "  }\n";
+        }
+        return text;
+    }
     text += "  // A thread takes one slot of " + std::to_string(slot) + " elements.\n";
     text += "  const unsigned long long packet = static_cast<unsigned long long>(blockIdx.x) * " + num(kStandardLoopThreads) + " + threadIdx.x;\n";
     text += "  if (packet >= packets) return;\n";
@@ -196,6 +290,29 @@ std::string store(const std::string& port, uint32_t slot, const std::string& ind
 
 }  // namespace Marks
 
+IndexMap indexMapOf(const std::vector<IndexAxis>& axes, uint64_t offset) {
+    IndexMap map;
+    map.offset = offset;
+    uint64_t inner = 1;
+    for (auto axis = axes.rbegin(); axis != axes.rend(); ++axis) {
+        if (axis->stride != 0 && axis->extent > 1) {
+            if (!map.steps.empty() && map.steps.back().inner * map.steps.back().extent == inner && map.steps.back().stride * map.steps.back().extent == axis->stride) {
+                map.steps.back().extent *= axis->extent;
+            } else {
+                map.steps.push_back({inner, axis->extent, axis->stride});
+            }
+        }
+        inner *= axis->extent;
+    }
+    return map;
+}
+
+bool isOnePlaceEach(const IndexMap& map, uint64_t elements) {
+    uint64_t places = 1;
+    for (const IndexMap::Step& step : map.steps) places *= step.extent;
+    return places == elements;
+}
+
 void validateSequence(const std::vector<KernelSource>& sequence) {
     std::map<std::string, const KernelPort*> seen;  // a tensor's first port
     std::set<std::string> made, read;
@@ -207,7 +324,8 @@ void validateSequence(const std::vector<KernelSource>& sequence) {
             if (kernel.block_threads == 0) refuse("a loop has its block's threads");
             const uint32_t slot = kernel.elements_per_slot;
             const auto is_slot = [](uint32_t elements) { return elements == 1 || elements == 2 || elements == 4 || elements == 8; };
-            if (!is_slot(slot) || (kernel.widest_slot != 0 && !is_slot(kernel.widest_slot))) refuse("a slot is 1, 2, 4 or 8 elements");
+            if (!is_slot(slot) || (kernel.widest_slot != 0 && !is_slot(kernel.widest_slot)) || (kernel.output_slot != 0 && !is_slot(kernel.output_slot))) refuse("a slot is 1, 2, 4 or 8 elements");
+            if (kernel.output_slot != 0 && kernel.parameters.empty()) refuse("only an annotated loop has an output's slot of its own");
             if (!kernel.parameters.empty()) {
                 const size_t named = kernel.inputs.size() + kernel.outputs.size() + kernel.scalars.size();
                 size_t written = 0;
@@ -232,12 +350,22 @@ void validateSequence(const std::vector<KernelSource>& sequence) {
             for (const KernelPort& port : *ports) {
                 if (!isIdentifier(port.name) || !names.insert(port.name).second) refuse("its ports' names are different identifiers: " + port.name);
                 if (port.tensor.empty() || port.elements == 0) refuse("port " + port.name + " has no tensor");
-                if (!isValueDType(port.dtype)) refuse("port " + port.name + " is not FP32, FP16 or BF16");
-                if (outputs && port.access == PortAccess::Channel) refuse("port " + port.name + ": an output is Elementwise or Other");
+                if (!isValueDType(port.dtype) && !isFp8DType(port.dtype) && !(isNumber(port) && !outputs)) {
+                    const bool its_own = port.access == PortAccess::Other && parameterNamed(kernel.parameters, port.name) != nullptr;
+                    if (!its_own || (port.dtype != DataType::UINT8 && port.dtype != DataType::UINT32))
+                        refuse("port " + port.name + " is not FP32, FP16, BF16 or FP8 (or UINT8 or UINT32, of a tensor that only the text of its author touches, or INT64, of one value for all elements)");
+                }
+                if (outputs && port.access == PortAccess::Channel) refuse("port " + port.name + ": an output is not one value a channel");
                 if (port.access == PortAccess::Channel && port.elements != kernel.channels) refuse("port " + port.name + " is one value a channel");
-                if (port.access == PortAccess::Row) {
-                    if (outputs || kernel.ownsLoop()) refuse("port " + port.name + ": a value a row is an input of a kernel in any loop");
-                    if (elements % port.elements != 0) refuse("port " + port.name + " is one value a row");
+                if (port.access == PortAccess::Mapped) {
+                    if (kernel.ownsLoop()) refuse("port " + port.name + ": a Mapped port is of a kernel in any loop");
+                    if (const std::string why = whyNoMap(port.map, elements, port.elements, outputs); !why.empty()) refuse("port " + port.name + "'s map: " + why);
+                }
+                if (port.access == PortAccess::Part) {
+                    const KernelPart& part = port.part;
+                    if (kernel.ownsLoop()) refuse("port " + port.name + ": a Part is of a kernel in any loop");
+                    if (part.span == 0 || part.offset + part.span > part.slice || elements % part.slice != 0 || port.elements != elements / part.slice * part.span)
+                        refuse("port " + port.name + " is no span of every slice of its kernel's elements");
                 }
                 if (port.access == PortAccess::Elementwise) {
                     elementwise = true;
@@ -299,7 +427,9 @@ class Writer {
         if (group.empty()) throw std::invalid_argument("Kernel stitcher: an empty group.");
         const std::vector<const KernelSource*> kernels = pointers(group);
         if (const std::string why = whyNoGroup(kernels); !why.empty()) throw std::invalid_argument("Kernel stitcher: not one kernel: " + why + ".");
-        (void)groupShape(kernels, out_.elements, out_.channels);
+        (void)groupShape(kernels, sizes_, channels_);
+        out_.elements = sizes_.after != 0 ? sizes_.after : sizes_.before;
+        out_.channels = sizes_.after != 0 ? channels_.after : channels_.before;
         for (size_t k = 0; k < group.size(); ++k) {
             if (group[k].ownsLoop()) out_.owner = static_cast<int>(k);
             for (const KernelPort& port : group[k].outputs) maker_[port.tensor] = k;
@@ -317,13 +447,16 @@ class Writer {
             body_ = owner.body;
             scalars_ = owner.scalars;
         } else {
-            out_.elements_per_slot = standardSlot(kernels, out_.elements, out_.channels);
+            const StandardLoop loop = standardLoop(kernels, sizes_, out_.channels);
+            out_.elements_per_slot = loop.slot;
+            out_.slots_per_thread = loop.slots_per_thread;
             out_.block_threads = kStandardLoopThreads;
-            body_ = standardLoopBody(out_.channels, out_.elements_per_slot);
+            body_ = standardLoopBody(out_.channels, loop);
             scalars_ = {{"unsigned long long", "packets"}};
         }
-        lanes_ = out_.elements_per_slot;
-        if (out_.channels != 0 && out_.channels % lanes_ != 0) throw std::invalid_argument("Kernel stitcher: a loop's slot crosses rows of the channels.");
+        slot_before_ = slot_after_ = lanes_ = out_.elements_per_slot;
+        if (out_.owner >= 0 && group[static_cast<size_t>(out_.owner)].output_slot != 0) slot_after_ = group[static_cast<size_t>(out_.owner)].output_slot;
+        if (channels_.before % slot_before_ != 0 || channels_.after % slot_after_ != 0) throw std::invalid_argument("Kernel stitcher: a loop's slot crosses rows of the channels.");
     }
 
     StitchedKernel write() {
@@ -345,6 +478,11 @@ class Writer {
             const std::string& what = fields.front();
             if (what == "setup" && fields.size() == 2) {
                 setup(text, fields[1]);
+            } else if (what == "channels early" && fields.size() == 4) {
+                for (const auto& [kernel, port] : channelPorts(0, group_.size())) loadRaw(text, rawName(kernel, *port, fields[1]), pointer(kernel, *port), port->dtype, fields[2], fields[3]);
+            } else if (what == "channels" && fields.size() == 2) {
+                if (fields[1] == "0") ++setups_;
+                for (const auto& [kernel, port] : channelPorts(0, group_.size())) channelValues(text, rawName(kernel, *port, fields[1]), kernel, *port);
             } else if (what == "early" && fields.size() == 4) {
                 early(text, fields[1], fields[2], fields[3]);
             } else if (what == "element" && fields.size() == 3) {
@@ -378,7 +516,10 @@ class Writer {
             argument.dtype = port.dtype;
             argument.elements = port.elements;
             argument.written = output;
-            argument.alignment_bytes = std::max(port.alignment_bytes, elementBytes(port.dtype) * (port.access == PortAccess::Elementwise ? packetElements(port.dtype) : 1));
+            on(static_cast<int>(kernel) < out_.owner || (isOwner(kernel) && !output) ? Side::Before : Side::After);
+            argument.alignment_bytes = port.access == PortAccess::Elementwise || port.access == PortAccess::Part || (port.access == PortAccess::Mapped && !isOneValue(port.map, lanes_))
+                                           ? std::max(port.alignment_bytes, elementBytes(port.dtype) * packetElements(port.dtype))
+                                           : std::max(port.alignment_bytes, otherElementBytes(port.dtype));
             out_.arguments.push_back(argument);
             if (of_struct >= 0) return;
             parameters += (parameters.empty() ? "" : ", ") +
@@ -435,16 +576,33 @@ class Writer {
         // A profiler shows the name: what is in the kernel, as far as a name goes.
         constexpr size_t kMostName = 200;
         out_.name = ("thor_" + out_.name).substr(0, kMostName);
+        std::string preludes = as_written ? owner->prelude : "";
+        std::set<std::string> there;
+        for (const KernelSource& kernel : group_)
+            if (!kernel.ownsLoop() && there.insert(kernel.prelude).second) preludes += kernel.prelude;
         const bool states_slot = owner != nullptr && owner->widest_slot > owner->elements_per_slot;
-        out_.source = formatIncludes(dtypes) + "\n" + (states_slot ? "#define THOR_STITCH_SLOT " + std::to_string(lanes_) + "\n" : "") + (sets_packets_ ? kSetPacket : "") + (as_written ? owner->prelude : "") + "extern \"C\" __global__\nvoid " +
+        out_.source = formatIncludes(dtypes) + "\n" + (states_slot ? "#define THOR_STITCH_SLOT " + std::to_string(slot_before_) + "\n" : "") + (sets_packets_ ? kSetPacket : "") + preludes + "extern \"C\" __global__\nvoid " +
                       (as_written && !owner->attributes.empty() ? owner->attributes + " " : "") + out_.name + "(" + parameters + ") {\n" + absent + text.str() + "}\n";
         return std::move(out_);
     }
 
    private:
-    // A tensor's FP32 values in a slot, by the element of the slot; by valueName.
+    // A tensor's FP32 values in a slot, by the element of the slot; by valueName: a tensor may be read by several maps.
     using Values = std::map<std::string, std::vector<std::string>>;
-    [[nodiscard]] static std::string valueName(const KernelPort& port) { return port.access == PortAccess::Row ? port.tensor + " a row" : port.tensor; }
+    [[nodiscard]] static std::string valueName(const KernelPort& port) {
+        if (port.access == PortAccess::Part) return port.tensor + " part " + std::to_string(port.part.slice) + "," + std::to_string(port.part.offset) + "," + std::to_string(port.part.span);
+        if (port.access != PortAccess::Mapped) return port.tensor;
+        std::string name = port.tensor + " at " + std::to_string(port.map.offset);
+        for (const IndexMap::Step& step : port.map.steps) name += " " + std::to_string(step.inner) + "," + std::to_string(step.extent) + "," + std::to_string(step.stride);
+        return name;
+    }
+    // Whether the port has one value for the slot being written.
+    [[nodiscard]] bool hasOneValue(const KernelPort& port) const { return port.access == PortAccess::Mapped && isOneValue(port.map, lanes_); }
+
+    // The side of the loop that is being written: before it, what makes its input and its loads; after it, its stores and what
+    // reads its output. lanes_ is that side's slot. Without an owner there is one side.
+    enum class Side { Before, After };
+    void on(Side side) { lanes_ = side == Side::Before ? slot_before_ : slot_after_; }
 
     [[nodiscard]] bool isOwner(size_t kernel) const { return out_.owner == static_cast<int>(kernel); }
     [[nodiscard]] bool isInside(const std::string& tensor) const { return inside_.contains(tensor); }
@@ -460,13 +618,14 @@ class Writer {
         uint32_t narrowest = 4;
         for (size_t k = 0; k < owner; ++k) {
             for (const KernelPort& port : group_[k].inputs)
-                if (port.access == PortAccess::Elementwise && !isInside(port.tensor)) narrowest = std::min(narrowest, elementBytes(port.dtype));
+                if (isInSlots(port) && !isInside(port.tensor)) narrowest = std::min(narrowest, elementBytes(port.dtype));
             for (const KernelPort& port : group_[k].outputs)
-                if (port.access == PortAccess::Elementwise && isStored(port.tensor)) narrowest = std::min(narrowest, elementBytes(port.dtype));
+                if (isInSlots(port) && isStored(port.tensor)) narrowest = std::min(narrowest, elementBytes(port.dtype));
         }
         const uint32_t least = group_[owner].elements_per_slot;
         uint32_t slot = std::max(least, std::min(group_[owner].widest_slot, 4 / narrowest));
-        while (slot > least && ((out_.channels != 0 && out_.channels % slot != 0) || !withinRows(kernels, out_.elements, slot))) slot /= 2;
+        const size_t end = group_[owner].output_slot != 0 ? owner : kernels.size();  // whose slot it is
+        while (slot > least && (channels_.before % slot != 0 || !inOnePlace(kernels, slot, end))) slot /= 2;
         return slot;
     }
 
@@ -489,33 +648,95 @@ class Writer {
                  << ");\n";
         }
     }
-    // `which`: after each packet's name, where it is one of an array ("[u]").
-    [[nodiscard]] std::vector<std::string> decoded(const std::string& name, DataType dtype, const std::string& which = "") const {
+    // A loaded slot's elements in FP32. `which`: after each packet's name, where it is one of an array ("[u]"). FP8 comes out of
+    // its format two at a time, in variables written to text; other dtypes' values are expressions of the packets.
+    [[nodiscard]] std::vector<std::string> decoded(std::ostringstream& text, const std::string& name, DataType dtype, const std::string& which = "") const {
         const uint32_t per = packetElements(dtype), bytes = per * elementBytes(dtype);
         std::vector<std::string> values;
+        if (isFp8DType(dtype) && per > 1) {
+            for (uint32_t e = 0; e < lanes_; e += 2) {
+                const std::string pair = name + "_pair" + std::to_string(e / 2);
+                text << "      const float2 " << pair << " = "
+                     << decodeFp8Pair("reinterpret_cast<const " + pairType(dtype) + "*>(&" + name + "_raw" + std::to_string(e / per * per) + which + ")[" + std::to_string(e % per / 2) + "]")
+                     << ";\n";
+                values.push_back(pair + ".x");
+                values.push_back(pair + ".y");
+            }
+            return values;
+        }
         for (uint32_t e = 0; e < lanes_; ++e)
             values.push_back(decode(packetLane(name + "_raw" + std::to_string(e / per * per) + which, bytes, dtype, e % per, /*for_write=*/false), dtype));
         return values;
     }
-    // The row of the element at `index`, of a tensor of one value a row. (A division by a constant: a multiplication, of 32
-    // bits where the elements are few enough.)
-    [[nodiscard]] std::string rowOf(const KernelPort& port, const std::string& index) const {
-        const uint64_t of_a_row = out_.elements / port.elements;
-        if (out_.elements <= uint64_t{1} << 32) return "static_cast<unsigned int>(" + index + ") / " + std::to_string(of_a_row) + "u";
-        return "(" + index + ") / " + num(of_a_row);
+    // Where in a port's tensor the slot at `index` is. (Divisions by constants: multiplications, of 32 bits where the elements
+    // are few enough.)
+    [[nodiscard]] std::string placeOf(size_t kernel, const KernelPort& port, const std::string& index) const {
+        if (port.access != PortAccess::Mapped && port.access != PortAccess::Part) return index;
+        const uint64_t elements = sizes_.of(kernel, out_.owner);
+        const bool narrow = std::max(elements, port.elements) <= uint64_t{1} << 32;
+        const auto number = [&](uint64_t value) { return narrow ? std::to_string(value) + "u" : num(value); };
+        const std::string element = narrow ? "static_cast<unsigned int>(" + index + ")" : "(" + index + ")";
+        if (port.access == PortAccess::Part) {
+            if (port.part.slice == elements) return element + " - " + number(port.part.offset);
+            return element + " / " + number(port.part.slice) + " * " + number(port.part.span) + " + " + element + " % " + number(port.part.slice) + " - " + number(port.part.offset);
+        }
+        std::string place;
+        for (const IndexMap::Step& step : port.map.steps) {
+            const bool divides = step.inner != 1, wraps = step.inner * step.extent != elements, times = step.stride != 1, adds = port.map.steps.size() > 1 || port.map.offset != 0;
+            std::string term = element;
+            if (divides) term += " / " + number(step.inner);
+            if (wraps) term += " % " + number(step.extent);
+            if (times) term = (divides || wraps ? "(" + term + ")" : term) + " * " + number(step.stride);
+            place += (place.empty() ? "" : " + ") + (adds && (divides || wraps || times) ? "(" + term + ")" : term);
+        }
+        if (port.map.offset != 0 || place.empty()) place += (place.empty() ? "" : " + ") + number(port.map.offset);
+        return place;
     }
-    // An operand of a joined kernel, for the slot at `index`: its elements, or its row's one value.
-    void loadOperand(std::ostringstream& text, const std::string& name, size_t kernel, const KernelPort& port, const std::string& guard, const std::string& index) const {
-        if (port.access != PortAccess::Row) {
-            loadRaw(text, name, pointer(kernel, port), port.dtype, guard, index);
+    // Whether the slot at `index` is in a Part's tensor. (What is before the span wraps round, past every span.)
+    [[nodiscard]] std::string isInPart(size_t kernel, const KernelPort& port, const std::string& index) const {
+        const bool narrow = sizes_.of(kernel, out_.owner) <= uint64_t{1} << 32;
+        const auto number = [&](uint64_t value) { return narrow ? std::to_string(value) + "u" : num(value); };
+        return "((" + std::string(narrow ? "static_cast<unsigned int>(" : "(") + index + ") % " + number(port.part.slice) + ") - " + number(port.part.offset) + " < " + number(port.part.span) + ")";
+    }
+    [[nodiscard]] static std::string inPartName(size_t kernel, const KernelPort& port) { return prefix(kernel) + port.name + "_has"; }
+
+    // An operand of a joined kernel, for the slot at `index`: its elements, or its one value there.
+    void loadOperand(std::ostringstream& text, const std::string& name, size_t kernel, const KernelPort& port, const std::string& guarded, const std::string& index) const {
+        const std::string in_part = port.access == PortAccess::Part ? isInPart(kernel, port, index) : "";
+        const std::string guard = guarded.empty() ? in_part : in_part.empty() ? guarded : guarded + " && " + in_part;
+        if (!hasOneValue(port)) {
+            loadRaw(text, name, pointer(kernel, port), port.dtype, guard, placeOf(kernel, port, index));
             return;
         }
         text << "      " << storageType(port.dtype) << " " << name << "_row" << (guard.empty() ? "" : "{}") << ";\n";
-        text << "      " << (guard.empty() ? "" : "if (" + guard + ") ") << name << "_row = " << pointer(kernel, port) << "[" << rowOf(port, index) << "];\n";
+        text << "      " << (guard.empty() ? "" : "if (" + guard + ") ") << name << "_row = " << pointer(kernel, port) << "[" << placeOf(kernel, port, index) << "];\n";
     }
-    [[nodiscard]] std::vector<std::string> valuesOf(const std::string& name, const KernelPort& port, const std::string& which = "") const {
-        if (port.access != PortAccess::Row) return decoded(name, port.dtype, which);
-        return std::vector<std::string>(lanes_, decode(name + "_row" + which, port.dtype));
+    // The values made for a tensor as a later kernel of the group reads them: FP32. Under a ScopedFp8RoundedBetweenKernels
+    // a value of an FP8 tensor is rounded to FP8 first, as the tensor would hold it, two at a time: fused FP8 layers then
+    // give what they give apart.
+    [[nodiscard]] std::vector<std::string> asStored(std::ostringstream& text, const std::string& name, DataType dtype, const std::vector<std::string>& values) const {
+        if (!isFp8DType(dtype) || !ScopedFp8RoundedBetweenKernels::active()) return values;
+        std::vector<std::string> rounded;
+        for (size_t e = 0; e < values.size(); e += 2) {
+            const std::string held = name + "_as_stored" + std::to_string(e / 2);
+            if (e + 1 < values.size()) {
+                text << "      const float2 " << held << " = " << decodeFp8Pair(encodePair(values[e], values[e + 1], dtype)) << ";\n";
+                rounded.push_back(held + ".x");
+                rounded.push_back(held + ".y");
+            } else {
+                text << "      const float " << held << " = " << decode(encode(values[e], dtype), dtype) << ";\n";
+                rounded.push_back(held);
+            }
+        }
+        return rounded;
+    }
+    [[nodiscard]] std::vector<std::string> valuesOf(std::ostringstream& text, const std::string& name, const KernelPort& port, const std::string& which = "") const {
+        if (!hasOneValue(port)) return decoded(text, name, port.dtype, which);
+        if (isNumber(port)) return std::vector<std::string>(lanes_, name + "_row" + which);
+        const std::string value = decode(name + "_row" + which, port.dtype);
+        if (!isFp8DType(port.dtype)) return std::vector<std::string>(lanes_, value);
+        text << "      const float " << name << "_value = " << value << ";\n";
+        return std::vector<std::string>(lanes_, name + "_value");
     }
     void storeSlot(std::ostringstream& text, const std::string& pointer, DataType dtype, const std::string& index, const std::vector<std::string>& values) const {
         const uint32_t per = packetElements(dtype), bytes = per * elementBytes(dtype);
@@ -527,16 +748,28 @@ class Writer {
         }
     }
 
-    // A joined kernel's text at element `lane` of a slot.
-    [[nodiscard]] std::string filled(std::string text, size_t kernel, uint32_t lane, const std::function<std::string(const KernelPort&, bool)>& value) const {
+    // The index of element `lane` of the slot at `index`. A slot is at a multiple of itself, within 16 bytes, for its packets
+    // are loaded as one: of a slot of 8 each half is at a multiple of 4. Written as `half | place in it`, the compiler has one
+    // index / 4 for the four (with + it had two, and computed a dropout's words twice).
+    [[nodiscard]] std::string indexOf(const std::string& index, uint32_t lane) const {
+        const std::string at = "static_cast<unsigned long long>(" + index + ")";
+        if (lanes_ == 1) return at;
+        const uint32_t whole = std::min(lanes_, 4U);
+        return "(" + at + " / " + num(whole) + " * " + num(whole) + (lane >= whole ? " + " + num(lane / whole * whole) : "") + " | " + num(lane % whole) + ")";
+    }
+
+    // A joined kernel's text at element `lane` of the slot at `index`.
+    [[nodiscard]] std::string filled(std::string text, size_t kernel, const std::string& index, uint32_t lane, const std::function<std::string(const KernelPort&, bool)>& value) const {
         const std::string suffix = "_" + std::to_string(lane);
         const KernelSource& source = group_[kernel];
         for (const std::vector<KernelPort>* ports : {&source.inputs, &source.outputs}) {
             for (const KernelPort& port : *ports) {
+                if (port.access == PortAccess::Part) replaceAll(text, "{" + port.name + "?}", inPartName(kernel, port));
                 if (text.find("{" + port.name + "}") == std::string::npos) continue;
                 replaceAll(text, "{" + port.name + "}", port.access == PortAccess::Channel ? prefix(kernel) + port.name + suffix : value(port, ports == &source.outputs));
             }
         }
+        replaceAll(text, "{i}", indexOf(index, lane));
         replaceAll(text, "{j}", suffix);
         return text;
     }
@@ -546,22 +779,36 @@ class Writer {
         loadChannels(text, 0, group_.size(), channel);
     }
 
-    // What the kernels [from, to) read a value a channel, for the slot whose first element is of `channel`.
-    void loadChannels(std::ostringstream& text, size_t from, size_t to, const std::string& channel) const {
+    // The values a channel that the kernels [from, to) read.
+    [[nodiscard]] std::vector<std::pair<size_t, const KernelPort*>> channelPorts(size_t from, size_t to) const {
+        std::vector<std::pair<size_t, const KernelPort*>> out;
+        for (size_t k = from; k < to; ++k)
+            for (const KernelPort& port : group_[k].inputs)
+                if (port.access == PortAccess::Channel && !isOwner(k)) out.emplace_back(k, &port);
+        return out;
+    }
+    // Those of a loaded slot, by the names a joined kernel's text has them by.
+    void channelValues(std::ostringstream& text, const std::string& name, size_t kernel, const KernelPort& port, const std::string& which = "") const {
+        const std::vector<std::string> values = decoded(text, name, port.dtype, which);
+        for (uint32_t e = 0; e < lanes_; ++e) text << "      const float " << prefix(kernel) << port.name << "_" << e << " = " << values[e] << ";\n";
+    }
+
+    // What the kernels [from, to) read a value a channel, for the slot whose first element is of `channel`, under guard.
+    void loadChannels(std::ostringstream& text, size_t from, size_t to, const std::string& channel, const std::string& guard = "") const {
         for (size_t k = from; k < to; ++k) {
             if (isOwner(k)) continue;
             for (const KernelPort& port : group_[k].inputs) {
                 if (port.access != PortAccess::Channel) continue;
                 // A slot's channels are a slot of [channels]: loaded as one, as Thor's expression kernels load theirs.
                 const std::string name = prefix(k) + port.name + "_channels";
-                loadRaw(text, name, pointer(k, port), port.dtype, "", channel);
-                const std::vector<std::string> values = decoded(name, port.dtype);
+                loadRaw(text, name, pointer(k, port), port.dtype, guard, channel);
+                const std::vector<std::string> values = decoded(text, name, port.dtype);
                 for (uint32_t e = 0; e < lanes_; ++e) text << "  const float " << prefix(k) << port.name << "_" << e << " = " << values[e] << ";\n";
             }
         }
     }
 
-    // The tensors the kernels [from, to) read an element, or a value a row, at a time and that are not made in the group,
+    // The tensors the kernels [from, to) read an element at a time, in turn or by a map, and that are not made in the group,
     // each once.
     [[nodiscard]] std::vector<std::pair<size_t, const KernelPort*>> operands(size_t from, size_t to) const {
         std::vector<std::pair<size_t, const KernelPort*>> out;
@@ -569,11 +816,12 @@ class Writer {
         for (size_t k = from; k < to; ++k) {
             if (isOwner(k)) continue;
             for (const KernelPort& port : group_[k].inputs)
-                if ((port.access == PortAccess::Elementwise || port.access == PortAccess::Row) && !isInside(port.tensor) && tensors.insert(valueName(port)).second)
+                if (isForAnElement(port) && !isInside(port.tensor) && tensors.insert(valueName(port)).second)
                     out.emplace_back(k, &port);
         }
         return out;
     }
+    [[nodiscard]] static bool isForAnElement(const KernelPort& port) { return port.access == PortAccess::Elementwise || port.access == PortAccess::Mapped || port.access == PortAccess::Part; }
     [[nodiscard]] static std::string rawName(size_t kernel, const KernelPort& port, const std::string& slot) {
         return prefix(kernel) + port.name + "_slot" + slot;
     }
@@ -584,26 +832,29 @@ class Writer {
         for (const auto& [kernel, port] : operands(from, group_.size())) loadOperand(text, rawName(kernel, *port, slot), kernel, *port, guard, index);
     }
 
-    // The kernels [from, to) at a slot, on the values already there, and their stores. held: their operands are the held
+    // The kernels [from, to) at a slot, on the values already there, and their stores (stores). held: their operands are the held
     // slot's (holdOperands) at this place ("[u]").
-    void run(std::ostringstream& text, size_t from, size_t to, const std::string& slot, const std::string& index, Values& values, const std::string& held = "") {
+    void run(std::ostringstream& text, size_t from, size_t to, const std::string& slot, const std::string& index, Values& values, const std::string& held = "", bool stores = true) {
         const bool before_owner = out_.owner >= 0 && to <= static_cast<size_t>(out_.owner);
         for (const auto& [kernel, port] : operands(from, to)) {
             const std::string name = rawName(kernel, *port, slot);
             if (!held.empty()) {
-                values[valueName(*port)] = valuesOf(name, *port, held);
+                values[valueName(*port)] = valuesOf(text, name, *port, held);
                 continue;
             }
             // (What runs before the owner's load is that load: its operands are loaded in its place.)
             if (before_owner || !early_.contains(slot)) loadOperand(text, name, kernel, *port, "", index);
-            values[valueName(*port)] = valuesOf(name, *port);
+            values[valueName(*port)] = valuesOf(text, name, *port);
         }
         for (size_t k = from; k < to; ++k) {
             const KernelSource& kernel = group_[k];
             text << "      // " << kernel.label << "\n";
+            for (const std::vector<KernelPort>* ports : {&kernel.inputs, &kernel.outputs})
+                for (const KernelPort& port : *ports)
+                    if (port.access == PortAccess::Part) text << "      const bool " << inPartName(k, port) << " = " << isInPart(k, port, index) << ";\n";
             for (const KernelPort& port : kernel.outputs) {
-                if (port.access != PortAccess::Elementwise) continue;
-                std::vector<std::string>& made = values[port.tensor];
+                if (!isForAnElement(port)) continue;
+                std::vector<std::string>& made = values[valueName(port)];
                 made.clear();
                 for (uint32_t e = 0; e < lanes_; ++e) {
                     made.push_back(prefix(k) + port.name + "_" + std::to_string(e));
@@ -611,21 +862,30 @@ class Writer {
                 }
             }
             for (uint32_t e = 0; e < lanes_; ++e) {
-                text << "      { " << filled(kernel.value, k, e, [&](const KernelPort& port, bool) -> std::string {
+                text << "      { " << filled(kernel.value, k, index, e, [&](const KernelPort& port, bool) -> std::string {
                     const auto found = values.find(valueName(port));
                     if (port.access == PortAccess::Other || found == values.end())
                         throw std::invalid_argument("Kernel stitcher: " + kernel.label + ": " + port.name + " has no value at an element");
                     return found->second.at(e);
                 }) << " }\n";
             }
+            for (const KernelPort& port : kernel.outputs)
+                if (port.access == PortAccess::Elementwise && isInside(port.tensor)) values[port.tensor] = asStored(text, prefix(k) + port.name, port.dtype, values[port.tensor]);
         }
+        if (!stores) return;
         // After every load and value of the slot: a store keeps the compiler from moving a later load above it.
         for (size_t k = from; k < to; ++k)
             for (const KernelPort& port : group_[k].outputs)
-                if (port.access == PortAccess::Elementwise && isStored(port.tensor)) storeSlot(text, pointer(k, port), port.dtype, index, values.at(port.tensor));
+                if (isForAnElement(port) && isStored(port.tensor)) {
+                    const bool guarded = port.access == PortAccess::Part;
+                    if (guarded) text << "      if (" << inPartName(k, port) << ") {\n";
+                    storeSlot(text, pointer(k, port), port.dtype, placeOf(k, port, index), values.at(valueName(port)));
+                    if (guarded) text << "      }\n";
+                }
     }
 
     void load(std::ostringstream& text, const std::string& name, const std::string& slot, const std::string& index, const std::vector<std::string>& into) {
+        on(Side::Before);
         const size_t owner = static_cast<size_t>(out_.owner);
         const KernelPort& port = portNamed(group_[owner].inputs, name, group_[owner].label);
         if (port.access != PortAccess::Elementwise || into.size() != lanes_) throw std::invalid_argument("Kernel stitcher: a load mark is of a slot of an elementwise input.");
@@ -637,20 +897,21 @@ class Writer {
             from = values.at(port.tensor);
         } else {
             loadRaw(text, "loaded_" + name, name, port.dtype, "", index);
-            from = decoded("loaded_" + name, port.dtype);
+            from = decoded(text, "loaded_" + name, port.dtype);
         }
         for (uint32_t e = 0; e < lanes_; ++e) text << "      " << into[e] << " = " << from[e] << ";\n";
         text << "      }\n";
     }
 
     void store(std::ostringstream& text, const std::string& name, const std::string& slot, const std::string& index, const std::vector<std::string>& from) {
+        on(Side::After);
         const size_t owner = static_cast<size_t>(out_.owner);
         const KernelPort& port = portNamed(group_[owner].outputs, name, group_[owner].label);
         if (port.access != PortAccess::Elementwise || from.size() != lanes_) throw std::invalid_argument("Kernel stitcher: a store mark is of a slot of an elementwise output.");
         text << "      {\n";
         if (owner + 1 < group_.size()) {
             Values values;
-            values[port.tensor] = from;
+            values[port.tensor] = asStored(text, name, port.dtype, from);
             run(text, owner + 1, group_.size(), slot, index, values);
         }
         if (isStored(port.tensor)) storeSlot(text, name, port.dtype, index, from);
@@ -664,14 +925,19 @@ class Writer {
         const auto refuse = [&](const std::string& why) { throw std::invalid_argument("Kernel stitcher: " + group_[owner].label + ": " + why + ": " + written); };
         // Between its braces a slot's names are its own: one name for every slot will do.
         const std::string slot = "0";
-        if (fields[0] == "early" && fields.size() == 3) {
-            loadChannels(text, owner + 1, group_.size(), fields[2]);
-            early(text, slot, "", fields[1]);
+        if (fields[0] == "early" && (fields.size() == 3 || fields.size() == 4)) {
+            on(Side::After);
+            const std::string guard = fields.size() == 4 ? fields[3] : "";
+            const std::string channel = fields[2] == "*" ? "(" + fields[1] + ") % " + num(std::max<uint64_t>(channels_.after, 1)) : fields[2];
+            loadChannels(text, owner + 1, group_.size(), channel, guard);
+            early(text, slot, guard, fields[1]);
             return;
         }
         const bool holds = (fields[0] == "hold" && fields.size() == 3) || ((fields[0] == "fetch" || fields[0] == "use") && fields.size() == 5);
-        const bool loads = holds || (fields[0] == "load" && fields.size() == 5);
+        const bool peeks = fields[0] == "peek" && fields.size() == 4;
+        const bool loads = holds || peeks || (fields[0] == "load" && fields.size() == 5);
         if (!loads && !(fields[0] == "store" && fields.size() == 4)) refuse("not an annotation");
+        on(loads ? Side::Before : Side::After);
         std::string as_written, line;
         bool ended = false;
         while (!ended && std::getline(lines, line)) {
@@ -691,6 +957,15 @@ class Writer {
             }
             if (holds) {
                 held(text, port, slot, fields);
+                return;
+            }
+            if (peeks) {
+                text << "      {\n";
+                loadChannels(text, 0, owner, "(" + fields[2] + ") % " + num(channels_.before));
+                Values values;
+                run(text, 0, owner, slot, fields[2], values, "", /*stores=*/false);
+                give(text, values.at(port.tensor), fields[3]);
+                text << "      }\n";
                 return;
             }
             text << "      {\n";
@@ -715,6 +990,7 @@ class Writer {
             Values values;
             for (uint32_t e = 0; e < lanes_; ++e) values[port.tensor].push_back(array ? name.substr(0, name.size() - every.size()) + "[" + std::to_string(e) + "]" : name);
             text << "      {\n";
+            values[port.tensor] = asStored(text, "stored_" + port.name, port.dtype, values[port.tensor]);
             run(text, owner + 1, group_.size(), slot, fields[2], values);
             text << "      }\n";
         }
@@ -726,12 +1002,11 @@ class Writer {
         const size_t owner = static_cast<size_t>(out_.owner);
         // A value a channel is an operand of the slot too: the channels change from step to step.
         std::vector<std::pair<size_t, const KernelPort*>> all = operands(0, owner);
-        for (size_t k = 0; k < owner; ++k)
-            for (const KernelPort& port : group_[k].inputs)
-                if (port.access == PortAccess::Channel) all.emplace_back(k, &port);
+        const std::vector<std::pair<size_t, const KernelPort*>> channels = channelPorts(0, owner);
+        all.insert(all.end(), channels.begin(), channels.end());
         const auto packets = [&](const KernelPort& port, const auto& each) {  // of a slot: type, name, what it is loaded from
             const uint32_t per = packetElements(port.dtype);
-            if (port.access == PortAccess::Row) return each(storageType(port.dtype), "_row", 0U);
+            if (hasOneValue(port)) return each(storageType(port.dtype), "_row", 0U);
             for (uint32_t first = 0; first < lanes_; first += per) each(packetType(per * elementBytes(port.dtype), port.dtype), "_raw" + std::to_string(first), first);
         };
         if (fields[0] == "hold") {
@@ -744,11 +1019,12 @@ class Writer {
             const std::string& index = fields[4];
             text << "      if (" << fields[3] << ") {\n";
             for (const auto& [kernel, port] : all) {
-                const std::string first_element = port->access == PortAccess::Channel ? "(" + index + ") % " + num(out_.channels) : index;
+                const std::string first_element = port->access == PortAccess::Channel ? "(" + index + ") % " + num(channels_.before) : placeOf(kernel, *port, index);
+                const std::string in_part = port->access == PortAccess::Part ? "if (" + isInPart(kernel, *port, index) + ") " : "";
                 packets(*port, [&](const std::string& type, const std::string& part, uint32_t first) {
-                    text << "        " << rawName(kernel, *port, slot) << part << which << " = ";
-                    if (port->access == PortAccess::Row)
-                        text << pointer(kernel, *port) << "[" << rowOf(*port, index) << "];\n";
+                    text << "        " << in_part << rawName(kernel, *port, slot) << part << which << " = ";
+                    if (hasOneValue(*port))
+                        text << pointer(kernel, *port) << "[" << first_element << "];\n";
                     else
                         text << "*reinterpret_cast<const " << type << "*>(" << at(pointer(kernel, *port), first_element, first) << ");\n";
                 });
@@ -757,35 +1033,44 @@ class Writer {
             return;
         }
         text << "      {\n";
-        for (const auto& [kernel, port] : all) {
-            if (port->access != PortAccess::Channel) continue;
-            const std::vector<std::string> values = decoded(rawName(kernel, *port, slot), port->dtype, which);
-            for (uint32_t e = 0; e < lanes_; ++e) text << "      const float " << prefix(kernel) << port->name << "_" << e << " = " << values[e] << ";\n";
-        }
+        for (const auto& [kernel, port] : channels) channelValues(text, rawName(kernel, *port, slot), kernel, *port, which);
         Values values;
         run(text, 0, owner, slot, fields[3], values, which);
-        const std::string& into = fields[4];
-        const size_t star = into.find('*');
-        if (star == std::string::npos && lanes_ != 1) throw std::invalid_argument("Kernel stitcher: " + group_[owner].label + ": a slot has several values: " + into);
-        for (uint32_t e = 0; e < lanes_; ++e)
-            text << "      " << (star == std::string::npos ? into : into.substr(0, star) + std::to_string(e) + into.substr(star + 1)) << " = " << values.at(made.tensor).at(e) << ";\n";
+        give(text, values.at(made.tensor), fields[4]);
         text << "      }\n";
+    }
+    // A slot's values to the owner's: one variable, or an expression with * for the element of the slot.
+    void give(std::ostringstream& text, const std::vector<std::string>& values, const std::string& into) const {
+        const size_t star = into.find('*');
+        if (star == std::string::npos && lanes_ != 1) throw std::invalid_argument("Kernel stitcher: " + group_[static_cast<size_t>(out_.owner)].label + ": a slot has several values: " + into);
+        for (uint32_t e = 0; e < lanes_; ++e)
+            text << "      " << (star == std::string::npos ? into : into.substr(0, star) + std::to_string(e) + into.substr(star + 1)) << " = " << values.at(e) << ";\n";
     }
 
     const std::vector<KernelSource>& group_;
     const std::set<std::string>& stored_;
     StitchedKernel out_;
+    GroupElements sizes_, channels_;
     std::string body_;
     std::vector<KernelScalar> scalars_;
     std::map<std::string, size_t> maker_;
     std::set<std::string> inside_;  // tensors made and read in the group
     std::set<std::string> early_;   // slots with an early mark
-    uint32_t lanes_ = 1;
+    uint32_t slot_before_ = 1, slot_after_ = 1;  // elements, of each side of the loop
+    uint32_t lanes_ = 1;                         // the side's being written (on)
     int setups_ = 0;
     bool sets_packets_ = false;  // the text calls kSetPacket
 };
 
 }  // namespace
+
+namespace {
+thread_local bool fp8_rounded_between_kernels = false;
+}  // namespace
+
+ScopedFp8RoundedBetweenKernels::ScopedFp8RoundedBetweenKernels(bool rounded) : previous_(fp8_rounded_between_kernels) { fp8_rounded_between_kernels = rounded; }
+ScopedFp8RoundedBetweenKernels::~ScopedFp8RoundedBetweenKernels() { fp8_rounded_between_kernels = previous_; }
+bool ScopedFp8RoundedBetweenKernels::active() { return fp8_rounded_between_kernels; }
 
 StitchedKernel stitch(const std::vector<KernelSource>& group, const std::set<std::string>& stored) { return Writer(group, stored).write(); }
 

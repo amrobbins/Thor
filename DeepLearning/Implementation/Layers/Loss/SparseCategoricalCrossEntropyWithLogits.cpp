@@ -512,7 +512,7 @@ void SparseCategoricalCrossEntropyWithLogits::launchForCurrentTypes() {
     }
     args.classes = numClasses;
     const float weight = materializeLossWeight(lossWeight);
-    args.gradientScale = static_cast<float>(lossScalingFactor) * weight;
+    args.gradientScale = weight;
     args.lossScale = weight;
     args.ignoreIndex = ignoreIndex;
     args.labelSmoothing = labelSmoothing;

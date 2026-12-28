@@ -240,7 +240,7 @@ void expectAllClose(const std::vector<float>& actual,
     }
 }
 
-float computeStep(float lr, uint32_t batchSize) { return lr / (static_cast<float>(batchSize) * Loss::getLossScalingFactor()); }
+float computeStep(float lr, uint32_t batchSize) { return lr / static_cast<float>(batchSize); }
 
 struct SgdReferenceState {
     std::vector<float> weights;
@@ -333,7 +333,7 @@ void applyEmbeddingAdamReferencePass(AdamReferenceState& state,
     }
 
     state.t += 1.0f;
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     const float alphaT = static_cast<float>(static_cast<double>(alpha) * std::sqrt(1.0 - std::pow(static_cast<double>(beta2), state.t)) /
                                             (1.0 - std::pow(static_cast<double>(beta1), state.t)));
     for (uint64_t row = 0; row < vocabularySize; ++row) {
@@ -342,7 +342,7 @@ void applyEmbeddingAdamReferencePass(AdamReferenceState& state,
 
         for (uint64_t d = 0; d < embeddingDim; ++d) {
             const uint64_t i = row * embeddingDim + d;
-            const float g = denseGrad[i] * invBatchLossScale;
+            const float g = denseGrad[i] * invBatchSize;
             const float mNext = beta1 * state.m[i] + (1.0f - beta1) * g;
             const float vNext = beta2 * state.v[i] + (1.0f - beta2) * g * g;
             state.weights[i] -= alphaT * mNext / (std::sqrt(vNext) + epsilon);
@@ -2271,7 +2271,7 @@ TEST(EmbeddingSparseBackwardTest, FusedSparseRowSgdUpdateRoundsBf16WeightsStocha
                 sums[row * embeddingDim + d] += upstream[token * embeddingDim + d];
             }
         }
-        const float step = learningRate / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+        const float step = learningRate / static_cast<float>(batchSize);
         std::vector<float> expected = readCpuFloatTensor(cpuWeights);
         uint64_t awayFromNearest = 0;
         for (uint64_t row = 1; row < vocabularySize; ++row) {
@@ -2530,7 +2530,7 @@ TEST(EmbeddingSparseBackwardTest, FusedSparseRowUpdateAppliesAdamWithBf16Moments
         for (uint64_t d = 0; d < embeddingDim; ++d) denseGrad[row * embeddingDim + d] += upstream[token * embeddingDim + d];
     }
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     const float alphaT = static_cast<float>(static_cast<double>(alpha) * std::sqrt(1.0 - static_cast<double>(beta2)) /
                                             (1.0 - static_cast<double>(beta1)));
     std::vector<float> expectedWeights = initialWeights;
@@ -2540,7 +2540,7 @@ TEST(EmbeddingSparseBackwardTest, FusedSparseRowUpdateAppliesAdamWithBf16Moments
         if (!touched[row]) continue;
         for (uint64_t d = 0; d < embeddingDim; ++d) {
             const uint64_t i = row * embeddingDim + d;
-            const float g = denseGrad[i] * invBatchLossScale;
+            const float g = denseGrad[i] * invBatchSize;
             const float m = (1.0f - beta1) * g;
             const float v = (1.0f - beta2) * g * g;
             expectedWeights[i] -= alphaT * m / (std::sqrt(v) + epsilon);
@@ -2632,7 +2632,7 @@ TEST(EmbeddingSparseBackwardTest, FusedSparseRowUpdateReducesAndAppliesAdamWitho
         }
     }
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     const float alphaT = static_cast<float>(static_cast<double>(alpha) * std::sqrt(1.0 - std::pow(static_cast<double>(beta2), 1.0)) /
                                             (1.0 - std::pow(static_cast<double>(beta1), 1.0)));
     std::vector<float> expectedWeights = initialWeights;
@@ -2644,7 +2644,7 @@ TEST(EmbeddingSparseBackwardTest, FusedSparseRowUpdateReducesAndAppliesAdamWitho
         }
         for (uint64_t d = 0; d < embeddingDim; ++d) {
             const uint64_t i = row * embeddingDim + d;
-            const float g = denseGrad[i] * invBatchLossScale;
+            const float g = denseGrad[i] * invBatchSize;
             expectedM[i] = (1.0f - beta1) * g;
             expectedV[i] = (1.0f - beta2) * g * g;
             expectedWeights[i] -= alphaT * expectedM[i] / (std::sqrt(expectedV[i]) + epsilon);

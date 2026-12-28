@@ -152,6 +152,11 @@ FusableKernel BatchNormEpilogueKernels::fusableApply(const BatchNormKernelPlan& 
     return fusableBatchNormApply(plan, apply, epilogue_);
 }
 
+FusableKernel BatchNormEpilogueKernels::fusableBackwardSums(const BatchNormKernelPlan& plan, const BatchNormBackwardSumsFusion& sums) const {
+    requirePlan(plan);
+    return fusableBatchNormBackwardSums(plan, sums, epilogue_);
+}
+
 FusableKernel BatchNormEpilogueKernels::fusableBackwardApply(const BatchNormKernelPlan& plan, const BatchNormBackwardApplyFusion& apply) const {
     requirePlan(plan);
     return fusableBatchNormBackwardApply(plan, apply, epilogue_);
@@ -236,7 +241,8 @@ void BatchNormEpilogueKernels::backward(const BatchNormKernelPlan& plan,
                                         Tensor& dGamma,
                                         Tensor& dBeta,
                                         const Tensor& workspace,
-                                        Stream stream) const {
+                                        Stream stream,
+                                        bool summed) const {
     requirePlan(plan);
     if (!withBackward_)
         throw std::runtime_error("Thor batch normalization: these epilogue kernels were compiled without the backward.");
@@ -248,7 +254,7 @@ void BatchNormEpilogueKernels::backward(const BatchNormKernelPlan& plan,
     BatchNormPartition part = batchNormPartition(plan);
     const void* xPointer = x.getMemPtr();
     const void* dyPointer = dy.getMemPtr();
-    {
+    if (!summed) {
         // The sums read gamma, beta and the saved statistics; the finish checks them (FP32, [channels], x's GPU).
         for (const Tensor* tensor : {&gamma, &beta, &saveMean, &saveInvStd}) {
             if (!tensor->isInitialized() || tensor->getDataType() != DataType::FP32 || tensor->getTotalNumElements() < plan.channels ||

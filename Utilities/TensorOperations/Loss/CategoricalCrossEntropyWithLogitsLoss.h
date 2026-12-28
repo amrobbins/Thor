@@ -50,7 +50,7 @@ struct CategoricalCrossEntropyWithLogitsArgs {
     float* loss = nullptr;  // [rows], FP32
     uint64_t rows = 0;
     uint64_t classes = 0;
-    float gradientScale = 1.0f;  // the layer: lossScalingFactor x lossWeight
+    float gradientScale = 1.0f;  // the layer: lossWeight
     float lossScale = 1.0f;      // the layer: lossWeight
     // Optional device scalar (UINT32 / UINT64): the launch covers min(rows, *activeRowCount) rows, read on the device
     // (packed ragged values whose host count is not published). Rows from it on are neither read nor written. The grid

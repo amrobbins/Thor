@@ -37,7 +37,7 @@ class ScaleGradient : public Layer {
             return std::nullopt;
         THOR_THROW_IF_FALSE(featureInput.has_value());
         THOR_THROW_IF_FALSE(supportsDataType(featureInput.value().getDataType()));
-        return featureInput.value().clone();
+        return gradientTensorLike(featureInput.value());
     }
 
     void compileImpl() override {
@@ -67,7 +67,7 @@ class ScaleGradient : public Layer {
             return;
 
         THOR_THROW_IF_FALSE(errorIn.has_value());
-        THOR_THROW_IF_FALSE(errorIn.value().getDescriptor() == errorOut.value().getDescriptor());
+        THOR_THROW_IF_FALSE(errorIn.value().getDimensions() == errorOut.value().getDimensions());
         if (backwardPlan == nullptr || backwardPlanErrorIn.value() != errorIn.value() || backwardPlanErrorOut.value() != errorOut.value()) {
             // The compiled layer stamps its own error tensors once; a caller passing others gets a plan for those.
             stampBackwardPlan(errorIn.value(), errorOut.value(), stream);
@@ -100,13 +100,15 @@ class ScaleGradient : public Layer {
 
    private:
     void stampBackwardPlan(const Tensor &errorIn, const Tensor &errorOut, Stream &planStream) {
+        // The gradient in, as the layer after writes it; out, in the input's gradient dtype (gradientDataTypeOf).
         const DataType dataType = errorIn.getDataType();
-        THOR_THROW_IF_FALSE(supportsDataType(dataType));
-        THOR_THROW_IF_FALSE(errorIn.getDescriptor() == errorOut.getDescriptor());
+        const DataType outDataType = errorOut.getDataType();
+        THOR_THROW_IF_FALSE(supportsDataType(dataType) && supportsDataType(outDataType));
+        THOR_THROW_IF_FALSE(errorIn.getDimensions() == errorOut.getDimensions());
         const TensorPlacement placement = errorIn.getPlacement();
         THOR_THROW_IF_FALSE(placement.getMemDevice() == TensorPlacement::MemDevices::GPU);
         const Expression dy = Expression::input("dy", dataType, dataType);
-        const Expression dx = (dy * Expression(static_cast<double>(scale))).withComputeDType(DataType::FP32).withOutputDType(dataType);
+        const Expression dx = (dy * Expression(static_cast<double>(scale))).withComputeDType(DataType::FP32).withOutputDType(outDataType);
         const FusedEquation equation =
             FusedEquation::compile(Expression::outputs({{"dx", dx}}).physicalOutputs(), placement.getDeviceNum());
         ScopedGpu scopedGpu(placement.getDeviceNum());

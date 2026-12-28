@@ -4,7 +4,6 @@
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
-#include "test/DeepLearning/Api/Layers/Loss/LossNumericalTestTolerance.h"
 
 #include <gtest/gtest.h>
 
@@ -211,16 +210,12 @@ TEST(MarginRankingLossApi, NumericalRawLossAndBackwardGradientsMatchReference) {
         numericalMarginRankingGradient(input1, input2, target, margin, '1', input1.size());
     vector<float> referenceInput2Gradient =
         numericalMarginRankingGradient(input1, input2, target, margin, '2', input2.size());
-    for (float& value : referenceInput1Gradient)
-        value *= Impl::Loss::getLossScalingFactor();
-    for (float& value : referenceInput2Gradient)
-        value *= Impl::Loss::getLossScalingFactor();
 
     MarginRankingRunResult actual = runRawMarginRankingLossNetwork(input1, input2, target, margin, 4);
 
     expectClose(actual.loss, referenceLoss, 2.0e-5f);
-    expectClose(actual.input1Gradient, referenceInput1Gradient, ThorTest::lossScaleAwareGradientTolerance(2.0e-3f));
-    expectClose(actual.input2Gradient, referenceInput2Gradient, ThorTest::lossScaleAwareGradientTolerance(2.0e-3f));
+    expectClose(actual.input1Gradient, referenceInput1Gradient, 2.0e-3f);
+    expectClose(actual.input2Gradient, referenceInput2Gradient, 2.0e-3f);
 }
 
 TEST(MarginRankingLossApi, PartialBatchMasksMultiInputRawLossAndGradients) {
@@ -250,8 +245,6 @@ TEST(MarginRankingLossApi, PartialBatchMasksMultiInputRawLossAndGradients) {
     for (size_t i = firstInvalidElement; i < expectedLoss.size(); ++i)
         expectedLoss[i] = 0.0f;
     for (size_t i = 0; i < firstInvalidElement; ++i) {
-        expectedInput1Gradient[i] *= Impl::Loss::getLossScalingFactor();
-        expectedInput2Gradient[i] *= Impl::Loss::getLossScalingFactor();
     }
 
     MarginRankingRunResult actual =
@@ -260,8 +253,8 @@ TEST(MarginRankingLossApi, PartialBatchMasksMultiInputRawLossAndGradients) {
     expectClose(actual.loss, expectedLoss, 2.0e-5f);
     expectClose(actual.input1Gradient,
                 expectedInput1Gradient,
-                ThorTest::lossScaleAwareGradientTolerance(2.0e-3f));
+                2.0e-3f);
     expectClose(actual.input2Gradient,
                 expectedInput2Gradient,
-                ThorTest::lossScaleAwareGradientTolerance(2.0e-3f));
+                2.0e-3f);
 }

@@ -14,7 +14,8 @@
 //                       U[1, M]; skewed: one row M, the rest U[1, M/8]; short: U[1, M/4]).
 //   n, c, r, dilation, padding                   the geometry (n rows of up to M values, c channels, r taps).
 //   taps                gather (r loads per value) or window (one load per value; dilation 1 only). By default the
-//                       form DirectConv1d::preferredTaps picks; --taps=gather,window times both.
+//                       form DirectConv1d::preferredTaps picks; --taps=gather,window,walk times each. Gather past
+//                       DirectConv1d::kMaxKernelWidth taps is the wide form (DirectConv1d::isWide), named by_tap.
 //   active              active values (the sum of the row lengths).
 //   packet              channels per thread (--max-packet caps it).
 //   step                values a strand takes per pass of its loop (--steps; window taps only).
@@ -52,8 +53,6 @@
 //                       (a cap at or above what a kernel reaches by itself is skipped): fewer threads at work at once.
 //                       --blocks-per-sm=0,tune adds a row where tuneBlocksPerSm, timing the kernel, picks a cap.
 //
-// --wide-backward-from=N: the layer's ragged depthwise backward runs the wide form's kernels (dZ, dX, dW with dBias, the
-// filter read by tap) from N taps instead of the rule's width (DirectConv1d::kWideBackwardMinTaps); 65 for never.
 // --layer-gradients=all,nodx,nodw adds, on the ragged cases of --paths=layer, the layer's backward with some of its
 // gradients: rows of mode bwd_nodx (dW and dBias) and bwd_nodw (dX), which show what a backward's launches cost apart.
 // --paths=layer times the equations the Convolution1d layer builds for the cases its rule sends to the direct kernels
@@ -142,7 +141,7 @@
 // The ragged rows' width and padded_us columns are 0.
 //
 // Usage: thor_conv1d_benchmark [--paths=direct,direct_dense[,layer,dense,dense_gemm,ragged,ragged_gemm,ragged_group_gemm,ragged_group_blocks,ragged_fold,ragged_unfold,ragged_filter,ragged_mix,dense_fused,dense_fused_bwd,dense_layout]] [--dtypes=bf16,fp32] [--epilogues=bias_relu[,none,bias_gelu]]
-//            [--lengths=full,uniform,skewed,short[,tiny]] [--case=NAME[,NAME...]] [--taps=rule[,gather,window]]
+//            [--lengths=full,uniform,skewed,short[,tiny]] [--case=NAME[,NAME...]] [--taps=rule[,gather,window,walk]]
 //            [--neighbors=rule[,recompute,shared]]
 //            [--max-packet=rule[,N...]] [--steps=rule[,N...]] [--min-lane=0[,N...]] [--grid-multiple=1[,X...]]
 //            [--blocks-per-sm=0[,N...|,tune]] [--plane-cap-mib=rule[,whole,N...]] [--chunk-taps=N[,N...]]
@@ -598,10 +597,6 @@ int main(int argc, char** argv) {
             paths = splitList(arg.substr(8));
         } else if (arg.rfind("--modes=", 0) == 0) {
             modes = splitList(arg.substr(8));
-        } else if (arg.rfind("--wide-backward-from=", 0) == 0) {
-            // The filter width from which the layer's ragged depthwise backward runs the wide form's kernels (the rule's
-            // own without this): to time that form below the rule's width, or (65) the one kernel above it.
-            setRaggedWideBackwardMinTapsForTests(static_cast<uint32_t>(std::stoul(arg.substr(21))));
         } else if (arg.rfind("--layer-gradients=", 0) == 0) {
             layer_gradients = splitList(arg.substr(18));
             for (const std::string& gradients : layer_gradients) {
@@ -672,7 +667,7 @@ int main(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "usage: %s [--paths=direct,direct_dense[,layer,dense,dense_gemm,ragged,ragged_gemm,ragged_group_gemm,ragged_group_blocks,ragged_fold,ragged_unfold,ragged_filter,ragged_mix,dense_fused,dense_fused_bwd,dense_layout]] [--dtypes=bf16,fp16,fp32] [--epilogues=bias_relu[,none,bias_gelu]] "
-                         "[--lengths=full,uniform,skewed,short[,tiny]] [--case=NAME[,NAME...]] [--taps=rule[,gather,window]] "
+                         "[--lengths=full,uniform,skewed,short[,tiny]] [--case=NAME[,NAME...]] [--taps=rule[,gather,window,walk]] "
                          "[--neighbors=rule[,recompute,shared]] "
                          "[--max-packet=rule[,N...]] [--steps=rule[,N...]] [--min-lane=0[,N...]] [--grid-multiple=1[,X...]] "
                          "[--blocks-per-sm=0[,N...|,tune]] [--plane-cap-mib=rule[,whole,N...]] [--chunk-taps=N[,N...]] "
@@ -708,7 +703,7 @@ int main(int argc, char** argv) {
         }
     }
     for (const std::string& form : tap_forms) {
-        if (form != "rule" && form != "gather" && form != "window") {
+        if (form != "rule" && form != "gather" && form != "window" && form != "walk") {
             std::fprintf(stderr, "unknown tap form %s\n", form.c_str());
             return 2;
         }
@@ -854,6 +849,27 @@ int main(int argc, char** argv) {
             {"dw_c1000_r4", 16, 2048, 1000, 4, 1, false},      {"dw_c1022_r4", 16, 2048, 1022, 4, 1, false},
             {"dw_c1000_r8", 16, 2048, 1000, 8, 1, false},      {"dw_c512_r31_same", 32, 1024, 512, 31, 1, true},
             {"dw_c64_r3_small", 8, 128, 64, 3, 1, false},      {"dw_c1024_r4_large", 64, 4096, 1024, 4, 1, false},
+            // QuartzNet's and Citrinet's widths, at the size their dense rows are timed at.
+            {"dw_c512_r33_same", 32, 800, 512, 33, 1, true},   {"dw_c512_r51_same", 32, 800, 512, 51, 1, true},
+            {"dw_c512_r63_same", 32, 800, 512, 63, 1, true},   {"dw_c512_r75_same", 32, 800, 512, 75, 1, true},
+            {"dw_c512_r87_d2_same", 32, 800, 512, 87, 2, true}, {"dw_c512_r15_d2_same", 32, 800, 512, 15, 2, true},
+            // Fewer taps, for walk taps' rule.
+            {"dw_c512_r7_same", 32, 800, 512, 7, 1, true},     {"dw_c512_r15_same", 32, 800, 512, 15, 1, true},
+            {"dw_c512_r23_same", 32, 800, 512, 23, 1, true},   {"dw_c512_r3_d2_same", 32, 800, 512, 3, 2, true},
+            {"dw_c512_r3_d64_same", 32, 800, 512, 3, 64, true}, {"dw_c512_r7_d4_same", 32, 800, 512, 7, 4, true},
+            {"dw_c512_r7_d16_same", 32, 800, 512, 7, 16, true},
+            {"dw_c512_r39_same", 32, 800, 512, 39, 1, true},   {"dw_c512_r47_same", 32, 800, 512, 47, 1, true},
+        };
+        // A tap form on a spec: false where it does not cover the spec. "rule" is the caller's.
+        const auto takeForm = [](DirectConv1d::RaggedForwardSpec& spec, const std::string& form) {
+            spec.taps = form == "window" ? DirectConv1d::Taps::WINDOW : form == "walk" ? DirectConv1d::Taps::WALK : DirectConv1d::Taps::GATHER;
+            if (form == "window") return DirectConv1d::windowTapsApply(spec);
+            if (form == "walk") return DirectConv1d::walkTapsApply(spec);
+            return true;
+        };
+        const auto formName = [](const DirectConv1d::RaggedForwardSpec& spec) -> std::string {
+            if (DirectConv1d::isWide(spec)) return "by_tap";
+            return spec.taps == DirectConv1d::Taps::WINDOW ? "window" : spec.taps == DirectConv1d::Taps::WALK ? "walk" : "gather";
         };
         out.row("path,case,dtype,mode,epilogue,lengths,n,c,r,dilation,padding,taps,active,packet,step,lane_values,blocks,us,tbps,copy_us,"
                 "copy_tbps,host_us,compile_ms,instances,resident,blocks_per_sm,regs,scratch_mib,launches");
@@ -884,15 +900,15 @@ int main(int argc, char** argv) {
                             spec.epilogue =
                                 kernelEpilogue(epilogue, dtype);
                             spec.max_packet_elements = max_packet == 0 ? 8 : max_packet;
-                            spec.taps = form == "rule"     ? DirectConv1d::preferredTaps(spec)
-                                        : form == "window" ? DirectConv1d::Taps::WINDOW
-                                                           : DirectConv1d::Taps::GATHER;
-                            if (spec.taps == DirectConv1d::Taps::WINDOW && !DirectConv1d::windowTapsApply(spec)) continue;
-                            // Gather taps take one value per pass.
-                            spec.values_per_step = spec.taps != DirectConv1d::Taps::WINDOW ? 1
-                                                   : step == 0                             ? DirectConv1d::preferredValuesPerStep(spec)
-                                                                                           : step;
-                            const std::string taps = spec.taps == DirectConv1d::Taps::WINDOW ? "window" : "gather";
+                            if (form == "rule") {
+                                spec.taps = DirectConv1d::preferredTaps(spec);
+                            } else if (!takeForm(spec, form)) {
+                                continue;
+                            }
+                            // Gather taps take one value per pass, but the wide form's at dilation 1.
+                            const bool several = spec.taps != DirectConv1d::Taps::GATHER || (DirectConv1d::isWide(spec) && spec.dilation == 1);
+                            spec.values_per_step = !several ? 1 : step == 0 ? DirectConv1d::preferredValuesPerStep(spec) : step;
+                            const std::string taps = formName(spec);
                             const std::tuple<std::string, uint32_t, uint32_t> key{taps, DirectConv1d::packetElements(spec),
                                                                                   spec.values_per_step};
                             if (std::find(built.begin(), built.end(), key) != built.end()) continue;
@@ -935,6 +951,9 @@ int main(int argc, char** argv) {
                         for (Variant& variant : variants) {
                             if (!contains(modes, "fwd")) break;
                             RaggedDirectConv1dForward& conv = *variant.conv;
+                            // The filter by tap, which the wide form's run copies first.
+                            Tensor by_tap = randomTensor(DataType::FP32, {std::max<uint64_t>(conv.scratchBytes() / sizeof(float), 1)}, stream);
+                            stream.synchronize();
                             for (uint32_t min_lane : min_lanes) {
                                 for (const Tuning& tuning : tunings) {
                                     const double grid_multiple = tuning.grid_multiple;
@@ -942,7 +961,7 @@ int main(int argc, char** argv) {
                                     conv.setResidentGridMultiple(grid_multiple);
                                     const auto run = [&]() {
                                         Pair& pair = pairs[next++ % pairs.size()];
-                                        conv.run(pair.x, offsets, filter, operands, pair.y, active, c.batch, stream);
+                                        conv.run(pair.x, offsets, filter, operands, pair.y, active, c.batch, stream, &by_tap);
                                     };
                                     if (!applyCap(conv, tuning.sm_cap, run)) continue;
                                     const RaggedDirectConv1dForward::Launch launch = conv.launchFor(active);
@@ -967,8 +986,8 @@ int main(int argc, char** argv) {
                         }
                         if (!contains(modes, "bwd")) continue;
 
-                        // Backward: dY is the pair's y; dX gets tensors of its own. "rule" is the form
-                        // DirectConv1d::preferredTaps picks for the backward: window wherever it applies.
+                        // Backward: dY is the pair's y; dX gets tensors of its own. "rule" is the form the layer's
+                        // backward takes.
                         std::vector<Tensor> dxs;
                         for (size_t i = 0; i < pairs.size(); ++i) dxs.push_back(randomTensor(dtype, {active, c.channels}, stream));
                         Tensor dw = randomTensor(DataType::FP32, {c.channels, 1, c.r}, stream);
@@ -981,20 +1000,17 @@ int main(int argc, char** argv) {
                         forward_spec.pre_padding = c.dilation * (c.r - 1) / (c.same_padding ? 2 : 1);
                         forward_spec.epilogue =
                             kernelEpilogue(epilogue, dtype);
-                        const bool window_applies = DirectConv1d::windowTapsApply(forward_spec);
-                        std::vector<DirectConv1d::Taps> backward_forms;
-                        const auto addForm = [&](DirectConv1d::Taps taps) {
-                            if (taps == DirectConv1d::Taps::WINDOW && !window_applies) return;
-                            if (std::find(backward_forms.begin(), backward_forms.end(), taps) == backward_forms.end()) backward_forms.push_back(taps);
-                        };
+                        std::vector<DirectConv1d::RaggedForwardSpec> backward_forms;
                         for (const std::string& form : tap_forms) {
+                            DirectConv1d::RaggedBackwardSpec probe;
+                            probe.forward = forward_spec;
                             if (form == "rule") {
-                                DirectConv1d::RaggedBackwardSpec probe;
-                                probe.forward = forward_spec;
-                                addForm(DirectConv1d::preferredTaps(probe));
-                            } else {
-                                addForm(form == "window" ? DirectConv1d::Taps::WINDOW : DirectConv1d::Taps::GATHER);
+                                probe.forward.taps = DirectConv1d::preferredTaps(probe);
+                            } else if (!takeForm(probe.forward, form)) {
+                                continue;
                             }
+                            const auto same = [&](const DirectConv1d::RaggedForwardSpec& other) { return formName(other) == formName(probe.forward); };
+                            if (std::none_of(backward_forms.begin(), backward_forms.end(), same)) backward_forms.push_back(probe.forward);
                         }
                         struct BackwardMode {
                             const char* name;
@@ -1005,8 +1021,9 @@ int main(int argc, char** argv) {
                         for (uint32_t min_lane : min_lanes) {
                             for (uint32_t sm_cap : sm_caps) backward_tunings.emplace_back(min_lane, sm_cap);
                         }
-                        for (DirectConv1d::Taps taps : backward_forms) {
-                            const char* taps_name = taps == DirectConv1d::Taps::WINDOW ? "window" : "gather";
+                        for (const DirectConv1d::RaggedForwardSpec& backward_form : backward_forms) {
+                            const DirectConv1d::Taps taps = backward_form.taps;
+                            const std::string taps_name = formName(backward_form);
                             // Every mode at every packet size --max-packet gives (a strand's sums, and with them scratch, grow
                             // with its packet; "rule" is the mode's own preferredMaxPacketElements), and with window taps at
                             // every --steps count of outputs per pass.
@@ -1021,8 +1038,7 @@ int main(int argc, char** argv) {
                                 std::vector<uint32_t> packets_timed;
                                 for (uint32_t max_packet : max_packets) {
                                     DirectConv1d::RaggedBackwardSpec probe;
-                                    probe.forward = forward_spec;
-                                    probe.forward.taps = taps;
+                                    probe.forward = backward_form;
                                     probe.input_gradient = mode.dx;
                                     probe.filter_gradient = mode.dw;
                                     if (max_packet == 0) max_packet = DirectConv1d::preferredMaxPacketElements(probe);
@@ -1043,8 +1059,7 @@ int main(int argc, char** argv) {
                             for (const BackwardVariant& variant : backward_variants) {
                                 const BackwardMode& mode = variant.mode;
                                 DirectConv1d::RaggedBackwardSpec backward_spec;
-                                backward_spec.forward = forward_spec;
-                                backward_spec.forward.taps = taps;
+                                backward_spec.forward = backward_form;
                                 backward_spec.forward.max_packet_elements = variant.max_packet;
                                 backward_spec.forward.values_per_step = variant.step;
                                 backward_spec.input_gradient = mode.dx;
@@ -1071,14 +1086,14 @@ int main(int argc, char** argv) {
                                         out.row(format(
                                             "direct,%s,%s,%s,%s,%s,%lu,%lu,%u,%u,%s,%s,%lu,%u,%u,%u,%u,%.2f,%.3f,%.2f,%.3f,%.1f,%.1f,%zu,%lu,%u,%u,%.3f,%d",
                                             c.name.c_str(), dtypeName(dtype), name, epilogue.c_str(), mix.c_str(), c.batch, c.channels, c.r,
-                                            c.dilation, c.same_padding ? "same" : "causal", taps_name, active, backward.packetElements(),
+                                            c.dilation, c.same_padding ? "same" : "causal", taps_name.c_str(), active, backward.packetElements(),
                                             variant.step, launch.values_per_lane, launch.grid_blocks, us, tbps, copy_us, copy_tbps, host_us,
                                             backward.compileMilliseconds(), pairs.size(), backward.residentBlocks(), backward.blocksPerSm(),
                                             backward.registersPerThread(), scratch_bytes / (1024.0 * 1024.0), launches));
                                         summary.push_back(format(
                                             "direct %-18s %s %-9s %-7s %-9s %-6s p%u s%u r%u: %9.2f us, %6.3f TB/s (copy %8.2f us, %6.3f TB/s), lanes of "
                                             "%u, %u blocks, %d launch%s, scratch %.1f KiB, host %.1f us",
-                                            c.name.c_str(), dtypeName(dtype), epilogue.c_str(), mix.c_str(), name, taps_name,
+                                            c.name.c_str(), dtypeName(dtype), epilogue.c_str(), mix.c_str(), name, taps_name.c_str(),
                                             backward.packetElements(), variant.step, backward.registersPerThread(), us, tbps, copy_us, copy_tbps,
                                             launch.values_per_lane, launch.grid_blocks,
                                             launches, launches == 1 ? "" : "es", scratch_bytes / 1024.0, host_us));

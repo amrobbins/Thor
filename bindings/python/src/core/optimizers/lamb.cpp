@@ -158,7 +158,7 @@ The dense update is:
 - ``trust_ratio <- ||w||_2 / (||u||_2 + trust_ratio_epsilon)``
 - ``w <- w - alpha * trust_ratio * u``
 
-where ``g`` is Thor's batch/loss-scale normalized gradient. For 1-D tensors,
+where ``g`` is the batch's gradient divided by the batch size. For 1-D tensors,
 Thor uses a trust ratio of 1.0, matching the common practice of excluding bias
 and normalization parameters from LAMB's layer-wise scaling.
 

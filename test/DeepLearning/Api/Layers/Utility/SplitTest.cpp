@@ -593,7 +593,7 @@ TEST(UtilityApiLayers, RaggedSplitBackpropagatesEachPieceAndZerosForAnIntegralPi
                     EXPECT_EQ(gradient[index], 0.0f) << "INT32 piece, token " << t << " column " << c;
                     continue;
                 }
-                const float expected = 2.0f * difference(t, row, c) * Impl::Loss::getLossScalingFactor();
+                const float expected = 2.0f * difference(t, row, c);
                 EXPECT_NEAR(upstream[index], expected, 5e-3f) << "upstream at " << index;
                 EXPECT_NEAR(gradient[index], upstream[index], 6e-3f) << "token " << t << " row " << row << " column " << c;
             }

@@ -295,7 +295,6 @@ TEST(RMSNormLogicalRaggedAuxiliaryEpilogue, SavedTrainingB2B7RoutesBothGradients
         const auto dx=downloadFloats(errors[0].value());
         const auto dAux=downloadFloats(errors[2].value());
         const auto newWeights=downloadFloats(physical->getParameterStorage("weights"));
-        const auto lossScale=Impl::Loss::getLossScalingFactor();
         vector<float> dWeights(kHidden,0.f);
         for (uint64_t t=0;t<rowOffsets(b).back();++t) {
             vector<float> x(kHidden),aux(kHidden);
@@ -305,7 +304,7 @@ TEST(RMSNormLogicalRaggedAuxiliaryEpilogue, SavedTrainingB2B7RoutesBothGradients
             const float invRms=1.f/sqrtf(sq/kHidden+kEpsilon);
             for (uint32_t c=0;c<kHidden;++c) {
                 const float y=x[c]*oldWeights[c]*invRms+0.5f*aux[c];
-                EXPECT_NEAR(dAux.at(t*kHidden+c)/lossScale, y,2e-2f);
+                EXPECT_NEAR(dAux.at(t*kHidden+c), y,2e-2f);
                 dWeights[c]+=2.f*y*x[c]*invRms;
                 const float step=1e-3f;
                 auto plus=x,minus=x;
@@ -313,7 +312,7 @@ TEST(RMSNormLogicalRaggedAuxiliaryEpilogue, SavedTrainingB2B7RoutesBothGradients
                 const float expected=(tokenLoss(plus,aux,oldWeights)-
                     tokenLoss(minus,aux,oldWeights))/(2.f*step);
                 ASSERT_GT(dx.size(),t*kHidden+c);
-                EXPECT_NEAR(dx[t*kHidden+c]/lossScale,expected,3e-2f);
+                EXPECT_NEAR(dx[t*kHidden+c],expected,3e-2f);
             }
         }
         bool changed=false;

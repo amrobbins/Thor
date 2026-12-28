@@ -26,6 +26,9 @@ void bind_concatenate(nb::module_ &m);
 void bind_convolution_1d(nb::module_ &m);
 void bind_convolution_2d(nb::module_ &m);
 void bind_convolution_3d(nb::module_ &m);
+void bind_convolution_transpose_1d(nb::module_ &m);
+void bind_convolution_transpose_2d(nb::module_ &m);
+void bind_convolution_transpose_3d(nb::module_ &m);
 void bind_custom_layer(nb::module_ &m);
 void bind_flatten(nb::module_ &m);
 void bind_finite_check(nb::module_ &m);
@@ -60,6 +63,7 @@ void bind_reshape(nb::module_ &m);
 void bind_stub(nb::module_ &m);
 void bind_type_converter(nb::module_ &m);
 void bind_transpose(nb::module_ &m);
+void bind_upsample(nb::module_ &m);
 
 void bind_layers(nb::module_ &layers) {
     layers.doc() = "Thor layers";
@@ -90,6 +94,9 @@ void bind_layers(nb::module_ &layers) {
     bind_convolution_1d(layers);
     bind_convolution_2d(layers);
     bind_convolution_3d(layers);
+    bind_convolution_transpose_1d(layers);
+    bind_convolution_transpose_2d(layers);
+    bind_convolution_transpose_3d(layers);
     bind_flatten(layers);
     bind_finite_check(layers);
     bind_embedding(layers);
@@ -123,4 +130,5 @@ void bind_layers(nb::module_ &layers) {
     bind_stub(layers);
     bind_type_converter(layers);
     bind_transpose(layers);
+    bind_upsample(layers);
 }

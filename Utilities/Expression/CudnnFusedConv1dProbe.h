@@ -57,6 +57,7 @@ struct CudnnFusedConv1dProbeResult {
     double us = 0.0;           // the contest winner's score, microseconds per run (GPU time, operands cold)
     double host_us = 0.0;      // the winner's host time to queue one run (median over its samples), microseconds
     std::string winner;        // its engine, knobs and workspace
+    std::string timed;         // microseconds of each engine's fastest plan that ran, the fastest first: "e7 28.4 e52 53.2"
 };
 
 // x [N, C_in, W], w [C_out, C_in / groups, R], bias [C_out] (when spec.bias), y [N, C_out, W_out], z like y (when

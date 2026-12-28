@@ -9,8 +9,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <variant>
 #include <vector>
 
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
@@ -19,11 +22,14 @@
 #include "Utilities/Common/StageScratch.h"
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Expression/CompiledStagePayload.h"
+#include "Utilities/Expression/ConvolutionForms.h"
 #include "Utilities/Expression/ConvolutionSpatial.h"
 #include "Utilities/Expression/ExecutionDiagnostics.h"
 #include "Utilities/Expression/Expression.h"
+#include "Utilities/Expression/ScaledFp16.h"
 #include "Utilities/Expression/StageIoDiagnostic.h"
 #include "Utilities/Expression/StampedStage.h"
+#include "Utilities/TensorOperations/Copy/DenseCopyPlan.h"
 
 namespace ThorImplementation {
 
@@ -145,6 +151,26 @@ struct CompiledConvolutionBackward : public CompiledStagePayload {
     void stampStage(StageStampRequest& request) const override;
 };
 
+// A tensor that a plan has otherwise than the layer (ConvolutionForms.h): in another order, the filter of a convolution turned round or
+// any of the three where the examples are the channels; or, of an FP16 convolution's filter gradient, scaled. The plan's lies in front of its own workspace, made from the layer's
+// before each run, or made into it after the run where the plan writes it.
+struct MovedPlanTensor {
+    int64_t uid = 0;
+    bool written = false;
+    // What makes the plan's tensor from the layer's, or the layer's from the plan's. An UnscaledFilter reads the exponents of the pass's
+    // ScaledOperands as well.
+    std::variant<FilterTurn, DenseCopyPlan, ScaledOperand, UnscaledFilter> move;
+    uint64_t elements = 0;       // the plan's
+    uint32_t element_bytes = 0;
+
+    // Up to the next 256, where the next one or the plan's workspace begins.
+    [[nodiscard]] uint64_t bytes() const {
+        const auto* const scaled = std::get_if<ScaledOperand>(&move);
+        return ((scaled != nullptr ? scaled->bytes() : elements * element_bytes) + 255) / 256 * 256;
+    }
+};
+[[nodiscard]] uint64_t bytesOf(const std::vector<MovedPlanTensor>& moved);
+
 struct BuiltConvolution final : AcceleratorBackendLocalExecutionStateTag {
     // A process-global cache may supply only the immutable engine/knob/serialized replay recipe.
     // Every stamped convolution recreates its own move-only Frontend executable from that recipe;
@@ -154,7 +180,14 @@ struct BuiltConvolution final : AcceleratorBackendLocalExecutionStateTag {
     // independent convolution oracle or was retrieved from the cache populated exclusively by
     // such validated recipes.
     bool correctness_validated = false;
+    // The plan's, and in front of it the tensors that it has in another order.
     size_t workspace_bytes = 0;
+    std::vector<MovedPlanTensor> moved;
+    // The form of the convolution that the plan runs. Not set for a graph with an epilogue, which takes the forward's.
+    ConvolutionForm form;
+    // Held while the executable queues its work: layers of one size may share one whose kernels cuDNN compiled for that size
+    // (CudnnFusedConvolution), each with a launch of its own (CudnnConvolutionLaunch).
+    mutable std::mutex queueing;
 
     BuiltConvolution() = default;
     BuiltConvolution(const BuiltConvolution&) = delete;
@@ -188,6 +221,7 @@ struct CudnnConvolutionLaunch;
 // prove independently stamped operations do not alias local backend state.
 struct CudnnFrontendConvolutionOwnershipDiagnostic {
     CudnnFrontendPlanSelection selection;
+    std::string form;  // the convolution's, by its name (ConvolutionForms.h)
     uintptr_t executable_id = 0;
     // The workspace address the next launch would use.
     uintptr_t workspace_id = 0;
@@ -228,6 +262,15 @@ class StampedConvolution final : public StampedStage {
 
     Tensor getOutputTensor() const { return output; }
     [[nodiscard]] CudnnFrontendConvolutionOwnershipDiagnostic ownershipDiagnostic() const;
+
+    // For CudnnFusedConvolution, which runs it with what follows it in one graph.
+    [[nodiscard]] const CompiledConvolution& compiled() const { return *compiled_convolution; }
+    [[nodiscard]] const Tensor& inputTensor() const { return input; }
+    [[nodiscard]] const Tensor& filterTensor() const { return filter; }
+    [[nodiscard]] const ConvolutionForm& form() const { return built_convolution->form; }
+    [[nodiscard]] const Stream& stampingStream() const { return stream; }
+    // What a run queues on other tensors of the same dtypes and elements, on the stamping stream. Outlives the stage.
+    [[nodiscard]] std::function<void(Stream&)> launchOn(const Tensor& x, const Tensor& w, const Tensor& sums) const;
 
     StampedConvolution(std::shared_ptr<CompiledConvolution> compiled,
                        std::shared_ptr<BuiltConvolution> built,
@@ -276,6 +319,7 @@ class StampedConvolutionBackward final : public StampedStage {
 
     Tensor getOutputTensor() const { return output; }
     [[nodiscard]] CudnnFrontendConvolutionOwnershipDiagnostic ownershipDiagnostic() const;
+    [[nodiscard]] const ConvolutionForm& form() const { return built_convolution->form; }
 
     StampedConvolutionBackward(std::shared_ptr<CompiledConvolutionBackward> compiled,
                                std::shared_ptr<BuiltConvolution> built,

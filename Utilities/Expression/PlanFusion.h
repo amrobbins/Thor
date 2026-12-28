@@ -47,23 +47,38 @@ struct StageFusionOffer {
     // A layer's own kernel that its author wrote: gives it, as a stage's stageFusion does. There is no stage then.
     std::function<StageFusion(const std::vector<StageFusionTensor>& reads, const std::vector<StageFusionTensor>& writes)> own_kernel;
     std::vector<Tensor> inputs, outputs;
-    // One of the inputs, or of the outputs its kernels write (fusedOutputs), is a temporary of its plan, whose memory other stages, and the stream's other
-    // plans, reuse: the stage cannot read or write it elsewhere than where it stands.
-    bool reads_plan_temporary = false, writes_plan_temporary = false;
-    // It is fused only with a stage of its own plan (StampedExecutionPlan::fuseReductions): a reduction.
+    // The inputs that are temporaries of its plan, and whether an output that its kernels write (fusedOutputs) is one. Other
+    // stages, and the stream's other plans, reuse their memory: the stage cannot read or write one elsewhere than where it
+    // stands, but read one that is made with it.
+    std::vector<Tensor> plan_temporaries_read;
+    bool writes_plan_temporary = false;
+    // It is fused only with a stage of its own plan (StampedExecutionPlan::fuseReductions): a reduction that is neither a joined
+    // pass nor a sum of rows (StampedReduction::isFusableAcrossPlans).
     bool within_plan = false;
     // Of a stage with one output, which is none of its plan's: the one stage that reads it. Null for any other. Of the same
     // compiled plan as `stage`, which keeps it.
     const CompiledExecutionStage* only_reader = nullptr;
     // The expression has opted out (Outputs::withoutKernelFusion): so have its kernels (KernelSource::opted_out).
     bool opted_out = false;
+    // The integers its kernels read (a dropout's seed and its sequence), each one for all elements, by their place among what
+    // the kernels are given. Only the layer writes them, at its own turn in a forward or by `before`.
+    struct Number {
+        size_t input = 0;   // among `inputs` with the numbers between them
+        Tensor tensor;      // INT64
+        uint64_t place = 0;  // in the tensor
+    };
+    std::vector<Number> numbers;  // by `input`
+    // Queued on the stream of the kernel that is launched for this one, before it: what the layer does at its own turn where
+    // it runs its kernel itself.
+    std::function<void(Stream&)> before;
 
     // CompiledStagePayload::stageFusion, with the names nameRead gives the tensors it reads and nameWritten those it
-    // writes (its outputs, then StampedStage::alsoWrites's; the inputs, then alsoReads's), asked in that order. They may differ for one tensor's memory: a kernel later in a sequence can write where an
+    // writes (its outputs, then StampedStage::alsoWrites's; the inputs with the numbers in their places, then alsoReads's), asked in that order. They may differ for one tensor's memory: a kernel later in a sequence can write where an
     // earlier one read.
     using TensorName = std::function<std::string(const Tensor&)>;
     [[nodiscard]] StageFusion fusion(const TensorName& nameRead, const TensorName& nameWritten) const;
-    // Those of `outputs` that its kernels write: all, or the one (CompiledStagePayload::onlyFusedOutput).
+    // Those of `outputs` that its kernels write: all, or the one (CompiledStagePayload::onlyFusedOutput), or none
+    // (StampedStage::restWritesOutputs).
     [[nodiscard]] std::vector<Tensor> fusedOutputs() const;
 };
 
@@ -78,7 +93,9 @@ struct StageFusionOffer {
 struct PlanFusion {
     enum class Launches { AsStamped, TheRest, TheFinish, Nothing };
     std::vector<Launches> stages;
-    std::map<size_t, std::shared_ptr<const StitchedKernels::Bound>> launched_at;
+    std::map<size_t, std::shared_ptr<const FusedLaunch>> launched_at;
+    // Of a plan's own reductions (StampedExecutionPlan::fuseReductions): how many are fused, and how many of them with what reads them.
+    size_t reductions = 0, reductions_with_reader = 0;
 };
 
 }  // namespace ThorImplementation

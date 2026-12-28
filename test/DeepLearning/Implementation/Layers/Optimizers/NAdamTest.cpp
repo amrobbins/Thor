@@ -154,7 +154,7 @@ void applyNAdamReferenceStep(NAdamReferenceState& state,
     ASSERT_GT(batchSize, 0u);
 
     state.t += 1.0f;
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     const double sqrtOneMinusBeta2PowT = std::sqrt(1.0 - std::pow(static_cast<double>(beta2), state.t));
     const double mScale64 = static_cast<double>(alpha) * static_cast<double>(beta1) * sqrtOneMinusBeta2PowT /
                             (1.0 - std::pow(static_cast<double>(beta1), state.t + 1.0f));
@@ -164,7 +164,7 @@ void applyNAdamReferenceStep(NAdamReferenceState& state,
     const float gradientScale = static_cast<float>(gradientScale64);
 
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
-        const float g = rawGradient[i] * invBatchLossScale;
+        const float g = rawGradient[i] * invBatchSize;
         state.m[i] = beta1 * state.m[i] + (1.0f - beta1) * g;
         state.v[i] = beta2 * state.v[i] + (1.0f - beta2) * g * g;
         const float nesterovMomentum = mScale * state.m[i] + gradientScale * g;
@@ -189,7 +189,7 @@ void applySparseNAdamReferenceStep(NAdamReferenceState& state,
     ASSERT_GT(batchSize, 0u);
 
     state.t += 1.0f;
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     const double sqrtOneMinusBeta2PowT = std::sqrt(1.0 - std::pow(static_cast<double>(beta2), state.t));
     const double mScale64 = static_cast<double>(alpha) * static_cast<double>(beta1) * sqrtOneMinusBeta2PowT /
                             (1.0 - std::pow(static_cast<double>(beta1), state.t + 1.0f));
@@ -203,7 +203,7 @@ void applySparseNAdamReferenceStep(NAdamReferenceState& state,
         for (uint64_t d = 0; d < embeddingDim; ++d) {
             const uint64_t denseIndex = row * embeddingDim + d;
             ASSERT_LT(denseIndex, state.weights.size());
-            const float g = sparseGradientValues[r * embeddingDim + d] * invBatchLossScale;
+            const float g = sparseGradientValues[r * embeddingDim + d] * invBatchSize;
             state.m[denseIndex] = beta1 * state.m[denseIndex] + (1.0f - beta1) * g;
             state.v[denseIndex] = beta2 * state.v[denseIndex] + (1.0f - beta2) * g * g;
             const float nesterovMomentum = mScale * state.m[denseIndex] + gradientScale * g;
@@ -440,7 +440,7 @@ TEST(NAdamTest, SparseRowUpdatesOnlyTouchedRowsAndMatchCpuReference) {
     EXPECT_FLOAT_EQ(nadam.getT(), 2.0f);
 }
 
-TEST(NAdamTest, DenseAndSparseRuntimeScalarsIncludeBiasCorrectionAndLossScaling) {
+TEST(NAdamTest, DenseAndSparseRuntimeScalarsIncludeBiasCorrectionAndTheBatchSize) {
     constexpr float alpha = 0.03f;
     constexpr float beta1 = 0.8f;
     constexpr float beta2 = 0.95f;
@@ -456,7 +456,7 @@ TEST(NAdamTest, DenseAndSparseRuntimeScalarsIncludeBiasCorrectionAndLossScaling)
                                                         (1.0 - std::pow(static_cast<double>(beta1), 1.0)));
     expectMapHasValue(dense, "__test__mScale", denseMScale);
     expectMapHasValue(dense, "__test__gradientScale", denseGradientScale);
-    expectMapHasValue(dense, "__test__invBatchLossScale", 1.0f / (5.0f * Loss::getLossScalingFactor()));
+    expectMapHasValue(dense, "__test__invBatchSize", 1.0f / 5.0f);
     EXPECT_FLOAT_EQ(nadam.getT(), 1.0f);
 
     std::unordered_map<std::string, float> sparse = nadam.sparseRowUpdateRuntimeScalars(/*batchSize=*/7);
@@ -469,6 +469,6 @@ TEST(NAdamTest, DenseAndSparseRuntimeScalarsIncludeBiasCorrectionAndLossScaling)
                                                          (1.0 - std::pow(static_cast<double>(beta1), 2.0)));
     expectMapHasValue(sparse, "mScale", sparseMScale);
     expectMapHasValue(sparse, "gradientScale", sparseGradientScale);
-    expectMapHasValue(sparse, "invBatchLossScale", 1.0f / (7.0f * Loss::getLossScalingFactor()));
+    expectMapHasValue(sparse, "invBatchSize", 1.0f / 7.0f);
     EXPECT_FLOAT_EQ(nadam.getT(), 2.0f);
 }

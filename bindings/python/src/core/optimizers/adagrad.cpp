@@ -101,7 +101,7 @@ The dense update is:
 - ``accumulator <- accumulator + g * g``
 - ``w <- w - alpha * g / (sqrt(accumulator) + epsilon)``
 
-where ``g`` is Thor's batch/loss-scale normalized gradient.
+where ``g`` is the batch's gradient divided by the batch size.
 
 For sparse-row embedding updates, the same expression is applied to the touched rows.
 

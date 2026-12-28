@@ -86,7 +86,7 @@ Impl::CustomOptimizerUpdateExpression plainSgdExpression(const Impl::CustomOptim
 }
 
 std::unordered_map<std::string, float> stepRuntimeScalar(float learningRate, uint32_t batchSize, const std::string& prefix) {
-    const float step = learningRate / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+    const float step = learningRate / static_cast<float>(batchSize);
     return {{prefix + "step", step}};
 }
 
@@ -116,7 +116,7 @@ TEST(CustomOptimizerImplementation, DenseStatelessExpressionUpdatesWeightsNumeri
     optimizer.updateWeights(batchSize);
     stream.synchronize();
 
-    const float step = learningRate / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+    const float step = learningRate / static_cast<float>(batchSize);
     expectAllClose(copyGpuFp32TensorToValues(weights, stream), {1.0f - step * 0.5f,
                                                                -2.0f - step * -1.0f,
                                                                3.0f - step * 1.5f,
@@ -152,8 +152,8 @@ TEST(CustomOptimizerImplementation, DenseStatefulExpressionUpdatesWeightsAndStat
     Impl::Tensor velocity = optimizer.getParameter("velocity")->getStorage().value();
     Impl::Tensor gradient = optimizer.getWeightsGradient().value();
 
-    const float firstStep = learningRate / (1.0f * Impl::Loss::getLossScalingFactor());
-    const float secondStep = learningRate / (2.0f * Impl::Loss::getLossScalingFactor());
+    const float firstStep = learningRate;
+    const float secondStep = learningRate / 2.0f;
 
     std::vector<float> expectedWeights{1.0f, 2.0f, -3.0f, 4.0f};
     std::vector<float> expectedVelocity{0.0f, 0.0f, 0.0f, 0.0f};
@@ -207,7 +207,7 @@ TEST(CustomOptimizerImplementation, CompileWithoutDenseGradientSupportsFusionSur
 
     std::unordered_map<std::string, float> scalars = optimizer.denseUpdateRuntimeScalars(/*batchSize=*/4, "__test__");
     ASSERT_TRUE(scalars.contains("__test__step"));
-    EXPECT_FLOAT_EQ(scalars.at("__test__step"), 0.01f / (4.0f * Impl::Loss::getLossScalingFactor()));
+    EXPECT_FLOAT_EQ(scalars.at("__test__step"), 0.01f / 4.0f);
 }
 
 TEST(CustomOptimizerApi, BuilderStampsPhysicalCustomOptimizerAndRejectsSerialization) {

@@ -99,6 +99,11 @@ struct KRSegmentShape {
 /** "p8" (Pack, 8 rows per thread), "v8" (vector Pack), "g8" (Group), "s16384" (Split, 16 KiB chunks), "b" (Block). */
 [[nodiscard]] std::string krShapeName(const KRSegmentShape& shape);
 
+/** Where a Block (a CTA a row) is the first shape to time: rows of 2-64 KiB, a row a multiprocessor at the least. In a sweep
+ *  Block there beat every other shape in 81-100% of cells by 2-24% (2.4x where Group had a few hundred rows and so only
+ *  ~74 CTAs); below 2 KiB Group won, from 64 KiB Split won, and with fewer rows than SMs Block left SMs idle. */
+[[nodiscard]] bool krBlockFirst(uint64_t rows, uint64_t row_bytes, uint32_t multiprocessors);
+
 /**
  * The shapes worth timing at [rows, row_bytes], best guess first (the tuning depth keeps a prefix):
  *   - for rows of at most 16 bytes: the vector Pack shape where one is compiled, then Pack at about 16 and 8 bytes per

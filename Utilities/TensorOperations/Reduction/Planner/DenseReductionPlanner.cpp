@@ -1,4 +1,5 @@
 #include "Utilities/TensorOperations/Reduction/Planner/DenseReductionPlanner.h"
+#include "Utilities/TensorOperations/Reduction/Joined/JoinedPass.h"
 #include "Utilities/TensorOperations/Reduction/RK/RKPhysicalPlan.h"
 
 #include <algorithm>
@@ -19,6 +20,8 @@ namespace {
             return "KR";
         case DenseReducerFamily::RK:
             return "RK";
+        case DenseReducerFamily::Joined:
+            return "Joined";
     }
     return "unknown";
 }
@@ -111,6 +114,8 @@ void validateCandidateTransition(const DenseReductionProblem& current,
             return 1;
         case DenseReducerFamily::R:
             return 2;  // R is handled by the pure-[R] fast path.
+        case DenseReducerFamily::Joined:
+            return 3;  // taken before any site is
     }
     return 3;
 }
@@ -199,6 +204,7 @@ void validateCandidateTransition(const DenseReductionProblem& current,
             << "/dtype=" << static_cast<unsigned>(fp8->output_dtype);
         return out.str();
     }
+    if (const auto joined = std::dynamic_pointer_cast<const Joined::JoinedPhysicalPlan>(candidate.physical_plan); joined) return joined->name();
     // R / KR and ARG passes (and test-injected plans) describe themselves through their own diagnostics.
     return "family-local";
 }
@@ -251,6 +257,21 @@ DenseReductionPlan planDenseReduction(const DenseReductionProblem& initial_probl
                     site, family, denseReductionProblemBytes(advanceDenseReductionProblem(current, site, 1)), false});
             }
             std::stable_sort(step.site_bounds.begin(), step.site_bounds.end(), siteBoundIsBefore);
+
+            // One pass over every reduced run, where that is the faster way: nothing leaves fewer bytes, and nothing is
+            // timed. (A scripted plan is of its script's passes.)
+            std::optional<DenseReductionCandidate> joined;
+            if (context.proposal_override == nullptr) {
+                const DataType input_dtype = current.input_state == DenseReductionInputState::OriginalInput ? context.rk.original_input_dtype : DataType::FP32;
+                joined = Joined::proposeJoinedPass(current, input_dtype, step.site_bounds.front().complete_next_bytes);
+            }
+            if (joined.has_value()) {
+                step.considered_candidates.push_back(*joined);
+                step.selected_candidate = std::move(*joined);
+                current = step.selected_candidate.next_problem;
+                plan.steps.push_back(std::move(step));
+                continue;
+            }
 
             std::optional<size_t> selected_index;
             for (DenseReductionSiteBound& bound : step.site_bounds) {

@@ -123,8 +123,9 @@ void bind_batch_normalization(nb::module_ &m) {
             Notes
             -----
             A network placed for inference only folds a BatchNormalization into the
-            Convolution2d in front of it, where nothing else reads the convolution's
-            output and the convolution has no activation of its own: the convolution
+            Convolution1d, Convolution2d or Convolution3d in front of it, where nothing
+            else reads the convolution's output and the convolution has no activation
+            of its own: the convolution
             computes with a filter and a bias that carry the normalization and runs
             this layer's activation, and this layer runs nothing. The parameters of
             both layers stay as trained; the folded filter and bias are the

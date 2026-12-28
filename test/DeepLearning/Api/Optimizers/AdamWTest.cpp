@@ -140,14 +140,14 @@ void applyAdamWReferenceStep(AdamWReferenceState& state,
     ASSERT_EQ(state.v.size(), rawGradient.size());
     ASSERT_GT(batchSize, 0u);
 
-    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+    const float invBatchSize = 1.0f / static_cast<float>(batchSize);
     state.t += 1.0f;
     const float alphaT = static_cast<float>(static_cast<double>(alpha) * std::sqrt(1.0 - std::pow(static_cast<double>(beta2), state.t)) /
                                            (1.0 - std::pow(static_cast<double>(beta1), state.t)));
     const float alphaWeightDecay = alpha * weightDecay;
 
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
-        const float g = rawGradient[i] * invBatchLossScale;
+        const float g = rawGradient[i] * invBatchSize;
         const float mNext = beta1 * state.m[i] + (1.0f - beta1) * g;
         const float vNext = beta2 * state.v[i] + (1.0f - beta2) * g * g;
         const float wNext = state.weights[i] - alphaWeightDecay * state.weights[i] - alphaT * mNext / (std::sqrt(vNext) + epsilon);

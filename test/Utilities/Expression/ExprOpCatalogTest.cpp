@@ -509,6 +509,20 @@ CatalogCase catalogCase(ExprOp op, bool computed_operands) {
             const Expression y = Expression::einsum("ij,jk->ik", {a, b.in("b", {3, 5})});
             return op == ExprOp::EINSUM ? b.forward(y) : b.vjp(y);
         }
+
+        // Pooling: a maximum over windows that share positions, whose backward reads the places its forward keeps.
+        case ExprOp::POOL:
+        case ExprOp::POOL_BACKWARD: {
+            const Expression y = b.in("x", {2, 9, 8, 4}).maxPool({3, 3}, {2, 2}, {1, 1}, {1, 1});
+            return op == ExprOp::POOL ? b.forward(y) : b.vjp(y);
+        }
+
+        // Upsampling: a linear one, which is a stage of its own both ways (one that repeats its input is a broadcast).
+        case ExprOp::UPSAMPLE:
+        case ExprOp::UPSAMPLE_BACKWARD: {
+            const Expression y = b.in("x", {2, 3, 4, 4}).upsampleTo({5, 8}, UpsamplingKind::Linear);
+            return op == ExprOp::UPSAMPLE ? b.forward(y) : b.vjp(y);
+        }
     }
     // Reached by an op with no case above (the switch also warns under -Wswitch).
     throw std::logic_error(std::string(isExprOp(op) ? nameOf(op) : "an op outside the enum") + " has no case in catalogCase.");
@@ -605,7 +619,8 @@ const NamedOutput* findOutput(const PhysicalOutputs& outputs, const std::string&
 }
 
 // The dims and dtypes of a backward graph's inputs: the forward's inputs as the catalog gave them, the upstream
-// gradient as the forward output, and each saved forward value as the forward node it saves.
+// gradient as the forward output, and each saved forward value as the forward node it saves (the places a pooling keeps
+// beside its output are of poolPlacesDType, in its output's dims).
 struct BackwardInputs {
     std::unordered_map<std::string, std::vector<uint64_t>> dims;
     std::unordered_map<std::string, DataType> dtypes;
@@ -619,8 +634,9 @@ BackwardInputs backwardInputs(const CatalogCase& c, const BackwardBuildResult& b
     inputs.dtypes["dy"] = y.output_dtype.value_or(DataType::FP32);
     for (const ForwardValueRequirement& requirement : build.forward_value_requirements) {
         inputs.dims[requirement.backward_input_name] = node_dims.at(requirement.forward_node_index);
-        inputs.dtypes[requirement.backward_input_name] =
-            c.forward.expr->nodes.at(requirement.forward_node_index).output_dtype.value_or(DataType::FP32);
+        const ExprNode& saved = c.forward.expr->nodes.at(requirement.forward_node_index);
+        const bool places = requirement.kind == ForwardValueRequirementKind::Preactivation && isPoolOp(saved.op);
+        inputs.dtypes[requirement.backward_input_name] = places ? poolPlacesDType(saved) : saved.output_dtype.value_or(DataType::FP32);
     }
     return inputs;
 }

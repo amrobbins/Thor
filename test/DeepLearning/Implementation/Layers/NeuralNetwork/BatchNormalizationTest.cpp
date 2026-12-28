@@ -144,16 +144,16 @@ void compileAndInitialize(NetworkInput& ni, BatchNormalization& bn, NetworkOutpu
     no.initialize();
 }
 
-vector<float> adamFirstMomentReference(const vector<float>& rawGradient, uint64_t batchSize, float lossScalingFactor, float beta1) {
-    const float scale = 1.0f / (static_cast<float>(batchSize) * lossScalingFactor);
+vector<float> adamFirstMomentReference(const vector<float>& rawGradient, uint64_t batchSize, float beta1) {
+    const float scale = 1.0f / static_cast<float>(batchSize);
     vector<float> m(rawGradient.size(), 0.0f);
     for (uint64_t i = 0; i < rawGradient.size(); ++i)
         m[i] = (1.0f - beta1) * (rawGradient[i] * scale);
     return m;
 }
 
-vector<float> adamFirstVelocityReference(const vector<float>& rawGradient, uint64_t batchSize, float lossScalingFactor, float beta2) {
-    const float scale = 1.0f / (static_cast<float>(batchSize) * lossScalingFactor);
+vector<float> adamFirstVelocityReference(const vector<float>& rawGradient, uint64_t batchSize, float beta2) {
+    const float scale = 1.0f / static_cast<float>(batchSize);
     vector<float> v(rawGradient.size(), 0.0f);
     for (uint64_t i = 0; i < rawGradient.size(); ++i) {
         const float g = rawGradient[i] * scale;
@@ -165,13 +165,12 @@ vector<float> adamFirstVelocityReference(const vector<float>& rawGradient, uint6
 vector<float> adamFirstUpdatedWeightsReference(const vector<float>& initialWeights,
                                                const vector<float>& rawGradient,
                                                uint64_t batchSize,
-                                               float lossScalingFactor,
                                                float alpha,
                                                float beta1,
                                                float beta2,
                                                float epsilon) {
     const double alphaT = static_cast<double>(alpha) * sqrt(1.0 - static_cast<double>(beta2)) / (1.0 - static_cast<double>(beta1));
-    const float scale = 1.0f / (static_cast<float>(batchSize) * lossScalingFactor);
+    const float scale = 1.0f / static_cast<float>(batchSize);
     vector<float> updated(initialWeights.size(), 0.0f);
     for (uint64_t i = 0; i < initialWeights.size(); ++i) {
         const float g = rawGradient[i] * scale;
@@ -404,7 +403,6 @@ BatchNormDirectBackwardReference computeBatchNormDirectBackwardReference(const v
                                                                          uint64_t width,
                                                                          double exponentialRunningAverageFactor,
                                                                          double epsilon,
-                                                                         float lossScalingFactor,
                                                                          float alpha,
                                                                          float beta1,
                                                                          float beta2,
@@ -438,14 +436,14 @@ BatchNormDirectBackwardReference computeBatchNormDirectBackwardReference(const v
     ref.errorOut = backward.errorOut;
     ref.weightsGrad = backward.weightsGrad;
     ref.biasesGrad = backward.biasesGrad;
-    ref.weightsM = adamFirstMomentReference(ref.weightsGrad, batchSize, lossScalingFactor, beta1);
-    ref.weightsV = adamFirstVelocityReference(ref.weightsGrad, batchSize, lossScalingFactor, beta2);
+    ref.weightsM = adamFirstMomentReference(ref.weightsGrad, batchSize, beta1);
+    ref.weightsV = adamFirstVelocityReference(ref.weightsGrad, batchSize, beta2);
     ref.weightsAfter =
-        adamFirstUpdatedWeightsReference(weightValues, ref.weightsGrad, batchSize, lossScalingFactor, alpha, beta1, beta2, adamEpsilon);
-    ref.biasesM = adamFirstMomentReference(ref.biasesGrad, batchSize, lossScalingFactor, beta1);
-    ref.biasesV = adamFirstVelocityReference(ref.biasesGrad, batchSize, lossScalingFactor, beta2);
+        adamFirstUpdatedWeightsReference(weightValues, ref.weightsGrad, batchSize, alpha, beta1, beta2, adamEpsilon);
+    ref.biasesM = adamFirstMomentReference(ref.biasesGrad, batchSize, beta1);
+    ref.biasesV = adamFirstVelocityReference(ref.biasesGrad, batchSize, beta2);
     ref.biasesAfter =
-        adamFirstUpdatedWeightsReference(biasValues, ref.biasesGrad, batchSize, lossScalingFactor, alpha, beta1, beta2, adamEpsilon);
+        adamFirstUpdatedWeightsReference(biasValues, ref.biasesGrad, batchSize, alpha, beta1, beta2, adamEpsilon);
     return ref;
 }
 
@@ -1282,7 +1280,6 @@ TEST(BatchNormalization, DirectBackwardSpatial5DNumerical) {
     const vector<float> actualBiasesM = readCpuTensor(biasesM_h);
     const vector<float> actualBiasesV = readCpuTensor(biasesV_h);
 
-    const float lossScalingFactor = Loss::getLossScalingFactor();
     const BatchNormDirectBackwardReference reference = computeBatchNormDirectBackwardReference(inputValues,
                                                                                                weightValues,
                                                                                                biasValues,
@@ -1295,7 +1292,6 @@ TEST(BatchNormalization, DirectBackwardSpatial5DNumerical) {
                                                                                                width,
                                                                                                1.0,
                                                                                                bn.getEpsilon(),
-                                                                                               lossScalingFactor,
                                                                                                0.001f,
                                                                                                0.9f,
                                                                                                0.999f,
@@ -1408,7 +1404,6 @@ TEST(BatchNormalization, DirectBackwardSpatialNumerical) {
     const vector<float> actualBiasesM = readCpuTensor(biasesM_h);
     const vector<float> actualBiasesV = readCpuTensor(biasesV_h);
 
-    const float lossScalingFactor = Loss::getLossScalingFactor();
     const BatchNormDirectBackwardReference reference = computeBatchNormDirectBackwardReference(inputValues,
                                                                                                weightValues,
                                                                                                biasValues,
@@ -1421,7 +1416,6 @@ TEST(BatchNormalization, DirectBackwardSpatialNumerical) {
                                                                                                width,
                                                                                                1.0,
                                                                                                bn.getEpsilon(),
-                                                                                               lossScalingFactor,
                                                                                                0.001f,
                                                                                                0.9f,
                                                                                                0.999f,
@@ -1643,9 +1637,8 @@ TEST(BatchNormalization, DirectForwardTrainingPreservesObservedCountAcrossCompil
 vector<float> sgdUpdatedWeightsReference(const vector<float>& initialWeights,
                                          const vector<float>& rawGradient,
                                          uint64_t batchSize,
-                                         float lossScalingFactor,
                                          float learningRate) {
-    const float scale = 1.0f / (static_cast<float>(batchSize) * lossScalingFactor);
+    const float scale = 1.0f / static_cast<float>(batchSize);
     vector<float> updated(initialWeights.size(), 0.0f);
     for (uint64_t i = 0; i < initialWeights.size(); ++i) {
         updated[i] = initialWeights[i] - learningRate * (rawGradient[i] * scale);
@@ -1676,7 +1669,6 @@ BatchNormDirectBackwardSgdReference computeBatchNormDirectBackwardSgdReference(c
                                                                                uint64_t width,
                                                                                double exponentialRunningAverageFactor,
                                                                                double epsilon,
-                                                                               float lossScalingFactor,
                                                                                float learningRate) {
     BatchNormDirectBackwardSgdReference ref;
     const BatchNormForwardReference forward = batchNormForwardTrainingReference(inputValues,
@@ -1707,8 +1699,8 @@ BatchNormDirectBackwardSgdReference computeBatchNormDirectBackwardSgdReference(c
     ref.errorOut = backward.errorOut;
     ref.weightsGrad = backward.weightsGrad;
     ref.biasesGrad = backward.biasesGrad;
-    ref.weightsAfter = sgdUpdatedWeightsReference(weightValues, ref.weightsGrad, batchSize, lossScalingFactor, learningRate);
-    ref.biasesAfter = sgdUpdatedWeightsReference(biasValues, ref.biasesGrad, batchSize, lossScalingFactor, learningRate);
+    ref.weightsAfter = sgdUpdatedWeightsReference(weightValues, ref.weightsGrad, batchSize, learningRate);
+    ref.biasesAfter = sgdUpdatedWeightsReference(biasValues, ref.biasesGrad, batchSize, learningRate);
     return ref;
 }
 
@@ -1801,7 +1793,6 @@ TEST(BatchNormalization, DirectBackwardSpatialNumericalWithSgd) {
     const vector<float> actualWeightsAfter = readCpuTensor(weightsAfter_h);
     const vector<float> actualBiasesAfter = readCpuTensor(biasesAfter_h);
 
-    const float lossScalingFactor = Loss::getLossScalingFactor();
     const BatchNormDirectBackwardSgdReference reference = computeBatchNormDirectBackwardSgdReference(inputValues,
                                                                                                      weightValues,
                                                                                                      biasValues,
@@ -1814,7 +1805,6 @@ TEST(BatchNormalization, DirectBackwardSpatialNumericalWithSgd) {
                                                                                                      width,
                                                                                                      1.0,
                                                                                                      bn.getEpsilon(),
-                                                                                                     lossScalingFactor,
                                                                                                      learningRate);
 
     expectAllClose(actualFeatureOut, reference.featureOut, 7e-4f, 7e-4f, "featureOut");
@@ -2125,7 +2115,6 @@ void runBatchNormalizationDirectBackwardSpatialNumericalWithSgdForInputType(Data
     const vector<float> actualWeightsAfter = readCpuTensor(weightsAfter_h);
     const vector<float> actualBiasesAfter = readCpuTensor(biasesAfter_h);
 
-    const float lossScalingFactor = Loss::getLossScalingFactor();
     const BatchNormDirectBackwardSgdReference reference = computeBatchNormDirectBackwardSgdReference(referenceInputValues,
                                                                                                      weightValues,
                                                                                                      biasValues,
@@ -2138,7 +2127,6 @@ void runBatchNormalizationDirectBackwardSpatialNumericalWithSgdForInputType(Data
                                                                                                      width,
                                                                                                      1.0,
                                                                                                      bn.getEpsilon(),
-                                                                                                     lossScalingFactor,
                                                                                                      learningRate);
 
     const float featureTol = bnFeatureTolerance(dataType);

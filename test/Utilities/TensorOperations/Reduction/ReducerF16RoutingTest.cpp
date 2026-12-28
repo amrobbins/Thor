@@ -323,6 +323,7 @@ bool startsWith(const std::string& text, const char* prefix) { return text.rfind
 void expectRetainedPasses(const std::vector<DensePhysicalPassDiagnostic>& passes) {
     for (size_t i = 0; i < passes.size(); ++i) {
         const DensePhysicalPassDiagnostic& pass = passes[i];
+        if (startsWith(pass.family, "joined:")) continue;  // several runs in one pass, of any dtype
         const char* want = pass.input_dtype == DataType::FP32 ? "retained_fp32_" : "retained_f16_";
         EXPECT_TRUE(startsWith(pass.family, want)) << "pass " << i << " family " << pass.family;
     }

@@ -90,6 +90,45 @@ class NormForwardKernel {
     DirectConv1dKernel kernel_;
 };
 
+// The same norm writing its rows as an FP8 GEMM operand along rows: the FP8 copy [rows, features] and its block scales,
+// in the GEMM's layout (thor/Rounding.h, "Block scales"), byte for byte what Thor's FP8 block store writes from the norm's
+// rows (Fp8BlockStoreSource.h), and the rows themselves too where they are given. In place of the norm and that store
+// where nothing else reads the rows (an inference layer's norm in front of an FP8 GEMM). The RowPackets form with a warp a
+// row: rows of whole packets up to 256 of them (2048 16-bit features, 1024 FP32), the input's type out, features a
+// multiple of 16.
+[[nodiscard]] bool normForwardFp8RowsCovers(DataType ioDataType, uint64_t features);
+
+class NormForwardFp8RowsKernel {
+   public:
+    // fp8: FP8_E4M3 or FP8_E5M2. Throws where normForwardFp8RowsCovers is false.
+    NormForwardFp8RowsKernel(DataType io_dtype, DataType fp8, uint64_t features, int device_num);
+
+    // As NormForwardKernel::launch, with `copy` (fp8, at least rows * features) and `copy_scales` (UINT8, at least
+    // ue8m0ScaleBytes(rows, features)) in place of the output, which is written where it is given. Every tensor is
+    // 16-byte aligned.
+    void launch(const Tensor& input,
+                const std::optional<Tensor>& output,
+                const Tensor& copy,
+                const Tensor& copy_scales,
+                const Tensor& scale,
+                const std::optional<Tensor>& bias,
+                const std::optional<Tensor>& mean,
+                const std::optional<Tensor>& inv_std,
+                uint64_t rows,
+                uint64_t rows_per_scale,
+                bool centered,
+                double epsilon,
+                Stream stream) const;
+
+    [[nodiscard]] DataType fp8() const noexcept { return fp8_; }
+
+   private:
+    DataType io_dtype_, fp8_;
+    uint64_t features_;
+    int device_num_;
+    DirectConv1dKernel kernel_;
+};
+
 // LayerNorm's forward, RMSNorm's or AdaptiveLayerNorm's, on all of [rows, features] for the kernel stitcher: the kernel above,
 // with the names of its tensors in the sequence. A pointwise kernel after it joins it in every form; one before it where the
 // row is read once (RowPackets, BlockPackets). For tensors that are 16-byte aligned.

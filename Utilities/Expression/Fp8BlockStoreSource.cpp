@@ -3,6 +3,7 @@
 #include "Utilities/Common/Rounding.h"
 #include "Utilities/Common/RoundingSource.h"
 #include "Utilities/Expression/DirectConvSourceText.h"
+#include "Utilities/Expression/KernelStitcher.h"
 
 #include <algorithm>
 #include <functional>
@@ -118,9 +119,96 @@ uint64_t alongRowsScaleBytes(const Spec& spec, uint64_t rows) { return thor::rou
 
 uint64_t alongColumnsScaleBytes(const Spec& spec, uint64_t rows) { return thor::rounding::ue8m0ScaleBytes(spec.columns, rows); }
 
-// Value k of a lane is its row of step k / P, its column k % P.
+namespace {
+
+// The kernel's parameters, in order: the standalone function's, and the stitcher's (fusableSource).
+std::vector<KernelStitcher::KernelParameter> parametersOf(const Spec& spec) {
+    const DirectConv1d::Epilogue& epilogue = spec.epilogue;
+    std::vector<KernelStitcher::KernelParameter> parameters;
+    if (spec.windows.empty()) parameters.push_back({"const " + storageType(spec.input_dtype) + "*", "z", {}});
+    for (size_t i = 0; i < epilogue.channel_operands.size(); ++i)
+        parameters.push_back({"const " + storageType(epilogue.channel_operands[i]) + "*", "e" + std::to_string(i), {}});
+    for (size_t i = 0; i < epilogue.value_operands.size(); ++i)
+        parameters.push_back({"const " + storageType(epilogue.value_operands[i]) + "*", "v" + std::to_string(i), {}});
+    if (spec.values.has_value()) parameters.push_back({storageType(spec.values.value()) + "*", "y", {}});
+    for (const auto& [copy, name] : {std::pair{spec.along_rows, std::string("yr")}, std::pair{spec.along_columns, std::string("yc")}}) {
+        if (!copy.has_value()) continue;
+        const thor::rounding::Fp8BlockStoreText text{name, copy.value() == DataType::FP8_E5M2};
+        parameters.push_back({text.storage() + "*", name, {}});
+        parameters.push_back({"unsigned char*", text.scales(), {}});
+    }
+    parameters.push_back({"unsigned long long", "rows", {}});
+    return parameters;
+}
+
+std::string body(const Spec& spec, bool marks);
+
+}  // namespace
+
 Source emit(const Spec& spec) {
     validate(spec);
+    const DirectConv1d::Epilogue& epilogue = spec.epilogue;
+    std::vector<DataType> dtypes = {spec.input_dtype};
+    dtypes.insert(dtypes.end(), epilogue.channel_operands.begin(), epilogue.channel_operands.end());
+    dtypes.insert(dtypes.end(), epilogue.value_operands.begin(), epilogue.value_operands.end());
+    if (spec.values.has_value()) dtypes.push_back(spec.values.value());
+    if (spec.along_rows.has_value()) dtypes.push_back(spec.along_rows.value());
+    if (spec.along_columns.has_value()) dtypes.push_back(spec.along_columns.value());
+    Source out;
+    out.kernel_name = "thor_fp8_block_store";
+    std::string parameters;
+    for (const KernelStitcher::KernelParameter& parameter : parametersOf(spec)) parameters += (parameters.empty() ? "" : ", ") + parameter.type + " " + parameter.name;
+    out.source = formatIncludes(dtypes) + "\nextern \"C\" __global__\nvoid " + out.kernel_name + "(" + parameters + ") {\n" + body(spec, false) + "}\n";
+    return out;
+}
+
+KernelStitcher::KernelSource fusableSource(const Spec& spec, uint64_t rows) {
+    validate(spec);
+    if (!spec.windows.empty() || zPitch(spec) != spec.columns)
+        throw std::invalid_argument("FP8 block store: a stitched store reads a dense z, not windows or rows at a pitch.");
+    for (size_t n = 0; n < spec.epilogue.value_operands.size(); ++n)
+        if (valueOperandPitch(spec, n) != spec.columns) throw std::invalid_argument("FP8 block store: a stitched store reads dense value operands.");
+    if (rows == 0) throw std::invalid_argument("FP8 block store: a stitched store has rows.");
+    const DirectConv1d::Epilogue& epilogue = spec.epilogue;
+    const uint32_t P = packetElements(spec.input_dtype);
+    const uint64_t elements = rows * spec.columns;
+    KernelStitcher::KernelSource source;
+    source.label = "fp8_block_store";
+    source.channels = spec.columns;
+    source.body = body(spec, true);
+    source.block_threads = kBlockThreads;
+    source.elements_per_slot = P;
+    source.parameters = parametersOf(spec);
+    // Tuned to its registers and its shared memory: a group with it is timed against its kernels apart.
+    source.sensitive = true;
+    // What a lane loads or stores at once of each tensor: a packet of P elements, up to 16 bytes.
+    const auto packet = [&](DataType dtype) { return std::min(16U, P * elementBytes(dtype)); };
+    using KernelStitcher::PortAccess;
+    source.inputs.push_back({"z", "", spec.input_dtype, PortAccess::Elementwise, elements, 0, {}, {}});
+    for (size_t i = 0; i < epilogue.channel_operands.size(); ++i)
+        source.inputs.push_back({"e" + std::to_string(i), "", epilogue.channel_operands[i], PortAccess::Other, spec.columns, packet(epilogue.channel_operands[i]), {}, {}});
+    for (size_t i = 0; i < epilogue.value_operands.size(); ++i)
+        source.inputs.push_back({"v" + std::to_string(i), "", epilogue.value_operands[i], PortAccess::Other, elements, packet(epilogue.value_operands[i]), {}, {}});
+    if (spec.values.has_value()) source.outputs.push_back({"y", "", spec.values.value(), PortAccess::Other, elements, packet(spec.values.value()), {}, {}});
+    // A lane's bytes of a copy are P at once; a warp's scales 8 at once (2 where a kernel block has two blocks of K).
+    if (spec.along_rows.has_value()) {
+        source.outputs.push_back({"yr", "", spec.along_rows.value(), PortAccess::Other, elements, P, {}, {}});
+        source.outputs.push_back({"yr_scales", "", DataType::UINT8, PortAccess::Other, alongRowsScaleBytes(spec, rows), 8, {}, {}});
+    }
+    if (spec.along_columns.has_value()) {
+        source.outputs.push_back({"yc", "", spec.along_columns.value(), PortAccess::Other, elements, P, {}, {}});
+        source.outputs.push_back({"yc_scales", "", DataType::UINT8, PortAccess::Other, alongColumnsScaleBytes(spec, rows), 8, {}, {}});
+    }
+    source.scalars.push_back({"unsigned long long", "rows"});
+    return source;
+}
+
+namespace {
+
+// The function's body. marks: z is loaded at a stitcher's load mark (KernelStitcher::Marks), a step's slot of P columns
+// of one row, so that a kernel that makes z runs there; its channels are the columns, set up once a lane.
+// Value k of a lane is its row of step k / P, its column k % P.
+std::string body(const Spec& spec, bool marks) {
     const DirectConv1d::Epilogue& epilogue = spec.epilogue;
     const size_t operands = epilogue.channel_operands.size();
     const size_t values = epilogue.value_operands.size();
@@ -140,32 +228,8 @@ Source emit(const Spec& spec) {
     const uint32_t column_stride = kTile + lanes_a_row;
     const uint32_t column_parts = P * column_stride;
 
-    std::vector<DataType> dtypes = {spec.input_dtype};
-    dtypes.insert(dtypes.end(), epilogue.channel_operands.begin(), epilogue.channel_operands.end());
-    dtypes.insert(dtypes.end(), epilogue.value_operands.begin(), epilogue.value_operands.end());
-    if (spec.values.has_value()) dtypes.push_back(spec.values.value());
-    if (rows_store) dtypes.push_back(spec.along_rows.value());
-    if (columns_store) dtypes.push_back(spec.along_columns.value());
-
     const bool windowed = !spec.windows.empty();
-    Source out;
-    out.kernel_name = "thor_fp8_block_store";
     std::ostringstream ss;
-    ss << formatIncludes(dtypes) << "\n";
-    ss << "extern \"C\" __global__\n";
-    ss << "void " << out.kernel_name << "(";
-    std::string separator = windowed ? "" : ", ";
-    if (!windowed) ss << "const " << storageType(spec.input_dtype) << "* z";
-    for (size_t i = 0; i < operands; ++i) ss << ", const " << storageType(epilogue.channel_operands[i]) << "* e" << i;
-    for (size_t i = 0; i < values; ++i) {
-        ss << separator << "const " << storageType(epilogue.value_operands[i]) << "* v" << i;
-        separator = ", ";
-    }
-    if (spec.values.has_value()) ss << ", " << storageType(spec.values.value()) << "* y";
-    if (rows_store) ss << ", " << yr.arguments();
-    if (columns_store) ss << ", " << yc.arguments();
-    ss << ", unsigned long long rows) {\n";
-
     ss << "    // A warp a tile of " << kTile << " rows by " << kTile << " columns; " << lanes_a_row << " lanes a row, " << P
        << " columns each; " << rows_a_step << " rows a step, " << steps << " steps.\n";
     ss << "    const unsigned int lane = threadIdx.x & " << kTile - 1 << "u;\n";
@@ -220,6 +284,7 @@ Source emit(const Spec& spec) {
     };
 
     ss << "    if (column_in) {\n";
+    if (marks) ss << "        " << KernelStitcher::Marks::setup("c");
     // A channel operand's P values are the lane's for every row.
     for (size_t n = 0; n < operands; ++n)
         load("        ", [&](uint32_t q) { return "e" + index(n) + "_column_" + index(q); }, "e" + index(n), "e" + index(n) + " + c",
@@ -259,8 +324,15 @@ Source emit(const Spec& spec) {
             }
             ss << indent << "}\n";
         } else {
-            load(indent, [&](uint32_t q) { return "acc_" + index(i * P + q); }, "acc_" + index(i), "z + " + inputAt("z", zPitch(spec), i),
-                 spec.input_dtype);
+            if (marks) {
+                std::vector<std::string> acc;
+                for (uint32_t q = 0; q < P; ++q) acc.push_back("acc_" + index(i * P + q));
+                for (const std::string& name : acc) ss << indent << "float " << name << ";\n";
+                ss << indent << KernelStitcher::Marks::load("z", i, at, acc);
+            } else {
+                load(indent, [&](uint32_t q) { return "acc_" + index(i * P + q); }, "acc_" + index(i), "z + " + inputAt("z", zPitch(spec), i),
+                     spec.input_dtype);
+            }
             for (size_t n = 0; n < values; ++n)
                 load(indent, [&](uint32_t q) { return "v" + index(n) + "_" + index(i * P + q); }, "v" + index(n) + "_" + index(i),
                      "v" + index(n) + " + " + inputAt("v" + index(n), valueOperandPitch(spec, n), i), epilogue.value_operands[n]);
@@ -384,9 +456,9 @@ Source emit(const Spec& spec) {
                     region.rows, [&](uint32_t group, uint32_t block) { return "column_scales[" + tileOf(block, group) + "]"; });
         ss << "    }\n";
     }
-    ss << "}\n";
-    out.source = ss.str();
-    return out;
+    return ss.str();
 }
+
+}  // namespace
 
 }  // namespace ThorImplementation::Fp8BlockStore

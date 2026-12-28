@@ -20,6 +20,7 @@
 #include "Utilities/Expression/StitchedKernels.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,7 @@ struct StageFusionTensor {
     std::string tensor;  // its name in the sequence: stages that name the same one are connected
     DataType dtype = DataType::FP32;
     std::vector<uint64_t> dims;
+    std::optional<uint64_t> number_at;  // it is read as one INT64 for all elements, the one at this place (StageFusionOffer::Number)
 };
 
 struct StageFusion {

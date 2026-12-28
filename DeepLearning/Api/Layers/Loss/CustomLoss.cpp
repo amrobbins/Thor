@@ -196,7 +196,9 @@ void CustomLoss::validateGradientTensor() const {
             : ThorImplementation::autodiffLossGradientExpression(
                   lossExpression, {predictionsName}, {{gradientName, predictionsTensor.getDataType()}}, "CustomLoss");
     Tensor inferredGradientTensor = inferExpressionTensor(gradient, gradientName, "gradient");
-    if (inferredGradientTensor.getDataType() != predictionsTensor.getDataType() ||
+    // In the predictions' dtype, or their gradient's (BF16 for FP8: gradientDataTypeOf), which the loss stores it in.
+    if ((inferredGradientTensor.getDataType() != predictionsTensor.getDataType() &&
+         inferredGradientTensor.getDataType() != ThorImplementation::gradientDataTypeOf(predictionsTensor.getDataType())) ||
         inferredGradientTensor.getDimensions() != predictionsTensor.getDimensions()) {
         throw runtime_error("CustomLoss gradient expression output must match predictions. Expected " +
                             predictionsTensor.getDescriptorString() + ", got " + inferredGradientTensor.getDescriptorString() + ".");

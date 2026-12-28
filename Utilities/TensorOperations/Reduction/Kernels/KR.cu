@@ -563,41 +563,6 @@ __device__ __forceinline__ uint64_t fp8KRBlockArgMin(uint64_t value, uint64_t (&
     return total;
 }
 
-// The Split kernel's finish (KRValueKernels.cuh): one CTA per row over its partials.
-template <int FixedOp>
-__global__ __launch_bounds__(KR::KR_THREADS) void krValueFinishKernel(const float* __restrict__ partials,
-                                                                                 uint64_t rows,
-                                                                                 uint64_t chunks,
-                                                                                 Fp8ExtremumFold fold,
-                                                                                 void* output,
-                                                                                 DataType output_dtype,
-                                                                                 AdditiveFinalizeFp32 output_finalize,
-                                                                                 float output_scale) {
-    __shared__ float warp_totals[FP8_KR_WARPS];
-    const Fp8TypedReductionOp<FixedOp> combine{};
-    constexpr uint64_t Threads = KR::KR_THREADS;
-    for (uint64_t row = blockIdx.x; row < rows; row += gridDim.x) {
-        const float* row_partials = partials + row * chunks;
-        float a = combine.identity();
-        float b = combine.identity();
-        uint64_t chunk = threadIdx.x;
-        for (; chunk + 3 * Threads < chunks; chunk += 4 * Threads) {
-            const float x0 = row_partials[chunk];
-            const float x1 = row_partials[chunk + Threads];
-            const float x2 = row_partials[chunk + 2 * Threads];
-            const float x3 = row_partials[chunk + 3 * Threads];
-            a = combine(combine(a, x0), x2);
-            b = combine(combine(b, x1), x3);
-        }
-        for (; chunk < chunks; chunk += Threads) a = combine(a, row_partials[chunk]);
-        const float row_total = fp8KRBlockCombine<FixedOp>(combine(a, b), warp_totals);
-        if (threadIdx.x == 0) {
-            fp8KRStoreValue<FixedOp>(output, output_dtype, row, row_total, fold, output_finalize, output_scale);
-        }
-        __syncthreads();
-    }
-}
-
 // ---- FP16 / BF16 R / KR ARG shares FP8's Group / Block /
 // Pack / Split / Finish kernels through an element-format trait (keys per word, the candidate words, the value store).
 // Both formats use one 64-bit candidate (key << (index bits + 1) | row-local index << 1 | -0: FP8 key8 and a 55-bit

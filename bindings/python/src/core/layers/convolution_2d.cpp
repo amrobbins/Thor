@@ -20,6 +20,7 @@
 #include "DeepLearning/Api/Tensor/Tensor.h"
 #include "Utilities/Expression/Expression.h"
 #include "bindings/python/src/core/cast.h"
+#include "bindings/python/src/core/layers/learning_layer_options.h"
 
 
 namespace nb = nanobind;
@@ -216,7 +217,7 @@ void bind_convolution_2d(nb::module_ &m) {
            uint32_t verticalStride,
            uint32_t horizontalStride,
            nb::object padding,
-           bool hasBias,
+           std::optional<bool> hasBias,
            nb::object activation,
            shared_ptr<Initializer> weights_initializer,
            shared_ptr<Initializer> biases_initializer,
@@ -225,7 +226,11 @@ void bind_convolution_2d(nb::module_ &m) {
            nb::object dilation,
            uint32_t groups,
            DataType computeDataType,
-           nb::object fp8_block_scaling) {
+           nb::object fp8_block_scaling,
+           bool batchNormalization,
+           std::optional<double> batchNormalizationExponentialRunningAverageFactor,
+           std::optional<double> batchNormalizationEpsilon,
+           float dropOut) {
             const std::optional<ThorImplementation::Expression::Fp8MatmulRecipe> fp8Recipe = fp8RecipeFromPython(fp8_block_scaling);
             const auto &dims = featureInput.getDimensions();
             if (dims.size() != 3) {
@@ -307,7 +312,7 @@ void bind_convolution_2d(nb::module_ &m) {
                 .verticalDilation(dilationH)
                 .horizontalDilation(dilationW)
                 .computeDataType(computeDataType)
-                .hasBias(hasBias);
+                .hasBias(Thor::PythonBindings::resolveHasBias(hasBias, batchNormalization, "Convolution2d"));
             switch (paddingSpec.mode) {
                 case ConvolutionPaddingMode::VALID:
                     builder.validPadding();
@@ -335,6 +340,9 @@ void bind_convolution_2d(nb::module_ &m) {
             if (biases_initializer != nullptr)
                 builder.biasInitializer(biases_initializer);
 
+            Thor::PythonBindings::applyBatchNormalizationAndDropOut(
+                builder, batchNormalization, batchNormalizationExponentialRunningAverageFactor, batchNormalizationEpsilon, dropOut, "Convolution2d");
+
             Convolution2d built = builder.build();
 
             new (self) Convolution2d(std::move(built));
@@ -347,7 +355,7 @@ void bind_convolution_2d(nb::module_ &m) {
         "vertical_stride"_a = 1,
         "horizontal_stride"_a = 1,
         "padding"_a = nb::str("valid"),
-        "has_bias"_a = true,
+        "has_bias"_a.none() = nb::none(),
         "activation"_a.none() = nb::str(DEFAULT_ACTIVATION_SENTINEL),
         "weights_initializer"_a = nb::none(),
         "biases_initializer"_a = nb::none(),
@@ -356,7 +364,11 @@ void bind_convolution_2d(nb::module_ &m) {
         "dilation"_a = nb::int_(1),
         "groups"_a = 1,
         "compute_data_type"_a = DataType::FP32,
-        "fp8_block_scaling"_a.none() = nb::none());
+        "fp8_block_scaling"_a.none() = nb::none(),
+        "batch_normalization"_a = false,
+        "batch_normalization_exponential_running_average_factor"_a.none() = nb::none(),
+        "batch_normalization_epsilon"_a.none() = nb::none(),
+        "drop_out"_a = 0.0f);
 
     convolution_2d.def_static(
         "epilogue_input",
@@ -454,8 +466,10 @@ void bind_convolution_2d(nb::module_ &m) {
             ``ceil(input / stride)`` and assigning any odd extra padding to
             the bottom/right sides. A length-4 tuple specifies explicit
             ``(top, bottom, left, right)`` zero-padding.
-        has_bias : bool, default True
-            Whether to learn an additive bias per output channel.
+        has_bias : bool or None, default None
+            Whether to learn an additive bias per output channel. ``None`` is a bias, unless
+            ``batch_normalization`` is set: the normalization removes a bias in front of it and its
+            shift is the bias, so a bias asked for with it is refused.
         activation : thor.Activation or None, default thor.activations.Swish()
             Activation to apply after the convolution
             Pass ``None`` to not use any activation and keep the layer
@@ -495,5 +509,16 @@ void bind_convolution_2d(nb::module_ &m) {
             the two; every other pass is cuDNN's. An FP8 pass computes in FP32 and its
             output is in the layer's dtype. In an inference-only placement the weights are quantized
             once, and again only after they change. None or False: no FP8.
+        batch_normalization : bool, default False
+            Follow the layer with a ``BatchNormalization``, and run the layer's activation after the
+            normalization (in its kernels where they can run it): layer, normalization, activation.
+            The layer then has no bias and takes no epilogue.
+        batch_normalization_exponential_running_average_factor : float or None, default None
+            The normalization's running-average factor, in (0, 1]; ``None`` is its default.
+        batch_normalization_epsilon : float or None, default None
+            The normalization's epsilon, above 0; ``None`` is its default.
+        drop_out : float, default 0.0
+            Follow the layer's output (after the activation, and the normalization before it) with
+            a ``DropOut`` of this proportion. 0 adds none.
         )nbdoc";
 }

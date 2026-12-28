@@ -36,3 +36,10 @@ def test_an_expression_opts_out_of_kernel_fusion():
     # Kept by a save and a load, and the outputs it was asked of are as they were.
     assert "kernel_fusion_opted_out" in Outputs.from_json(opted_out.to_json()).to_json()
     assert "kernel_fusion_opted_out" not in outputs.to_json()
+
+
+def test_fp8_is_promoted_between_fused_kernels_unless_set_off():
+    network = thor.Network("fp8_promoted_default")
+    assert network.is_fp8_promoted_between_fused_kernels()
+    network.set_fp8_promoted_between_fused_kernels(False)
+    assert not network.is_fp8_promoted_between_fused_kernels()

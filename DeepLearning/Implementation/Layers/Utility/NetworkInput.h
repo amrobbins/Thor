@@ -208,7 +208,7 @@ class NetworkInput : public Layer {
             if (errorInput.has_value()) {
                 errorOutput = errorInput;
             } else {
-                errorOutput = featureInput.value().clone();
+                errorOutput = gradientTensorLike(featureInput.value());
             }
         } else {
             errorOutput = std::nullopt;

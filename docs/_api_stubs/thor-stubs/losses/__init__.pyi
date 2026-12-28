@@ -99,7 +99,7 @@ class CustomLoss(Loss):
     loss_name : str, default "loss"
     gradient_expression : thor.physical.DynamicExpression or None, default None
         Replaces the derived gradient: maps predictions and labels to dLoss/dPredictions as the output
-        ``<predictions_name>_grad``, whose descriptor must match predictions. Thor applies the loss weight and loss scaling.
+        ``<predictions_name>_grad``, whose descriptor must match predictions. Thor applies the loss weight.
     loss_weight : float or None, default None
     uses_batch_validity : bool, default False
         Declares that the loss expression (and a supplied gradient expression) consume runtime batch validity. Thor currently supplies it through

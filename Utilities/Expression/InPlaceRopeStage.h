@@ -100,6 +100,7 @@ class StampedInPlaceRope final : public StampedStage {
         std::vector<Tensor> mutable_tensors = tensors;
         runGroupedInPlaceRotaryPositionEmbedding(mutable_tensors, compiled->tensors.front().rope, turns_tables, run_stream);
     }
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override;
 
    private:
     std::shared_ptr<CompiledInPlaceRope> compiled;
